@@ -1,0 +1,23 @@
+{
+  "name": "burrow",
+  "version": "0.0.1",
+  "description": "Ask about highlighted text in anchored opencode forks",
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc -p ."
+  },
+  "license": "ISC",
+  "devDependencies": {
+    "@opencode/client": "^2.2.7",
+    "@opencode/plugin": "^2.2.7",
+    "solid-js": "^1.9.19",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vite-plugin-solid": "^2.11.16"
+  },
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  }
+}

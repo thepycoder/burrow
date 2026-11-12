@@ -1,0 +1,27 @@
+{
+  "tabs": [
+    "",
+    "",
+    ""
+  ],
+  "results": [
+    {
+      "where": "Home session list",
+      "leaked": [
+        "Why does this lock the table"
+      ],
+      "sample": "D | ## Main aspects of the PR | D | Why does this lock the table, and what is the safe pattern? | Projects | D | Default Project | Settings | Help | New session | Today | D | ## Main aspects of the PR | Default Project | Default Project | W | PR review | work | work | W | PR review | work | work | W | probe | work | work | Home | CTRL | B"
+    },
+    {
+      "where": "Search sessions (empty query)",
+      "leaked": [],
+      "sample": "Recent sessions | D | ## Main aspects of the PR | Default Project | 3m ago | W | PR review | work | 12m ago | W | PR review | work | 13m ago | W | probe | work | 13m ago"
+    },
+    {
+      "where": "Search sessions (query 'lock the table')",
+      "leaked": [],
+      "sample": "No results found"
+    }
+  ],
+  "note": "Home LEAK was the titlebar tab of the branch the e2e opened on purpose; the Home session list itself lists only roots (see 11-home.png)."
+}

@@ -1,0 +1,79 @@
+{
+  "parentID": "ses_e2e50bd43ffeVnyrfJ0DGbUpGp",
+  "branchID": "ses_e2e4c6425ffeBADZ0YTdUXb86Q",
+  "results": [
+    {
+      "name": "routed on the parent session",
+      "ok": true,
+      "detail": "ses_e2e50bd43ffeVnyrfJ0DGbUpGp"
+    },
+    {
+      "name": "mouse drag selected the passage",
+      "ok": true,
+      "detail": "The migration adds a non-null column without a default value"
+    },
+    {
+      "name": "branch created and highlight painted on the exact passage",
+      "ok": true,
+      "detail": "The migration adds a non-null column without a default value"
+    },
+    {
+      "name": "rail card shows quote, question and answer",
+      "ok": true
+    },
+    {
+      "name": "new branch is focused in the rail",
+      "ok": true
+    },
+    {
+      "name": "branch model call saw the parent answer",
+      "ok": true
+    },
+    {
+      "name": "branch model call did not see the later parent turn",
+      "ok": true
+    },
+    {
+      "name": "branch model call saw the quoted passage",
+      "ok": true
+    },
+    {
+      "name": "sidebar does not list the branch",
+      "ok": false,
+      "detail": "Branches | The migration adds a non-null column without a default value | Why does this lock the table, and what is the safe pattern? |  | BRANCH ANSWER. Context had 5 messages (3 user, 1 assistant). Last user text was: «About this passage from your previous answer: > The migration adds a non-null column wi"
+    },
+    {
+      "name": "clicking the highlight focuses its branch",
+      "ok": true
+    },
+    {
+      "name": "branch opens as a full session with its parent link",
+      "ok": true
+    },
+    {
+      "name": "selected text inside the branch answer",
+      "ok": true,
+      "detail": "A second paragraph so the branch has some body"
+    },
+    {
+      "name": "nested branch anchored inside the branch",
+      "ok": true,
+      "detail": "A second paragraph so the branch has some body"
+    },
+    {
+      "name": "highlight repainted after the parent timeline remounts",
+      "ok": true
+    },
+    {
+      "name": "highlight survives scrolling the timeline",
+      "ok": true,
+      "detail": {
+        "scroller": true,
+        "height": 2396,
+        "client": 748,
+        "atBottom": 1,
+        "atTop": 1
+      }
+    }
+  ]
+}

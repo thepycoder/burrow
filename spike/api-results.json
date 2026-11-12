@@ -1,0 +1,96 @@
+{
+  "parent": "ses_e2e577d3effeWMCiZMoMtbGGwk",
+  "fork": "ses_e2e577b2cffe5W8JrJmjySB44a",
+  "nested": "ses_e2e577a08ffeS34dbplLOqKYKM",
+  "results": [
+    {
+      "name": "parent has two turns",
+      "ok": true,
+      "detail": "a1=msg_1d1a882fa001uMvZWInz25SOn9 u2=msg_1d1a883e20015f42PD5lZ6iGpL"
+    },
+    {
+      "name": "fork records its source",
+      "ok": true,
+      "detail": "{\"sessionID\":\"ses_e2e577d3effeWMCiZMoMtbGGwk\",\"boundary\":{\"type\":\"before\",\"messageID\":\"msg_1d1a883e20015f42PD5lZ6iGpL\"}}"
+    },
+    {
+      "name": "fork is not a child (parentID unset)",
+      "ok": true,
+      "detail": "parentID=undefined"
+    },
+    {
+      "name": "fork copied history up to the highlighted answer only",
+      "ok": true,
+      "detail": "user,assistant,idle"
+    },
+    {
+      "name": "fork title",
+      "ok": true,
+      "detail": "PR review (fork #1)"
+    },
+    {
+      "name": "archive + metadata stored",
+      "ok": true
+    },
+    {
+      "name": "archived fork accepts a prompt",
+      "ok": true
+    },
+    {
+      "name": "archived fork produced an answer",
+      "ok": true,
+      "detail": "BRANCH ANSWER. Context had 4 messages (2 user, 1 assistant)."
+    },
+    {
+      "name": "model saw the parent answer",
+      "ok": true
+    },
+    {
+      "name": "model did not see the later parent turn",
+      "ok": true
+    },
+    {
+      "name": "model saw the quote",
+      "ok": true,
+      "detail": "roles=system,user,assistant,user"
+    },
+    {
+      "name": "still archived after prompting",
+      "ok": true,
+      "detail": "archived=1794518844644"
+    },
+    {
+      "name": "metadata survives prompting",
+      "ok": true
+    },
+    {
+      "name": "unfiltered list still includes the archived fork (clients must filter)",
+      "ok": true
+    },
+    {
+      "name": "archived=false list hides it",
+      "ok": true
+    },
+    {
+      "name": "archived=true list finds it",
+      "ok": true
+    },
+    {
+      "name": "nested fork answers",
+      "ok": true
+    },
+    {
+      "name": "nested fork points at the branch",
+      "ok": true
+    },
+    {
+      "name": "child session answers",
+      "ok": true
+    },
+    {
+      "name": "child session has no parent history",
+      "ok": true,
+      "detail": "2 messages sent"
+    }
+  ]
+}

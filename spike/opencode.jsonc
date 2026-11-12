@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "mock/mock-1",
+  "providers": {
+    "mock": {
+      "name": "Mock",
+      "env": [
+        "MOCK_API_KEY"
+      ],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:4010/v1"
+      },
+      "models": {
+        "mock-1": {
+          "name": "Mock 1"
+        }
+      }
+    }
+  },
+  "plugins": [
+    "/home/claude/burrow/plugin"
+  ]
+}

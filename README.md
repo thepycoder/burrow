@@ -28,9 +28,11 @@ Not supported:
 - **The sidebar.** Forks are root sessions, and there is no hook to filter the list.
 - **Rendering a branch in the rail.** The host's timeline renderer is not exposed; render with `ctx.ui.Markdown`, or open the fork as a tab.
 
-Workarounds (unsupported):
-- Bundles are evaluated with `new Function` in the window realm, so the plugin has full DOM access. A keybind command reads `window.getSelection()` and maps it through `data-timeline-part-id` / `data-message-id`. Highlights use the CSS Custom Highlight API and are re-applied when the virtualized timeline mounts parts.
-- Archive the fork right after creating it, since the sidebar skips archived sessions. Still to test: whether archived sessions accept prompts.
+Workarounds (unsupported, both confirmed working in Desktop 2.2.7, see [SPIKE.md](SPIKE.md)):
+- Bundles are evaluated with `new Function` in the window realm, so the plugin has full DOM access. A keybind command reads `window.getSelection()` and maps it through `data-timeline-part-id`, whose prefix is the owning message. (`data-message-id` is the turn's user message.) Highlights use the CSS Custom Highlight API and are re-applied when the virtualized timeline mounts parts.
+- Archive the fork right after creating it. The session list and search skip archived sessions, and an archived fork still answers prompts. The anchor lives in the fork's own `metadata`.
+
+GUI plugins load only in Desktop: the web UI has no plugin bridge.
 
 The upstream fix would be generic `SelectionAction` and text-mark registries, plus a child option on fork. The host already has exact-offset quote anchoring (`captureQuoteSource` in `packages/app/src/session/timeline/quote-highlight.ts`).
 
@@ -38,4 +40,9 @@ The upstream fix would be generic `SelectionAction` and text-mark registries, pl
 
 1. Which base to build on: a new client on the Rabbithole fork, a fork of opencode's `packages/app`, or a GUI plugin plus an upstream PR for the missing hooks.
 2. What context a fork gets: the full copied transcript, or a packed context built the way Rabbithole does it.
-3. Where the branch tree is stored: in the client, or in a server plugin that serves both the UI and the agent's tool.
+3. ~~Where the branch tree is stored~~: settled by the spike. It lives in each fork's session `metadata`, which both the UI and a server-side tool can read.
+
+## Layout
+
+- `plugin/`: the opencode plugin (`./gui-experimental` bundle). `src/anchor.ts` holds every DOM workaround.
+- `spike/`: mock model, API test, desktop end-to-end scripts, results and screenshots.

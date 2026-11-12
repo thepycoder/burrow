@@ -1,0 +1,25 @@
+{
+  "height": 11747,
+  "client": 748,
+  "bottom": {
+    "scrollTop": 10999,
+    "parts": 2,
+    "anchoredMounted": true,
+    "painted": 0
+  },
+  "top": {
+    "scrollTop": 0,
+    "parts": 3,
+    "anchoredMounted": true,
+    "painted": 1
+  },
+  "atAnchor": {
+    "scrollTop": 492,
+    "parts": 3,
+    "anchoredMounted": true,
+    "painted": 1
+  },
+  "paintedText": [
+    "The migration adds a non-null column without a default value"
+  ]
+}
