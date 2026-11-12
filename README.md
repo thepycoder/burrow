@@ -19,6 +19,21 @@ A desktop interface for opencode where you drill into a response by selecting te
 - GUI plugin SDK (`@opencode/plugin/gui`): side-region `Panel`s, `Command`s, `Slot`s, `ComposerPill`s. There is no registry yet for timeline selection actions, inline text decorations or session-list filtering.
 - Server plugins can define tools (`packages/plugin/src/promise/tool.ts`).
 
+## Plugin route (as of 12 Nov 2026)
+
+Supported by the SDK today: a right-rail `Panel`, commands and keybinds, the server client (`ServerRef.client`, fork included), opening a fork as a tab, a server plugin that adds the agent tool and storage, and shipping as one npm package.
+
+Not supported:
+- **The timeline.** The SDK has a "No timeline work" rule: the only timeline surfaces are `session.header` and fenced code blocks. So there is no selection-toolbar action and no inline highlight.
+- **The sidebar.** Forks are root sessions, and there is no hook to filter the list.
+- **Rendering a branch in the rail.** The host's timeline renderer is not exposed; render with `ctx.ui.Markdown`, or open the fork as a tab.
+
+Workarounds (unsupported):
+- Bundles are evaluated with `new Function` in the window realm, so the plugin has full DOM access. A keybind command reads `window.getSelection()` and maps it through `data-timeline-part-id` / `data-message-id`. Highlights use the CSS Custom Highlight API and are re-applied when the virtualized timeline mounts parts.
+- Archive the fork right after creating it, since the sidebar skips archived sessions. Still to test: whether archived sessions accept prompts.
+
+The upstream fix would be generic `SelectionAction` and text-mark registries, plus a child option on fork. The host already has exact-offset quote anchoring (`captureQuoteSource` in `packages/app/src/session/timeline/quote-highlight.ts`).
+
 ## Open decisions
 
 1. Which base to build on: a new client on the Rabbithole fork, a fork of opencode's `packages/app`, or a GUI plugin plus an upstream PR for the missing hooks.
