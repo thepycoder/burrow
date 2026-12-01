@@ -132,12 +132,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             .wrap()
         } else {
             text(a.quote.clone())
-                .font(
-                    TextStyle::new(15.0, 400.0)
-                        .lh(23.0)
-                        .family(th::SERIF)
-                        .italic(),
-                )
+                .font(TextStyle::new(14.5, 400.0).lh(22.0).italic())
                 .color(t.text_secondary)
                 .wrap()
         };
@@ -169,7 +164,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
     let hl = view::highlights(&s.model, thread);
     let checkpoints = view::checkpoints(&s.model, thread);
     let tr = s.model.transcript(thread);
-    let serif = s.model.setting(REPLY_FONT) != "sans";
+    let serif = s.model.setting(REPLY_FONT) == "serif";
     let reply_md = th::markdown(&t, serif);
     let prompt_md = th::markdown(&t, false);
     // The failed turn's notice is shown once, in the error block below.
@@ -230,6 +225,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                 Markdown::new(l.text.clone())
                     .streaming(!l.done)
                     .selectable(true)
+                    .on_link_tx(open_link)
                     .render(&reply_md)
             };
             conv = conv.child(body.key(format!("live-{}", l.live_id)));
@@ -367,14 +363,22 @@ fn message(
                     (h.start..h.end, hl)
                 })
                 .collect();
+            if m.role == Role::User
+                && s.editing
+                    .as_ref()
+                    .is_some_and(|(th_, u)| th_ == thread && *u == m.uuid)
+            {
+                return editor(s, thread, &m.uuid, t);
+            }
             let md = Markdown::new(m.markdown.clone())
                 .selectable(true)
                 .highlights(items)
+                .on_link_tx(open_link)
                 .render(md_style)
                 .key(md_key(&m.uuid));
             let bubble = if m.role == Role::User {
                 // Prompts sit in a soft bubble on the right, like Claude's apps.
-                row().w_full().child(el().grow(1.0)).child(
+                let mut c = col().w_full().gap(4.0).items_end().child(
                     el().padding(11.0)
                         .px(15.0)
                         .radius(16.0)
@@ -383,17 +387,43 @@ fn message(
                         .shrink()
                         .min_w(0.0)
                         .child(md),
-                )
+                );
+                // Edit shows under the pointer; the row keeps its height so
+                // nothing jumps.
+                if view::edit_target(&s.model, thread, &m.uuid).is_some() {
+                    let shown = s.hover_msg.as_deref() == Some(m.uuid.as_str());
+                    let (thr, uuid) = (thread.to_string(), m.uuid.clone());
+                    let mut edit =
+                        th::ghost("Edit", Some(&icons::PENCIL), format!("edit-{}", m.uuid), t);
+                    edit = if shown {
+                        edit.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                            s.start_edit(&thr, &uuid, tx)
+                        })
+                    } else {
+                        edit.opacity(0.0)
+                    };
+                    c = c.child(edit);
+                }
+                c
             } else {
                 md
             };
             let (uuid, thr) = (m.uuid.clone(), thread.to_string());
             let (uuid2, thr2) = (m.uuid.clone(), thread.to_string());
-            let mut wrap = el().w_full().child(bubble).on_selection_change(
-                move |s: &mut State, ch: &SelectionChange, _tx: &mut Tx| {
+            let hover_id = m.uuid.clone();
+            let mut wrap = el()
+                .w_full()
+                .child(bubble)
+                .on_selection_change(move |s: &mut State, ch: &SelectionChange, _tx: &mut Tx| {
                     on_selection(s, &thr, &uuid, ch)
-                },
-            );
+                })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+                    if hovered {
+                        s.hover_msg = Some(hover_id.clone());
+                    } else if s.hover_msg.as_deref() == Some(hover_id.as_str()) {
+                        s.hover_msg = None;
+                    }
+                });
             if !spans.is_empty() {
                 wrap = wrap
                     .on_press_tx(move |s: &mut State, tx: &mut Tx| on_press(s, &thr2, &uuid2, tx));
@@ -418,6 +448,71 @@ fn message(
             )
             .child(el().h(1.0).grow(1.0).fill(t.separator)),
     }
+}
+
+/// Links in messages open in the browser.
+fn open_link(_s: &mut State, url: &str, tx: &mut Tx) {
+    let _ = tx.open_url(url);
+}
+
+/// Editing a sent prompt in place. Sending makes a new branch from the turn
+/// before it (or a new session for a first prompt); the original stays.
+fn editor(s: &State, thread: &str, uuid: &str, t: &th::Theme) -> El {
+    let new_session = matches!(
+        view::edit_target(&s.model, thread, uuid),
+        Some(view::EditTarget::NewRoot { .. })
+    );
+    let (send_label, note) = if new_session {
+        (
+            "Send as new session",
+            "Starts a new session in the same folder; this one stays as it is.",
+        )
+    } else {
+        (
+            "Send as new branch",
+            "Branches from the reply before this message; this thread stays as it is.",
+        )
+    };
+    col()
+        .key("editor")
+        .w_full()
+        .gap(8.0)
+        .padding(10.0)
+        .px(14.0)
+        .radius(16.0)
+        .fill(t.raised)
+        .border(1.0, t.accent)
+        .child(
+            text_input(&s.edit_text, ty::INPUT)
+                .key("edit-input")
+                .label("Edit message")
+                .w_full()
+                .on_edit(|s: &mut State| &mut s.edit_text)
+                .on_submit(|s: &mut State, tx: &mut Tx| s.submit_edit(tx))
+                .on_escape(|s: &mut State, _tx: &mut Tx| s.editing = None),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(note)
+                        .font(ty::SMALL)
+                        .color(t.text3)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    th::ghost("Cancel", None, "edit-cancel", t)
+                        .on_press(|s: &mut State| s.editing = None),
+                )
+                .child(
+                    th::primary(send_label, Some(&icons::BRANCH), "edit-send", t)
+                        .on_press_tx(|s: &mut State, tx: &mut Tx| s.submit_edit(tx)),
+                ),
+        )
 }
 
 /// A run of thinking and tool steps: one line when folded ("Used 4 tools ·
@@ -574,6 +669,7 @@ fn error_block(message: &str, t: &th::Theme) -> El {
         .child(icon(&icons::WARNING, 17.0).color(t.danger))
         .child(
             Markdown::new(message.to_string())
+                .on_link_tx(open_link)
                 .render(&th::markdown(t, false))
                 .grow(1.0)
                 .min_w(0.0),

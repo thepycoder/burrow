@@ -1226,6 +1226,30 @@ async fn switching_models_restarts_the_process() {
     })
     .await;
     c.wait_thread(&root, |t| t.model.is_none()).await;
+    // Effort works the same way, and only takes Claude Code's levels.
+    c.request(ClientMsg::SetEffort {
+        thread: root.clone(),
+        effort: Some("xhigh".into()),
+    })
+    .await;
+    let t = c.wait_thread(&root, |t| t.effort.is_some()).await;
+    assert_eq!(t.effort.as_deref(), Some("xhigh"));
+    match c
+        .request(ClientMsg::SetEffort {
+            thread: root.clone(),
+            effort: Some("extreme".into()),
+        })
+        .await
+    {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "third".into(),
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await, "resumes with --effort xhigh");
 }
 
 /// Runs one turn of `claude` outside Burrow: a new session `sid` (or a

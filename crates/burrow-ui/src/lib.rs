@@ -104,6 +104,8 @@ pub struct State {
     pub error: Option<String>,
     /// Window title last set ("(n) Burrow").
     pub title: String,
+    /// Interface font setting last applied.
+    pub font: String,
     /// Right-bar scroll offset, driven by the conversation's scroll (SPEC §6.6).
     pub bar_offset: Live<[f32; 2]>,
     /// Phase (0..1) of the running-highlight pulse.
@@ -116,8 +118,14 @@ pub struct State {
     pub attachments: Vec<String>,
     /// Model picker menu is open.
     pub model_menu: bool,
-    /// Model for a new root session (None: the default setting).
+    /// Model and effort for a new root session (None: the default settings).
     pub new_model: Option<String>,
+    pub new_effort: Option<String>,
+    /// User message under the pointer (shows its Edit button).
+    pub hover_msg: Option<String>,
+    /// Message being edited: (thread, message uuid), and the edit.
+    pub editing: Option<(ThreadId, String)>,
+    pub edit_text: TextEdit,
     /// Left bar search over sessions.
     pub tree_filter: TextEdit,
     /// Projects opened / closed with their disclosure (the focused thread's
@@ -143,6 +151,8 @@ pub enum AfterAck {
     NewRoot,
     /// An existing Claude Code session was imported.
     Imported,
+    /// An edited message started a branch (or session): open it.
+    Edited,
 }
 
 impl Default for State {
@@ -173,6 +183,7 @@ impl Default for State {
             import_open: None,
             error: None,
             title: "Burrow".into(),
+            font: "noto".into(),
             bar_offset: Live::new([0.0, 0.0]),
             pulse: 0.0,
             drawer: false,
@@ -180,6 +191,10 @@ impl Default for State {
             attachments: Vec::new(),
             model_menu: false,
             new_model: None,
+            new_effort: None,
+            hover_msg: None,
+            editing: None,
+            edit_text: TextEdit::new(""),
             tree_filter: TextEdit::new(""),
             open_projects: HashSet::new(),
             closed_projects: HashSet::new(),
@@ -314,6 +329,12 @@ impl State {
                             AfterAck::NewRoot | AfterAck::Imported => {
                                 self.nav.open(&self.model, &id)
                             }
+                            AfterAck::Edited => match self.model.thread(&id) {
+                                Some(t) if t.parent_id.is_some() => {
+                                    self.nav.open_child(&self.model, &id, !self.narrow.get())
+                                }
+                                _ => self.nav.open(&self.model, &id),
+                            },
                         };
                         self.go(target, tx);
                     }
@@ -353,6 +374,15 @@ impl State {
             self.send(ClientMsg::MarkRead {
                 thread: thread.id.clone(),
             });
+        }
+        // Interface font (Settings).
+        let font = self
+            .model
+            .setting(burrow_protocol::settings::UI_FONT)
+            .to_string();
+        if font != self.font {
+            tx.set_font_families(ui::theme::sans_families(&font), "ui-monospace");
+            self.font = font;
         }
         // Window title "(n) Burrow" (SPEC §6.7).
         let title = burrow_client::view::window_title(&self.model);
@@ -400,11 +430,12 @@ impl State {
         self.model_menu = false;
         if let Some(cwd) = self.new_root.take() {
             let model = self.new_model.take().filter(|m| !m.is_empty());
+            let effort = self.new_effort.take().filter(|e| !e.is_empty());
             let r = self.send(ClientMsg::NewSession {
                 cwd,
                 text,
                 model,
-                effort: None,
+                effort,
                 permission_mode: None,
             });
             self.pending_nav.push((r, AfterAck::NewRoot));
@@ -454,6 +485,55 @@ impl State {
             self.pending_nav.push((r, AfterAck::ForkSent));
             tx.clear_text_selection();
         }
+    }
+
+    /// Starts editing a sent message: its text goes into an inline editor.
+    pub fn start_edit(&mut self, thread: &str, uuid: &str, tx: &mut Tx) {
+        let text = self
+            .model
+            .transcript(thread)
+            .and_then(|t| t.message(uuid))
+            .map(|m| m.markdown.clone())
+            .unwrap_or_default();
+        self.editing = Some((thread.to_string(), uuid.to_string()));
+        self.edit_text = TextEdit::new(text);
+        tx.focus("edit-input", false);
+    }
+
+    /// Sends an edited message as a new branch from the turn before it (or
+    /// a new session for a first prompt): the original stays as it was.
+    pub fn submit_edit(&mut self, tx: &mut Tx) {
+        let Some((thread, uuid)) = self.editing.take() else {
+            return;
+        };
+        let text = self.edit_text.text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let req = match burrow_client::view::edit_target(&self.model, &thread, &uuid) {
+            Some(burrow_client::view::EditTarget::Checkpoint { parent, at }) => {
+                ClientMsg::Checkpoint {
+                    parent,
+                    at: Some(at),
+                    text,
+                }
+            }
+            Some(burrow_client::view::EditTarget::NewRoot { cwd }) => {
+                let t = self.model.thread(&thread);
+                ClientMsg::NewSession {
+                    cwd,
+                    text,
+                    model: t.and_then(|t| t.model.clone()),
+                    effort: t.and_then(|t| t.effort.clone()),
+                    permission_mode: t.and_then(|t| t.permission_mode.clone()),
+                }
+            }
+            None => return,
+        };
+        let r = self.send(req);
+        self.pending_nav.push((r, AfterAck::Edited));
+        self.edit_text.clear();
+        let _ = tx;
     }
 
     pub fn show_overlay(&mut self, o: Overlay) {
@@ -550,6 +630,7 @@ pub fn spec() -> AppSpec<State> {
         scenes: &[("demo", demo_scene), ("demo-split", demo_split_scene)],
         poll: Some(poll),
         min_size: Some((360.0, 480.0)),
+        families: ("Noto Sans, Inter", "ui-monospace"),
         ..AppSpec::new("Burrow", (1280.0, 800.0), State::default, view)
     }
 }

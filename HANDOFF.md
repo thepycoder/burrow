@@ -22,9 +22,9 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 | `burrow-adapter` | `AgentAdapter` trait plus the Claude implementation: the `claude -p` stream-json driver (start, resume, fork, permissions over stdio, interrupt), a JSONL transcript parser, and the fork-point rules of §5.3. | 20 unit + 3 live |
 | `fake-claude` | Test double for the CLI, modelled on observed 2.1.333 behaviour. Prompt directives `[[long]] [[slow]] [[tool:CMD]] [[question]] [[thinking]] [[reply:…]] [[error]] [[crash]]`. | via others |
 | `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, `burrowd mcp`, `doctor`, `token --qr`. | 7 unit + 13 integration (+1 real-claude) |
-| `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 28 |
+| `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 30 |
 | `burrow-debug` | Terminal client: `tree`, `new`, `send`, `show`, `fork`, `checkpoint`, `allow`/`deny`, `bring-back`, `import`, `watch`, … | manual e2e |
-| `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`; it also builds with Arch's system Rust 1.100). Native window, web transport (`src/web.rs`, wasm only), synthesized cue sound (`src/chime.rs`). | 1 unit + 11 headless |
+| `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`; it also builds with Arch's system Rust 1.100). Native window, web transport (`src/web.rs`, wasm only), synthesized cue sound (`src/chime.rs`). | 1 unit + 14 headless |
 | `tools/mock-anthropic` | Messages API mock for driving the real `claude` without a login. | — |
 
 `burrow-client` covers:
@@ -175,7 +175,14 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
 - Checkpoint branches: ⑂ Branch from here, branch-point rows with chips, cards, labels [§6.2b].
 - Theme (`ui/theme.rs`): `theme(dark)` gives layered surfaces (`app` < `bg` < `card` < `raised`), three text tones and an accent. Controls are `primary` (accent fill), `secondary` (outlined), `ghost`, `icon_button`, `send_button` and `pill`. `markdown(theme, serif)` styles messages through a `Kit` built from the palette, so tables and code blocks match. Colours are sRGB hex converted with `rune::color::hex` (Rune works in linear light).
 - Activity blocks: `view::transcript_items` folds runs of thinking and tool calls into one `Activity`, pairs each call with its result by `tool_use_id`, shortens `mcp__server__tool` to `tool`, and previews results with whitespace collapsed (no more lone `[`). Blocks are collapsed by default (`State::open_activity`); while a turn runs, the block shows the running step.
-- Composer: rounded card with the input, attach (native file picker; files are sent as absolute paths for Claude to read with its tools), a model pill (`ClientMsg::SetModel`, or the model for a new session), Branch from here, Stop and a round Send button.
+- Composer: rounded card with the input, attach (native file picker; files are sent as absolute paths for Claude to read with its tools), a model and effort pill, Branch from here, Stop and a round Send button.
+  - The picker lists exact versions per family from `view::MODELS` (Fable, Opus, Sonnet, Haiku) and the effort levels Claude Code accepts.
+  - It sends `ClientMsg::SetModel` / `SetEffort` for a thread, or sets the model and effort of a new session.
+  - Settings `default_model` and `default_effort` apply to new sessions.
+- Editing a sent prompt (hover → Edit): `view::edit_target` picks a checkpoint branch from the turn before (or a new session for a first prompt), `State::submit_edit` sends it, and the new branch opens. The original is never changed.
+- Links in messages open in the browser (`Markdown::on_link_tx` → `tx.open_url`).
+- The right bar only shows when the focused thread has branches; its cards are tinted with each thread's colour.
+- Fonts: the app's sans family list is "Noto Sans, Inter" (setting `ui_font`, applied with `tx.set_font_families`). Replies use the same sans unless `reply_font` is `serif`.
 - Sign-in problems: the daemon's startup check result is re-checked whenever a window connects and shown as a banner. A turn failing with an auth error gets "run `claude auth login`" appended. API-error notices are not repeated under the error block.
 - Left bar for hundreds of sessions: a filter box (titles, branch questions and quotes, folders) and trees grouped by project. Only the focused project is open by default, showing 8 trees with "Show all n" [§6.5, D14].
 - "Copy resume command" in the header copies `cd <cwd> && claude --resume <id>`, to continue the same session in a terminal.
@@ -196,7 +203,9 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
    - Desktop forks and `/clear` (`derived-from` records) appear as separate trees rather than nested.
 6. Checkpoints can only be taken from the latest turn in the UI.
 7. **Attachments** are file paths, so they only work where the daemon runs (the desktop). The phone needs real uploads: send bytes to the daemon, which saves them under the session's cwd. The model list (Opus, Sonnet, Haiku) is fixed.
-8. **Window icon:** Rune has no window-icon API. On Wayland the taskbar icon comes from `burrow.desktop` via the app id `burrow`; Rune's own title bar shows none. The protocol's `at` supports earlier turns; a per-turn ⑂ affordance could expose it.
+8. **Window icon:** Rune has no window-icon API. On Wayland KWin finds `burrow.desktop` through the app id `burrow` (checked: KWin reports `desktopFileName=burrow`).
+   - A KWin running since before the install doesn't see icon folders created after login, so the icon name `burrow` didn't resolve.
+   - The install now writes the icon as an absolute path in `burrow.desktop`, plus PNG sizes. The protocol's `at` supports earlier turns; a per-turn ⑂ affordance could expose it.
 
 **Selection mapping** (`burrow_client::locate`) aligns the toolkit's rendered selection text against a pulldown-cmark projection of the source. It ignores whitespace and Rune's inline-code padding, and handles inline markup, lists, code and tables. When the selected text occurs more than once, it uses the top-level block index from Rune's element path (`b{i}`) as a hint. If you meet a case it gets wrong, add a unit test in `locate.rs`. The headless tests in `crates/burrow-ui/tests/headless.rs` show how to drive a real drag, clicks and wheel scrolling. Mutate state there through `rt.update(..)`, not `rt.state` directly, or the view won't re-run.
 

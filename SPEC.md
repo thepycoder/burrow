@@ -201,10 +201,11 @@ Dark theme first. All text in conversations is rendered Markdown (code with synt
 **Look:** soft and layered, like Claude's apps.
 - Warm greys: sidebars darker than the conversation, cards and inputs lighter.
 - Soft text tones and icons throughout.
-- Claude's replies in a serif (setting), prompts in a bubble.
+- One clean sans font throughout (Google's Noto Sans, else the bundled Inter); replies optionally in a serif. Prompts sit in a bubble.
 - One accent colour for primary actions: Send, Branch, Allow.
 - Runs of thinking and tool calls fold into one collapsible activity row per run ("Used 3 tools · …"), each step with its result.
-- The composer has attach, a model picker, Branch from here, Stop and Send.
+- The composer has attach, a model and effort picker (exact versions per family), Branch from here, Stop and Send.
+- Links in messages open in the browser.
 
 ### 6.1 Layout (desktop)
 
@@ -238,6 +239,10 @@ Opening a child: **split** (parent left, child right of it) or **full screen**, 
 4. In the child, a pinned line ("⑂ Checkpoint branch — continues from the end of …") takes the place of the quote.
 5. Checkpoints never overlap passages, so highlights in the same turn are unaffected.
 
+### 6.2c Editing a sent message
+
+Hovering your own message shows **Edit**. Burrow never rewrites history. An edit is sent as a new branch from the end of the turn before that message: a checkpoint (§6.2b), which appears as a chip just above the original. The new branch opens at once, like Claude's apps showing the edited version, and both versions stay. Editing a session's very first prompt starts a new session in the same folder. A passage branch's question stays tied to its highlight and isn't editable.
+
 ### 6.3 Highlight states
 
 | State | Look |
@@ -269,7 +274,8 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 
 ### 6.6 Right sidebar (desktop)
 
-- One card per child thread of the **currently focused thread**, in document order of their highlights. Card: colour/state, the user's question, first line of the latest answer. Click = same as clicking the highlight.
+- Shown only when the focused thread has branches.
+- One card per child thread of the **currently focused thread**, in document order of their highlights, tinted with the thread's colour. Card: colour/state, the user's question, first line of the latest answer. Click = same as clicking the highlight.
 - No collapsing. If the list is taller than the bar, it **scrolls in sync with the main conversation** so cards for the highlights nearest the viewport's middle sit around the middle of the bar.
 
 ### 6.7 Navigation and cues
@@ -301,7 +307,7 @@ Lets the user say "combine what the three branches under this reply found".
 
 ## 7. Settings (v1)
 
-Show all Claude Code sessions (on, D14) · return to parent after sending (on) · open child as split/full (split on desktop) · sound (on, subtle) · default permission mode (inherit) · idle process timeout (5 min) · listen address/token · theme.
+Show all Claude Code sessions (on, D14) · font (Noto Sans, else Inter) · reply font (sans/serif) · model and effort for new sessions · return to parent after sending (on) · open child as split/full (split on desktop) · sound (on, subtle) · default permission mode (inherit) · idle process timeout (5 min) · listen address/token · theme.
 
 ## 8. Protocol sketch (`burrow-protocol`)
 

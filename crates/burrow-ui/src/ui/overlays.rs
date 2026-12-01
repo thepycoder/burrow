@@ -453,9 +453,17 @@ fn settings_page(s: &State, dark: bool) -> El {
             dark,
         ))
         .child(setting_row(
+            "Font",
+            "Noto Sans is Google's; Inter is built in (used where Noto Sans isn't installed).",
+            &[("noto", "Noto Sans"), ("inter", "Inter")],
+            settings::UI_FONT,
+            m.setting(settings::UI_FONT),
+            dark,
+        ))
+        .child(setting_row(
             "Reply font",
-            "Claude's replies in a serif, like Claude's apps, or in the interface font.",
-            &[("serif", "Serif"), ("sans", "Sans")],
+            "Claude's replies in the interface font, or in a serif.",
+            &[("sans", "Sans"), ("serif", "Serif")],
             settings::REPLY_FONT,
             m.setting(settings::REPLY_FONT),
             dark,

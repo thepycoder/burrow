@@ -17,7 +17,7 @@ pub(crate) mod icons;
 mod left;
 mod overlays;
 mod right;
-pub(crate) mod theme;
+pub mod theme;
 
 use burrow_client::view::{self, HighlightStyle};
 use burrow_protocol::{ClientMsg, ThreadState, palette};
@@ -132,7 +132,11 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
         main = main.child(left::bar(s, dark).w(LEFT_W));
     }
     main = main.child(center(s, cx, dark, narrow));
-    if !narrow {
+    // The right bar only when the thread has branches to list.
+    let has_branches = s
+        .focused()
+        .is_some_and(|f| s.model.children(f).any(|c| c.anchor.is_some()));
+    if !narrow && has_branches && s.new_root.is_none() {
         main = main.child(right::bar(s, cx, dark));
     }
     let mut root = el().key("root").w_full().h_full().child(main);

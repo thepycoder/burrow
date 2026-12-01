@@ -433,6 +433,9 @@ impl Daemon {
             ClientMsg::SetModel { thread, model } => {
                 self.set_model(&thread, model).map(|_| vec![ack(None)])
             }
+            ClientMsg::SetEffort { thread, effort } => {
+                self.set_effort(&thread, effort).map(|_| vec![ack(None)])
+            }
             ClientMsg::SetTitle { thread, title } => self
                 .update(&thread, |t| t.title = Some(title))
                 .map(|_| vec![ack(None)])
@@ -545,7 +548,10 @@ impl Daemon {
             state: ThreadState::Running,
             unread: false,
             model,
-            effort: effort.filter(|e| !e.is_empty()),
+            effort: effort.filter(|e| !e.is_empty()).or_else(|| {
+                let e = self.setting(settings::DEFAULT_EFFORT);
+                (!e.is_empty()).then_some(e)
+            }),
             permission_mode: self.default_permission_mode(permission_mode),
             imported: false,
             created_at: now,
@@ -1178,6 +1184,33 @@ impl Daemon {
             .filter(|m| !m.is_empty());
         self.update(id, |t| t.model = model.clone())
             .ok_or_else(|| ApiError::not_found("thread"))?;
+        self.restart_for_new_options(id);
+        Ok(())
+    }
+
+    /// Sets the effort for a thread's next turns (`--effort`), like
+    /// [`Self::set_model`].
+    pub fn set_effort(&self, id: &str, effort: Option<String>) -> ApiResult<()> {
+        let effort = effort
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty());
+        if let Some(e) = &effort
+            && !["low", "medium", "high", "xhigh", "max"].contains(&e.as_str())
+        {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!("unknown effort {e:?}"),
+            ));
+        }
+        self.update(id, |t| t.effort = effort.clone())
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        self.restart_for_new_options(id);
+        Ok(())
+    }
+
+    /// A live `claude` keeps the flags it started with: stop an idle one
+    /// now, a busy one when its turn ends.
+    fn restart_for_new_options(&self, id: &str) {
         let idle = {
             let mut st = self.0.st.lock().unwrap();
             match st.live.get(id) {
@@ -1192,7 +1225,6 @@ impl Daemon {
         if let Some(control) = idle {
             control.shutdown();
         }
-        Ok(())
     }
 
     /// Records backend problems found by `ClaudeAdapter::check` at startup.

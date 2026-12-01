@@ -28,6 +28,7 @@ refresh() {
 if [[ "${1:-}" == "--uninstall" ]]; then
   "$BIN/burrow" --stop 2>/dev/null || true
   rm -f "$BIN/burrow" "$BIN/burrowd" "$BIN/burrow-ui" "$APPS/burrow.desktop" "$ICONS/burrow.svg"
+  rm -f "$PREFIX"/share/icons/hicolor/*x*/apps/burrow.png
   refresh
   echo "Burrow removed. Your threads and token stay in ~/.local/share/burrow."
   exit 0
@@ -48,8 +49,20 @@ install -Dm755 target/release/burrowd "$BIN/burrowd"
 install -Dm755 crates/burrow-ui/target/release/burrow-ui "$BIN/burrow-ui"
 install -Dm755 scripts/burrow "$BIN/burrow"
 install -Dm644 packaging/linux/burrow.svg "$ICONS/burrow.svg"
+# Bitmap sizes for whatever prefers them (rsvg-convert, from librsvg).
+if command -v rsvg-convert >/dev/null 2>&1; then
+  for size in 16 24 32 48 64 128 256 512; do
+    dir="$PREFIX/share/icons/hicolor/${size}x${size}/apps"
+    mkdir -p "$dir"
+    rsvg-convert -w "$size" -h "$size" packaging/linux/burrow.svg -o "$dir/burrow.png"
+  done
+fi
 mkdir -p "$APPS"
-sed "s|@BIN@|$BIN|g" packaging/linux/burrow.desktop.in >"$APPS/burrow.desktop"
+# The icon by absolute path: a running KWin/plasmashell keeps its scan of
+# icon theme folders, so a name in a folder created after login (like
+# hicolor/scalable) only resolves after logging out and in again.
+sed -e "s|@BIN@|$BIN|g" -e "s|^Icon=burrow$|Icon=$ICONS/burrow.svg|" \
+  packaging/linux/burrow.desktop.in >"$APPS/burrow.desktop"
 chmod 644 "$APPS/burrow.desktop"
 refresh
 

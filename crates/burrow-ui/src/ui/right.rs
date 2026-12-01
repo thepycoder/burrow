@@ -86,9 +86,10 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                 .gap(8.0)
                 .padding(10.0)
                 .radius(12.0)
-                .fill(t.card)
-                .border(1.0, t.separator)
-                .hover_fill(t.hover)
+                // A soft wash of the thread's colour (grey while it runs).
+                .fill(color.alpha(if dark { 0.13 } else { 0.10 }))
+                .border(1.0, color.alpha(0.32))
+                .hover_fill(color.alpha(if dark { 0.22 } else { 0.18 }))
                 .cursor(Cursor::Pointer)
                 .child(bar)
                 .child(body)

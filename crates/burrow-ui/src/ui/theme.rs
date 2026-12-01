@@ -106,8 +106,17 @@ pub mod ty {
     pub const MONO: TextStyle = TextStyle::new(12.0, 450.0).mono();
 }
 
-/// Serif for Claude's replies (like Claude's apps), falling back to sans.
+/// Serif for Claude's replies when chosen in Settings, falling back to sans.
 pub const SERIF: Family = Family::Named("Georgia, Noto Serif, DejaVu Serif");
+
+/// Interface fonts (setting `ui_font`), as Rune's sans family list: Google's
+/// Noto Sans where installed, else the bundled Inter.
+pub fn sans_families(setting: &str) -> &'static str {
+    match setting {
+        "inter" => "Inter",
+        _ => "Noto Sans, Inter",
+    }
+}
 
 /// Markdown look for a message: replies in serif (setting `reply_font`),
 /// prompts in sans, both a size up from the interface.
@@ -115,7 +124,7 @@ pub fn markdown(t: &Theme, serif: bool) -> MarkdownStyle {
     let body = if serif {
         TextStyle::new(16.0, 400.0).lh(26.0).family(SERIF)
     } else {
-        TextStyle::new(15.0, 420.0).lh(24.0)
+        TextStyle::new(15.0, 400.0).lh(24.5)
     };
     let kit = rune_kit::Kit::from_palette(rune_kit::PaletteSeed {
         bg: t.bg,

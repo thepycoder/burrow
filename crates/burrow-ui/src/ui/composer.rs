@@ -11,23 +11,6 @@ use super::theme::{self as th, ty};
 use super::{choice, icons, swatch_rgb};
 use crate::{PendingBranch, State};
 
-/// Models offered by the picker: (value, label). `""` is Claude Code's default.
-const MODELS: &[(&str, &str)] = &[
-    ("", "Default model"),
-    ("opus", "Opus"),
-    ("sonnet", "Sonnet"),
-    ("haiku", "Haiku"),
-];
-
-fn model_label(m: Option<&str>) -> String {
-    let m = m.unwrap_or("");
-    MODELS
-        .iter()
-        .find(|(v, _)| *v == m)
-        .map(|(_, l)| l.to_string())
-        .unwrap_or_else(|| m.to_string())
-}
-
 pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
     let t = th::theme(dark);
     let mut card = col()
@@ -190,42 +173,22 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
             .on_submit(|s: &mut State, tx: &mut Tx| s.submit(tx)),
     );
 
-    // Model picker: the thread's model, or for a new session the default.
-    let current = match (focus, thread) {
-        (_, Some(th_)) => th_.model.clone(),
-        (None, None) => s
-            .new_model
-            .clone()
-            .or_else(|| Some(s.model.setting(settings::DEFAULT_MODEL).to_string())),
-        _ => None,
+    // Model and effort: the thread's, or for a new session the defaults.
+    let (model, effort) = match (focus, thread) {
+        (_, Some(th_)) => (th_.model.clone(), th_.effort.clone()),
+        _ => (
+            s.new_model.clone().or_else(|| {
+                let m = s.model.setting(settings::DEFAULT_MODEL);
+                (!m.is_empty()).then(|| m.to_string())
+            }),
+            s.new_effort.clone().or_else(|| {
+                let e = s.model.setting(settings::DEFAULT_EFFORT);
+                (!e.is_empty()).then(|| e.to_string())
+            }),
+        ),
     };
     if s.model_menu {
-        let mut opts = row().gap(6.0).flex_wrap().child(
-            text("Model for the next turns:")
-                .font(ty::SMALL)
-                .color(t.text3)
-                .padding(6.0),
-        );
-        for (value, label) in MODELS {
-            let on = current.as_deref().unwrap_or("") == *value;
-            let (v, id) = (value.to_string(), focus.map(str::to_string));
-            opts = opts.child(choice(label, format!("model-{label}"), on, dark).on_press(
-                move |s: &mut State| {
-                    let model = (!v.is_empty()).then(|| v.clone());
-                    match &id {
-                        Some(thread) => {
-                            s.send(ClientMsg::SetModel {
-                                thread: thread.clone(),
-                                model,
-                            });
-                        }
-                        None => s.new_model = Some(v.clone()),
-                    }
-                    s.model_menu = false;
-                },
-            ));
-        }
-        card = card.child(opts);
+        card = card.child(model_menu(focus, model.as_deref(), effort.as_deref(), dark));
     }
 
     let mut controls = row().w_full().gap(4.0).center_y();
@@ -252,14 +215,25 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
             ),
         );
     }
+    let mut pill_label = view::model_label(model.as_deref());
+    if let Some(e) = view::effort_label(effort.as_deref()) {
+        pill_label.push_str(" \u{00b7} ");
+        pill_label.push_str(e);
+    }
     controls = controls.child(
-        th::pill(
-            &model_label(current.as_deref()),
-            Some(&icons::SPARK),
-            "model",
-            &t,
-        )
-        .on_press(|s: &mut State| s.model_menu = !s.model_menu),
+        th::pill(&pill_label, Some(&icons::SPARK), "model", &t)
+            .child(
+                icon(
+                    if s.model_menu {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(t.text3),
+            )
+            .on_press(|s: &mut State| s.model_menu = !s.model_menu),
     );
     controls = controls.child(el().grow(1.0));
     if let Some(f) = focus {
@@ -305,5 +279,121 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
             text("Enter to send \u{00b7} Shift+Enter for a new line \u{00b7} select any text to branch from it")
                 .font(ty::SMALL)
                 .color(t.text3),
+        )
+}
+
+/// The model and effort panel: one row per family with its versions, then
+/// the effort levels. Applies to the thread's next turns (branches started
+/// from it inherit it), or to the new session being written.
+fn model_menu(focus: Option<&str>, model: Option<&str>, effort: Option<&str>, dark: bool) -> El {
+    let t = th::theme(dark);
+    let set_model = |value: Option<&'static str>| {
+        let id = focus.map(str::to_string);
+        move |s: &mut State| {
+            let model = value.map(str::to_string);
+            match &id {
+                Some(thread) => {
+                    s.send(ClientMsg::SetModel {
+                        thread: thread.clone(),
+                        model,
+                    });
+                }
+                None => s.new_model = Some(model.unwrap_or_default()),
+            }
+        }
+    };
+    let set_effort = |value: Option<&'static str>| {
+        let id = focus.map(str::to_string);
+        move |s: &mut State| {
+            let effort = value.map(str::to_string);
+            match &id {
+                Some(thread) => {
+                    s.send(ClientMsg::SetEffort {
+                        thread: thread.clone(),
+                        effort,
+                    });
+                }
+                None => s.new_effort = Some(effort.unwrap_or_default()),
+            }
+        }
+    };
+    let label = |l: &str| text(l.to_string()).font(ty::SMALL).color(t.text3).w(64.0);
+    let mut panel = col()
+        .key("model-menu")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(12.0)
+        .fill(t.raised)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text("Model").font(ty::UI_STRONG).color(t.text).grow(1.0))
+                .child(
+                    th::ghost("Done", None, "model-done", &t)
+                        .on_press(|s: &mut State| s.model_menu = false),
+                ),
+        )
+        .child(
+            row().gap(6.0).center_y().child(label("")).child(
+                choice(
+                    "Claude Code's default",
+                    "model-default".into(),
+                    model.unwrap_or("").is_empty(),
+                    dark,
+                )
+                .on_press(set_model(None)),
+            ),
+        );
+    for family in view::MODEL_FAMILIES {
+        let mut r = row().gap(6.0).center_y().flex_wrap().child(label(family));
+        for m in view::MODELS.iter().filter(|m| m.family == *family) {
+            r = r.child(
+                choice(
+                    m.version,
+                    format!("model-{}", m.id),
+                    model == Some(m.id),
+                    dark,
+                )
+                .label(format!("{} {}", m.family, m.version))
+                .on_press(set_model(Some(m.id))),
+            );
+        }
+        panel = panel.child(r);
+    }
+    let mut efforts = row()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(label("Effort"))
+        .child(
+            choice(
+                "Default",
+                "effort-default".into(),
+                effort.unwrap_or("").is_empty(),
+                dark,
+            )
+            .on_press(set_effort(None)),
+        );
+    for (value, name) in view::EFFORTS {
+        efforts = efforts.child(
+            choice(
+                name,
+                format!("effort-{value}"),
+                effort == Some(*value),
+                dark,
+            )
+            .on_press(set_effort(Some(value))),
+        );
+    }
+    panel
+        .child(el().h(1.0).w_full().fill(t.separator))
+        .child(efforts)
+        .child(
+            text("Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage.")
+                .font(ty::SMALL)
+                .color(t.text3)
+                .wrap(),
         )
 }

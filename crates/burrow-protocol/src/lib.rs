@@ -302,8 +302,11 @@ pub mod settings {
     pub const IDLE_TIMEOUT_SECS: &str = "idle_timeout_secs"; // integer
     pub const THEME: &str = "theme"; // "dark" | "light" | "system"
     pub const DEFAULT_MODEL: &str = "default_model"; // "" = claude's default
+    pub const DEFAULT_EFFORT: &str = "default_effort"; // "" = claude's default
     /// Font for Claude's replies in the UI.
-    pub const REPLY_FONT: &str = "reply_font"; // "serif" | "sans"
+    pub const REPLY_FONT: &str = "reply_font"; // "sans" | "serif"
+    /// Interface font.
+    pub const UI_FONT: &str = "ui_font"; // "noto" | "inter"
     /// Show every Claude Code session as a tree and keep them in sync.
     pub const MIRROR_SESSIONS: &str = "mirror_sessions"; // "true" | "false"
 
@@ -316,8 +319,10 @@ pub mod settings {
             (IDLE_TIMEOUT_SECS, "300"),
             (THEME, "dark"),
             (DEFAULT_MODEL, ""),
+            (DEFAULT_EFFORT, ""),
             (MIRROR_SESSIONS, "true"),
-            (REPLY_FONT, "serif"),
+            (REPLY_FONT, "sans"),
+            (UI_FONT, "noto"),
         ]
     }
 }
@@ -464,6 +469,13 @@ pub enum ClientMsg {
         thread: ThreadId,
         #[serde(default)]
         model: Option<String>,
+    },
+    /// Effort for the thread's next turns: `low` | `medium` | `high` |
+    /// `xhigh` | `max` (`None`: Claude Code's default).
+    SetEffort {
+        thread: ThreadId,
+        #[serde(default)]
+        effort: Option<String>,
     },
 }
 

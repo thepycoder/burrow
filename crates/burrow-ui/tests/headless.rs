@@ -347,3 +347,76 @@ fn projects_and_filter_in_the_left_bar() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("tree-root").is_none());
 }
+
+#[test]
+fn model_and_effort_picker() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    click(&mut rt, "model");
+    assert!(rt.find("model-menu").is_some());
+    click(&mut rt, "model-claude-opus-5-5");
+    click(&mut rt, "effort-xhigh");
+    let msgs = sent(&rt);
+    assert!(msgs.contains(&ClientMsg::SetModel {
+        thread: "root".into(),
+        model: Some("claude-opus-5-5".into())
+    }));
+    assert!(msgs.contains(&ClientMsg::SetEffort {
+        thread: "root".into(),
+        effort: Some("xhigh".into())
+    }));
+    click(&mut rt, "model-done");
+    assert!(rt.find("model-menu").is_none());
+}
+
+#[test]
+fn editing_a_prompt_sends_a_branch_and_keeps_the_original() {
+    let mut rt = runtime();
+    // The demo root's only prompt is its first: editing starts a new session.
+    let (x, y) = rt.find("md-m-prompt").unwrap();
+    rt.pointer_move(x, y);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.hover_msg.as_deref(), Some("m-prompt"));
+    click(&mut rt, "edit-m-prompt");
+    assert!(rt.find("editor").is_some(), "inline editor open");
+    assert_eq!(
+        rt.state.edit_text.text,
+        "Review this PR, give me the main aspects"
+    );
+    rt.update(|s, _| s.edit_text = rune::TextEdit::new("Review it, but only the parser"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "edit-send");
+    match sent(&rt).last() {
+        Some(ClientMsg::NewSession { cwd, text, .. }) => {
+            assert_eq!(cwd, "/home/me/project");
+            assert_eq!(text, "Review it, but only the parser");
+        }
+        other => panic!("expected a new session, got {other:?}"),
+    }
+    assert!(rt.state.editing.is_none());
+    assert!(rt.find("md-m-prompt").is_some(), "the original stays");
+}
+
+#[test]
+fn links_open_in_the_browser() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let mut msgs = burrow_ui::demo::messages();
+        msgs[1].markdown = "See [the docs](https://example.com/docs) for more.".into();
+        s.model
+            .apply_event(&burrow_protocol::ServerEvent::Transcript {
+                thread: "root".into(),
+                messages: msgs,
+            });
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let r = text_rect(&rt, "See the docs");
+    // "the docs" starts after "See ".
+    click_at(&mut rt, r[0] + 50.0, r[1] + r[3] / 2.0);
+    let urls = rt.take_url_requests();
+    assert_eq!(urls.len(), 1, "{urls:?}");
+    assert!(format!("{:?}", urls[0]).contains("https://example.com/docs"));
+}

@@ -166,6 +166,117 @@ pub fn highlight_at(
         .map(|c| c.id.clone())
 }
 
+// ---------------------------------------------------------------- models and effort
+
+/// A model the picker offers: Claude Code's `--model` takes the full id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub id: &'static str,
+    pub family: &'static str,
+    pub version: &'static str,
+}
+
+const fn m(id: &'static str, family: &'static str, version: &'static str) -> ModelChoice {
+    ModelChoice {
+        id,
+        family,
+        version,
+    }
+}
+
+/// Newest first within each family; families from most to least capable.
+pub const MODELS: &[ModelChoice] = &[
+    m("claude-fable-5-2", "Fable", "5.2"),
+    m("claude-fable-5-1", "Fable", "5.1"),
+    m("claude-fable-5", "Fable", "5"),
+    m("claude-opus-5-5", "Opus", "5.5"),
+    m("claude-opus-5", "Opus", "5"),
+    m("claude-opus-4-8", "Opus", "4.8"),
+    m("claude-opus-4-7", "Opus", "4.7"),
+    m("claude-opus-4-6", "Opus", "4.6"),
+    m("claude-sonnet-5-5", "Sonnet", "5.5"),
+    m("claude-sonnet-5", "Sonnet", "5"),
+    m("claude-sonnet-4-6", "Sonnet", "4.6"),
+    m("claude-haiku-5-5", "Haiku", "5.5"),
+    m("claude-haiku-4-5", "Haiku", "4.5"),
+];
+
+pub const MODEL_FAMILIES: &[&str] = &["Fable", "Opus", "Sonnet", "Haiku"];
+
+/// Effort levels Claude Code accepts (`--effort`): (value, label).
+pub const EFFORTS: &[(&str, &str)] = &[
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "Extra high"),
+    ("max", "Max"),
+];
+
+/// "Opus 5.5", "Opus (latest)" for the bare alias, "Default model" for none.
+pub fn model_label(id: Option<&str>) -> String {
+    let id = id.unwrap_or("").trim();
+    if id.is_empty() {
+        return "Default model".into();
+    }
+    if let Some(c) = MODELS.iter().find(|c| c.id == id) {
+        return format!("{} {}", c.family, c.version);
+    }
+    if let Some(f) = MODEL_FAMILIES.iter().find(|f| f.eq_ignore_ascii_case(id)) {
+        return format!("{f} (latest)");
+    }
+    id.to_string()
+}
+
+pub fn effort_label(effort: Option<&str>) -> Option<&'static str> {
+    let e = effort?;
+    EFFORTS.iter().find(|(v, _)| *v == e).map(|(_, l)| *l)
+}
+
+// ---------------------------------------------------------------- editing a message
+
+/// Where an edited message goes: Burrow never rewrites history, so an edit
+/// becomes a new branch from the turn before the message (both versions
+/// stay, like Claude's apps keep both).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditTarget {
+    /// Fork `parent` at the end of the turn holding `at`.
+    Checkpoint { parent: ThreadId, at: String },
+    /// The very first prompt of a session: a new session in the same folder.
+    NewRoot { cwd: String },
+}
+
+/// How editing user message `uuid` of `thread` would branch, or `None` when
+/// it can't (not a prompt; a passage branch's question, which is tied to its
+/// highlight).
+pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget> {
+    use burrow_protocol::{MessageKind, Role};
+    let t = model.thread(thread)?;
+    let tr = model.transcript(thread)?;
+    let i = tr.index_of(uuid)?;
+    let msg = &tr.messages[i];
+    if msg.role != Role::User || msg.kind != MessageKind::Text {
+        return None;
+    }
+    let before = tr.messages[..i]
+        .iter()
+        .rev()
+        .find(|m| m.kind == MessageKind::Text && m.is_anchorable());
+    if let Some(prev) = before {
+        return Some(EditTarget::Checkpoint {
+            parent: thread.to_string(),
+            at: prev.uuid.clone(),
+        });
+    }
+    match &t.anchor {
+        Some(a) if a.checkpoint => Some(EditTarget::Checkpoint {
+            parent: a.parent_id.clone(),
+            at: a.message_uuid.clone(),
+        }),
+        Some(_) => None,
+        None => Some(EditTarget::NewRoot { cwd: t.cwd.clone() }),
+    }
+}
+
 // ---------------------------------------------------------------- transcript items
 
 /// What the conversation draws: messages, with runs of thinking and tool
@@ -903,6 +1014,68 @@ mod tests {
         );
         assert_eq!(b.summary(), "Used 1 tool \u{00b7} Read");
         assert_eq!(tool_name("Bash"), (None, "Bash".to_string()));
+    }
+
+    #[test]
+    fn model_and_effort_labels() {
+        assert_eq!(model_label(None), "Default model");
+        assert_eq!(model_label(Some("claude-opus-5-5")), "Opus 5.5");
+        assert_eq!(model_label(Some("claude-fable-5-2")), "Fable 5.2");
+        assert_eq!(model_label(Some("opus")), "Opus (latest)");
+        assert_eq!(model_label(Some("some-new-model")), "some-new-model");
+        assert_eq!(effort_label(Some("xhigh")), Some("Extra high"));
+        assert_eq!(effort_label(None), None);
+        for f in MODEL_FAMILIES {
+            assert!(MODELS.iter().any(|m| m.family == *f));
+        }
+    }
+
+    #[test]
+    fn editing_a_prompt_branches_from_the_turn_before() {
+        let mut m = model();
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "root".into(),
+            messages: vec![
+                text("p1", Role::User, "first"),
+                text("a1", Role::Assistant, "answer one"),
+                text("p2", Role::User, "second"),
+                text("a2", Role::Assistant, "answer two"),
+            ],
+        });
+        assert_eq!(
+            edit_target(&m, "root", "p2"),
+            Some(EditTarget::Checkpoint {
+                parent: "root".into(),
+                at: "a1".into()
+            })
+        );
+        assert_eq!(
+            edit_target(&m, "root", "p1"),
+            Some(EditTarget::NewRoot { cwd: "/w".into() }),
+            "the first prompt of a root starts a new session"
+        );
+        assert_eq!(edit_target(&m, "root", "a1"), None, "only prompts");
+        // A checkpoint branch's first prompt: another checkpoint of its parent.
+        let mut k = child("k", "root", "a2", 0, 0, "");
+        k.anchor.as_mut().unwrap().checkpoint = true;
+        m.threads.insert("k".into(), k);
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "k".into(),
+            messages: vec![text("kp", Role::User, "next?")],
+        });
+        assert_eq!(
+            edit_target(&m, "k", "kp"),
+            Some(EditTarget::Checkpoint {
+                parent: "root".into(),
+                at: "a2".into()
+            })
+        );
+        // A passage branch's question stays tied to its highlight.
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "a".into(),
+            messages: vec![text("ap", Role::User, "why beta?")],
+        });
+        assert_eq!(edit_target(&m, "a", "ap"), None);
     }
 
     #[test]
