@@ -1,0 +1,15 @@
+[package]
+name = "fake-claude"
+description = "Test double for `claude -p` stream-json: writes realistic session JSONL, supports resume/fork/resume-session-at, permissions, interrupts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fake-claude"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true

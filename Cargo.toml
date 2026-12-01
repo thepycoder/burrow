@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/burrow-protocol",
+    "crates/burrow-adapter",
+    "crates/burrow-client",
+    "crates/burrowd",
+    "crates/burrow-debug",
+    "crates/fake-claude",
+]
+# burrow-ui pulls in the whole Rune/wgpu stack. It is a workspace member so it
+# shares Cargo.lock and target/, but it is not a default member: plain
+# `cargo build` / `cargo test` stay fast and headless-friendly.
+# Build it explicitly with `cargo build -p burrow-ui`.
+default-members = [
+    "crates/burrow-protocol",
+    "crates/burrow-adapter",
+    "crates/burrow-client",
+    "crates/burrowd",
+    "crates/burrow-debug",
+    "crates/fake-claude",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/thepycoder/burrow"
+
+[workspace.dependencies]
+burrow-protocol = { path = "crates/burrow-protocol" }
+burrow-adapter = { path = "crates/burrow-adapter" }
+burrow-client = { path = "crates/burrow-client" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+ulid = "1"
+regex = "1"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+tokio-tungstenite = "0.26"
+notify = "7"
+dirs = "5"
+toml = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tempfile = "3"

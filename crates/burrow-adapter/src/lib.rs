@@ -1,0 +1,231 @@
+//! Backend adapters (SPEC §5). v1 ships [`claude::ClaudeAdapter`].
+//!
+//! An adapter knows how to list/read sessions in the backend's own store and
+//! how to run a live session (start, resume, fork) as a child process.
+//! Transcript content is never copied into Burrow's DB (D6).
+
+pub mod claude;
+pub mod testing;
+pub mod tool_summary;
+
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+
+pub use claude::transcript::{ForkError, ForkPoint, ParsedSession};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunOpts {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// `--permission-mode`; `None` = the user's default from their settings.
+    pub permission_mode: Option<String>,
+    /// Extra MCP config file(s) (the Burrow tree server), in addition to the
+    /// user's own servers.
+    pub mcp_configs: Vec<PathBuf>,
+    /// Don't persist the session (bring-back's throwaway fork).
+    pub no_persist: bool,
+    /// Pre-assign the new session id (`--session-id`) for start/fork.
+    pub session_id: Option<String>,
+}
+
+/// How to launch a live session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    New,
+    Resume {
+        session_id: String,
+    },
+    /// `--resume parent --fork-session --resume-session-at at`.
+    Fork {
+        parent_session_id: String,
+        at_uuid: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    /// First `system/init` of a process: authoritative session id.
+    SessionIdAssigned {
+        session_id: String,
+        model: Option<String>,
+        permission_mode: Option<String>,
+    },
+    MessageStart {
+        api_id: String,
+    },
+    BlockStart {
+        api_id: String,
+        index: u32,
+        kind: BlockKind,
+    },
+    TextDelta {
+        api_id: String,
+        index: u32,
+        text: String,
+    },
+    ThinkingDelta {
+        api_id: String,
+        index: u32,
+        text: String,
+    },
+    BlockStop {
+        api_id: String,
+        index: u32,
+    },
+    /// A completed record was emitted (and written to the session store).
+    MessageComplete {
+        uuid: Option<String>,
+        role: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        is_error: bool,
+    },
+    PermissionRequest {
+        request_id: String,
+        tool: String,
+        input: serde_json::Value,
+        tool_use_id: Option<String>,
+    },
+    /// The CLI withdrew a permission request (e.g. after an interrupt).
+    PermissionCancelled {
+        request_id: String,
+    },
+    TurnComplete {
+        is_error: bool,
+        subtype: String,
+        result: Option<String>,
+        cost_usd: Option<f64>,
+    },
+    /// Non-fatal protocol error or a stderr line worth surfacing.
+    Error {
+        message: String,
+    },
+    /// The process exited. `stderr_tail` holds its last stderr lines.
+    Exited {
+        code: Option<i32>,
+        stderr_tail: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    Text,
+    Thinking,
+    ToolUse,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PermissionAnswer {
+    Allow { updated_input: serde_json::Value },
+    Deny { message: String },
+}
+
+/// Commands to a running session. Implementations write them to the process.
+pub trait SessionControl: Send + Sync {
+    fn send_user(&self, text: &str) -> anyhow::Result<()>;
+    fn interrupt(&self) -> anyhow::Result<()>;
+    fn answer_permission(&self, request_id: &str, answer: PermissionAnswer) -> anyhow::Result<()>;
+    /// Close stdin and let the process exit; kill it if it lingers.
+    fn shutdown(&self);
+}
+
+pub struct LiveSession {
+    /// The session id this process writes to (pre-assigned or resumed).
+    /// For forks without a pre-assigned id this is empty until
+    /// `SessionIdAssigned` arrives.
+    pub session_id: String,
+    pub control: std::sync::Arc<dyn SessionControl>,
+    pub events: mpsc::UnboundedReceiver<AgentEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub cwd: String,
+    pub title: String,
+    pub updated_at: i64,
+    pub message_count: u32,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendStatus {
+    pub version: Option<String>,
+    pub version_ok: bool,
+    pub missing_flags: Vec<String>,
+    pub logged_in: Option<bool>,
+    pub problems: Vec<String>,
+}
+
+impl BackendStatus {
+    pub fn is_ok(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+#[async_trait]
+pub trait AgentAdapter: Send + Sync {
+    fn backend(&self) -> &'static str;
+    /// Version, required flags, sign-in.
+    async fn check(&self) -> BackendStatus;
+    /// For the import browser.
+    async fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>>;
+    /// Path of a session in the backend's store.
+    fn locate(&self, session_id: &str, cwd_hint: Option<&Path>) -> Option<PathBuf>;
+    async fn read_session(
+        &self,
+        session_id: &str,
+        cwd_hint: Option<&Path>,
+    ) -> anyhow::Result<ParsedSession>;
+    async fn launch(
+        &self,
+        cwd: &Path,
+        launch: Launch,
+        opts: RunOpts,
+    ) -> anyhow::Result<LiveSession>;
+
+    async fn start(&self, cwd: &Path, opts: RunOpts) -> anyhow::Result<LiveSession> {
+        self.launch(cwd, Launch::New, opts).await
+    }
+    async fn resume(
+        &self,
+        cwd: &Path,
+        session_id: &str,
+        opts: RunOpts,
+    ) -> anyhow::Result<LiveSession> {
+        self.launch(
+            cwd,
+            Launch::Resume {
+                session_id: session_id.to_string(),
+            },
+            opts,
+        )
+        .await
+    }
+    async fn fork(
+        &self,
+        cwd: &Path,
+        parent: &str,
+        at: &str,
+        opts: RunOpts,
+    ) -> anyhow::Result<LiveSession> {
+        self.launch(
+            cwd,
+            Launch::Fork {
+                parent_session_id: parent.to_string(),
+                at_uuid: at.to_string(),
+            },
+            opts,
+        )
+        .await
+    }
+}

@@ -1,0 +1,360 @@
+//! `claude -p --output-format stream-json` stdout → [`AgentEvent`]s, and the
+//! stdin messages we send back. Pure and stateful (tracks the current API
+//! message id across `stream_event`s), so it is unit-testable without a process.
+
+use serde_json::{Value, json};
+
+use crate::{AgentEvent, BlockKind, PermissionAnswer};
+
+#[derive(Debug, Default)]
+pub struct StreamParser {
+    current_api_id: Option<String>,
+    saw_init: bool,
+}
+
+/// What the reader should do with one stdout line.
+#[derive(Debug, Default, PartialEq)]
+pub struct Parsed {
+    pub events: Vec<AgentEvent>,
+    /// A message to write back immediately (e.g. an error reply to a control
+    /// request we don't support, so the CLI doesn't wait forever).
+    pub reply: Option<Value>,
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+impl StreamParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn parse_line(&mut self, line: &str) -> Parsed {
+        let mut out = Parsed::default();
+        let line = line.trim();
+        if line.is_empty() {
+            return out;
+        }
+        let v: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                // Not JSON: the CLI printed something unexpected (e.g. an
+                // error before stream-json kicked in). Surface it.
+                out.events.push(AgentEvent::Error {
+                    message: line.chars().take(500).collect(),
+                });
+                return out;
+            }
+        };
+        // Subagent traffic carries a parent_tool_use_id; the main transcript
+        // only needs the top-level conversation.
+        let sub = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
+        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+            "system" => {
+                if s(&v, "subtype").as_deref() == Some("init") && !self.saw_init {
+                    self.saw_init = true;
+                    if let Some(id) = s(&v, "session_id") {
+                        out.events.push(AgentEvent::SessionIdAssigned {
+                            session_id: id,
+                            model: s(&v, "model"),
+                            permission_mode: s(&v, "permissionMode"),
+                        });
+                    }
+                }
+            }
+            "stream_event" if !sub => {
+                self.stream_event(v.get("event").unwrap_or(&Value::Null), &mut out)
+            }
+            "assistant" if !sub => {
+                let blocks = v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for b in &blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        out.events.push(AgentEvent::ToolUse {
+                            id: s(b, "id").unwrap_or_default(),
+                            name: s(b, "name").unwrap_or_default(),
+                            input: b.get("input").cloned().unwrap_or(Value::Null),
+                        });
+                    }
+                }
+                out.events.push(AgentEvent::MessageComplete {
+                    uuid: s(&v, "uuid"),
+                    role: "assistant".into(),
+                });
+            }
+            "user" if !sub => {
+                if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            out.events.push(AgentEvent::ToolResult {
+                                tool_use_id: s(b, "tool_use_id").unwrap_or_default(),
+                                is_error: b
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            });
+                        }
+                    }
+                }
+                out.events.push(AgentEvent::MessageComplete {
+                    uuid: s(&v, "uuid"),
+                    role: "user".into(),
+                });
+            }
+            "result" => {
+                out.events.push(AgentEvent::TurnComplete {
+                    is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                    subtype: s(&v, "subtype").unwrap_or_default(),
+                    result: s(&v, "result"),
+                    cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
+                });
+            }
+            "control_request" => {
+                let req_id = s(&v, "request_id").unwrap_or_default();
+                let req = v.get("request").cloned().unwrap_or(Value::Null);
+                match req.get("subtype").and_then(Value::as_str) {
+                    Some("can_use_tool") => out.events.push(AgentEvent::PermissionRequest {
+                        request_id: req_id,
+                        tool: s(&req, "tool_name").unwrap_or_default(),
+                        input: req.get("input").cloned().unwrap_or(Value::Null),
+                        tool_use_id: s(&req, "tool_use_id"),
+                    }),
+                    other => {
+                        out.reply = Some(control_error(
+                            &req_id,
+                            &format!("burrow does not handle control request {other:?}"),
+                        ));
+                    }
+                }
+            }
+            "control_cancel_request" => {
+                if let Some(id) = s(&v, "request_id") {
+                    out.events
+                        .push(AgentEvent::PermissionCancelled { request_id: id });
+                }
+            }
+            _ => {} // control_response, keep_alive, rate_limit_event, ...
+        }
+        out
+    }
+
+    fn stream_event(&mut self, ev: &Value, out: &mut Parsed) {
+        let index = ev
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)
+            .unwrap_or(0);
+        match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+            "message_start" => {
+                let id = ev
+                    .pointer("/message/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                // Fall back to a synthetic id so deltas still group.
+                let id = id.unwrap_or_else(|| format!("live_{}", uuid::Uuid::new_v4().simple()));
+                self.current_api_id = Some(id.clone());
+                out.events.push(AgentEvent::MessageStart { api_id: id });
+            }
+            "content_block_start" => {
+                let kind = match ev.pointer("/content_block/type").and_then(Value::as_str) {
+                    Some("text") => BlockKind::Text,
+                    Some("thinking") => BlockKind::Thinking,
+                    Some("tool_use") | Some("server_tool_use") => BlockKind::ToolUse,
+                    _ => BlockKind::Other,
+                };
+                if let Some(api_id) = self.current_api_id.clone() {
+                    out.events.push(AgentEvent::BlockStart {
+                        api_id,
+                        index,
+                        kind,
+                    });
+                }
+            }
+            "content_block_delta" => {
+                let Some(api_id) = self.current_api_id.clone() else {
+                    return;
+                };
+                let d = ev.get("delta").cloned().unwrap_or(Value::Null);
+                match d.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => out.events.push(AgentEvent::TextDelta {
+                        api_id,
+                        index,
+                        text: s(&d, "text").unwrap_or_default(),
+                    }),
+                    Some("thinking_delta") => out.events.push(AgentEvent::ThinkingDelta {
+                        api_id,
+                        index,
+                        text: s(&d, "thinking").unwrap_or_default(),
+                    }),
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                if let Some(api_id) = self.current_api_id.clone() {
+                    out.events.push(AgentEvent::BlockStop { api_id, index });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A user turn on stdin. Content is a plain string so the JSONL record looks
+/// like one typed interactively.
+pub fn user_message(text: &str, session_id: &str) -> Value {
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": text },
+        "parent_tool_use_id": null,
+        "session_id": session_id,
+    })
+}
+
+pub fn interrupt_request(request_id: &str) -> Value {
+    json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "interrupt" } })
+}
+
+pub fn permission_response(request_id: &str, answer: &PermissionAnswer) -> Value {
+    let inner = match answer {
+        PermissionAnswer::Allow { updated_input } => {
+            json!({ "behavior": "allow", "updatedInput": updated_input })
+        }
+        PermissionAnswer::Deny { message } => json!({ "behavior": "deny", "message": message }),
+    };
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": inner },
+    })
+}
+
+pub fn control_error(request_id: &str, error: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "error", "request_id": request_id, "error": error },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_all(lines: &[&str]) -> Vec<AgentEvent> {
+        let mut p = StreamParser::new();
+        lines.iter().flat_map(|l| p.parse_line(l).events).collect()
+    }
+
+    #[test]
+    fn streams_a_text_turn() {
+        let ev = parse_all(&[
+            r#"{"type":"system","subtype":"init","session_id":"S1","model":"claude-opus-5-5","permissionMode":"auto","tools":[]}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1"}},"session_id":"S1","parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}},"parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}},"parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}"#,
+            r#"{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"Hello"}]},"uuid":"U1","parent_tool_use_id":null,"session_id":"S1"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Hello","total_cost_usd":0.01,"session_id":"S1"}"#,
+        ]);
+        assert_eq!(
+            ev,
+            vec![
+                AgentEvent::SessionIdAssigned {
+                    session_id: "S1".into(),
+                    model: Some("claude-opus-5-5".into()),
+                    permission_mode: Some("auto".into())
+                },
+                AgentEvent::MessageStart {
+                    api_id: "msg_1".into()
+                },
+                AgentEvent::BlockStart {
+                    api_id: "msg_1".into(),
+                    index: 0,
+                    kind: BlockKind::Text
+                },
+                AgentEvent::TextDelta {
+                    api_id: "msg_1".into(),
+                    index: 0,
+                    text: "Hel".into()
+                },
+                AgentEvent::TextDelta {
+                    api_id: "msg_1".into(),
+                    index: 0,
+                    text: "lo".into()
+                },
+                AgentEvent::BlockStop {
+                    api_id: "msg_1".into(),
+                    index: 0
+                },
+                AgentEvent::MessageComplete {
+                    uuid: Some("U1".into()),
+                    role: "assistant".into()
+                },
+                AgentEvent::TurnComplete {
+                    is_error: false,
+                    subtype: "success".into(),
+                    result: Some("Hello".into()),
+                    cost_usd: Some(0.01)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_subagent_stream_and_second_init() {
+        let ev = parse_all(&[
+            r#"{"type":"system","subtype":"init","session_id":"S1"}"#,
+            r#"{"type":"system","subtype":"init","session_id":"S2"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}},"parent_tool_use_id":"toolu_9"}"#,
+            r#"{"type":"assistant","message":{"content":[]},"parent_tool_use_id":"toolu_9"}"#,
+        ]);
+        assert_eq!(ev.len(), 1);
+    }
+
+    #[test]
+    fn permission_request_and_unknown_control() {
+        let mut p = StreamParser::new();
+        let r = p.parse_line(
+            r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"toolu_1"}}"#,
+        );
+        assert_eq!(
+            r.events,
+            vec![AgentEvent::PermissionRequest {
+                request_id: "r1".into(),
+                tool: "Bash".into(),
+                input: json!({"command": "ls"}),
+                tool_use_id: Some("toolu_1".into())
+            }]
+        );
+        assert!(r.reply.is_none());
+        let r = p.parse_line(
+            r#"{"type":"control_request","request_id":"r2","request":{"subtype":"hook_callback"}}"#,
+        );
+        assert!(r.events.is_empty());
+        assert_eq!(r.reply.unwrap()["response"]["subtype"], "error");
+    }
+
+    #[test]
+    fn stdin_shapes() {
+        assert_eq!(
+            permission_response(
+                "r1",
+                &PermissionAnswer::Allow {
+                    updated_input: json!({"a": 1})
+                }
+            )["response"]["response"]["behavior"],
+            "allow"
+        );
+        assert_eq!(user_message("hi", "")["message"]["content"], "hi");
+        assert_eq!(interrupt_request("x")["request"]["subtype"], "interrupt");
+    }
+
+    #[test]
+    fn non_json_line_is_an_error_event() {
+        let ev = parse_all(&["Error: unknown option '--bogus'"]);
+        assert!(matches!(&ev[0], AgentEvent::Error { message } if message.contains("--bogus")));
+    }
+}

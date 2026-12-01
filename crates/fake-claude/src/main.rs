@@ -1,0 +1,828 @@
+//! fake-claude: a stand-in for `claude -p --input-format stream-json
+//! --output-format stream-json` (SPEC §9). Selected with `BURROW_CLAUDE_BIN`.
+//!
+//! Mirrors behaviour verified on Claude Code 2.1.333 against a mock API
+//! (see M0-CHECKLIST.md):
+//! * `system/init` at the start of every turn; `assistant` is emitted when a
+//!   block completes (before `content_block_stop`); `result` ends the turn.
+//! * Session JSONL at `$CLAUDE_CONFIG_DIR/projects/<cwd-slug>/<id>.jsonl`, one
+//!   record per content block, with attachments interleaved on the chain.
+//! * `--resume P --fork-session --resume-session-at U [--session-id N]`
+//!   copies P's chain up to and including U, uuids preserved, sessionId
+//!   rewritten; the new prompt's parent is U.
+//! * Interrupt: partial assistant record + `[Request interrupted by user]`
+//!   user record; `result` = error_during_execution; the process stays alive.
+//! * `--permission-prompt-tool stdio`: `control_request` `can_use_tool`.
+//! * `--no-session-persistence`: nothing is written.
+//!
+//! Prompt directives (anywhere in the prompt):
+//!   [[slow]]          stream a long reply slowly (interrupt tests)
+//!   [[tool:CMD]]      call Bash with CMD (asks permission unless the mode never prompts)
+//!   [[question]]      call AskUserQuestion (always asks)
+//!   [[thinking]]      emit a thinking block first
+//!   [[long]]          reply with long Markdown (paragraphs, list, code, table)
+//!   [[reply:TEXT]]    reply with exactly TEXT (to the end of the line)
+//!   [[error]]         end the turn with an API error
+//!   [[crash]]         exit(3) in the middle of streaming
+//! Default reply: `Fake reply N. I see K user texts: [a | b | ...]` — what
+//! the "model" saw, so tests can check fork/resume context.
+//!
+//! Env: CLAUDE_CONFIG_DIR, FAKE_CLAUDE_LOG (append argv as JSON lines),
+//! FAKE_CLAUDE_DELAY_MS (per streamed chunk, default 2), FAKE_CLAUDE_LOGGED_OUT=1.
+
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+const VERSION: &str = "2.1.999 (Claude Code fake)";
+
+const VALUE_FLAGS: &[&str] = &[
+    "--input-format",
+    "--output-format",
+    "--permission-mode",
+    "--permission-prompt-tool",
+    "--resume",
+    "-r",
+    "--resume-session-at",
+    "--session-id",
+    "--model",
+    "--effort",
+    "--mcp-config",
+];
+const BOOL_FLAGS: &[&str] = &[
+    "-p",
+    "--print",
+    "--verbose",
+    "--include-partial-messages",
+    "--fork-session",
+    "--no-session-persistence",
+];
+
+#[derive(Default, Debug)]
+struct Args {
+    print: bool,
+    input_stream: bool,
+    output_stream: bool,
+    partial: bool,
+    permission_mode: Option<String>,
+    prompt_tool: Option<String>,
+    resume: Option<String>,
+    resume_at: Option<String>,
+    fork: bool,
+    session_id: Option<String>,
+    model: Option<String>,
+    no_persist: bool,
+    mcp_configs: Vec<String>,
+}
+
+fn help() -> String {
+    let mut s = String::from(
+        "Usage: claude [options] [command] [prompt]\n\nfake-claude test double.\n\nOptions:\n",
+    );
+    for f in BOOL_FLAGS.iter().chain(VALUE_FLAGS) {
+        s.push_str(&format!("  {f}\n"));
+    }
+    s
+}
+
+fn parse_args(argv: &[String]) -> Result<Args, String> {
+    let mut a = Args::default();
+    let mut i = 0;
+    while i < argv.len() {
+        let f = argv[i].as_str();
+        if VALUE_FLAGS.contains(&f) {
+            let v = argv
+                .get(i + 1)
+                .cloned()
+                .ok_or_else(|| format!("error: option '{f}' argument missing"))?;
+            match f {
+                "--input-format" => a.input_stream = v == "stream-json",
+                "--output-format" => a.output_stream = v == "stream-json",
+                "--permission-mode" => a.permission_mode = Some(v),
+                "--permission-prompt-tool" => a.prompt_tool = Some(v),
+                "--resume" | "-r" => a.resume = Some(v),
+                "--resume-session-at" => a.resume_at = Some(v),
+                "--session-id" => a.session_id = Some(v),
+                "--model" => a.model = Some(v),
+                "--mcp-config" => a.mcp_configs.push(v),
+                _ => {}
+            }
+            i += 2;
+        } else if BOOL_FLAGS.contains(&f) {
+            match f {
+                "-p" | "--print" => a.print = true,
+                "--include-partial-messages" => a.partial = true,
+                "--fork-session" => a.fork = true,
+                "--no-session-persistence" => a.no_persist = true,
+                _ => {}
+            }
+            i += 1;
+        } else {
+            return Err(format!("error: unknown option '{f}'"));
+        }
+    }
+    Ok(a)
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn slug(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn projects_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude"))
+        .join("projects")
+}
+
+fn find_session(id: &str) -> Option<PathBuf> {
+    let name = format!("{id}.jsonl");
+    std::fs::read_dir(projects_dir())
+        .ok()?
+        .flatten()
+        .map(|d| d.path().join(&name))
+        .find(|p| p.is_file())
+}
+
+fn delay() -> Duration {
+    Duration::from_millis(
+        std::env::var("FAKE_CLAUDE_DELAY_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2),
+    )
+}
+
+struct Session {
+    id: String,
+    cwd: String,
+    model: String,
+    mode: String,
+    path: Option<PathBuf>,
+    /// The conversation as the "model" sees it (chain records), for replies.
+    chain: Vec<Value>,
+    /// Records to write before the first new record (fork copy).
+    pending_copy: Vec<Value>,
+    last_uuid: Option<String>,
+    msg_counter: u32,
+    args: Args,
+    /// User messages that arrived mid-turn.
+    queued: VecDeque<Value>,
+    stdin: Receiver<Option<Value>>,
+    eof: bool,
+}
+
+impl Session {
+    fn out(&self, mut v: Value) {
+        if let Value::Object(m) = &mut v {
+            m.entry("session_id").or_insert(json!(self.id));
+        }
+        let mut so = std::io::stdout().lock();
+        let _ = writeln!(so, "{v}");
+        let _ = so.flush();
+    }
+
+    fn base_record(&self, rtype: &str) -> Value {
+        json!({
+            "parentUuid": self.last_uuid,
+            "isSidechain": false,
+            "userType": "external",
+            "cwd": self.cwd,
+            "sessionId": self.id,
+            "version": "2.1.999",
+            "gitBranch": "",
+            "entrypoint": "sdk-cli",
+            "type": rtype,
+            "uuid": new_uuid(),
+            "timestamp": now(),
+        })
+    }
+
+    fn write(&mut self, rec: Value) -> Value {
+        if let Some(u) = rec.get("uuid").and_then(Value::as_str) {
+            self.last_uuid = Some(u.to_string());
+        }
+        self.chain.push(rec.clone());
+        if let Some(p) = &self.path {
+            let mut lines = String::new();
+            for c in self.pending_copy.drain(..) {
+                lines.push_str(&c.to_string());
+                lines.push('\n');
+            }
+            lines.push_str(&rec.to_string());
+            lines.push('\n');
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                let _ = f.write_all(lines.as_bytes());
+            }
+        }
+        rec
+    }
+
+    fn write_attachment(&mut self, kind: &str) {
+        let mut r = self.base_record("attachment");
+        r["attachment"] = json!({ "type": kind });
+        self.write(r);
+    }
+
+    /// Non-blocking poll of stdin during a turn. Returns true on interrupt.
+    fn poll_control(&mut self) -> bool {
+        loop {
+            match self.stdin.try_recv() {
+                Ok(Some(v)) => {
+                    if self.handle_control(&v) {
+                        return true;
+                    }
+                }
+                Ok(None) => {
+                    self.eof = true;
+                    return false;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Returns true if `v` is an interrupt.
+    fn handle_control(&mut self, v: &Value) -> bool {
+        match v.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                self.queued.push_back(v.clone());
+                false
+            }
+            Some("control_request") => {
+                let rid = v.get("request_id").cloned().unwrap_or(Value::Null);
+                if v.pointer("/request/subtype").and_then(Value::as_str) == Some("interrupt") {
+                    self.out(json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"still_queued": []}}}));
+                    true
+                } else {
+                    self.out(json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}}));
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn user_texts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for r in &self.chain {
+            if r.get("type").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            match r.pointer("/message/content") {
+                Some(Value::String(s)) => out.push(s.clone()),
+                Some(Value::Array(a)) => {
+                    for b in a {
+                        if b.get("type").and_then(Value::as_str) == Some("text") {
+                            out.push(
+                                b.get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.into_iter()
+            .map(|t| {
+                t.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(40)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn mode_never_prompts(&self) -> bool {
+        matches!(
+            self.mode.as_str(),
+            "auto" | "bypassPermissions" | "acceptEdits"
+        )
+    }
+
+    /// Streams one content block and writes its record. Returns false if
+    /// interrupted midway (the partial record is still written).
+    fn stream_block(
+        &mut self,
+        api_id: &str,
+        index: u32,
+        block: Value,
+        chunk_delay: Duration,
+    ) -> bool {
+        let btype = block["type"].as_str().unwrap_or("text").to_string();
+        let (start_block, field, dtype) = match btype.as_str() {
+            "thinking" => (
+                json!({"type": "thinking", "thinking": ""}),
+                "thinking",
+                "thinking_delta",
+            ),
+            "tool_use" => (
+                json!({"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}),
+                "",
+                "",
+            ),
+            _ => (json!({"type": "text", "text": ""}), "text", "text_delta"),
+        };
+        if self.args.partial {
+            self.out(json!({"type": "stream_event", "event": {"type": "content_block_start", "index": index, "content_block": start_block}, "parent_tool_use_id": null, "uuid": new_uuid()}));
+        }
+        let mut emitted = String::new();
+        let mut interrupted = false;
+        if !field.is_empty() {
+            let full = block[field].as_str().unwrap_or("").to_string();
+            let chars: Vec<char> = full.chars().collect();
+            for chunk in chars.chunks(12) {
+                let piece: String = chunk.iter().collect();
+                if self.args.partial {
+                    self.out(json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": index, "delta": {"type": dtype, field: piece}}, "parent_tool_use_id": null, "uuid": new_uuid()}));
+                }
+                emitted.push_str(&piece);
+                std::thread::sleep(chunk_delay);
+                if self.poll_control() {
+                    interrupted = true;
+                    break;
+                }
+            }
+        } else if self.args.partial {
+            self.out(json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": block["input"].to_string()}}, "parent_tool_use_id": null, "uuid": new_uuid()}));
+        }
+        let mut final_block = block.clone();
+        if !field.is_empty() {
+            final_block[field] = json!(emitted);
+        }
+        let mut rec = self.base_record("assistant");
+        rec["message"] = json!({
+            "id": api_id, "type": "message", "role": "assistant", "model": self.model,
+            "content": [final_block], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 100, "output_tokens": 20, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+        });
+        rec["requestId"] = json!(format!("req_fake{}", self.msg_counter));
+        rec["apiBlockIndex"] = json!(index);
+        let rec = self.write(rec);
+        let mut ev = json!({"type": "assistant", "message": rec["message"], "parent_tool_use_id": null, "uuid": rec["uuid"], "timestamp": rec["timestamp"]});
+        ev["session_id"] = json!(self.id);
+        self.out(ev);
+        if self.args.partial {
+            self.out(json!({"type": "stream_event", "event": {"type": "content_block_stop", "index": index}, "parent_tool_use_id": null, "uuid": new_uuid()}));
+        }
+        !interrupted
+    }
+
+    fn api_message(&mut self, blocks: Vec<Value>, chunk_delay: Duration, crash: bool) -> bool {
+        self.msg_counter += 1;
+        let api_id = format!(
+            "msg_fake{}_{}",
+            &self.id.chars().take(8).collect::<String>(),
+            self.msg_counter
+        );
+        if self.args.partial {
+            self.out(json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": api_id, "type": "message", "role": "assistant", "model": self.model, "content": [], "usage": {"input_tokens": 100, "output_tokens": 1}}}, "parent_tool_use_id": null, "uuid": new_uuid()}));
+        }
+        for (i, b) in blocks.into_iter().enumerate() {
+            if crash {
+                if self.args.partial {
+                    self.out(json!({"type": "stream_event", "event": {"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}, "parent_tool_use_id": null}));
+                    self.out(json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": "partial "}}, "parent_tool_use_id": null}));
+                }
+                eprintln!("fake-claude: simulated crash");
+                std::process::exit(3);
+            }
+            if !self.stream_block(&api_id, i as u32, b, chunk_delay) {
+                return false;
+            }
+        }
+        if self.args.partial {
+            self.out(json!({"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 20}}, "parent_tool_use_id": null, "uuid": new_uuid()}));
+            self.out(json!({"type": "stream_event", "event": {"type": "message_stop"}, "parent_tool_use_id": null, "uuid": new_uuid()}));
+        }
+        true
+    }
+
+    /// Waits for the answer to a can_use_tool request.
+    /// Returns Some(allowed, updated_input) or None if interrupted / EOF.
+    fn ask_permission(
+        &mut self,
+        tool: &str,
+        input: &Value,
+        tool_use_id: &str,
+    ) -> Option<(bool, Value, String)> {
+        let rid = new_uuid();
+        self.out(json!({
+            "type": "control_request", "request_id": rid,
+            "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": tool, "input": input,
+                        "tool_use_id": tool_use_id, "permission_suggestions": []}
+        }));
+        loop {
+            match self.stdin.recv() {
+                Ok(Some(v)) => {
+                    if v.get("type").and_then(Value::as_str) == Some("control_response")
+                        && v.pointer("/response/request_id").and_then(Value::as_str)
+                            == Some(rid.as_str())
+                    {
+                        let r = v
+                            .pointer("/response/response")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let allow = r.get("behavior").and_then(Value::as_str) == Some("allow");
+                        let upd = r
+                            .get("updatedInput")
+                            .cloned()
+                            .unwrap_or_else(|| input.clone());
+                        let msg = r
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("denied")
+                            .to_string();
+                        return Some((allow, upd, msg));
+                    }
+                    if self.handle_control(&v) {
+                        self.out(json!({"type": "control_cancel_request", "request_id": rid}));
+                        return None;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    self.eof = true;
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn tool_result(&mut self, tool_use_id: &str, source_uuid: &str, content: &str, is_error: bool) {
+        let mut r = self.base_record("user");
+        r["parentUuid"] = json!(source_uuid);
+        r["message"] = json!({"role": "user", "content": [{"tool_use_id": tool_use_id, "type": "tool_result", "content": content, "is_error": is_error}]});
+        r["sourceToolAssistantUUID"] = json!(source_uuid);
+        let r = self.write(r);
+        self.out(json!({"type": "user", "message": r["message"], "parent_tool_use_id": null, "uuid": r["uuid"], "timestamp": r["timestamp"]}));
+    }
+
+    fn interrupted(&mut self) {
+        let mut r = self.base_record("user");
+        r["message"] = json!({"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]});
+        let r = self.write(r);
+        self.out(json!({"type": "user", "message": r["message"], "parent_tool_use_id": null, "uuid": r["uuid"]}));
+        self.out(json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_streaming", "duration_ms": 1, "num_turns": 1, "total_cost_usd": 0.0, "uuid": new_uuid()}));
+    }
+
+    fn run_turn(&mut self, msg: &Value) {
+        // init at the start of every turn, like the real CLI.
+        self.out(json!({
+            "type": "system", "subtype": "init", "cwd": self.cwd, "model": self.model,
+            "permissionMode": self.mode, "tools": ["Bash", "Read", "AskUserQuestion"],
+            "mcp_servers": self.args.mcp_configs.iter().map(|c| json!({"name": "config", "source": c})).collect::<Vec<_>>(),
+            "claude_code_version": "2.1.999", "uuid": new_uuid(),
+        }));
+        let content = msg
+            .pointer("/message/content")
+            .cloned()
+            .unwrap_or(json!(""));
+        let prompt = match &content {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let mut u = self.base_record("user");
+        u["message"] = json!({"role": "user", "content": content});
+        u["promptId"] = json!(new_uuid());
+        self.write(u);
+        self.write_attachment("skill_listing");
+
+        let has = |d: &str| prompt.contains(d);
+        let directive = |name: &str| -> Option<String> {
+            let tag = format!("[[{name}:");
+            let i = prompt.find(&tag)?;
+            let rest = &prompt[i + tag.len()..];
+            Some(rest[..rest.find("]]").unwrap_or(rest.len())].to_string())
+        };
+        let slow = has("[[slow]]");
+        let chunk_delay = if slow {
+            Duration::from_millis(40)
+        } else {
+            delay()
+        };
+
+        if has("[[error]]") {
+            let mut r = self.base_record("assistant");
+            r["isApiErrorMessage"] = json!(true);
+            r["message"] = json!({"id": new_uuid(), "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error: 500 fake overload"}]});
+            let r = self.write(r);
+            self.out(json!({"type": "assistant", "message": r["message"], "parent_tool_use_id": null, "uuid": r["uuid"]}));
+            self.out(json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "API Error: 500 fake overload", "duration_ms": 1, "num_turns": 1, "total_cost_usd": 0.0}));
+            return;
+        }
+
+        let mut blocks = Vec::new();
+        if has("[[thinking]]") {
+            blocks.push(json!({"type": "thinking", "thinking": "Let me think about this carefully.", "signature": "fake"}));
+        }
+
+        // Tool call (Bash or AskUserQuestion) before the final answer.
+        let tool = if has("[[question]]") {
+            Some((
+                "AskUserQuestion".to_string(),
+                json!({"questions": [{"question": "Which option?", "header": "Pick", "options": [{"label": "A", "description": "first"}, {"label": "B", "description": "second"}], "multiSelect": false}]}),
+            ))
+        } else {
+            directive("tool").map(|cmd| {
+                (
+                    "Bash".to_string(),
+                    json!({"command": cmd, "description": "fake tool call"}),
+                )
+            })
+        };
+        if let Some((name, input)) = tool {
+            let tool_use_id = format!("toolu_fake{}", self.msg_counter + 1);
+            blocks
+                .push(json!({"type": "tool_use", "id": tool_use_id, "name": name, "input": input}));
+            if !self.api_message(std::mem::take(&mut blocks), chunk_delay, false) {
+                return self.interrupted();
+            }
+            let source = self.last_uuid.clone().unwrap_or_default();
+            let must_ask = name == "AskUserQuestion" || !self.mode_never_prompts();
+            let outcome = if must_ask {
+                if self.mode == "dontAsk" || self.args.prompt_tool.as_deref() != Some("stdio") {
+                    Some((
+                        false,
+                        input.clone(),
+                        "Permission to use this tool was denied (no prompt available)".to_string(),
+                    ))
+                } else {
+                    self.ask_permission(&name, &input, &tool_use_id)
+                }
+            } else {
+                Some((true, input.clone(), String::new()))
+            };
+            match outcome {
+                None => return self.interrupted(),
+                Some((true, upd, _)) => {
+                    let out = if name == "AskUserQuestion" {
+                        format!(
+                            "User answered: {}",
+                            upd.get("answers")
+                                .map(|a| a.to_string())
+                                .unwrap_or_else(|| "(no answers)".into())
+                        )
+                    } else {
+                        format!("fake output of `{}`", upd["command"].as_str().unwrap_or(""))
+                    };
+                    self.tool_result(&tool_use_id, &source, &out, false);
+                }
+                Some((false, _, msg)) => self.tool_result(&tool_use_id, &source, &msg, true),
+            }
+            self.write_attachment("todo_reminder");
+        }
+
+        let text = if let Some(t) = directive("reply") {
+            t
+        } else if has("[[long]]") {
+            LONG_REPLY.to_string()
+        } else {
+            let texts = self.user_texts();
+            let mut t = format!(
+                "Fake reply {}. I see {} user texts: [{}]",
+                self.msg_counter + 1,
+                texts.len(),
+                texts.join(" | ")
+            );
+            if slow {
+                t.push_str(&" tick".repeat(150));
+            }
+            t
+        };
+        blocks.push(json!({"type": "text", "text": text}));
+        let crash = has("[[crash]]");
+        match self.api_message(blocks, chunk_delay, crash) {
+            false => self.interrupted(),
+            true => {
+                self.write_attachment("stop_hook_summary");
+                self.out(json!({
+                    "type": "result", "subtype": "success", "is_error": false, "duration_ms": 5, "num_turns": 1,
+                    "result": text, "stop_reason": "end_turn", "total_cost_usd": 0.0001,
+                    "usage": {"input_tokens": 100, "output_tokens": 20}, "terminal_reason": "completed", "uuid": new_uuid()
+                }));
+            }
+        }
+    }
+}
+
+const LONG_REPLY: &str = "## Overview\n\nThis reply exercises the renderer: **bold**, *italic*, `inline code` and a [link](https://example.com).\n\nA second paragraph that is long enough to wrap across several lines in a typical conversation column, so selections can span line breaks and still map back to exact byte offsets in the Markdown source.\n\n- First point, with a nested list:\n  - nested a\n  - nested b\n- Second point\n- Third point\n\n1. Ordered one\n2. Ordered two\n\n```rust\nfn main() {\n    println!(\"hello, burrow\");\n}\n```\n\n| Column | Meaning |\n|---|---|\n| fork | a new session from a passage |\n| anchor | the highlighted passage |\n\n> A blockquote to close.\n";
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(log) = std::env::var_os("FAKE_CLAUDE_LOG")
+        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log)
+    {
+        let cwd = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let _ = writeln!(
+            f,
+            "{}",
+            json!({"argv": argv, "cwd": cwd, "pid": std::process::id()})
+        );
+    }
+    match argv.first().map(String::as_str) {
+        Some("--version") | Some("-v") => {
+            println!("{VERSION}");
+            return;
+        }
+        Some("--help") | Some("-h") => {
+            println!("{}", help());
+            return;
+        }
+        Some("auth") => {
+            if std::env::var("FAKE_CLAUDE_LOGGED_OUT").is_ok() {
+                println!("Not logged in");
+                std::process::exit(1);
+            }
+            println!("{{\"loggedIn\": true, \"authMethod\": \"fake\"}}");
+            return;
+        }
+        _ => {}
+    }
+    let args = match parse_args(&argv) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    if !(args.print && args.input_stream && args.output_stream) {
+        eprintln!(
+            "fake-claude only supports -p --input-format stream-json --output-format stream-json"
+        );
+        std::process::exit(1);
+    }
+    let cwd = std::env::current_dir().unwrap().display().to_string();
+
+    // Resolve the session (new, resume, fork).
+    let mut chain: Vec<Value> = Vec::new();
+    let mut pending_copy = Vec::new();
+    let id;
+    let mut path_existing = None;
+    if let Some(src) = &args.resume {
+        let Some(p) = find_session(src) else {
+            eprintln!("No conversation found with session ID: {src}");
+            std::process::exit(1);
+        };
+        let records: Vec<Value> = std::fs::read_to_string(&p)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        // Active chain = ancestors of the cut point (or of the last record).
+        let by_uuid: std::collections::HashMap<String, Value> = records
+            .iter()
+            .filter_map(|r| {
+                r.get("uuid")
+                    .and_then(Value::as_str)
+                    .map(|u| (u.to_string(), r.clone()))
+            })
+            .collect();
+        let tip = match &args.resume_at {
+            Some(u) => {
+                if !by_uuid.contains_key(u) {
+                    eprintln!("No message found with message.uuid of: {u}");
+                    std::process::exit(1);
+                }
+                Some(u.clone())
+            }
+            None => records
+                .iter()
+                .rev()
+                .find_map(|r| r.get("uuid").and_then(Value::as_str).map(str::to_string)),
+        };
+        let mut cur = tip;
+        while let Some(u) = cur {
+            let Some(r) = by_uuid.get(&u) else { break };
+            chain.push(r.clone());
+            cur = r
+                .get("parentUuid")
+                .and_then(Value::as_str)
+                .or_else(|| r.get("logicalParentUuid").and_then(Value::as_str))
+                .map(str::to_string);
+        }
+        chain.reverse();
+        if args.fork {
+            id = args.session_id.clone().unwrap_or_else(new_uuid);
+            pending_copy = chain
+                .iter()
+                .map(|r| {
+                    let mut r = r.clone();
+                    r["sessionId"] = json!(id);
+                    r
+                })
+                .collect();
+        } else {
+            id = src.clone();
+            path_existing = Some(p);
+        }
+    } else {
+        id = args.session_id.clone().unwrap_or_else(new_uuid);
+    }
+    let path = if args.no_persist {
+        None
+    } else {
+        Some(
+            path_existing
+                .unwrap_or_else(|| projects_dir().join(slug(&cwd)).join(format!("{id}.jsonl"))),
+        )
+    };
+    let last_uuid = chain
+        .last()
+        .and_then(|r| r.get("uuid").and_then(Value::as_str))
+        .map(str::to_string);
+
+    let (tx, rx) = mpsc::channel::<Option<Value>>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(&line) {
+                Ok(v) => {
+                    if tx.send(Some(v)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => eprintln!("fake-claude: bad stdin line: {e}"),
+            }
+        }
+        let _ = tx.send(None);
+    });
+
+    let mode = args
+        .permission_mode
+        .clone()
+        .unwrap_or_else(|| "default".into());
+    let model = args
+        .model
+        .clone()
+        .unwrap_or_else(|| "claude-opus-5-5".into());
+    let mut s = Session {
+        id,
+        cwd,
+        model,
+        mode,
+        path,
+        chain,
+        pending_copy,
+        last_uuid,
+        msg_counter: 0,
+        args,
+        queued: VecDeque::new(),
+        stdin: rx,
+        eof: false,
+    };
+
+    loop {
+        let next = if let Some(q) = s.queued.pop_front() {
+            Some(q)
+        } else if s.eof {
+            None
+        } else {
+            match s.stdin.recv_timeout(Duration::from_secs(3600)) {
+                Ok(Some(v)) => Some(v),
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => None,
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
+        };
+        let Some(v) = next else { break };
+        match v.get("type").and_then(Value::as_str) {
+            Some("user") => s.run_turn(&v),
+            _ => {
+                s.handle_control(&v);
+            }
+        }
+    }
+}
