@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Burrow
+GenericName=Branching Claude Code
+Comment=Read a reply, select any passage, and branch a new Claude Code session from it
+Exec=@BIN@/burrow
+Icon=burrow
+Terminal=false
+Categories=Development;
+Keywords=claude;ai;agent;branch;fork;conversation;
+StartupWMClass=burrow
+StartupNotify=true
+Actions=stop-daemon;
+
+[Desktop Action stop-daemon]
+Name=Stop the Burrow daemon
+Exec=@BIN@/burrow --stop

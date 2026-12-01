@@ -4,6 +4,7 @@
 //!   burrow-ui --addr host:port --token T
 //!   burrow-ui --demo                # canned content, no daemon
 //!   burrow-ui --snap out.png --scene demo   # headless screenshot (Rune tooling)
+//!   burrow-ui --live --realtime --at 3 --settle --snap out.png --addr …  # screenshot against a daemon
 
 #[cfg(not(target_arch = "wasm32"))]
 mod conn;
@@ -18,12 +19,19 @@ fn main() {
             .cloned()
     };
     // Rune's own tooling flags (--snap, --scene, --tree, ...) are handled by
-    // rune::App; only connect when we're a real interactive window.
-    let tooling = args
-        .iter()
-        .any(|a| a == "--snap" || a == "--tree" || a == "--script");
+    // rune::App; only connect when we're a real interactive window, or when
+    // `--live` asks for it (e.g. `--live --realtime --at 3 --snap out.png`
+    // screenshots the app against a running daemon).
+    let live = args.iter().any(|a| a == "--live");
+    let tooling = !live
+        && args
+            .iter()
+            .any(|a| a == "--snap" || a == "--tree" || a == "--script");
     let demo = args.iter().any(|a| a == "--demo");
 
+    // Wayland app_id / X11 WM_CLASS: matches burrow.desktop, so the desktop
+    // shows the launcher's name and icon for the window.
+    rune::set_app_id("burrow");
     let app = rune::App::new(burrow_ui::spec());
     let handle = app.handle();
     let app = if demo {

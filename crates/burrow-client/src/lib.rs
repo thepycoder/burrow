@@ -131,7 +131,16 @@ impl Model {
         self.setting(settings::SOUND) != "false"
     }
     pub fn dark(&self) -> bool {
-        self.setting(settings::THEME) != "light"
+        self.dark_with(true)
+    }
+    /// Theme setting `"dark"`, `"light"` or `"system"` (follow the OS, whose
+    /// preference the UI passes in).
+    pub fn dark_with(&self, system_dark: bool) -> bool {
+        match self.setting(settings::THEME) {
+            "light" => false,
+            "system" => system_dark,
+            _ => true,
+        }
     }
 
     /// Children of `id` (unordered).
@@ -345,6 +354,7 @@ pub(crate) mod fixtures {
             quote: quote.into(),
             prefix: String::new(),
             suffix: String::new(),
+            checkpoint: false,
         });
         t
     }

@@ -529,6 +529,7 @@ dependencies = [
  "serde_json",
  "tungstenite 0.26.2",
  "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

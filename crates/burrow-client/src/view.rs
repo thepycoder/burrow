@@ -128,7 +128,9 @@ pub struct HighlightSpan {
 pub fn highlights(model: &Model, thread: &str) -> HashMap<String, Vec<HighlightSpan>> {
     let mut out: HashMap<String, Vec<HighlightSpan>> = HashMap::new();
     for c in model.children(thread) {
-        let Some(a) = &c.anchor else { continue };
+        let Some(a) = c.anchor.as_ref().filter(|a| !a.checkpoint) else {
+            continue;
+        };
         out.entry(a.message_uuid.clone())
             .or_default()
             .push(HighlightSpan {
@@ -155,7 +157,10 @@ pub fn highlight_at(
         .children(thread)
         .find(|c| {
             c.anchor.as_ref().is_some_and(|a| {
-                a.message_uuid == message_uuid && a.start <= offset && offset < a.end
+                !a.checkpoint
+                    && a.message_uuid == message_uuid
+                    && a.start <= offset
+                    && offset < a.end
             })
         })
         .map(|c| c.id.clone())
@@ -240,7 +245,8 @@ pub fn active_rows(model: &Model) -> Vec<ActiveRow> {
                 _ => Swatch::State(t.state),
             };
             let label = match &t.anchor {
-                Some(a) => words(&a.quote, 6),
+                Some(a) if !a.checkpoint => words(&a.quote, 6),
+                Some(_) => label(t, 6),
                 None => t.title.clone().unwrap_or_default(),
             };
             let tree_title = model
@@ -258,6 +264,30 @@ pub fn active_rows(model: &Model) -> Vec<ActiveRow> {
             }
         })
         .collect()
+}
+
+/// How a thread is named in rows, crumbs and trees: a branch by a few words
+/// of its quote (in quotes), a checkpoint branch by its question (with the
+/// branch sign), a root by its title.
+pub fn label(t: &Thread, n: usize) -> String {
+    match &t.anchor {
+        Some(a) if a.checkpoint => format!(
+            "\u{2442} {}",
+            words(
+                t.question
+                    .as_deref()
+                    .or(t.title.as_deref())
+                    .unwrap_or("checkpoint"),
+                n
+            )
+        ),
+        Some(a) => format!("\u{201c}{}\u{201d}", words(&a.quote, n)),
+        None => t
+            .title
+            .as_deref()
+            .map(|s| words(s, n + 1))
+            .unwrap_or_else(|| "Untitled".into()),
+    }
 }
 
 /// First `n` words of `s`, with an ellipsis if cut.
@@ -284,14 +314,7 @@ pub fn breadcrumb(model: &Model, thread: &str) -> Vec<Crumb> {
     let mut out = Vec::new();
     let mut cur = model.thread(thread);
     while let Some(t) = cur {
-        let label = match &t.anchor {
-            Some(a) => format!("\u{201c}{}\u{201d}", words(&a.quote, 4)),
-            None => t
-                .title
-                .clone()
-                .map(|s| words(&s, 5))
-                .unwrap_or_else(|| "Untitled".into()),
-        };
+        let label = label(t, 4);
         out.push(Crumb {
             thread_id: t.id.clone(),
             label,
@@ -337,34 +360,77 @@ pub struct Card {
     pub style: HighlightStyle,
     pub question: String,
     pub answer_line: Option<String>,
+    /// A checkpoint branch (no highlight; shown at a branch point).
+    pub checkpoint: bool,
 }
 
 /// Cards for the children of `thread`, in document order of their highlights.
 /// Highlights whose message isn't in the loaded transcript sort last.
 pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
     let tr = model.transcript(thread);
-    let mut v: Vec<(usize, usize, Card)> = model
+    let mut v: Vec<((usize, usize, i64, String), Card)> = model
         .children(thread)
         .filter_map(|c| {
             let a = c.anchor.as_ref()?;
-            let idx = tr
-                .and_then(|t| t.index_of(&a.message_uuid))
-                .unwrap_or(usize::MAX);
+            let idx = if a.checkpoint {
+                tr.and_then(|t| checkpoint_after(t, a))
+                    .and_then(|u| tr?.index_of(&u))
+                    .unwrap_or(usize::MAX)
+            } else {
+                tr.and_then(|t| t.index_of(&a.message_uuid))
+                    .unwrap_or(usize::MAX)
+            };
             Some((
-                idx,
-                a.start,
+                (
+                    idx,
+                    if a.checkpoint { usize::MAX } else { a.start },
+                    c.created_at,
+                    c.id.clone(),
+                ),
                 Card {
                     child_id: c.id.clone(),
                     message_uuid: a.message_uuid.clone(),
                     style: HighlightStyle::for_thread(c),
                     question: c.question.clone().unwrap_or_else(|| words(&a.quote, 12)),
+                    checkpoint: a.checkpoint,
                     answer_line: c.last_answer_line.clone(),
                 },
             ))
         })
         .collect();
-    v.sort_by_key(|x| (x.0, x.1));
-    v.into_iter().map(|(_, _, c)| c).collect()
+    v.sort_by(|x, y| x.0.cmp(&y.0));
+    v.into_iter().map(|(_, c)| c).collect()
+}
+
+/// The message after which a checkpoint branch's marker sits: the last
+/// message of the turn its anchor message belongs to.
+fn checkpoint_after(tr: &crate::Transcript, a: &burrow_protocol::Anchor) -> Option<String> {
+    let turn = tr.message(&a.message_uuid)?.turn;
+    tr.messages
+        .iter()
+        .rev()
+        .find(|m| m.turn == turn)
+        .map(|m| m.uuid.clone())
+}
+
+/// Checkpoint branches of `thread`, grouped by the message after which
+/// their branch point is drawn (SPEC addition: "checkpoints"). Children whose
+/// anchor message isn't in the loaded transcript are keyed by `""` (draw
+/// them at the end). Each group is in creation order.
+pub fn checkpoints(model: &Model, thread: &str) -> HashMap<String, Vec<Thread>> {
+    let tr = model.transcript(thread);
+    let mut kids: Vec<&Thread> = model
+        .children(thread)
+        .filter(|c| c.anchor.as_ref().is_some_and(|a| a.checkpoint))
+        .collect();
+    kids.sort_by_key(|k| (k.created_at, k.id.clone()));
+    let mut out: HashMap<String, Vec<Thread>> = HashMap::new();
+    for k in kids {
+        let a = k.anchor.as_ref().unwrap();
+        let after = tr.and_then(|t| checkpoint_after(t, a)).unwrap_or_default();
+        out.entry(after).or_default().push(k.clone());
+    }
+    out
 }
 
 /// Scroll offset for the right bar so the cards of the highlights nearest the
@@ -439,6 +505,38 @@ mod tests {
             ],
         });
         m
+    }
+
+    #[test]
+    fn checkpoint_branches() {
+        let mut m = model();
+        // Two checkpoints after the turn of m1 (whose last message is m2).
+        for (id, at) in [("k1", 1), ("k2", 2)] {
+            let mut k = child(id, "root", "m1", 0, 0, "");
+            k.anchor.as_mut().unwrap().checkpoint = true;
+            k.question = Some(format!("direction {id}"));
+            k.created_at = at;
+            m.threads.insert(id.into(), k);
+        }
+        let h = highlights(&m, "root");
+        assert!(
+            h.values().flatten().all(|s| !s.child_id.starts_with('k')),
+            "checkpoints draw no highlight"
+        );
+        assert_eq!(highlight_at(&m, "root", "m1", 0).as_deref(), Some("b"));
+        let cp = checkpoints(&m, "root");
+        let ids: Vec<&str> = cp["m2"].iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["k1", "k2"], "after the turn's last message, in order");
+        let cards: Vec<String> = right_bar_cards(&m, "root")
+            .into_iter()
+            .map(|c| c.child_id)
+            .collect();
+        assert_eq!(cards, ["b", "a", "k1", "k2"]);
+        assert_eq!(label(m.thread("k1").unwrap(), 3), "\u{2442} direction k1");
+        assert_eq!(
+            label(m.thread("a").unwrap(), 3),
+            "\u{201c}beta gamma\u{201d}"
+        );
     }
 
     #[test]

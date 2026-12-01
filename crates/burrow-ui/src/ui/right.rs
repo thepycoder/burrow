@@ -1,0 +1,107 @@
+//! Right bar (SPEC §6.6): one card per child of the focused thread, in
+//! document order. The cards column moves with the conversation's scroll
+//! (a live offset set from the conversation's `on_scroll_offset`), so the
+//! cards of the highlights nearest the viewport's middle sit mid-bar.
+
+use burrow_client::view::{self, HighlightKind};
+use rune::tok::{self, type_};
+use rune::{Cursor, Cx, El, Tx, col, el, row, text};
+
+use super::{RIGHT_W, style_color};
+use crate::State;
+
+pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
+    let t = tok::theme(dark);
+    let _ = cx;
+    let mut cards = col()
+        .key("right-cards")
+        .w_full()
+        .gap(10.0)
+        .padding(12.0)
+        .live_offset(&s.bar_offset);
+    let list = s
+        .focused()
+        .map(|f| view::right_bar_cards(&s.model, f))
+        .unwrap_or_default();
+    if list.is_empty() && s.focused().is_some() {
+        cards = cards.child(
+            text("Select any passage to branch from it, or use \u{2442}\u{00a0}Branch\u{00a0}from\u{00a0}here to continue in a new direction while keeping this thread as it is.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    for card in list {
+        let color = style_color(&card.style, dark);
+        let id = card.child_id.clone();
+        let state_label = match card.style.kind {
+            HighlightKind::Running => "running",
+            HighlightKind::NeedsInput => "needs input",
+            HighlightKind::Error => "error",
+            HighlightKind::Done if card.style.dot => "new",
+            HighlightKind::Done => "",
+        };
+        let mut meta = row().gap(6.0).center_y();
+        if card.checkpoint {
+            meta = meta.child(
+                text("\u{2442} checkpoint")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            );
+        }
+        if !state_label.is_empty() {
+            meta = meta.child(text(state_label).font(type_::MONO_CAPTION).color(
+                if card.style.dot {
+                    color
+                } else {
+                    t.text_secondary
+                },
+            ));
+        }
+        let mut body = col()
+            .gap(4.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .child(
+                text(card.question.clone())
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .wrap(),
+            )
+            .child(meta);
+        if let Some(a) = &card.answer_line {
+            body = body.child(
+                text(a.clone())
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .truncate(),
+            );
+        }
+        let mut bar = el().w(4.0).h(36.0).radius(2.0).fill(color);
+        if card.style.kind == HighlightKind::Running {
+            bar = bar.looping(rune::LoopSpec::opacity(1.6, 0.0, 0.3, 1.0));
+        }
+        cards = cards.child(
+            row()
+                .key(format!("card-{}", card.child_id))
+                .w_full()
+                .gap(8.0)
+                .padding(8.0)
+                .radius(8.0)
+                .border(1.0, t.card_border)
+                .hover_fill(t.hover)
+                .cursor(Cursor::Pointer)
+                .child(bar)
+                .child(body)
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open_child(&id, tx)),
+        );
+    }
+    col()
+        .key("right-bar")
+        .w(RIGHT_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.card)
+        .clip_rounded(0.0)
+        .child(cards)
+}

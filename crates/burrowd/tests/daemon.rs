@@ -578,6 +578,116 @@ async fn deferred_fork_waits_for_parent_turn() {
 }
 
 #[tokio::test]
+async fn checkpoint_branches_keep_the_parent() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[reply:Overview one.]]", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "second [[reply:Overview two.]]".into(),
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await);
+    let before = c.open(&root).await;
+    assert_eq!(assistant_text(&before), ["Overview one.", "Overview two."]);
+
+    // Two checkpoints at the latest turn: same fork point, both allowed.
+    let mut kids = Vec::new();
+    for q in ["direction one", "direction two"] {
+        kids.push(
+            c.ack_thread(ClientMsg::Checkpoint {
+                parent: root.clone(),
+                at: None,
+                text: q.into(),
+            })
+            .await,
+        );
+    }
+    let points: Vec<_> = kids
+        .iter()
+        .map(|k| {
+            let a = h.daemon.thread(k).unwrap().anchor.unwrap();
+            assert!(a.checkpoint && a.quote.is_empty());
+            a.fork_at_uuid
+                .expect("cut point fixed at once (parent idle)")
+        })
+        .collect();
+    assert_eq!(points[0], points[1]);
+    for (k, q) in kids.iter().zip(["direction one", "direction two"]) {
+        assert!(!c.wait_turn(k).await);
+        let m = c.open(k).await;
+        let first = m.iter().find(|m| m.role == Role::User).unwrap();
+        assert_eq!(first.markdown, q, "no quote to strip");
+        assert!(!first.is_fork_prompt);
+        let reply = assistant_text(&m)[0];
+        assert!(reply.contains("I see 3 user texts: [first"), "{reply}");
+        assert!(reply.contains(q), "{reply}");
+    }
+    // The parent is untouched.
+    let after = c.open(&root).await;
+    assert_eq!(assistant_text(&after), ["Overview one.", "Overview two."]);
+
+    // A checkpoint at an earlier turn sees only that much history.
+    let first_reply = before
+        .iter()
+        .find(|m| m.markdown == "Overview one.")
+        .unwrap()
+        .uuid
+        .clone();
+    let early = c
+        .ack_thread(ClientMsg::Checkpoint {
+            parent: root.clone(),
+            at: Some(first_reply),
+            text: "back to one".into(),
+        })
+        .await;
+    assert!(!c.wait_turn(&early).await);
+    let m = c.open(&early).await;
+    assert!(assistant_text(&m)[0].contains("I see 2 user texts"));
+
+    // Passages in the same message can still be branched (no overlap).
+    let two = after
+        .iter()
+        .find(|m| m.markdown == "Overview two.")
+        .unwrap()
+        .clone();
+    c.ack_thread(fork_msg(&root, &two, "Overview", "why?"))
+        .await;
+
+    // While the parent runs, the checkpoint waits for the turn to end.
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "third [[slow]]".into(),
+    })
+    .await;
+    c.wait_thread(&root, |t| t.state == ThreadState::Running)
+        .await;
+    let late = c
+        .ack_thread(ClientMsg::Checkpoint {
+            parent: root.clone(),
+            at: None,
+            text: "after three".into(),
+        })
+        .await;
+    assert!(
+        h.daemon
+            .thread(&late)
+            .unwrap()
+            .anchor
+            .unwrap()
+            .fork_at_uuid
+            .is_none()
+    );
+    assert!(!c.wait_turn(&root).await);
+    c.wait_thread(&late, |t| t.anchor.as_ref().unwrap().fork_at_uuid.is_some())
+        .await;
+    assert!(!c.wait_turn(&late).await);
+    let m = c.open(&late).await;
+    assert!(assistant_text(&m)[0].contains("I see 4 user texts"));
+}
+
+#[tokio::test]
 async fn permission_deny_and_api_error() {
     let h = Harness::new().await;
     let mut c = h.client().await;

@@ -54,6 +54,7 @@ fn anchored(mut t: Thread, quote: &str, question: &str) -> Thread {
         quote: quote.into(),
         prefix: String::new(),
         suffix: String::new(),
+        checkpoint: false,
     });
     t.question = Some(question.into());
     t
@@ -115,7 +116,48 @@ pub fn threads() -> Vec<Thread> {
         "What exactly?",
     );
     err.error = Some("claude exited unexpectedly (code Some(1))".into());
-    vec![root, done_unread, done_read, running, needs, err]
+    // Checkpoint branches: forked from the end of the reply, no highlight.
+    let checkpoint = |mut t: Thread, question: &str| {
+        t.anchor = Some(Anchor {
+            parent_id: "root".into(),
+            message_uuid: "m-reply".into(),
+            fork_at_uuid: Some("m-reply".into()),
+            start: 0,
+            end: 0,
+            quote: String::new(),
+            prefix: String::new(),
+            suffix: String::new(),
+            checkpoint: true,
+        });
+        t.question = Some(question.into());
+        t.created_at = 1;
+        t
+    };
+    let mut cp_done = checkpoint(
+        thread(
+            "c-cp-done",
+            Some("root"),
+            ThreadState::Idle,
+            Some("purple"),
+            true,
+        ),
+        "Now write the migration plan",
+    );
+    cp_done.last_answer_line = Some("Step 1: add the column with a default.".into());
+    let cp_running = checkpoint(
+        thread("c-cp-run", Some("root"), ThreadState::Running, None, false),
+        "Draft the reply to the author",
+    );
+    vec![
+        root,
+        done_unread,
+        done_read,
+        running,
+        needs,
+        err,
+        cp_done,
+        cp_running,
+    ]
 }
 
 pub fn messages() -> Vec<Message> {

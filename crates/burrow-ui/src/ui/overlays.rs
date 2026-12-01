@@ -1,0 +1,477 @@
+//! Things drawn over the layout: the floating Branch / Explain this toolbar
+//! at a selection (SPEC §6.2), and the modal pages — New session (§6.5),
+//! Import (§6.5) and Settings (§7).
+
+use burrow_protocol::{ClientMsg, ImportableProject, settings};
+use rune::tok::{self, type_};
+use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
+
+use super::{button, choice, link};
+use crate::{AfterAck, Overlay, State};
+
+pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
+    s.selection.as_ref()?;
+    let rects = cx.selection_rects();
+    let last = rects.last()?;
+    let win = cx.layout("root").unwrap_or([0.0, 0.0, 1280.0, 800.0]);
+    let w = cx
+        .layout_size("branch-toolbar")
+        .map(|s| s[0])
+        .unwrap_or(180.0);
+    let x = (last[0] + last[2] / 2.0 - w / 2.0).clamp(4.0, (win[2] - w - 4.0).max(4.0));
+    let below = last[1] + last[3] + 6.0;
+    let y = if below + 40.0 > win[3] {
+        (rects.first().map(|r| r[1]).unwrap_or(last[1]) - 40.0).max(4.0)
+    } else {
+        below
+    };
+    Some(
+        row()
+            .key("branch-toolbar")
+            .gap(6.0)
+            .absolute(x, y)
+            .keeps_text_selection()
+            .child(
+                button("Branch", "branch-btn", dark)
+                    .fill(tok::theme(dark).card)
+                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.start_branch(tx)),
+            )
+            .child(
+                button("Explain this", "explain-btn", dark)
+                    .fill(tok::theme(dark).card)
+                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.explain(tx)),
+            ),
+    )
+}
+
+pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
+    let t = tok::theme(dark);
+    let (title, body) = match o {
+        Overlay::NewSession => ("New session", new_session(s, dark)),
+        Overlay::Import => ("Import a Claude Code session", import(s, dark)),
+        Overlay::Settings => ("Settings", settings_page(s, dark)),
+    };
+    let card = col()
+        .key("modal")
+        .w(620.0)
+        .max_h(640.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .padding(18.0)
+        .radius(12.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text(title).font(type_::TITLE).color(t.text).grow(1.0))
+                .child(
+                    link("\u{2715}", "modal-close", dark)
+                        .label("Close")
+                        .on_press(|s: &mut State| s.overlay = None),
+                ),
+        )
+        .child(body);
+    el().key("overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .padding(16.0)
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.5,
+                })
+                .on_press(|s: &mut State| s.overlay = None),
+        )
+        .child(card.shrink().max_w(10_000.0))
+}
+
+fn projects(s: &State) -> Vec<ImportableProject> {
+    let mut v = s.model.importable.clone().unwrap_or_default();
+    v.sort_by_key(|p| std::cmp::Reverse(p.updated_at));
+    v
+}
+
+fn ago(ms: i64) -> String {
+    let now = rune::time::system_now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(ms);
+    let mins = (now - ms).max(0) / 60_000;
+    match mins {
+        0 => "just now".into(),
+        m if m < 60 => format!("{m} min ago"),
+        m if m < 48 * 60 => format!("{} h ago", m / 60),
+        m => format!("{} d ago", m / (24 * 60)),
+    }
+}
+
+/// A directory as its name, with the full path under it.
+fn dir_label(cwd: &str, dark: bool) -> El {
+    let t = tok::theme(dark);
+    let name = cwd
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(cwd);
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            text(name.to_string())
+                .font(type_::TITLE)
+                .color(t.text)
+                .truncate(),
+        )
+        .child(
+            text(cwd.to_string())
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .truncate(),
+        )
+}
+
+fn new_session(s: &State, dark: bool) -> El {
+    let t = tok::theme(dark);
+    let mut c = col().w_full().gap(10.0).min_h(0.0).child(
+        text("Pick a working directory. Claude Code runs there with your settings, CLAUDE.md, skills and MCP servers.")
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap(),
+    );
+    c = c.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text_input(&s.path_edit, type_::BODY)
+                    .key("path-input")
+                    .label("Working directory")
+                    .placeholder("/path/to/project", t.text_secondary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .padding(6.0)
+                    .radius(6.0)
+                    .border(1.0, t.card_border)
+                    .on_edit(|s: &mut State| &mut s.path_edit)
+                    .on_submit(|s: &mut State, tx: &mut Tx| {
+                        let p = s.path_edit.text.clone();
+                        s.begin_new_root(p, tx)
+                    }),
+            )
+            .child(button("Start here", "path-go", dark).on_press_tx(
+                |s: &mut State, tx: &mut Tx| {
+                    let p = s.path_edit.text.clone();
+                    s.begin_new_root(p, tx)
+                },
+            )),
+    );
+    c = c.child(
+        text("RECENT DIRECTORIES")
+            .font(type_::SECTION)
+            .color(t.text_secondary),
+    );
+    let mut list = col().w_full().gap(2.0);
+    match &s.model.importable {
+        None => list = list.child(text("Loading\u{2026}").color(t.text_secondary)),
+        Some(_) => {
+            for p in projects(s).into_iter().take(30) {
+                let cwd = p.cwd.clone();
+                list = list.child(
+                    row()
+                        .key(format!("dir-{}", p.cwd))
+                        .w_full()
+                        .gap(8.0)
+                        .padding(6.0)
+                        .radius(6.0)
+                        .hover_fill(t.hover)
+                        .cursor(Cursor::Pointer)
+                        .child(dir_label(&p.cwd, dark))
+                        .child(
+                            text(ago(p.updated_at))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        )
+                        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                            s.begin_new_root(cwd.clone(), tx)
+                        }),
+                );
+            }
+        }
+    }
+    c.child(
+        col()
+            .w_full()
+            .min_h(0.0)
+            .max_h(380.0)
+            .scroll(ScrollSpec::default())
+            .key("dir-scroll")
+            .child(list),
+    )
+}
+
+fn import(s: &State, dark: bool) -> El {
+    let t = tok::theme(dark);
+    let mut list = col().w_full().gap(2.0);
+    match &s.model.importable {
+        None => list = list.child(text("Loading\u{2026}").color(t.text_secondary)),
+        Some(v) if v.is_empty() => {
+            list = list.child(text("No Claude Code sessions found.").color(t.text_secondary))
+        }
+        Some(_) => {
+            for p in projects(s) {
+                let open = s.import_open.as_deref() == Some(p.cwd.as_str());
+                let cwd = p.cwd.clone();
+                list = list.child(
+                    row()
+                        .key(format!("proj-{}", p.cwd))
+                        .w_full()
+                        .gap(8.0)
+                        .padding(6.0)
+                        .radius(6.0)
+                        .hover_fill(t.hover)
+                        .cursor(Cursor::Pointer)
+                        .child(
+                            text(if open { "\u{25be}" } else { "\u{25b8}" })
+                                .color(t.text_secondary)
+                                .w(12.0),
+                        )
+                        .child(dir_label(&p.cwd, dark))
+                        .child(
+                            text(format!(
+                                "{} \u{00b7} {}",
+                                p.sessions.len(),
+                                ago(p.updated_at)
+                            ))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                        )
+                        .on_press(move |s: &mut State| {
+                            s.import_open = if s.import_open.as_deref() == Some(cwd.as_str()) {
+                                None
+                            } else {
+                                Some(cwd.clone())
+                            };
+                        }),
+                );
+                if !open {
+                    continue;
+                }
+                let mut sessions = p.sessions.clone();
+                sessions.sort_by_key(|x| std::cmp::Reverse(x.updated_at));
+                for ses in sessions {
+                    let action = match ses.thread_id.clone() {
+                        Some(id) => link("Open", format!("open-{}", ses.session_id), dark)
+                            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                                s.overlay = None;
+                                s.open(&id, tx);
+                            }),
+                        None => {
+                            let (backend, sid) = (ses.backend.clone(), ses.session_id.clone());
+                            button("Import", format!("import-{}", ses.session_id), dark).on_press(
+                                move |s: &mut State| {
+                                    let r = s.send(ClientMsg::Import {
+                                        backend: backend.clone(),
+                                        session_id: sid.clone(),
+                                    });
+                                    s.pending_nav.push((r, AfterAck::Imported));
+                                    s.overlay = None;
+                                },
+                            )
+                        }
+                    };
+                    list = list.child(
+                        row()
+                            .key(format!("ses-{}", ses.session_id))
+                            .w_full()
+                            .gap(8.0)
+                            .padding(4.0)
+                            .center_y()
+                            .child(el().w(20.0))
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(
+                                        text(if ses.title.is_empty() {
+                                            "(untitled)".to_string()
+                                        } else {
+                                            ses.title.clone()
+                                        })
+                                        .font(type_::LABEL)
+                                        .color(t.text)
+                                        .truncate(),
+                                    )
+                                    .child(
+                                        text(format!(
+                                            "{} messages \u{00b7} {}",
+                                            ses.message_count,
+                                            ago(ses.updated_at)
+                                        ))
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                    ),
+                            )
+                            .child(action),
+                    );
+                }
+            }
+        }
+    }
+    col()
+        .w_full()
+        .gap(10.0)
+        .min_h(0.0)
+        .child(
+            text("Opening a session makes it a tree in Burrow. The original is never modified: branching from it forks a new session.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            col().w_full()
+                .min_h(0.0)
+                .max_h(460.0)
+                .scroll(ScrollSpec::default())
+                .key("import-scroll")
+                .child(list),
+        )
+}
+
+fn setting_row(
+    label: &str,
+    note: &str,
+    options: &[(&str, &str)],
+    key: &'static str,
+    current: &str,
+    dark: bool,
+) -> El {
+    let t = tok::theme(dark);
+    let mut opts = row().gap(6.0).flex_wrap();
+    for (value, name) in options {
+        let v = value.to_string();
+        opts = opts.child(
+            choice(name, format!("set-{key}-{value}"), current == *value, dark).on_press(
+                move |s: &mut State| {
+                    s.send(ClientMsg::SetSetting {
+                        key: key.to_string(),
+                        value: v.clone(),
+                    });
+                    // Optimistic: the daemon echoes Settings right after.
+                    if let Some(e) = s.model.settings.iter_mut().find(|(k, _)| k == key) {
+                        e.1 = v.clone();
+                    } else {
+                        s.model.settings.push((key.to_string(), v.clone()));
+                    }
+                },
+            ),
+        );
+    }
+    let mut info = col()
+        .gap(2.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .child(text(label.to_string()).font(type_::LABEL).color(t.text));
+    if !note.is_empty() {
+        info = info.child(
+            text(note.to_string())
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    row()
+        .w_full()
+        .gap(12.0)
+        .padding(4.0)
+        .center_y()
+        .child(info)
+        .child(opts)
+}
+
+fn settings_page(s: &State, dark: bool) -> El {
+    let t = tok::theme(dark);
+    let m = &s.model;
+    let on_off = [("true", "On"), ("false", "Off")];
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(setting_row(
+            "Return to parent after sending",
+            "After a branch's first message, jump back to the highlight and keep reading.",
+            &on_off,
+            settings::RETURN_TO_PARENT,
+            m.setting(settings::RETURN_TO_PARENT),
+            dark,
+        ))
+        .child(setting_row(
+            "Open branches",
+            "Split shows the parent to the left of the branch.",
+            &[("split", "Split"), ("full", "Full")],
+            settings::CHILD_LAYOUT,
+            m.setting(settings::CHILD_LAYOUT),
+            dark,
+        ))
+        .child(setting_row(
+            "Sound",
+            "A subtle chime when a branch you aren't looking at finishes or needs input.",
+            &on_off,
+            settings::SOUND,
+            m.setting(settings::SOUND),
+            dark,
+        ))
+        .child(setting_row(
+            "Theme",
+            "",
+            &[("dark", "Dark"), ("light", "Light"), ("system", "System")],
+            settings::THEME,
+            m.setting(settings::THEME),
+            dark,
+        ))
+        .child(setting_row(
+            "Permission mode for new sessions",
+            "Branches inherit their parent's mode.",
+            &[
+                ("inherit", "Claude's default"),
+                ("default", "Ask"),
+                ("acceptEdits", "Accept edits"),
+                ("auto", "Auto"),
+                ("plan", "Plan"),
+            ],
+            settings::DEFAULT_PERMISSION_MODE,
+            m.setting(settings::DEFAULT_PERMISSION_MODE),
+            dark,
+        ))
+        .child(setting_row(
+            "Model for new sessions",
+            "",
+            &[("", "Default"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")],
+            settings::DEFAULT_MODEL,
+            m.setting(settings::DEFAULT_MODEL),
+            dark,
+        ))
+        .child(setting_row(
+            "Stop idle Claude processes after",
+            "They resume on the next message.",
+            &[("60", "1 min"), ("300", "5 min"), ("900", "15 min"), ("3600", "1 h")],
+            settings::IDLE_TIMEOUT_SECS,
+            m.setting(settings::IDLE_TIMEOUT_SECS),
+            dark,
+        ))
+        .child(
+            text("Phone: run `burrowd serve --listen <tailscale-ip>:7878 --web-root target/web` and `burrowd token --qr`, then open the address on the phone.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+}

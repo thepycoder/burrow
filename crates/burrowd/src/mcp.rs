@@ -79,7 +79,14 @@ impl McpServer {
                     t.color.as_deref().unwrap_or("none")
                 ));
                 let pad = "  ".repeat(depth + 1);
-                if let Some(a) = &t.anchor {
+                if let Some(a) = t.anchor.as_ref().filter(|a| a.checkpoint) {
+                    let q = t.question.as_deref().unwrap_or("");
+                    out.push_str(&format!(
+                        "{pad}checkpoint branch (after turn of {}), question: {:?}\n",
+                        a.message_uuid,
+                        excerpt(q, 200)
+                    ));
+                } else if let Some(a) = &t.anchor {
                     out.push_str(&format!("{pad}quote: {:?}\n", excerpt(&a.quote, 200)));
                 } else if let Some(title) = &t.title {
                     out.push_str(&format!("{pad}title: {title:?}\n"));
@@ -107,11 +114,16 @@ impl McpServer {
             .read_session(&t.session_id, Some(Path::new(&t.cwd)))
             .await?;
         let mut out = String::new();
-        if let Some(a) = &t.anchor {
-            out.push_str(&format!(
+        match &t.anchor {
+            Some(a) if a.checkpoint => out.push_str(&format!(
+                "[Checkpoint branch of {}, forked at the end of a turn]\n\n",
+                a.parent_id
+            )),
+            Some(a) => out.push_str(&format!(
                 "[Branch of {} from the passage: {:?}]\n\n",
                 a.parent_id, a.quote
-            ));
+            )),
+            None => {}
         }
         for m in thread_view(t, &parsed) {
             let line = match (&m.role, &m.kind) {

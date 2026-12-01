@@ -1,37 +1,73 @@
-//! Burrow UI on Rune (SPEC §6) — M0/M2 skeleton.
+//! Burrow UI on Rune (SPEC §6).
 //!
 //! All state logic lives in `burrow_client` (model, views, selection,
 //! navigation). This crate renders it and maps input:
 //! * [`State`] wraps `burrow_client::Model` + UI-only state (focus, composer,
-//!   pending branch, current selection).
-//! * [`view`] draws: left bar (Active + Trees), centre (breadcrumb,
-//!   conversation with highlights, composer), right bar (cards).
-//! * The connection (native: `conn.rs`; web: TODO) feeds `ServerMsg`s into
-//!   [`State::apply`] via `AppHandle::update`, and drains [`State::outbox`].
-//!
-//! Status and the list of open UI tasks: HANDOFF.md.
+//!   pending branch, overlays, current selection).
+//! * `ui` draws: left bar (Active + Trees), centre (header, conversation
+//!   panes with highlights and checkpoint rows, composer), right bar (cards),
+//!   and the modal pages (new session, import, settings).
+//! * The connection (native: `conn.rs` in the binary; web: `web.rs`) feeds
+//!   `ServerMsg`s into [`State::apply`] and sends what [`State::send`] queues.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod chime;
 pub mod demo;
 mod ui;
+#[cfg(target_arch = "wasm32")]
+mod web;
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use burrow_client::nav::{Nav, Target};
 use burrow_client::selection::{self, Selection};
 use burrow_client::{Cue, Model, Requests};
-use burrow_protocol::{ClientMsg, ServerMsg, ThreadId};
-use rune::{AppSpec, Cx, El, TextEdit, Tx};
+use burrow_protocol::{ClientMsg, ErrorCode, ServerEvent, ServerMsg, ThreadId, ThreadState};
+use rune::{AppSpec, Cx, El, Live, TextEdit, Tx};
 
-/// The quote waiting for its first question (SPEC §6.2 step 3).
+pub use ui::highlight_key;
+
+/// Width below which the layout switches to the phone layout (SPEC §6.10):
+/// no right bar, the left bar becomes a drawer.
+pub const NARROW_W: f32 = 760.0;
+
+/// A branch waiting for its first question (SPEC §6.2 step 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingBranch {
-    pub selection: Selection,
+pub enum PendingBranch {
+    /// From a highlighted passage.
+    Passage(Selection),
+    /// A checkpoint: from the end of `parent`'s latest turn, no highlight.
+    Checkpoint { parent: ThreadId },
 }
+
+impl PendingBranch {
+    pub fn parent(&self) -> &str {
+        match self {
+            PendingBranch::Passage(s) => &s.thread,
+            PendingBranch::Checkpoint { parent } => parent,
+        }
+    }
+}
+
+/// Modal pages over the main layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    NewSession,
+    Import,
+    Settings,
+}
+
+/// Sends one JSON frame; `Err` hands the frame back (kept in the outbox).
+pub type Sender = Box<dyn Fn(String) -> Result<(), String>>;
 
 pub struct State {
     pub model: Model,
     pub nav: Nav,
     pub reqs: Requests,
     /// Frames go straight to the connection when one is attached...
-    pub out: Option<std::sync::mpsc::Sender<String>>,
+    pub out: Option<Sender>,
     /// ...and are kept here otherwise (tests, demo, before connecting).
     pub outbox: Vec<String>,
     pub composer: TextEdit,
@@ -46,14 +82,51 @@ pub struct State {
     pub pending_nav: Vec<(u64, AfterAck)>,
     pub left_open: bool,
     pub status: String,
+    /// Split layout: the parent shown left of the focused child (SPEC §6.1).
+    pub split_parent: Option<ThreadId>,
+    /// Trees (and subtrees) opened with the disclosure toggle; collapsed by default.
+    pub expanded: HashSet<ThreadId>,
+    pub overlay: Option<Overlay>,
+    /// Working directory typed in the New session page.
+    pub path_edit: TextEdit,
+    /// A new root session being composed in this directory.
+    pub new_root: Option<String>,
+    /// Thread whose title is being edited, and the edit.
+    pub renaming: Option<ThreadId>,
+    pub rename_edit: TextEdit,
+    /// AskUserQuestion answers: (request id, question index) → picked labels.
+    pub picks: HashMap<(String, usize), Vec<String>>,
+    /// Free-text "Other" answers, one per question (the tool allows up to 4).
+    pub other: [TextEdit; 4],
+    /// Expanded project in the Import page.
+    pub import_open: Option<String>,
+    /// Last error from the daemon, until dismissed.
+    pub error: Option<String>,
+    /// Window title last set ("(n) Burrow").
+    pub title: String,
+    /// Right-bar scroll offset, driven by the conversation's scroll (SPEC §6.6).
+    pub bar_offset: Live<[f32; 2]>,
+    /// Phase (0..1) of the running-highlight pulse.
+    pub pulse: f32,
+    /// Phone layout: the left drawer is open.
+    pub drawer: bool,
+    /// Scroll to do once a thread's transcript has arrived: to a child's
+    /// highlight, or (None) to the latest message.
+    pub pending_scroll: Option<(ThreadId, Option<ThreadId>)>,
+    /// Set by the view: the window is narrow (phone layout).
+    pub narrow: Cell<bool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub chime: chime::Chime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfterAck {
-    /// A fork was sent from a branch composer.
+    /// A fork (passage or checkpoint) was sent from a branch composer.
     ForkSent,
     /// A new root session was created.
     NewRoot,
+    /// An existing Claude Code session was imported.
+    Imported,
 }
 
 impl Default for State {
@@ -72,9 +145,30 @@ impl Default for State {
             pending_nav: Vec::new(),
             left_open: true,
             status: "connecting…".into(),
+            split_parent: None,
+            expanded: HashSet::new(),
+            overlay: None,
+            path_edit: TextEdit::new(""),
+            new_root: None,
+            renaming: None,
+            rename_edit: TextEdit::new(""),
+            picks: HashMap::new(),
+            other: std::array::from_fn(|_| TextEdit::new("")),
+            import_open: None,
+            error: None,
+            title: "Burrow".into(),
+            bar_offset: Live::new([0.0, 0.0]),
+            pulse: 0.0,
+            drawer: false,
+            pending_scroll: None,
+            narrow: Cell::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            chime: chime::Chime::default(),
         }
     }
 }
+
+const FLASH: Duration = Duration::from_millis(1200);
 
 impl State {
     pub fn focused(&self) -> Option<&str> {
@@ -84,9 +178,9 @@ impl State {
     pub fn send(&mut self, msg: ClientMsg) -> u64 {
         let (req, json) = self.reqs.json(msg);
         match &self.out {
-            Some(tx) => {
-                if let Err(e) = tx.send(json) {
-                    self.outbox.push(e.0);
+            Some(out) => {
+                if let Err(frame) = out(json) {
+                    self.outbox.push(frame);
                 }
             }
             None => self.outbox.push(json),
@@ -94,15 +188,61 @@ impl State {
         req
     }
 
+    /// Attaches a connection; anything queued before goes out first.
+    pub fn attach(&mut self, out: Sender) {
+        let queued = std::mem::take(&mut self.outbox);
+        for f in queued {
+            if let Err(f) = out(f) {
+                self.outbox.push(f);
+            }
+        }
+        self.out = Some(out);
+    }
+
     pub fn go(&mut self, t: Target, tx: &mut Tx) {
         for r in t.requests.clone() {
             self.send(r);
         }
+        if self.nav.focus.as_deref() != Some(t.focus.as_str()) || self.new_root.is_some() {
+            self.renaming = None;
+        }
+        // A pending branch belongs to the thread it starts from.
+        if self.branch.as_ref().is_some_and(|b| {
+            b.parent() != t.focus && b.parent() != t.split_parent.as_deref().unwrap_or("")
+        }) {
+            self.branch = None;
+        }
+        self.new_root = None;
         self.selection = None;
+        self.drawer = false;
+        self.split_parent = t.split_parent.clone();
+        if let Some(p) = &t.split_parent {
+            self.send(ClientMsg::OpenThread { thread: p.clone() });
+        }
         if let Some(child) = &t.scroll_to_highlight {
-            tx.scroll_center(ui::highlight_key(child));
             self.flash = Some((child.clone(), rune::time::now()));
         }
+        let loaded = self.model.transcript(&t.focus).is_some_and(|x| x.loaded);
+        if loaded {
+            scroll_to(tx, &t.focus, t.scroll_to_highlight.as_deref());
+        } else {
+            self.pending_scroll = Some((t.focus.clone(), t.scroll_to_highlight.clone()));
+        }
+        if t.focus_composer {
+            tx.focus("composer-input", false);
+        }
+    }
+
+    /// Opens a child thread (highlight click, card, checkpoint chip).
+    pub fn open_child(&mut self, child: &str, tx: &mut Tx) {
+        let desktop = !self.narrow.get();
+        let t = self.nav.open_child(&self.model, child, desktop);
+        self.go(t, tx);
+    }
+
+    pub fn open(&mut self, thread: &str, tx: &mut Tx) {
+        let t = self.nav.open(&self.model, thread);
+        self.go(t, tx);
     }
 
     /// Applies one daemon message (called from the connection).
@@ -111,50 +251,136 @@ impl State {
         for c in cues {
             match c {
                 Cue::Flash(child) => self.flash = Some((child, rune::time::now())),
-                // TODO(UI): subtle sound when not focused and `model.sound()` (SPEC §6.7).
-                Cue::Finished(_) | Cue::NeedsInput(_) | Cue::Failed(_) => {}
+                Cue::NeedsInput(id) if self.focused() == Some(id.as_str()) => {
+                    // Bring the permission / question card into view.
+                    tx.scroll_to_bottom(ui::scroll_key(&id));
+                }
+                Cue::Finished(id) | Cue::NeedsInput(id) => {
+                    self.cue_sound(&id, c_kind(&self.model, &id))
+                }
+                Cue::Failed(_) => {}
             }
         }
-        if let burrow_protocol::ServerEvent::Ack {
-            req: Some(r),
-            thread,
-        } = &msg.event
-            && let Some(pos) = self.pending_nav.iter().position(|(q, _)| q == r)
-        {
-            let (_, what) = self.pending_nav.remove(pos);
-            if let Some(id) = thread.clone() {
-                let target = match what {
-                    AfterAck::ForkSent => {
-                        // "Return to parent after sending" (default on), else open the child.
-                        self.nav
-                            .after_send_in_branch(&self.model, &id)
-                            .unwrap_or_else(|| self.nav.open_child(&self.model, &id, true))
+        match &msg.event {
+            ServerEvent::Transcript { thread, .. }
+                if self
+                    .pending_scroll
+                    .as_ref()
+                    .is_some_and(|(t, _)| t == thread) =>
+            {
+                let (t, hl) = self.pending_scroll.take().unwrap();
+                scroll_to(tx, &t, hl.as_deref());
+            }
+            ServerEvent::Ack {
+                req: Some(r),
+                thread,
+            } => {
+                if let Some(pos) = self.pending_nav.iter().position(|(q, _)| q == r) {
+                    let (_, what) = self.pending_nav.remove(pos);
+                    if let Some(id) = thread.clone() {
+                        let target = match what {
+                            AfterAck::ForkSent => {
+                                // "Return to parent after sending" (default on), else open the child.
+                                self.nav
+                                    .after_send_in_branch(&self.model, &id)
+                                    .unwrap_or_else(|| {
+                                        self.nav.open_child(&self.model, &id, !self.narrow.get())
+                                    })
+                            }
+                            AfterAck::NewRoot | AfterAck::Imported => {
+                                self.nav.open(&self.model, &id)
+                            }
+                        };
+                        self.go(target, tx);
                     }
-                    AfterAck::NewRoot => self.nav.open(&self.model, &id),
-                };
-                self.go(target, tx);
+                }
             }
+            ServerEvent::Error {
+                req, code, message, ..
+            } => {
+                if let Some(r) = req {
+                    self.pending_nav.retain(|(q, _)| q != r);
+                }
+                if *code != ErrorCode::Overlap {
+                    self.error = Some(message.clone());
+                }
+            }
+            ServerEvent::Snapshot { .. } => {
+                self.status = String::new();
+                // Re-open what was on screen after a reconnect.
+                if let Some(f) = self.nav.focus.clone() {
+                    self.send(ClientMsg::OpenThread { thread: f });
+                    if let Some(p) = self.split_parent.clone() {
+                        self.send(ClientMsg::OpenThread { thread: p });
+                    }
+                } else if let Some(first) = burrow_client::view::trees(&self.model).first() {
+                    let id = first.thread.id.clone();
+                    self.open(&id, tx);
+                }
+            }
+            _ => {}
         }
-        if let burrow_protocol::ServerEvent::Snapshot { .. } = &msg.event {
-            self.status = String::new();
-            // Re-open the focused thread after a reconnect.
-            if let Some(f) = self.nav.focus.clone() {
-                self.send(ClientMsg::OpenThread { thread: f });
-            } else if let Some(first) = burrow_client::view::trees(&self.model).first() {
-                let t = self.nav.open(&self.model, &first.thread.id);
-                self.go(t, tx);
-            }
+        // A thread finishing while it's on screen has been seen.
+        if let ServerEvent::ThreadUpdated { thread } = &msg.event
+            && thread.unread
+            && (self.focused() == Some(thread.id.as_str())
+                || self.split_parent.as_deref() == Some(thread.id.as_str()))
+        {
+            self.send(ClientMsg::MarkRead {
+                thread: thread.id.clone(),
+            });
+        }
+        // Window title "(n) Burrow" (SPEC §6.7).
+        let title = burrow_client::view::window_title(&self.model);
+        if title != self.title {
+            tx.set_title(title.clone());
+            self.title = title;
         }
     }
 
-    /// Composer submit: a branch's first question, or a message to the focused thread.
+    /// Subtle sound when a thread that isn't on screen finishes or needs
+    /// input (SPEC §6.7; never the only cue, off in settings).
+    fn cue_sound(&mut self, id: &str, kind: CueKind) {
+        let on_screen = self.focused() == Some(id) || self.split_parent.as_deref() == Some(id);
+        if on_screen || !self.model.sound() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.chime.play(match kind {
+            CueKind::Finished => chime::Kind::Finished,
+            CueKind::NeedsInput => chime::Kind::NeedsInput,
+        });
+        #[cfg(target_arch = "wasm32")]
+        let _ = kind;
+    }
+
+    /// Composer submit: a new root, a branch's first question, or a message
+    /// to the focused thread.
     pub fn submit(&mut self, tx: &mut Tx) {
         let text = self.composer.text.trim().to_string();
         if text.is_empty() {
             return;
         }
-        if let Some(b) = self.branch.take() {
-            let req = selection::fork_request(&self.model, &b.selection, Some(&text));
+        if let Some(cwd) = self.new_root.take() {
+            let r = self.send(ClientMsg::NewSession {
+                cwd,
+                text,
+                model: None,
+                effort: None,
+                permission_mode: None,
+            });
+            self.pending_nav.push((r, AfterAck::NewRoot));
+        } else if let Some(b) = self.branch.take() {
+            let req = match b {
+                PendingBranch::Passage(sel) => {
+                    selection::fork_request(&self.model, &sel, Some(&text))
+                }
+                PendingBranch::Checkpoint { parent } => ClientMsg::Checkpoint {
+                    parent,
+                    at: None,
+                    text,
+                },
+            };
             let r = self.send(req);
             self.pending_nav.push((r, AfterAck::ForkSent));
         } else if let Some(f) = self.focused().map(str::to_string) {
@@ -165,20 +391,106 @@ impl State {
     }
 
     /// Branch button: open the pending branch (quote pinned, composer focused).
-    pub fn start_branch(&mut self) {
+    pub fn start_branch(&mut self, tx: &mut Tx) {
         if let Some(sel) = self.selection.take() {
-            self.branch = Some(PendingBranch { selection: sel });
+            self.branch = Some(PendingBranch::Passage(sel));
+            tx.clear_text_selection();
+            tx.focus("composer-input", false);
+        }
+    }
+
+    /// "Branch from here": a checkpoint branch of the focused thread.
+    pub fn start_checkpoint(&mut self, tx: &mut Tx) {
+        if let Some(f) = self.focused().map(str::to_string) {
+            self.branch = Some(PendingBranch::Checkpoint { parent: f });
+            self.selection = None;
+            tx.focus("composer-input", false);
         }
     }
 
     /// Explain this: fork immediately with the fixed question.
-    pub fn explain(&mut self) {
+    pub fn explain(&mut self, tx: &mut Tx) {
         if let Some(sel) = self.selection.take() {
             let req = selection::fork_request(&self.model, &sel, None);
             let r = self.send(req);
             self.pending_nav.push((r, AfterAck::ForkSent));
+            tx.clear_text_selection();
         }
     }
+
+    pub fn show_overlay(&mut self, o: Overlay) {
+        if matches!(o, Overlay::NewSession | Overlay::Import) {
+            self.send(ClientMsg::ListImportable);
+        }
+        if o == Overlay::Settings {
+            self.send(ClientMsg::GetSettings);
+        }
+        self.overlay = Some(o);
+        self.drawer = false;
+    }
+
+    /// New session page: compose a first message in `cwd`.
+    pub fn begin_new_root(&mut self, cwd: String, tx: &mut Tx) {
+        let cwd = cwd.trim().to_string();
+        if cwd.is_empty() {
+            return;
+        }
+        self.overlay = None;
+        self.branch = None;
+        self.new_root = Some(cwd);
+        tx.focus("composer-input", false);
+    }
+
+    /// Threads whose conversation is on screen.
+    fn visible(&self) -> impl Iterator<Item = &str> {
+        self.focused()
+            .into_iter()
+            .chain(self.split_parent.as_deref())
+    }
+}
+
+fn scroll_to(tx: &mut Tx, thread: &str, highlight: Option<&str>) {
+    match highlight {
+        Some(child) => tx.scroll_center(ui::highlight_key(child)),
+        None => tx.scroll_to_bottom(ui::scroll_key(thread)),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CueKind {
+    Finished,
+    NeedsInput,
+}
+
+fn c_kind(model: &Model, id: &str) -> CueKind {
+    match model.thread(id).map(|t| t.state) {
+        Some(ThreadState::NeedsInput) => CueKind::NeedsInput,
+        _ => CueKind::Finished,
+    }
+}
+
+/// Animation clock: pulses running highlights and ends flashes. Runs only
+/// while something on screen is animating.
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some((_, at)) = &s.flash {
+        let age = rune::time::now().duration_since(*at);
+        if age >= FLASH {
+            s.flash = None;
+            changed = true;
+        } else {
+            tx.wake_after(FLASH - age);
+        }
+    }
+    let running = s
+        .visible()
+        .any(|v| s.model.children(v).any(|c| c.state == ThreadState::Running));
+    if running {
+        s.pulse = ((now / 1.6).fract()) as f32;
+        tx.wake_after(Duration::from_millis(66));
+        changed = true;
+    }
+    changed
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -189,17 +501,26 @@ fn demo_scene(s: &mut State) {
     demo::load(s);
 }
 
+fn demo_split_scene(s: &mut State) {
+    demo::load(s);
+    s.nav.focus = Some("c-done".into());
+    s.split_parent = Some("root".into());
+}
+
 pub fn spec() -> AppSpec<State> {
     AppSpec {
-        scenes: &[("demo", demo_scene)],
+        scenes: &[("demo", demo_scene), ("demo-split", demo_split_scene)],
+        poll: Some(poll),
+        min_size: Some((360.0, 480.0)),
         ..AppSpec::new("Burrow", (1280.0, 800.0), State::default, view)
     }
 }
 
-/// Web entry point (WASM). The web transport is not written yet: see
-/// HANDOFF.md ("web build").
+/// Web entry point (WASM): connects to the daemon that served the page.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub fn start() {
-    rune::run(spec());
+    let app = rune::App::new(spec());
+    web::connect(app.handle());
+    app.run();
 }

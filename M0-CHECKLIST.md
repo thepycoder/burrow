@@ -24,6 +24,19 @@ Findings from the real binary (2.1.333):
 - **MCP config.** `--mcp-config` with `burrowd mcp` works: the model is offered `mcp__burrow__burrow_tree`.
 - **Entrypoint.** Without `CLAUDE_CODE_ENTRYPOINT`, records carry `"entrypoint": "sdk-cli"`.
 
+## Verified on the laptop (2026-12-01)
+
+Arch/CachyOS, KDE Plasma (Wayland), AMD GPU, system Rust 1.100 (no rustup), `claude` 2.1.331 signed in.
+
+| Item | Result |
+|---|---|
+| 5. Desktop window (Wayland) | **Pass.** `burrow-ui --addr …` opens a native window with client-side decorations. It fills from the daemon, streams, selection gives Branch / Explain this, highlights come back after a restart, and `--demo` shows every state. Rune builds with Rust 1.100 even though it pins 1.99.1. |
+| 6a. Real model, your login | **Pass.** `burrowd doctor` is OK. `BURROW_REAL_CLAUDE=login … real_claude_scenario` passes (start → resume → fork → list, haiku, ~20 s). |
+| AskUserQuestion over stdio (HANDOFF item) | **Pass** with real `claude` + haiku, answered through the UI: `updated_input.answers = {question: label}` is accepted. |
+| 6b. Sessions in `claude --resume` / desktop app | **Open (yours).** One Burrow session now exists with the repo as cwd (`~/.claude/projects/-home-victor-Projects-burrow/4dc4b65d-….jsonl`, prompt "burrow m0 check: reply with just the word hi"). `claude --resume` in a terminal stopped at the folder-trust prompt, and I didn't accept that for you. Burrow sessions carry `"entrypoint": "sdk-cli"`, while desktop-app sessions carry `"claude-desktop"`. Check both lists, and try `BURROW_CLAUDE_ENTRYPOINT=cli` if they're missing. |
+| 5b. Web build on the phone | **Blocked:** no `wasm32` target for the system Rust. Run `sudo pacman -S rust-wasm` (or install rustup), then follow 5b below. The web transport is written (`crates/burrow-ui/src/web.rs`) but has never been compiled. |
+| 0. Spike tag | **Open:** not pushed (an outward action; left for you). |
+
 ## To run on your laptop
 
 ### 0. Push the spike tag (SPEC §11 step 1)
@@ -111,7 +124,15 @@ cd crates/burrow-ui && BURROW_DATA_DIR=/tmp/burrow-dev/data cargo run -- --addr 
 
 ### 5b. Web build in Android Chrome (WebGPU)
 
-The wasm32 build of `burrow-ui` compiles (checked in the cloud session). The web transport (`web_sys::WebSocket`) is **not written yet** (see HANDOFF.md). Until it exists, only the canned demo can run in a browser: set it up in `start()`.
+The wasm32 build of the skeleton compiled in the cloud session. The web transport (`web_sys::WebSocket`, `src/web.rs`) has been written since but not compiled yet, so expect a small fix or two on the first wasm build. `start()` connects to the daemon that served the page, using `?token=` from the URL.
+
+```bash
+sudo pacman -S rust-wasm
+```
+
+```bash
+cd crates/burrow-ui && RUSTFLAGS='-C link-arg=-zstack-size=2097152 --cfg getrandom_backend="wasm_js"' cargo build --lib --target wasm32-unknown-unknown
+```
 
 ```bash
 cargo install wasm-bindgen-cli --version "$(grep -A1 'name = "wasm-bindgen"' crates/burrow-ui/Cargo.lock | grep version | cut -d'"' -f2)" --locked

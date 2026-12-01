@@ -1,56 +1,57 @@
-# Handoff: state of the build (2026-12-01)
+# Handoff: state of the build (2026-12-01, laptop session)
 
-Written by a cloud session with no screen, GPU or Claude login, for whoever continues the work on a laptop (most likely the UI). Read [SPEC.md](SPEC.md) first. Then read [M0-CHECKLIST.md](M0-CHECKLIST.md) (checks that need your hardware or login) and [docs/RUNE-NOTES.md](docs/RUNE-NOTES.md) (a Rune API study with file:line references).
+The first version (M0–M2, plus M3's MCP tools and web transport) is feature-complete on the desktop. A cloud session built the backend and a UI skeleton; a laptop session (with a screen and a Claude login) finished the UI, ran the M0 checks that needed hardware, and added checkpoint branches (SPEC D13, §6.2b). Read [SPEC.md](SPEC.md) first, then [M0-CHECKLIST.md](M0-CHECKLIST.md) for what is still open, and [docs/RUNE-NOTES.md](docs/RUNE-NOTES.md) when touching the UI.
 
 ## Summary
 
-- **M1 is done.** The daemon, the Claude adapter, fake-claude and the debug client all work, with tests. They were also verified against the real `claude` 2.1.333 binary, talking to a local mock of the Messages API.
-- **M3's MCP tree tools are done.** The real `claude` loads them.
-- **M2 (the v1 UI) is a working skeleton on Rune.**
-  - Done: the three-pane layout, Markdown with per-state highlights, drag selection → source offsets → Branch / Explain this → Fork, cards, permission prompts, the composer, and the native connection.
-  - All UI logic lives in the toolkit-free `burrow-client` crate, so most remaining UI work is view code.
-- **M0 checks 5 and 6 need your machine and login.** M0 checks 1–4 passed headlessly, with screenshots.
+- **M1 (daemon + Claude adapter) is done**, with tests. It was verified against the real `claude` (2.1.331 on the laptop, 2.1.333 in the cloud), both through the mock Messages API and with a real login (haiku).
+- **M2 (the v1 UI) is done** on Rune: every item of SPEC §6 except mobile polish (details under "UI" below). The window runs natively on Wayland (KDE Plasma).
+- **Checkpoint branches (new, D13).** Fork from the end of a turn without a highlight, keeping the parent as it is. This works in the protocol, store, daemon, debug client and UI.
+- **M3:** the MCP tree tools are done. The web transport is written but not yet compiled for wasm: the laptop has no `wasm32` target (see M0-CHECKLIST 5b).
+- **M0:** checks 1–5 (desktop) and 6a passed on the laptop. 6b (whether Burrow sessions show in `claude --resume` and the desktop app) and 5b (phone) need you.
 
-![demo scene](docs/screenshots/m0-demo-dark.png)
+![v1 demo scene](docs/screenshots/v1-demo-dark.png)
 
 ## Layout
 
 | Crate | What | Tests |
 |---|---|---|
-| `burrow-protocol` | Wire types (SPEC §8), the colour palette and assignment rules (§6.4), and the fork-prompt format (§5.4). serde only, so it builds for wasm. | 10 |
+| `burrow-protocol` | Wire types (SPEC §8), the colour palette and assignment rules (§6.4), and the fork-prompt format (§5.4). serde only, so it builds for wasm. | 11 |
 | `burrow-adapter` | `AgentAdapter` trait plus the Claude implementation: the `claude -p` stream-json driver (start, resume, fork, permissions over stdio, interrupt), a JSONL transcript parser, and the fork-point rules of §5.3. | 20 unit + 3 live |
 | `fake-claude` | Test double for the CLI, modelled on observed 2.1.333 behaviour. Prompt directives `[[long]] [[slow]] [[tool:CMD]] [[question]] [[thinking]] [[reply:…]] [[error]] [[crash]]`. | via others |
-| `burrowd` | Daemon. SQLite tree store, thread manager, WebSocket API, `burrowd mcp`, `doctor`, `token --qr`. | 5 unit + 10 integration (+1 real-claude) |
-| `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 24 |
-| `burrow-debug` | Terminal client: `tree`, `new`, `send`, `show`, `fork`, `allow`/`deny`, `bring-back`, `import`, `watch`, … | manual e2e |
-| `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`). The native build runs; `cargo build --lib --target wasm32-unknown-unknown` compiles. | 3 headless |
+| `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, `burrowd mcp`, `doctor`, `token --qr`. | 6 unit + 11 integration (+1 real-claude) |
+| `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 26 |
+| `burrow-debug` | Terminal client: `tree`, `new`, `send`, `show`, `fork`, `checkpoint`, `allow`/`deny`, `bring-back`, `import`, `watch`, … | manual e2e |
+| `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`; it also builds with Arch's system Rust 1.100). Native window, web transport (`src/web.rs`, wasm only), synthesized cue sound (`src/chime.rs`). | 1 unit + 10 headless |
 | `tools/mock-anthropic` | Messages API mock for driving the real `claude` without a login. | — |
 
 `burrow-client` covers:
 
 - **Reducer:** merges streaming blocks into their records once they arrive.
-- **`view::*`:** trees, Active rows, breadcrumb, highlight styles and paint, right-bar cards, right-bar scroll sync maths, window title, unread counts.
+- **`view::*`:** trees, Active rows, labels, breadcrumb, highlight styles and paint, checkpoint branch points, right-bar cards, right-bar scroll sync maths, window title, unread counts.
 - **`selection`:** validates a selection (overlap, unanchorable text) and builds the Fork request.
-- **`locate`:** maps a rendered-text selection back to Markdown source offsets.
+- **`locate`:** maps a rendered-text selection (or a click point) back to Markdown source offsets.
 - **`nav`:** Up, open from Active, return-to-parent.
 
 ```bash
 cargo test
 ```
 
-Runs everything except the UI: 73 tests, about 10 s, using fake-claude. Two of them are the real-`claude` smoke tests, which skip unless `BURROW_REAL_CLAUDE` is set.
+Runs everything except the UI: 78 tests, about 10 s, using fake-claude. Two of them are the real-`claude` smoke tests, which skip unless `BURROW_REAL_CLAUDE` is set.
+
+Cargo 1.9x moved test binaries out of `target/<profile>/deps/`; `burrow_adapter::testing::fake_claude_bin` now asks cargo for the fake-claude path (`--message-format=json`) instead of guessing it.
 
 ```bash
 cd crates/burrow-ui && cargo test
 ```
 
-Runs the headless Rune tests. No GPU needed.
+Runs the headless Rune tests: selection → Fork, overlap flash, highlight click → open, checkpoint from the composer, checkpoint chips, the AskUserQuestion form, tree disclosure, the phone layout, and right-bar scroll sync. No GPU needed.
 
 ```bash
 cargo clippy --workspace --all-targets
 ```
 
-This is clean.
+This is clean, in both workspaces (`cd crates/burrow-ui && cargo clippy --all-targets`).
 
 ## Running it
 
@@ -86,9 +87,17 @@ cd crates/burrow-ui && cargo run -- --demo
 cd crates/burrow-ui && VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json cargo run -- --snap out.png --scene demo --settle
 ```
 
-Takes a headless screenshot.
+Takes a headless screenshot. Scenes: `demo`, `demo-split`.
 
-For real use:
+```bash
+cd crates/burrow-ui && BURROW_DATA_DIR=/tmp/burrow-dev/data cargo run -- --addr 127.0.0.1:7979 --live --realtime --at 3 --settle --snap out.png
+```
+
+`--live` keeps the daemon connection on under Rune's tooling, so this screenshots the real app against a running daemon. Add `--script s.json` to drive it: Rune input scripts take element keys, e.g. `[{"t": 1.5, "type": "click", "key": "checkpoint", "wait_s": 3}, {"t": 2, "type": "type", "text": "next"}, {"t": 3, "type": "key", "name": "Enter"}]`. Useful keys: `hl-<child id>` (a highlight or checkpoint chip), `card-<child id>`, `checkpoint`, `send`, `new-session`, `dir-<cwd>`, `import`, `settings`, `toggle-<tree id>`, `q<i>-<label>`, `q-submit`, `up`, `bring-back`.
+
+For real use on Linux, `scripts/install-desktop.sh` installs release builds and a desktop launcher (see README). The launcher, `scripts/burrow`, starts `burrowd serve` detached if nothing listens on the configured address, then opens `burrow-ui`. The window's Wayland app id is `burrow`, matching `burrow.desktop`.
+
+Or by hand:
 
 ```bash
 cargo run -p burrowd -- serve
@@ -103,6 +112,8 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
 **What a thread shows.** A fork's view shows only what comes **after** its fork point. The daemon strips the quote from the fork's first prompt and sets `is_fork_prompt`; the UI pins the quote above the conversation instead.
 
 **Cut point.** It is fixed when the user clicks Branch. If the anchored turn is the parent's *running* turn, the child starts in `running` with `anchor.fork_at_uuid = null`. The daemon launches it when the parent's turn ends. A message sent to a busy thread is held until the turn ends; nothing is queued into a running turn.
+
+**Checkpoints.** `Checkpoint { parent, at, text }` forks at the end of the turn of `at` (default: the latest text message). The anchor has `checkpoint = true`, offsets 0 and no quote; the first message is the question as typed, so nothing is stripped from the child's view. A checkpoint on a running parent waits for its turn to end, like a passage fork.
 
 **Anchors.** `start`/`end` are byte offsets into `Message.markdown` exactly as the daemon sends it. The daemon re-checks the quote against its own copy, rejects overlaps (`ErrorCode::Overlap` plus the existing child's id, which the UI should flash) and rejects unanchorable text: thinking, tool output, text before a `/compact`, and messages sent mid-turn.
 
@@ -136,49 +147,40 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
   - `Error` carries `code` and `thread`.
 - `seq` is per connection, not global. There is no replay in v1, so a global sequence bought nothing and was racy.
 - No `CLAUDE_CODE_ENTRYPOINT` is set by default; records say `sdk-cli`. Whether the sessions list in `claude --resume` is M0-CHECKLIST 6b. `BURROW_CLAUDE_ENTRYPOINT` overrides it.
+- **Checkpoint branches (D13)** were added on the user's request: `ClientMsg::Checkpoint { parent, at, text }`, `Anchor.checkpoint` (wire field omitted when false), an `anchor.checkpoint` column, and the unique-passage index made partial (`WHERE checkpoint = 0`). `Store::open` migrates older databases.
 - A transcript's display unit is one **record**, i.e. one content block. A selection that crosses two assistant text blocks is not one anchor. In practice a reply's prose is a single text block.
 
-## UI: what's next, in order
+## UI
 
-**Done in the skeleton** (`crates/burrow-ui/src/{lib.rs,ui.rs,conn.rs}`):
-- layout;
-- Active rows (opens the *parent* at the highlight);
-- trees;
-- breadcrumb with Up and an unread count;
-- pinned quote in branches;
-- Markdown per message with per-state highlights and flash;
-- drag selection → `locate` → `selection::check` → floating Branch / Explain this (`keeps_text_selection`);
-- branch composer → Fork → return to parent;
-- permission card (Allow / Deny);
-- Interrupt;
-- bring-back chips → composer;
-- right-bar cards → open child;
-- native WebSocket with reconnect.
+Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animation `poll`), `ui/mod.rs` (layout, header, shared widgets), `ui/conv.rs` (conversation panes, highlights, checkpoint rows, permission and question cards), `ui/composer.rs`, `ui/left.rs`, `ui/right.rs`, `ui/overlays.rs` (Branch toolbar; New session, Import and Settings pages), `chime.rs`, `web.rs`, plus `conn.rs` in the binary.
 
-**To do** (SPEC section in brackets; `TODO(UI)` markers in the code):
+**Done** (SPEC section in brackets):
 
-1. **Highlight click → open child (§6.3).** Wrap the message in `.on_press_tx`, then:
-   1. `tx.press_point()`;
-   2. `tx.element_at(..)` and `tx.text_offset_at(..)` (RUNE-NOTES §3.6);
-   3. map the offset with `locate` (or snap to `view::highlight_at`).
+- Layout, Active rows (open the *parent* at the highlight, with a flash), breadcrumb with Up and unread count, Rename, re-roll colour, Bring back with editable chips [§6.1, §6.5, §6.7, §6.8].
+- Trees collapsed by default with a disclosure toggle. A collapsed tree pulses if anything inside runs, shows a ring if anything needs input, and counts its unread branches [§6.5].
+- Highlight states: running (alpha pulse driven by `poll`), needs input (border), error (red ring), done (colour), done & unread (a dot at the end of the highlight). Flash on overlap and on navigation [§6.3].
+- **Clicking a highlight opens its thread.** Rune draws each highlight line as a mark element keyed with the highlight's key, so a click resolves the child from that key. If that fails, the text offset is mapped through `locate::locate_point` [§6.3].
+- Split (parent pane on the left, keeping its scroll position) or full child, per setting [§6.1].
+- Right-bar cards in document order, scrolling in sync with the conversation through a `Live` offset set from the conversation's `on_scroll_offset` [§6.6].
+- Opening a thread scrolls to the latest message, or to the target highlight once its transcript has arrived (`State::pending_scroll`).
+- New session (recent directories from Claude Code's projects, or a typed path), Import browser, Settings page (theme `dark`/`light`/`system`, the latter following `cx.system_dark()`) [§6.5, §7].
+- Cues: window title `(n) Burrow`; a subtle synthesized chime when a thread that isn't on screen finishes or needs input (setting) [§6.7].
+- AskUserQuestion form. The answer shape `updated_input = {...input, answers: {question: label}}` was **verified against real `claude` 2.1.331**: it replied "Your questions have been answered: …".
+- Checkpoint branches: ⑂ Branch from here, branch-point rows with chips, cards, labels [§6.2b].
+- Phone layout below 760 pt: no right bar, left bar as a drawer, highlights open children full screen [§6.10].
+- Error banner for daemon errors; failed turns show their error under the conversation.
 
-   The cards already navigate.
-2. **Live smoke test against the daemon.** `conn.rs` compiles but has never run against a window. Check that streaming deltas render (live blocks use `.streaming(true)`) and that `stick_bottom` scrolling behaves.
-3. **Running pulse and unread dot (§6.3).** Pulse via `tx.wake_after` plus alpha, or a looping overlay at `cx.layout(highlight_key)`. The dot is an absolute element at the end of the highlight's last line box. `HighlightPaint.pulse` and `HighlightStyle.dot` are already computed.
-4. **Split vs full child (§6.1).** `nav::Target.split_parent` is already set; render the parent pane to the left of the child.
-5. **Right-bar scroll sync (§6.6).** The maths is `view::right_bar_offset`; RUNE-NOTES §4 lists two ways to wire it.
-6. **Trees collapsed by default** with a disclosure toggle; pulsing or ring markers (§6.5).
-7. **New session:** directory picker from `ListImportable` cwds, then `NewSession`.
-8. **Import browser** (`ListImportable` / `Import`).
-9. **Settings page** (`GetSettings` / `SetSetting`); theme should follow `cx.system_dark()`.
-10. **Cues (§6.7):** window title `view::window_title`; optional sound on `Cue::Finished` / `Cue::NeedsInput` when the thread isn't focused.
-11. **AskUserQuestion form:** `PermissionRequest.is_question`. Answer with `updated_input` containing `answers`; check the real CLI's expected shape.
-12. **Re-roll colour, rename:** `RerollColor`, `SetTitle`.
-13. **Web transport.** `web_sys::WebSocket` (RUNE-NOTES §2), token from the page URL `?token=`. Serve from `burrowd serve --web-root`. The wasm32 lib already compiles (`RUSTFLAGS='-C link-arg=-zstack-size=2097152 --cfg getrandom_backend="wasm_js"'`); only the transport and a `wasm_bindgen(start)` that attaches it are missing.
-14. **Mobile (§6.10):** drawer instead of sidebars; long-press selection.
-15. **A11y and polish:** Rune warns in debug builds about unlabelled controls.
+**Bugs fixed on the way:** every scroll container was an `el()` (a row), so its child was stretched to the viewport height and the conversation could never scroll. Scroll containers are columns now.
 
-**Selection mapping** (`burrow_client::locate`) aligns the toolkit's rendered selection text against a pulldown-cmark projection of the source. It ignores whitespace and Rune's inline-code padding, and handles inline markup, lists, code and tables. When the selected text occurs more than once, it uses the top-level block index from Rune's element path (`b{i}`) as a hint. If you meet a case it gets wrong, add a unit test in `locate.rs`. The headless test in `crates/burrow-ui/tests/headless.rs` shows how to drive a real drag.
+**Still open:**
+
+1. **Web build.** `src/web.rs` (WebSocket transport, token from `?token=`, reconnect with backoff) is written but not compiled: the laptop's system Rust has no `wasm32` target (`sudo pacman -S rust-wasm`), and `wasm-bindgen-cli` 0.2.130 is needed (M0-CHECKLIST 5b).
+2. **Mobile polish (§6.10):** long-press selection handles and swipe-back are untested; the drawer and full-screen children work.
+3. **A11y polish:** controls have roles and labels; Rune's debug-build warnings were not audited.
+4. **Sound on the web:** `chime.rs` is native only.
+5. Checkpoints can only be taken from the latest turn in the UI. The protocol's `at` supports earlier turns; a per-turn ⑂ affordance could expose it.
+
+**Selection mapping** (`burrow_client::locate`) aligns the toolkit's rendered selection text against a pulldown-cmark projection of the source. It ignores whitespace and Rune's inline-code padding, and handles inline markup, lists, code and tables. When the selected text occurs more than once, it uses the top-level block index from Rune's element path (`b{i}`) as a hint. If you meet a case it gets wrong, add a unit test in `locate.rs`. The headless tests in `crates/burrow-ui/tests/headless.rs` show how to drive a real drag, clicks and wheel scrolling. Mutate state there through `rt.update(..)`, not `rt.state` directly, or the view won't re-run.
 
 ## Backend: known gaps
 

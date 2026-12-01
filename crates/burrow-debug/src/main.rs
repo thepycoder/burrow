@@ -69,6 +69,14 @@ enum Cmd {
         #[arg(long)]
         message: Option<String>,
     },
+    /// Checkpoint branch: fork THREAD at the end of its latest turn (or of
+    /// the turn of --message) without highlighting anything.
+    Checkpoint {
+        thread: String,
+        question: String,
+        #[arg(long)]
+        message: Option<String>,
+    },
     Interrupt {
         thread: String,
     },
@@ -230,10 +238,7 @@ fn token_from_config(data_dir: Option<PathBuf>) -> Result<String> {
 fn print_tree(model: &Model) {
     fn walk(n: &view::TreeNode, depth: usize) {
         let t = &n.thread;
-        let label = match &t.anchor {
-            Some(a) => format!("\u{201c}{}\u{201d}", view::words(&a.quote, 8)),
-            None => t.title.clone().unwrap_or_default(),
-        };
+        let label = view::label(t, 8);
         let flags = format!(
             "{}{}{}",
             t.state.as_str(),
@@ -257,11 +262,13 @@ fn print_transcript(model: &Model, thread: &str) {
     let Some(tr) = model.transcript(thread) else {
         return;
     };
-    if let Some(a) = model.thread(thread).and_then(|t| t.anchor.clone()) {
-        println!(
+    match model.thread(thread).and_then(|t| t.anchor.clone()) {
+        Some(a) if a.checkpoint => println!("── checkpoint branch of {}\n", a.parent_id),
+        Some(a) => println!(
             "── branch of {} from: \u{201c}{}\u{201d}\n",
             a.parent_id, a.quote
-        );
+        ),
+        None => {}
     }
     let hl = view::highlights(model, thread);
     for m in &tr.messages {
@@ -378,6 +385,35 @@ async fn main() -> Result<()> {
             let req = selection::fork_request(&c.model, &sel, question.as_deref());
             let child = c.request(req).await?.context("no thread id")?;
             println!("branch {child}");
+            if wait {
+                c.follow(&child).await?;
+            }
+        }
+        Cmd::Checkpoint {
+            thread,
+            question,
+            message,
+        } => {
+            c.open(&thread).await?;
+            let at = match message {
+                Some(prefix) => Some(
+                    c.model
+                        .transcript(&thread)
+                        .and_then(|t| t.messages.iter().find(|m| m.uuid.starts_with(&prefix)))
+                        .map(|m| m.uuid.clone())
+                        .context("no message with that uuid prefix")?,
+                ),
+                None => None,
+            };
+            let child = c
+                .request(ClientMsg::Checkpoint {
+                    parent: thread,
+                    at,
+                    text: question,
+                })
+                .await?
+                .context("no thread id")?;
+            println!("checkpoint {child}");
             if wait {
                 c.follow(&child).await?;
             }

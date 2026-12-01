@@ -4,6 +4,7 @@ description = "AgentAdapter trait and the Claude Code (`claude -p` stream-json) 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 burrow-protocol.workspace = true

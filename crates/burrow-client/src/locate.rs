@@ -136,6 +136,44 @@ pub fn locate(src: &str, selected: &str, hint: Option<usize>) -> Option<Range<us
     (start < end).then_some(start..end)
 }
 
+/// Source byte offset of the character at `offset` (a byte offset into
+/// `element_text`, as a toolkit's text hit-test reports it) inside a rendered
+/// text element whose whole text is `element_text`. Used to map a click on a
+/// highlight back to the source (SPEC §6.3). `hint` works as in [`locate`].
+pub fn locate_point(
+    src: &str,
+    element_text: &str,
+    offset: usize,
+    hint: Option<usize>,
+) -> Option<usize> {
+    let range = locate(src, element_text, hint)?;
+    let offset = offset.min(element_text.len());
+    let offset = (0..=offset)
+        .rev()
+        .find(|&i| element_text.is_char_boundary(i))
+        .unwrap_or(0);
+    // Visible chars before the point, counted the way the projection does
+    // (padding dropped, whitespace runs collapsed, leading whitespace trimmed).
+    let mut before: Vec<char> = Vec::new();
+    for c in element_text[..offset].chars() {
+        if PADDING.contains(&c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            if before.last().is_some_and(|l| *l != ' ') {
+                before.push(' ');
+            }
+        } else {
+            before.push(c);
+        }
+    }
+    let proj = Projection::new(src);
+    let first = proj.map.iter().position(|r| r.start >= range.start)?;
+    let last = proj.map.iter().rposition(|r| r.end <= range.end)?;
+    let i = (first + before.len()).min(last);
+    Some(proj.map[i].start)
+}
+
 /// Source ranges of the top-level blocks (Rune keys them `b0`, `b1`, ...).
 pub fn top_level_blocks(src: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
@@ -238,6 +276,38 @@ mod tests {
         assert_eq!(q(src, r), "schön\nnext *line");
         assert!(locate(src, "   ", None).is_none());
         assert!(locate(src, "absent", None).is_none());
+    }
+
+    #[test]
+    fn point_inside_an_element() {
+        // "This reply exercises the renderer: bold, italic, …" as Rune draws it.
+        let el = "This reply exercises the renderer: bold, italic, \u{202f}\u{202f}\u{2066}inline code\u{2069}\u{202f}\u{202f} and a link.";
+        let at = |needle: &str| {
+            let off = el.find(needle).unwrap();
+            let src_off = locate_point(DOC, el, off, None).unwrap();
+            DOC[src_off..].chars().next().unwrap()
+        };
+        assert_eq!(at("exercises"), 'e');
+        assert_eq!(at("italic"), 'i');
+        assert!(
+            DOC[locate_point(DOC, el, el.find("italic").unwrap(), None).unwrap()..]
+                .starts_with("italic")
+        );
+        assert!(
+            DOC[locate_point(DOC, el, el.find("inline").unwrap(), None).unwrap()..]
+                .starts_with("inline code`")
+        );
+        assert!(
+            DOC[locate_point(DOC, el, el.find("link.").unwrap(), None).unwrap()..]
+                .starts_with("link]")
+        );
+        // Past the end clamps to the last character.
+        assert!(locate_point(DOC, el, el.len() + 5, None).is_some());
+        // List items and table cells are their own elements.
+        let off = locate_point(DOC, "Second point", 7, None).unwrap();
+        assert!(DOC[off..].starts_with("point"));
+        let off = locate_point(DOC, "a new session", 2, None).unwrap();
+        assert!(DOC[off..].starts_with("new session"));
     }
 
     #[test]

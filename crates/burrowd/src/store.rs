@@ -37,10 +37,11 @@ CREATE TABLE IF NOT EXISTS anchor (
   end_offset        INTEGER NOT NULL,
   quote             TEXT NOT NULL,
   prefix            TEXT NOT NULL,
-  suffix            TEXT NOT NULL
+  suffix            TEXT NOT NULL,
+  checkpoint        INTEGER NOT NULL DEFAULT 0
 );
-CREATE UNIQUE INDEX IF NOT EXISTS one_thread_per_passage
-  ON anchor(parent_id, message_uuid, start_offset, end_offset);
+-- one_passage_per_thread (partial, checkpoints excluded) is created by
+-- `migrate`, after older databases gained the `checkpoint` column.
 
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 "#;
@@ -88,8 +89,27 @@ fn row_to_anchor(r: &rusqlite::Row) -> rusqlite::Result<(String, Anchor)> {
             quote: r.get("quote")?,
             prefix: r.get("prefix")?,
             suffix: r.get("suffix")?,
+            // Absent in a database a newer burrowd hasn't migrated yet.
+            checkpoint: r.get::<_, i64>("checkpoint").unwrap_or(0) != 0,
         },
     ))
+}
+
+/// Brings an existing database up to the current schema. Idempotent.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_checkpoint = conn
+        .prepare("SELECT 1 FROM pragma_table_info('anchor') WHERE name = 'checkpoint'")?
+        .exists([])?;
+    if !has_checkpoint {
+        conn.execute_batch("ALTER TABLE anchor ADD COLUMN checkpoint INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    // One thread per passage (D11), but any number of checkpoints per turn.
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS one_thread_per_passage;
+         CREATE UNIQUE INDEX IF NOT EXISTS one_thread_per_passage_v2
+           ON anchor(parent_id, message_uuid, start_offset, end_offset) WHERE checkpoint = 0;",
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -98,6 +118,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn })
     }
 
@@ -113,6 +134,7 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn })
     }
 
@@ -167,8 +189,8 @@ impl Store {
 
     pub fn insert_anchor(&self, child_id: &str, a: &Anchor) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO anchor (child_id, parent_id, message_uuid, fork_at_uuid, start_offset, end_offset, quote, prefix, suffix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO anchor (child_id, parent_id, message_uuid, fork_at_uuid, start_offset, end_offset, quote, prefix, suffix, checkpoint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 child_id,
                 a.parent_id,
@@ -178,7 +200,8 @@ impl Store {
                 a.end as i64,
                 a.quote,
                 a.prefix,
-                a.suffix
+                a.suffix,
+                a.checkpoint as i64
             ],
         )?;
         Ok(())
@@ -302,6 +325,17 @@ mod tests {
             quote: "q".into(),
             prefix: String::new(),
             suffix: String::new(),
+            checkpoint: false,
+        }
+    }
+
+    fn checkpoint() -> Anchor {
+        Anchor {
+            start: 0,
+            end: 0,
+            quote: String::new(),
+            checkpoint: true,
+            ..anchor(0, 0)
         }
     }
 
@@ -333,6 +367,43 @@ mod tests {
         // one thread per passage
         s.insert_thread(&thread("c2", Some("root"))).unwrap();
         assert!(s.insert_anchor("c2", &anchor(0, 5)).is_err());
+        // ...but any number of checkpoints at one fork point
+        s.insert_anchor("c2", &checkpoint()).unwrap();
+        s.insert_thread(&thread("c3", Some("root"))).unwrap();
+        s.insert_anchor("c3", &checkpoint()).unwrap();
+        let all = s.load_threads().unwrap();
+        assert!(
+            all.iter()
+                .filter(|t| t.anchor.as_ref().is_some_and(|a| a.checkpoint))
+                .count()
+                == 2
+        );
+    }
+
+    #[test]
+    fn migrates_an_old_anchor_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE anchor (child_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL,
+                   message_uuid TEXT NOT NULL, fork_at_uuid TEXT, start_offset INTEGER NOT NULL,
+                   end_offset INTEGER NOT NULL, quote TEXT NOT NULL, prefix TEXT NOT NULL,
+                   suffix TEXT NOT NULL);
+                 CREATE UNIQUE INDEX one_thread_per_passage
+                   ON anchor(parent_id, message_uuid, start_offset, end_offset);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        s.insert_thread(&thread("root", None)).unwrap();
+        for c in ["c1", "c2"] {
+            s.insert_thread(&thread(c, Some("root"))).unwrap();
+            s.insert_anchor(c, &checkpoint()).unwrap();
+        }
+        drop(s);
+        Store::open(&path).unwrap(); // idempotent
     }
 
     #[test]

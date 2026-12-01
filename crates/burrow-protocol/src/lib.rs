@@ -78,11 +78,20 @@ pub struct Anchor {
     pub quote: String,
     pub prefix: String,
     pub suffix: String,
+    /// A checkpoint branch: forked at the end of a turn without a passage
+    /// (`start == end == 0`, empty `quote`). `message_uuid` is a text record
+    /// of that turn. Several checkpoints may share one fork point, and they
+    /// never overlap passages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint: bool,
 }
 
 impl Anchor {
     pub fn overlaps(&self, message_uuid: &str, start: usize, end: usize) -> bool {
-        self.message_uuid == message_uuid && start < self.end && self.start < end
+        !self.checkpoint
+            && self.message_uuid == message_uuid
+            && start < self.end
+            && self.start < end
     }
 }
 
@@ -291,7 +300,7 @@ pub mod settings {
     pub const SOUND: &str = "sound"; // "true" | "false"
     pub const DEFAULT_PERMISSION_MODE: &str = "default_permission_mode"; // "inherit" | mode
     pub const IDLE_TIMEOUT_SECS: &str = "idle_timeout_secs"; // integer
-    pub const THEME: &str = "theme"; // "dark" | "light"
+    pub const THEME: &str = "theme"; // "dark" | "light" | "system"
     pub const DEFAULT_MODEL: &str = "default_model"; // "" = claude's default
 
     pub fn defaults() -> Vec<(&'static str, &'static str)> {
@@ -396,6 +405,16 @@ pub enum ClientMsg {
         #[serde(default)]
         suffix: String,
         /// The question. Use [`EXPLAIN_THIS`] for "Explain this".
+        text: String,
+    },
+    /// Checkpoint branch: fork `parent` at the end of a turn without
+    /// highlighting anything, leaving the parent as it is. `at` is any text
+    /// message of that turn; `None` means the latest turn (if it is still
+    /// running, the fork starts when it ends). `text` is the first message.
+    Checkpoint {
+        parent: ThreadId,
+        #[serde(default)]
+        at: Option<RecordUuid>,
         text: String,
     },
     AnswerPermission {
@@ -628,11 +647,36 @@ mod tests {
             quote: String::new(),
             prefix: String::new(),
             suffix: String::new(),
+            checkpoint: false,
         };
         assert!(a.overlaps("m", 15, 25));
         assert!(a.overlaps("m", 0, 11));
         assert!(!a.overlaps("m", 20, 30)); // half-open
         assert!(!a.overlaps("m", 0, 10));
         assert!(!a.overlaps("other", 15, 25));
+        let cp = Anchor {
+            start: 0,
+            end: 0,
+            checkpoint: true,
+            ..a.clone()
+        };
+        assert!(!cp.overlaps("m", 0, 100), "checkpoints have no passage");
+        let v = serde_json::to_value(&a).unwrap();
+        assert!(v.get("checkpoint").is_none(), "omitted when false");
+        assert!(serde_json::from_value::<Anchor>(v).is_ok());
+    }
+
+    #[test]
+    fn checkpoint_wire_shape() {
+        let m: ClientMsg =
+            serde_json::from_str(r#"{"type":"checkpoint","parent":"p","text":"next?"}"#).unwrap();
+        assert_eq!(
+            m,
+            ClientMsg::Checkpoint {
+                parent: "p".into(),
+                at: None,
+                text: "next?".into()
+            }
+        );
     }
 }

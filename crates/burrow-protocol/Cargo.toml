@@ -4,6 +4,7 @@ description = "Wire types shared by burrowd and every Burrow client. The only UI
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde.workspace = true

@@ -4,6 +4,7 @@ description = "UI-agnostic client model for Burrow: applies daemon events, deriv
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 burrow-protocol.workspace = true

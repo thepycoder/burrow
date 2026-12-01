@@ -25,11 +25,7 @@ pub fn token_from_config() -> Option<String> {
 pub fn spawn(addr: String, token: String, app: AppHandle<State>) {
     let (out_tx, out_rx) = mpsc::channel::<String>();
     app.update(move |s, _| {
-        // Anything queued before we attached goes out first.
-        for f in s.outbox.drain(..) {
-            let _ = out_tx.send(f);
-        }
-        s.out = Some(out_tx);
+        s.attach(Box::new(move |f| out_tx.send(f).map_err(|e| e.0)));
     });
     std::thread::Builder::new()
         .name("burrowd-ws".into())

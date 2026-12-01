@@ -39,6 +39,7 @@ Why: one answer usually raises several follow-up questions that go in different 
 | D10 | Permissions: forks inherit the parent's mode (user runs auto mode almost always). | User's call to loosen/tighten. |
 | D11 | Any text (assistant's or user's own) can be highlighted. **One thread per passage**; overlapping selections are refused. | Keep UX simple; revisit if needed. |
 | D12 | No OS notifications. In-app cues + an optional subtle sound (never the only cue). | |
+| D13 | **Checkpoint branches**: a fork with no highlight, taken at the end of a turn (normally the latest). The parent stays as it is; any number of checkpoints may share one turn. (Added 2026-12-01.) | A reply often reaches a good overview state. Branching off in several directions from there keeps that reply as an index of the work so far. |
 
 ## 3. Architecture
 
@@ -106,9 +107,11 @@ CREATE TABLE anchor (
   end_offset        INTEGER NOT NULL,
   quote             TEXT NOT NULL,     -- exact selected source text (for re-anchoring)
   prefix            TEXT NOT NULL,     -- ~32 chars before, ~32 after (text-quote selector)
-  suffix            TEXT NOT NULL
+  suffix            TEXT NOT NULL,
+  checkpoint        INTEGER NOT NULL DEFAULT 0  -- D13: no passage (offsets 0, empty quote)
 );
-CREATE UNIQUE INDEX one_thread_per_passage ON anchor(parent_id, message_uuid, start_offset, end_offset);
+CREATE UNIQUE INDEX one_thread_per_passage ON anchor(parent_id, message_uuid, start_offset, end_offset)
+  WHERE checkpoint = 0;
 
 CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ```
@@ -211,6 +214,14 @@ Opening a child: **split** (parent left, child right of it) or **full screen**, 
 3. Branch opens the child view: quote pinned at the top, cursor in the composer. The composer is **the same full composer as any session** (model, attachments, slash commands, everything) — never a reduced "branch box".
 4. On send, the fork starts. Setting **"Return to parent after sending"** (default on) jumps back to the parent at the highlight so the user keeps reading.
 
+### 6.2b Checkpoint branches (D13)
+
+1. **⑂ Branch from here** next to the composer starts a pending checkpoint branch of the current thread. The composer says so ("New branch from the end of this conversation — this thread stays as it is"); Cancel drops it.
+2. On send, the child forks at the end of the parent's latest turn. Its anchor records a text message of that turn and `checkpoint = 1`. If that turn is still running, the fork waits for it to end, as a passage fork does (§5.3). The first message is the question as typed: there is no quote.
+3. In the parent, a **branch-point row** after that turn shows one chip per checkpoint branch, in creation order. A chip shows the state or colour dot, the question, and the unread dot; clicking it opens the branch. Checkpoint branches also get right-bar cards (after the highlights of that turn), Active rows and tree entries, labelled "⑂ question".
+4. In the child, a pinned line ("⑂ Checkpoint branch — continues from the end of …") takes the place of the quote.
+5. Checkpoints never overlap passages, so highlights in the same turn are unaffected.
+
 ### 6.3 Highlight states
 
 | State | Look |
@@ -276,7 +287,7 @@ Return to parent after sending (on) · open child as split/full (split on deskto
 
 ## 8. Protocol sketch (`burrow-protocol`)
 
-Client → daemon: `ListTrees`, `OpenThread{id}`, `NewSession{cwd}`, `SendMessage{thread, text}`, `Interrupt{thread}`, `Fork{parent, message_uuid, start, end, quote, prefix, suffix, text}`, `AnswerPermission{thread, req, allow}`, `MarkRead{thread}`, `RerollColor{thread}`, `BringBack{thread}`, `ListImportable`, `Import{backend, session_id}`, `GetSettings`/`SetSetting`.
+Client → daemon: `ListTrees`, `OpenThread{id}`, `NewSession{cwd}`, `SendMessage{thread, text}`, `Interrupt{thread}`, `Fork{parent, message_uuid, start, end, quote, prefix, suffix, text}`, `Checkpoint{parent, at?, text}` (D13; `at` = a message of the turn to fork after, default the latest), `AnswerPermission{thread, req, allow}`, `MarkRead{thread}`, `RerollColor{thread}`, `BringBack{thread}`, `ListImportable`, `Import{backend, session_id}`, `GetSettings`/`SetSetting`.
 
 Daemon → client: `Snapshot{trees, active}`, `ThreadUpdated{thread}`, `Transcript{thread, messages}`, `Delta{thread, message_uuid, text}`, `MessageComplete{..}`, `ToolEvent{..}`, `PermissionRequest{..}`, `BringBackReady{parent, chip}`, `Error{..}`. Events carry a monotonically increasing `seq`; on reconnect the client sends its last `seq` and gets a fresh `Snapshot` (no replay log needed in v1).
 

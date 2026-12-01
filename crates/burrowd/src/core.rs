@@ -152,7 +152,7 @@ pub fn thread_view(t: &Thread, parsed: &burrow_adapter::ParsedSession) -> Vec<Me
                 .unwrap_or_else(|| parsed.messages_since(t.created_at - 5_000)),
         },
     };
-    if let Some(a) = &t.anchor
+    if let Some(a) = t.anchor.as_ref().filter(|a| !a.checkpoint)
         && let Some(first) = msgs
             .iter_mut()
             .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
@@ -338,6 +338,10 @@ impl Daemon {
                 ..
             } => self
                 .fork(&parent, &message_uuid, start, end, &quote, &text)
+                .await
+                .map(|id| vec![ack(Some(id))]),
+            ClientMsg::Checkpoint { parent, at, text } => self
+                .checkpoint(&parent, at.as_deref(), &text)
                 .await
                 .map(|id| vec![ack(Some(id))]),
             ClientMsg::AnswerPermission {
@@ -646,6 +650,7 @@ impl Daemon {
                 quote: quote.to_string(),
                 prefix,
                 suffix,
+                checkpoint: false,
             }),
             question: Some(question.to_string()),
             last_answer_line: None,
@@ -667,6 +672,112 @@ impl Daemon {
                     .unwrap()
                     .deferred
                     .insert(id.clone(), prompt);
+            }
+        }
+        Ok(id)
+    }
+
+    /// Checkpoint branch: forks `parent_id` at the end of a turn (the turn
+    /// of message `at`, or the latest one) with no highlighted passage; the
+    /// parent is left as it is. Any number of checkpoints may share a turn.
+    pub async fn checkpoint(
+        &self,
+        parent_id: &str,
+        at: Option<&str>,
+        question: &str,
+    ) -> ApiResult<ThreadId> {
+        let parent = self
+            .thread(parent_id)
+            .ok_or_else(|| ApiError::not_found("parent thread"))?;
+        if parent.session_id.is_empty() {
+            return Err(ApiError::new(ErrorCode::Busy, "parent has no session yet"));
+        }
+        if question.trim().is_empty() {
+            return Err(ApiError::new(ErrorCode::BadRequest, "empty question"));
+        }
+        let parsed = self
+            .read_parsed(&parent)
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
+        let view = self.view_from(&parent, &parsed);
+        let msg = match at {
+            Some(u) => view
+                .iter()
+                .find(|m| m.uuid == u)
+                .ok_or_else(|| ApiError::not_found("message"))?,
+            None => view
+                .iter()
+                .rev()
+                .find(|m| m.kind == MessageKind::Text && m.is_anchorable())
+                .ok_or_else(|| {
+                    ApiError::new(ErrorCode::Unanchorable, "nothing to branch from yet")
+                })?,
+        };
+        let message_uuid = msg.uuid.clone();
+        let parent_running = {
+            let st = self.0.st.lock().unwrap();
+            st.live.get(parent_id).is_some_and(|l| l.turn_running)
+                || st.deferred.contains_key(parent_id)
+        };
+        let point = parsed
+            .fork_point(&message_uuid, parent_running)
+            .map_err(|e| match e {
+                ForkError::NotFound(_) => ApiError::not_found("message"),
+                other => ApiError::new(ErrorCode::Unanchorable, other.to_string()),
+            })?;
+        let fork_at = match &point {
+            ForkPoint::At(u) => Some(u.clone()),
+            ForkPoint::AfterRunningTurn => None,
+        };
+        let id = ulid::Ulid::new().to_string();
+        let now = now_ms();
+        let child = Thread {
+            id: id.clone(),
+            backend: parent.backend.clone(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+            cwd: parent.cwd.clone(),
+            tree_id: parent.tree_id.clone(),
+            parent_id: Some(parent_id.to_string()),
+            title: Some(excerpt(question, 60)),
+            color: None,
+            state: ThreadState::Running,
+            unread: false,
+            model: parent.model.clone(),
+            effort: parent.effort.clone(),
+            permission_mode: parent.permission_mode.clone(),
+            imported: false,
+            created_at: now,
+            updated_at: now,
+            anchor: Some(Anchor {
+                parent_id: parent_id.to_string(),
+                message_uuid,
+                fork_at_uuid: fork_at.clone(),
+                start: 0,
+                end: 0,
+                quote: String::new(),
+                prefix: String::new(),
+                suffix: String::new(),
+                checkpoint: true,
+            }),
+            question: Some(question.to_string()),
+            last_answer_line: None,
+            pending: None,
+            error: None,
+        };
+        let child_session = child.session_id.clone();
+        self.insert_thread(child)?;
+        match fork_at {
+            Some(at) => {
+                self.launch_fork(&id, &parent.session_id, &at, &child_session, question)
+                    .await
+            }
+            None => {
+                self.0
+                    .st
+                    .lock()
+                    .unwrap()
+                    .deferred
+                    .insert(id.clone(), question.to_string());
             }
         }
         Ok(id)
@@ -1472,11 +1583,10 @@ impl Daemon {
                         child_id: child.id.clone(),
                         color: child.color.clone(),
                         quote_excerpt: excerpt(
-                            child
-                                .anchor
-                                .as_ref()
-                                .map(|a| a.quote.as_str())
-                                .unwrap_or(""),
+                            match child.anchor.as_ref() {
+                                Some(a) if !a.checkpoint => a.quote.as_str(),
+                                _ => child.question.as_deref().unwrap_or(""),
+                            },
                             40,
                         ),
                         summary,

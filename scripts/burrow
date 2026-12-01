@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Burrow launcher (installed as ~/.local/bin/burrow by scripts/install-desktop.sh).
+#
+#   burrow            start burrowd in the background if it isn't running, then open the window
+#   burrow --stop     stop the background burrowd (running branches are interrupted)
+#   burrow --status   say whether burrowd is running
+#
+# burrowd keeps running after the window closes, so branches you started keep
+# working; open the window again to see them. It uses your own `claude` login
+# and ~/.claude, and logs to ${XDG_STATE_HOME:-~/.local/state}/burrow/burrowd.log.
+set -euo pipefail
+
+BIN_DIR=$(dirname "$(readlink -f "$0")")
+DATA_DIR=${BURROW_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/burrow}
+LOG_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/burrow
+# Desktop launches get a minimal PATH; make sure `claude` and friends resolve.
+export PATH="$BIN_DIR:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
+# Address the daemon listens on: `listen` in its config.toml (default 127.0.0.1:7878).
+listen=127.0.0.1:7878
+if [[ -f "$DATA_DIR/config.toml" ]]; then
+  from_cfg=$(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$DATA_DIR/config.toml" | head -n1)
+  [[ -n "$from_cfg" ]] && listen=$from_cfg
+fi
+port=${listen##*:}
+host=${listen%:*}
+# A wildcard listen address is reached over loopback.
+[[ "$host" == "0.0.0.0" || "$host" == "[::]" || -z "$host" ]] && host=127.0.0.1
+addr="$host:$port"
+
+daemon_up() {
+  (exec 3<>"/dev/tcp/${host//[\[\]]/}/$port") 2>/dev/null
+}
+
+daemon_pids() {
+  pgrep -u "$(id -u)" -x burrowd || true
+}
+
+case "${1:-}" in
+  --stop)
+    pids=$(daemon_pids)
+    if [[ -z "$pids" ]]; then
+      echo "burrowd is not running"
+      exit 0
+    fi
+    # shellcheck disable=SC2086
+    kill $pids
+    echo "stopped burrowd ($pids)"
+    exit 0
+    ;;
+  --status)
+    if daemon_up; then echo "burrowd is listening on $addr"; else echo "burrowd is not running"; fi
+    exit 0
+    ;;
+esac
+
+if ! daemon_up; then
+  mkdir -p "$LOG_DIR"
+  if ! command -v claude >/dev/null 2>&1; then
+    echo "burrow: \`claude\` is not on PATH; burrowd will fail to start sessions" >>"$LOG_DIR/burrowd.log"
+  fi
+  # Detached from this process, so it outlives the window.
+  setsid -f "$BIN_DIR/burrowd" serve >>"$LOG_DIR/burrowd.log" 2>&1 </dev/null
+  for _ in $(seq 1 50); do
+    daemon_up && break
+    sleep 0.1
+  done
+fi
+
+exec "$BIN_DIR/burrow-ui" --addr "$addr" "$@"
