@@ -285,6 +285,11 @@ fn phone_layout_uses_a_drawer() {
     // A highlight tap opens the child full screen.
     let mut rt = runtime_sized((390.0, 800.0));
     rt.frame(1.0 / 60.0);
+    // Scroll to the top of the reply, where the highlight is.
+    rt.wheel(200.0, 300.0, 5000.0);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
     let (x, y) = rt.find("hl-c-read").unwrap();
     click_at(&mut rt, x, y);
     assert_eq!(rt.state.focused(), Some("c-read"));

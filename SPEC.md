@@ -198,6 +198,14 @@ The child starts with the parent history (via `--resume-session-at`) and then re
 
 Dark theme first. All text in conversations is rendered Markdown (code with syntax highlighting, tables, math if Rune supports it).
 
+**Look:** soft and layered, like Claude's apps.
+- Warm greys: sidebars darker than the conversation, cards and inputs lighter.
+- Soft text tones and icons throughout.
+- Claude's replies in a serif (setting), prompts in a bubble.
+- One accent colour for primary actions: Send, Branch, Allow.
+- Runs of thinking and tool calls fold into one collapsible activity row per run ("Used 3 tools · …"), each step with its result.
+- The composer has attach, a model picker, Branch from here, Stop and Send.
+
 ### 6.1 Layout (desktop)
 
 ```

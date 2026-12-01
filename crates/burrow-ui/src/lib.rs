@@ -110,6 +110,14 @@ pub struct State {
     pub pulse: f32,
     /// Phone layout: the left drawer is open.
     pub drawer: bool,
+    /// Activity blocks (tool and thinking steps) the user unfolded, by key.
+    pub open_activity: HashSet<String>,
+    /// Files to attach to the next message (absolute paths).
+    pub attachments: Vec<String>,
+    /// Model picker menu is open.
+    pub model_menu: bool,
+    /// Model for a new root session (None: the default setting).
+    pub new_model: Option<String>,
     /// Left bar search over sessions.
     pub tree_filter: TextEdit,
     /// Projects opened / closed with their disclosure (the focused thread's
@@ -168,6 +176,10 @@ impl Default for State {
             bar_offset: Live::new([0.0, 0.0]),
             pulse: 0.0,
             drawer: false,
+            open_activity: HashSet::new(),
+            attachments: Vec::new(),
+            model_menu: false,
+            new_model: None,
             tree_filter: TextEdit::new(""),
             open_projects: HashSet::new(),
             closed_projects: HashSet::new(),
@@ -369,15 +381,29 @@ impl State {
     /// Composer submit: a new root, a branch's first question, or a message
     /// to the focused thread.
     pub fn submit(&mut self, tx: &mut Tx) {
-        let text = self.composer.text.trim().to_string();
-        if text.is_empty() {
+        let mut text = self.composer.text.trim().to_string();
+        if text.is_empty() && self.attachments.is_empty() {
             return;
         }
+        // Attachments are paths on this machine: Claude reads them with its
+        // own tools (the daemon runs here too).
+        if !self.attachments.is_empty() {
+            if text.is_empty() {
+                text = "Please look at the attached files.".into();
+            }
+            text.push_str("\n\nAttached files (read them with your tools):");
+            for p in self.attachments.drain(..) {
+                text.push_str("\n- ");
+                text.push_str(&p);
+            }
+        }
+        self.model_menu = false;
         if let Some(cwd) = self.new_root.take() {
+            let model = self.new_model.take().filter(|m| !m.is_empty());
             let r = self.send(ClientMsg::NewSession {
                 cwd,
                 text,
-                model: None,
+                model,
                 effort: None,
                 permission_mode: None,
             });

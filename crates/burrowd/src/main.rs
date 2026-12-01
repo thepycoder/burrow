@@ -123,6 +123,7 @@ async fn main() -> anyhow::Result<()> {
             for p in &status.problems {
                 tracing::warn!("{p}");
             }
+            daemon.set_problems(status.problems.clone());
             if let Some(v) = &status.version {
                 tracing::info!("claude {v}");
             }

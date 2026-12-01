@@ -109,6 +109,8 @@ struct State {
     transcripts: HashMap<ThreadId, Vec<Message>>,
     interrupting: HashSet<ThreadId>,
     refresh_pending: HashSet<ThreadId>,
+    /// Processes to stop when their turn ends (their model changed).
+    restart_after_turn: HashSet<ThreadId>,
     /// A mirror sync is scheduled.
     sync_pending: bool,
     /// Claude Code's title for each mirrored session at the last sync, so a
@@ -125,6 +127,8 @@ struct Inner {
     seq: AtomicU64,
     refresh_lock: tokio::sync::Mutex<()>,
     sync_lock: tokio::sync::Mutex<()>,
+    /// Backend problems clients should see (e.g. `claude` not signed in).
+    problems: Mutex<Vec<String>>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
 
@@ -133,6 +137,21 @@ pub struct Daemon(Arc<Inner>);
 
 /// Quiet period before a mirror sync runs after Claude Code writes a session.
 const MIRROR_DEBOUNCE: Duration = Duration::from_millis(750);
+
+/// `claude` failed because it isn't signed in (or its login expired).
+fn is_auth_failure(message: &str) -> bool {
+    let m = message.to_lowercase();
+    [
+        "failed to authenticate",
+        "oauth",
+        "not logged in",
+        "invalid api key",
+        "please run /login",
+        "authentication_failed",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
+}
 
 /// A root that mirrors a Claude Code session Burrow didn't start.
 fn is_mirrored(t: &Thread) -> bool {
@@ -219,6 +238,7 @@ impl Daemon {
             seq: AtomicU64::new(1),
             refresh_lock: tokio::sync::Mutex::new(()),
             sync_lock: tokio::sync::Mutex::new(()),
+            problems: Mutex::new(Vec::new()),
             watcher: Mutex::new(None),
         }));
         // Fill in derived fields (question, last answer) from the transcripts.
@@ -409,6 +429,9 @@ impl Daemon {
                 .ok_or_else(|| ApiError::not_found("thread")),
             ClientMsg::RerollColor { thread } => {
                 self.reroll_color(&thread).map(|_| vec![ack(None)])
+            }
+            ClientMsg::SetModel { thread, model } => {
+                self.set_model(&thread, model).map(|_| vec![ack(None)])
             }
             ClientMsg::SetTitle { thread, title } => self
                 .update(&thread, |t| t.title = Some(title))
@@ -836,6 +859,16 @@ impl Daemon {
         Ok(id)
     }
 
+    /// `send_message`, boxed with an explicit `Send` to break the async
+    /// recursion finish_turn → send_message → spawn → event pump → finish_turn.
+    fn resume_and_send<'a>(
+        &'a self,
+        id: &'a str,
+        text: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiResult<()>> + Send + 'a>> {
+        Box::pin(async move { self.send_message(id, text).await })
+    }
+
     /// Boxed (with an explicit `Send`) to break the async recursion
     /// spawn → event pump → deferred fork → spawn.
     fn launch_fork<'a>(
@@ -1135,7 +1168,66 @@ impl Daemon {
         Ok(())
     }
 
+    /// Sets the model for a thread's next turns. A live `claude` keeps the
+    /// `--model` it started with, so an idle one is stopped now (the next
+    /// message resumes the session with the new model) and a busy one when
+    /// its turn ends.
+    pub fn set_model(&self, id: &str, model: Option<String>) -> ApiResult<()> {
+        let model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        self.update(id, |t| t.model = model.clone())
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        let idle = {
+            let mut st = self.0.st.lock().unwrap();
+            match st.live.get(id) {
+                Some(l) if !l.turn_running => st.live.remove(id).map(|l| l.control),
+                Some(_) => {
+                    st.restart_after_turn.insert(id.to_string());
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(control) = idle {
+            control.shutdown();
+        }
+        Ok(())
+    }
+
+    /// Records backend problems found by `ClaudeAdapter::check` at startup.
+    pub fn set_problems(&self, problems: Vec<String>) {
+        *self.0.problems.lock().unwrap() = problems;
+    }
+
+    /// Backend problems to show a client that connects. When there were
+    /// any, checks again first, so signing in clears them without a restart.
+    pub async fn problems(&self) -> Vec<String> {
+        if self.0.problems.lock().unwrap().is_empty() {
+            return Vec::new();
+        }
+        let st = self.0.adapter.check().await;
+        *self.0.problems.lock().unwrap() = st.problems.clone();
+        st.problems
+    }
+
+    /// A failed turn's message, with what to do about it when we know.
+    fn explain_failure(&self, message: &str) -> String {
+        if !is_auth_failure(message) {
+            return message.to_string();
+        }
+        let hint = burrow_adapter::claude::SIGN_IN_PROBLEM.to_string();
+        {
+            let mut p = self.0.problems.lock().unwrap();
+            if !p.contains(&hint) {
+                p.push(hint.clone());
+            }
+        }
+        format!("{message}\n\n{hint}")
+    }
+
     fn fail(&self, id: &str, message: String) {
+        let message = self.explain_failure(&message);
         tracing::warn!(thread = %id, "{message}");
         self.0.st.lock().unwrap().queued.remove(id);
         self.update(id, |t| {
@@ -1285,6 +1377,20 @@ impl Daemon {
         }
         let interrupted = self.0.st.lock().unwrap().interrupting.remove(id);
         let failed = is_error && !interrupted;
+        // The model changed during the turn: stop the process so the next
+        // turn starts with the new one.
+        let restart = {
+            let mut st = self.0.st.lock().unwrap();
+            if st.restart_after_turn.remove(id) {
+                st.live.remove(id).map(|l| l.control)
+            } else {
+                None
+            }
+        };
+        if let Some(control) = restart {
+            control.shutdown();
+        }
+        let result = result.map(|r| if failed { self.explain_failure(&r) } else { r });
         let needs_color = !failed && self.thread(id).is_some_and(|t| t.color.is_none());
         let color = needs_color.then(|| self.pick_color(id, None));
         self.update(id, |t| {
@@ -1320,10 +1426,17 @@ impl Daemon {
             .queued
             .get_mut(id)
             .and_then(|q| q.pop_front());
-        if let Some(text) = next
-            && let Err(e) = self.start_turn(id, &text)
-        {
-            self.fail(id, e.message);
+        if let Some(text) = next {
+            let live = self.0.st.lock().unwrap().live.contains_key(id);
+            let res = if live {
+                self.start_turn(id, &text)
+            } else {
+                // Stopped for a model change: resume with the new model.
+                self.resume_and_send(id, &text).await
+            };
+            if let Err(e) = res {
+                self.fail(id, e.message);
+            }
         }
     }
 
@@ -1864,6 +1977,17 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_failures_are_recognised() {
+        assert!(super::is_auth_failure(
+            "Failed to authenticate: OAuth session expired and could not be refreshed"
+        ));
+        assert!(super::is_auth_failure(
+            "Invalid API key · Please run /login"
+        ));
+        assert!(!super::is_auth_failure("Overloaded"));
+    }
 
     #[test]
     fn context_is_char_safe() {

@@ -1,36 +1,85 @@
 //! Left bar (SPEC §6.5): Active across all trees, then one entry per tree
 //! (collapsed by default), then New session / Import / Settings.
 
+use super::theme::{self as th, ty};
 use burrow_client::view::{self, Swatch};
 use burrow_protocol::ThreadState;
-use rune::tok::{self, type_};
-use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
-use super::{dot, link, marker, state_color};
+use super::{dot, icons, link, marker, state_color};
 use crate::{Overlay, State};
 
 fn section(label: &str, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     text(label.to_string())
-        .font(type_::SECTION)
-        .color(t.text_secondary)
-        .padding(4.0)
+        .font(ty::SECTION)
+        .color(t.text3)
+        .padding(6.0)
+        .px(8.0)
 }
 
 pub fn bar(s: &State, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let mut list = col().w_full().gap(4.0);
 
-    let filter = text_input(&s.tree_filter, type_::BODY)
-        .key("tree-filter")
-        .label("Filter sessions")
-        .placeholder("Filter sessions", t.text_secondary)
+    // Logo, name and New session.
+    let header = row()
         .w_full()
-        .padding(6.0)
-        .radius(6.0)
-        .border(1.0, t.card_border)
-        .on_edit(|s: &mut State| &mut s.tree_filter)
-        .on_escape(|s: &mut State, _tx: &mut Tx| s.tree_filter.clear());
+        .gap(9.0)
+        .padding(4.0)
+        .px(6.0)
+        .center_y()
+        .child(icon(&icons::LOGO, 24.0))
+        .child(text("Burrow").font(ty::TITLE).color(t.text).grow(1.0))
+        .child(
+            th::icon_button(&icons::SIDEBAR, "Hide sidebar", "hide-left", &t).on_press(
+                |s: &mut State| {
+                    s.left_open = false;
+                    s.drawer = false;
+                },
+            ),
+        );
+    let new_session = row()
+        .key("new-session")
+        .w_full()
+        .gap(8.0)
+        .padding(8.0)
+        .px(10.0)
+        .radius(10.0)
+        .center_y()
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label("New session")
+        .child(
+            el().size(22.0, 22.0)
+                .radius(11.0)
+                .center()
+                .fill(t.accent)
+                .child(icon(&icons::PLUS, 14.0).color(t.on_accent)),
+        )
+        .child(text("New session").font(ty::UI_STRONG).color(t.text))
+        .on_press(|s: &mut State| s.show_overlay(Overlay::NewSession));
+
+    let filter = row()
+        .w_full()
+        .gap(7.0)
+        .padding(7.0)
+        .px(10.0)
+        .radius(10.0)
+        .center_y()
+        .fill(t.raised)
+        .child(icon(&icons::SEARCH, 15.0).color(t.text3))
+        .child(
+            text_input(&s.tree_filter, ty::UI)
+                .key("tree-filter")
+                .label("Filter sessions")
+                .placeholder("Search sessions", t.text3)
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(|s: &mut State| &mut s.tree_filter)
+                .on_escape(|s: &mut State, _tx: &mut Tx| s.tree_filter.clear()),
+        );
 
     let active = view::active_rows(&s.model);
     if !active.is_empty() {
@@ -52,9 +101,10 @@ pub fn bar(s: &State, dark: bool) -> El {
             row()
                 .key(format!("active-{}", r.thread_id))
                 .w_full()
-                .gap(8.0)
-                .padding(4.0)
-                .radius(6.0)
+                .gap(9.0)
+                .padding(6.0)
+                .px(8.0)
+                .radius(8.0)
                 .center_y()
                 .hover_fill(t.hover)
                 .cursor(Cursor::Pointer)
@@ -63,16 +113,11 @@ pub fn bar(s: &State, dark: bool) -> El {
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(
-                            text(r.label.clone())
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
-                        )
+                        .child(text(r.label.clone()).font(ty::UI).color(t.text).truncate())
                         .child(
                             text(r.tree_title.clone())
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary)
+                                .font(ty::SMALL)
+                                .color(t.text3)
                                 .truncate(),
                         ),
                 )
@@ -93,7 +138,7 @@ pub fn bar(s: &State, dark: bool) -> El {
         if found.is_empty() {
             list = list.child(
                 text("No session matches.")
-                    .font(type_::LABEL)
+                    .font(ty::UI)
                     .color(t.text_secondary)
                     .padding(4.0),
             );
@@ -101,7 +146,7 @@ pub fn bar(s: &State, dark: bool) -> El {
         for tree in found.iter().take(60) {
             list = list.child(tree_row(s, tree, 0, dark)).child(
                 text(view::folder_name(&tree.thread.cwd))
-                    .font(type_::MONO_CAPTION)
+                    .font(ty::SMALL)
                     .color(t.text_secondary)
                     .px(26.0),
             );
@@ -112,7 +157,7 @@ pub fn bar(s: &State, dark: bool) -> El {
         if projects.is_empty() {
             list = list.child(
                 text("No sessions yet.")
-                    .font(type_::LABEL)
+                    .font(ty::UI)
                     .color(t.text_secondary)
                     .padding(4.0),
             );
@@ -154,33 +199,17 @@ pub fn bar(s: &State, dark: bool) -> El {
         }
     }
 
-    let footer = col()
+    let footer = row()
         .w_full()
         .gap(2.0)
         .child(
-            link("+ New session", "new-session", dark)
-                .on_press(|s: &mut State| s.show_overlay(Overlay::NewSession)),
-        )
-        .child(
-            link("Import a Claude Code session", "import", dark)
+            th::ghost("Import", Some(&icons::IMPORT), "import", &t)
                 .on_press(|s: &mut State| s.show_overlay(Overlay::Import)),
         )
+        .child(el().grow(1.0))
         .child(
-            row()
-                .gap(4.0)
-                .child(
-                    link("Settings", "settings", dark)
-                        .on_press(|s: &mut State| s.show_overlay(Overlay::Settings)),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    link("\u{00ab}", "hide-left", dark)
-                        .label("Hide sidebar")
-                        .on_press(|s: &mut State| {
-                            s.left_open = false;
-                            s.drawer = false;
-                        }),
-                ),
+            th::ghost("Settings", Some(&icons::SLIDERS), "settings", &t)
+                .on_press(|s: &mut State| s.show_overlay(Overlay::Settings)),
         );
 
     col()
@@ -189,7 +218,10 @@ pub fn bar(s: &State, dark: bool) -> El {
         .min_h(0.0)
         .padding(10.0)
         .gap(6.0)
-        .fill(t.card)
+        .fill(t.app)
+        .border_sides([0.0, 1.0, 0.0, 0.0], t.separator)
+        .child(header)
+        .child(new_session)
         .child(filter)
         .child(
             col()
@@ -200,6 +232,7 @@ pub fn bar(s: &State, dark: bool) -> El {
                 .key("left-scroll")
                 .child(list),
         )
+        .child(el().h(1.0).w_full().fill(t.separator))
         .child(footer)
 }
 
@@ -207,28 +240,35 @@ pub fn bar(s: &State, dark: bool) -> El {
 const PROJECT_TREES: usize = 8;
 
 fn project_row(p: &view::Project, open: bool, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let cwd = p.cwd.clone();
     let mut r = row()
         .key(format!("project-{}", p.cwd))
         .w_full()
-        .gap(6.0)
-        .padding(3.0)
-        .radius(6.0)
+        .gap(7.0)
+        .padding(6.0)
+        .px(8.0)
+        .radius(8.0)
         .center_y()
         .hover_fill(t.hover)
         .cursor(Cursor::Pointer)
         .role("button")
         .label(format!("{} ({} sessions)", p.cwd, p.trees.len()))
         .child(
-            text(if open { "\u{25be}" } else { "\u{25b8}" })
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .w(14.0),
+            icon(
+                if open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                13.0,
+            )
+            .color(t.text3),
         )
+        .child(icon(&icons::FOLDER, 15.0).color(if open { t.accent } else { t.text_secondary }))
         .child(
             text(p.name.clone())
-                .font(type_::TITLE)
+                .font(ty::UI_STRONG)
                 .color(t.text)
                 .truncate()
                 .grow(1.0)
@@ -245,7 +285,7 @@ fn project_row(p: &view::Project, open: bool, dark: bool) -> El {
     if p.unread > 0 && !open {
         r = r.child(
             text(p.unread.to_string())
-                .font(type_::MONO_CAPTION)
+                .font(ty::SMALL)
                 .color(t.bg)
                 .padding(2.0)
                 .radius(6.0)
@@ -254,8 +294,8 @@ fn project_row(p: &view::Project, open: bool, dark: bool) -> El {
     }
     r.child(
         text(p.trees.len().to_string())
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary),
+            .font(ty::SMALL)
+            .color(t.text3),
     )
     .on_press(move |s: &mut State| {
         let focus_cwd = s
@@ -275,7 +315,7 @@ fn project_row(p: &view::Project, open: bool, dark: bool) -> El {
 }
 
 fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let th = &node.thread;
     let open = s.expanded.contains(&th.id);
     let focused = s.focused() == Some(th.id.as_str());
@@ -296,10 +336,19 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
     let disclosure = if node.children.is_empty() {
         el().w(14.0)
     } else {
-        text(if open { "\u{25be}" } else { "\u{25b8}" })
-            .font(type_::LABEL)
-            .color(t.text_secondary)
-            .w(14.0)
+        el().size(16.0, 16.0)
+            .center()
+            .child(
+                icon(
+                    if open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(t.text3),
+            )
             .cursor(Cursor::Pointer)
             .role("button")
             .label(if open { "Collapse" } else { "Expand" })
@@ -314,20 +363,17 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
         .key(format!("tree-{}", th.id))
         .w_full()
         .gap(6.0)
-        .padding(3.0)
-        .radius(6.0)
+        .padding(5.0)
+        .px(6.0)
+        .radius(8.0)
         .center_y()
         .child(el().w(depth as f32 * 12.0))
         .child(disclosure)
         .child(mark)
         .child(
             text(view::label(th, if depth == 0 { 6 } else { 5 }))
-                .font(if depth == 0 {
-                    type_::TITLE
-                } else {
-                    type_::LABEL
-                })
-                .color(t.text)
+                .font(if depth == 0 { ty::UI_STRONG } else { ty::UI })
+                .color(if focused { t.text } else { t.text_secondary })
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0)
@@ -337,7 +383,7 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
     if node.unread_descendants > 0 && !open {
         r = r.child(
             text(node.unread_descendants.to_string())
-                .font(type_::MONO_CAPTION)
+                .font(ty::SMALL)
                 .color(t.bg)
                 .padding(2.0)
                 .radius(6.0)
@@ -345,7 +391,7 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
         );
     }
     if focused {
-        r = r.fill(t.hover);
+        r = r.fill(t.raised);
     } else {
         r = r.hover_fill(t.hover);
     }

@@ -85,6 +85,19 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
     {
         return;
     }
+    for message in daemon.problems().await {
+        let ev = ServerEvent::Error {
+            req: None,
+            code: burrow_protocol::ErrorCode::Backend,
+            message,
+            thread: None,
+        };
+        if let Ok(m) = frame(ev)
+            && tx.send(m).await.is_err()
+        {
+            return;
+        }
+    }
     loop {
         tokio::select! {
             incoming = rx.next() => {

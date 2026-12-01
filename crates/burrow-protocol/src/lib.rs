@@ -302,6 +302,8 @@ pub mod settings {
     pub const IDLE_TIMEOUT_SECS: &str = "idle_timeout_secs"; // integer
     pub const THEME: &str = "theme"; // "dark" | "light" | "system"
     pub const DEFAULT_MODEL: &str = "default_model"; // "" = claude's default
+    /// Font for Claude's replies in the UI.
+    pub const REPLY_FONT: &str = "reply_font"; // "serif" | "sans"
     /// Show every Claude Code session as a tree and keep them in sync.
     pub const MIRROR_SESSIONS: &str = "mirror_sessions"; // "true" | "false"
 
@@ -315,6 +317,7 @@ pub mod settings {
             (THEME, "dark"),
             (DEFAULT_MODEL, ""),
             (MIRROR_SESSIONS, "true"),
+            (REPLY_FONT, "serif"),
         ]
     }
 }
@@ -454,6 +457,13 @@ pub enum ClientMsg {
     SetTitle {
         thread: ThreadId,
         title: String,
+    },
+    /// Model for the thread's next turns (`None`: Claude Code's default).
+    /// Branches started from it later inherit it.
+    SetModel {
+        thread: ThreadId,
+        #[serde(default)]
+        model: Option<String>,
     },
 }
 

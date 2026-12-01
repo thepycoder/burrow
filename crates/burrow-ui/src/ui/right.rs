@@ -3,15 +3,15 @@
 //! (a live offset set from the conversation's `on_scroll_offset`), so the
 //! cards of the highlights nearest the viewport's middle sit mid-bar.
 
+use super::theme::{self as th, ty};
 use burrow_client::view::{self, HighlightKind};
-use rune::tok::{self, type_};
 use rune::{Cursor, Cx, El, Tx, col, el, row, text};
 
 use super::{RIGHT_W, style_color};
 use crate::State;
 
 pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let _ = cx;
     let mut cards = col()
         .key("right-cards")
@@ -26,8 +26,8 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     if list.is_empty() && s.focused().is_some() {
         cards = cards.child(
             text("Select any passage to branch from it, or use \u{2442}\u{00a0}Branch\u{00a0}from\u{00a0}here to continue in a new direction while keeping this thread as it is.")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
+                .font(ty::SMALL)
+                .color(t.text3)
                 .wrap(),
         );
     }
@@ -45,18 +45,16 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         if card.checkpoint {
             meta = meta.child(
                 text("\u{2442} checkpoint")
-                    .font(type_::MONO_CAPTION)
+                    .font(ty::SMALL)
                     .color(t.text_secondary),
             );
         }
         if !state_label.is_empty() {
-            meta = meta.child(text(state_label).font(type_::MONO_CAPTION).color(
-                if card.style.dot {
-                    color
-                } else {
-                    t.text_secondary
-                },
-            ));
+            meta = meta.child(text(state_label).font(ty::SMALL).color(if card.style.dot {
+                color
+            } else {
+                t.text_secondary
+            }));
         }
         let mut body = col()
             .gap(4.0)
@@ -64,7 +62,7 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             .min_w(0.0)
             .child(
                 text(card.question.clone())
-                    .font(type_::LABEL)
+                    .font(ty::UI)
                     .color(t.text)
                     .wrap(),
             )
@@ -72,12 +70,12 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         if let Some(a) = &card.answer_line {
             body = body.child(
                 text(a.clone())
-                    .font(type_::MONO_CAPTION)
+                    .font(ty::SMALL)
                     .color(t.text_secondary)
                     .truncate(),
             );
         }
-        let mut bar = el().w(4.0).h(36.0).radius(2.0).fill(color);
+        let mut bar = el().w(3.0).h(34.0).radius(1.5).fill(color);
         if card.style.kind == HighlightKind::Running {
             bar = bar.looping(rune::LoopSpec::opacity(1.6, 0.0, 0.3, 1.0));
         }
@@ -86,9 +84,10 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                 .key(format!("card-{}", card.child_id))
                 .w_full()
                 .gap(8.0)
-                .padding(8.0)
-                .radius(8.0)
-                .border(1.0, t.card_border)
+                .padding(10.0)
+                .radius(12.0)
+                .fill(t.card)
+                .border(1.0, t.separator)
                 .hover_fill(t.hover)
                 .cursor(Cursor::Pointer)
                 .child(bar)
@@ -101,7 +100,8 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .w(RIGHT_W)
         .h_full()
         .min_h(0.0)
-        .fill(t.card)
+        .fill(t.app)
+        .border_sides([0.0, 0.0, 0.0, 1.0], t.separator)
         .clip_rounded(0.0)
         .child(cards)
 }

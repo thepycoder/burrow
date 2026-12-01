@@ -7,6 +7,7 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 - **M1 (daemon + Claude adapter) is done**, with tests. It was verified against the real `claude` (2.1.331 on the laptop, 2.1.333 in the cloud), both through the mock Messages API and with a real login (haiku).
 - **M2 (the v1 UI) is done** on Rune: every item of SPEC §6 except mobile polish (details under "UI" below). The window runs natively on Wayland (KDE Plasma).
 - **Mirroring Claude Code (new, D14).** Every Claude Code session shows in Burrow as a tree, grouped by project, and stays in sync (new sessions, titles, recency, and open transcripts live), so switching between Claude Code and Burrow is instant. On the laptop: 227 sessions (~700 MB) mirror in ~3 s on first start; the daemon stays at ~37 MB of memory.
+- **Look and feel (new).** A warm, layered theme (`ui/theme.rs`): darker sidebars, lighter cards and inputs, soft text tones, one orange accent from the app icon for primary actions. An icon set (`ui/icons.rs`), serif replies (setting), a Claude-style composer with attachments and a model picker, and tool calls folded into collapsible activity blocks.
 - **Checkpoint branches (new, D13).** Fork from the end of a turn without a highlight, keeping the parent as it is. This works in the protocol, store, daemon, debug client and UI.
 - **M3:** the MCP tree tools are done. The web transport is written but not yet compiled for wasm: the laptop has no `wasm32` target (see M0-CHECKLIST 5b).
 - **M0:** checks 1–5 (desktop) and 6a passed on the laptop. 6b (whether Burrow sessions show in `claude --resume` and the desktop app) and 5b (phone) need you.
@@ -20,8 +21,8 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 | `burrow-protocol` | Wire types (SPEC §8), the colour palette and assignment rules (§6.4), and the fork-prompt format (§5.4). serde only, so it builds for wasm. | 11 |
 | `burrow-adapter` | `AgentAdapter` trait plus the Claude implementation: the `claude -p` stream-json driver (start, resume, fork, permissions over stdio, interrupt), a JSONL transcript parser, and the fork-point rules of §5.3. | 20 unit + 3 live |
 | `fake-claude` | Test double for the CLI, modelled on observed 2.1.333 behaviour. Prompt directives `[[long]] [[slow]] [[tool:CMD]] [[question]] [[thinking]] [[reply:…]] [[error]] [[crash]]`. | via others |
-| `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, `burrowd mcp`, `doctor`, `token --qr`. | 6 unit + 12 integration (+1 real-claude) |
-| `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 27 |
+| `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, `burrowd mcp`, `doctor`, `token --qr`. | 7 unit + 13 integration (+1 real-claude) |
+| `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 28 |
 | `burrow-debug` | Terminal client: `tree`, `new`, `send`, `show`, `fork`, `checkpoint`, `allow`/`deny`, `bring-back`, `import`, `watch`, … | manual e2e |
 | `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`; it also builds with Arch's system Rust 1.100). Native window, web transport (`src/web.rs`, wasm only), synthesized cue sound (`src/chime.rs`). | 1 unit + 11 headless |
 | `tools/mock-anthropic` | Messages API mock for driving the real `claude` without a login. | — |
@@ -150,6 +151,7 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
   - `Error` carries `code` and `thread`.
 - `seq` is per connection, not global. There is no replay in v1, so a global sequence bought nothing and was racy.
 - No `CLAUDE_CODE_ENTRYPOINT` is set by default; records say `sdk-cli`. Whether the sessions list in `claude --resume` is M0-CHECKLIST 6b. `BURROW_CLAUDE_ENTRYPOINT` overrides it.
+- **`ClientMsg::SetModel { thread, model }`**: stores the model and stops an idle `claude` (a busy one when its turn ends), so the next turn resumes with the new `--model`. Settings `reply_font` (`serif`/`sans`) is UI-only.
 - **Mirroring (D14)** was added on the user's request: the `mirror_sessions` setting, `DaemonConfig::mirror_sessions` (the integration tests turn it off, except `mirrors_claude_code_sessions`), and `Daemon::snapshot_threads`.
 - **Checkpoint branches (D13)** were added on the user's request: `ClientMsg::Checkpoint { parent, at, text }`, `Anchor.checkpoint` (wire field omitted when false), an `anchor.checkpoint` column, and the unique-passage index made partial (`WHERE checkpoint = 0`). `Store::open` migrates older databases.
 - A transcript's display unit is one **record**, i.e. one content block. A selection that crosses two assistant text blocks is not one anchor. In practice a reply's prose is a single text block.
@@ -171,6 +173,10 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
 - Cues: window title `(n) Burrow`; a subtle synthesized chime when a thread that isn't on screen finishes or needs input (setting) [§6.7].
 - AskUserQuestion form. The answer shape `updated_input = {...input, answers: {question: label}}` was **verified against real `claude` 2.1.331**: it replied "Your questions have been answered: …".
 - Checkpoint branches: ⑂ Branch from here, branch-point rows with chips, cards, labels [§6.2b].
+- Theme (`ui/theme.rs`): `theme(dark)` gives layered surfaces (`app` < `bg` < `card` < `raised`), three text tones and an accent. Controls are `primary` (accent fill), `secondary` (outlined), `ghost`, `icon_button`, `send_button` and `pill`. `markdown(theme, serif)` styles messages through a `Kit` built from the palette, so tables and code blocks match. Colours are sRGB hex converted with `rune::color::hex` (Rune works in linear light).
+- Activity blocks: `view::transcript_items` folds runs of thinking and tool calls into one `Activity`, pairs each call with its result by `tool_use_id`, shortens `mcp__server__tool` to `tool`, and previews results with whitespace collapsed (no more lone `[`). Blocks are collapsed by default (`State::open_activity`); while a turn runs, the block shows the running step.
+- Composer: rounded card with the input, attach (native file picker; files are sent as absolute paths for Claude to read with its tools), a model pill (`ClientMsg::SetModel`, or the model for a new session), Branch from here, Stop and a round Send button.
+- Sign-in problems: the daemon's startup check result is re-checked whenever a window connects and shown as a banner. A turn failing with an auth error gets "run `claude auth login`" appended. API-error notices are not repeated under the error block.
 - Left bar for hundreds of sessions: a filter box (titles, branch questions and quotes, folders) and trees grouped by project. Only the focused project is open by default, showing 8 trees with "Show all n" [§6.5, D14].
 - "Copy resume command" in the header copies `cd <cwd> && claude --resume <id>`, to continue the same session in a terminal.
 - Phone layout below 760 pt: no right bar, left bar as a drawer, highlights open children full screen [§6.10].
@@ -188,7 +194,9 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
    - A session that is mid-turn in the desktop app shows as idle in Burrow.
    - Sending to it from Burrow at the same moment would run two `claude` processes on one session. Burrow could detect "active elsewhere" from recent writes without a finished turn.
    - Desktop forks and `/clear` (`derived-from` records) appear as separate trees rather than nested.
-6. Checkpoints can only be taken from the latest turn in the UI. The protocol's `at` supports earlier turns; a per-turn ⑂ affordance could expose it.
+6. Checkpoints can only be taken from the latest turn in the UI.
+7. **Attachments** are file paths, so they only work where the daemon runs (the desktop). The phone needs real uploads: send bytes to the daemon, which saves them under the session's cwd. The model list (Opus, Sonnet, Haiku) is fixed.
+8. **Window icon:** Rune has no window-icon API. On Wayland the taskbar icon comes from `burrow.desktop` via the app id `burrow`; Rune's own title bar shows none. The protocol's `at` supports earlier turns; a per-turn ⑂ affordance could expose it.
 
 **Selection mapping** (`burrow_client::locate`) aligns the toolkit's rendered selection text against a pulldown-cmark projection of the source. It ignores whitespace and Rune's inline-code padding, and handles inline markup, lists, code and tables. When the selected text occurs more than once, it uses the top-level block index from Rune's element path (`b{i}`) as a hint. If you meet a case it gets wrong, add a unit test in `locate.rs`. The headless tests in `crates/burrow-ui/tests/headless.rs` show how to drive a real drag, clicks and wheel scrolling. Mutate state there through `rt.update(..)`, not `rt.state` directly, or the view won't re-run.
 

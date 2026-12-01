@@ -82,6 +82,9 @@ impl Default for ClaudeConfig {
     }
 }
 
+/// Shown when `claude` isn't signed in (or its login expired).
+pub const SIGN_IN_PROBLEM: &str = "The Claude CLI isn't signed in, so Burrow can't run turns. Run `claude auth login` in a terminal (or start `claude` and type /login), then send your message again.";
+
 pub struct ClaudeAdapter {
     pub cfg: ClaudeConfig,
     summary_cache: Mutex<HashMap<PathBuf, (SystemTime, u64, SessionSummary)>>,
@@ -368,8 +371,7 @@ impl AgentAdapter for ClaudeAdapter {
         if let Some((ok, _)) = self.run_capture(&["auth", "status"]).await {
             st.logged_in = Some(ok);
             if !ok {
-                st.problems
-                    .push("claude is not signed in; run `claude auth login`".into());
+                st.problems.push(SIGN_IN_PROBLEM.into());
             }
         }
         st

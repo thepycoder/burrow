@@ -1186,6 +1186,48 @@ async fn sessions_continued_outside_burrow_refresh() {
     assert!(n > before);
 }
 
+#[tokio::test]
+async fn switching_models_restarts_the_process() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    assert_eq!(
+        h.daemon.live_count(),
+        1,
+        "idle process kept for the next turn"
+    );
+    c.request(ClientMsg::SetModel {
+        thread: root.clone(),
+        model: Some("haiku".into()),
+    })
+    .await;
+    let t = c.wait_thread(&root, |t| t.model.is_some()).await;
+    assert_eq!(t.model.as_deref(), Some("haiku"));
+    assert_eq!(h.daemon.live_count(), 0, "stopped so --model applies");
+    // The next message resumes the session with the new model.
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "second".into(),
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await);
+    let msgs = c.open(&root).await;
+    assert!(
+        assistant_text(&msgs)
+            .last()
+            .unwrap()
+            .contains("I see 2 user texts")
+    );
+    // Back to the default.
+    c.request(ClientMsg::SetModel {
+        thread: root.clone(),
+        model: None,
+    })
+    .await;
+    c.wait_thread(&root, |t| t.model.is_none()).await;
+}
+
 /// Runs one turn of `claude` outside Burrow: a new session `sid` (or a
 /// resumed one with `resume`) in the harness cwd.
 async fn outside_turn(h: &Harness, sid: &str, resume: bool, text: &str) {

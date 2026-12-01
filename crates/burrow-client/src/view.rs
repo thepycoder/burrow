@@ -166,6 +166,185 @@ pub fn highlight_at(
         .map(|c| c.id.clone())
 }
 
+// ---------------------------------------------------------------- transcript items
+
+/// What the conversation draws: messages, with runs of thinking and tool
+/// steps folded into one collapsible activity block (like Claude's apps).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item<'a> {
+    Message(&'a burrow_protocol::Message),
+    Activity(Activity),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Activity {
+    /// Stable key: the uuid of the first step's message.
+    pub key: String,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Thinking {
+        text: String,
+    },
+    Tool {
+        /// Readable tool name: `mcp__kagi__kagi_search` → `kagi_search`.
+        name: String,
+        /// The MCP server, for `mcp__<server>__<tool>`.
+        server: Option<String>,
+        /// What it was called with (the summary minus the name).
+        detail: String,
+        /// Result preview (whitespace collapsed) and whether it failed;
+        /// `None` while the tool runs.
+        result: Option<(String, bool)>,
+    },
+}
+
+impl Activity {
+    pub fn tool_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| matches!(s, Step::Tool { .. }))
+            .count()
+    }
+
+    /// One line for the collapsed block, e.g. "Used 4 tools · kagi_search, navigate".
+    pub fn summary(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for s in &self.steps {
+            if let Step::Tool { name, .. } = s
+                && !names.contains(&name.as_str())
+            {
+                names.push(name);
+            }
+        }
+        let n = self.tool_count();
+        let thought = self
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::Thinking { .. }));
+        match (n, thought) {
+            (0, _) => "Thought".into(),
+            (n, _) => {
+                let shown: Vec<&str> = names.iter().take(3).copied().collect();
+                let more = if names.len() > 3 { ", \u{2026}" } else { "" };
+                let verb = if thought { "Thought, used" } else { "Used" };
+                let tools = if n == 1 {
+                    "tool".to_string()
+                } else {
+                    format!("{n} tools")
+                };
+                let tools = if n == 1 { format!("1 {tools}") } else { tools };
+                format!("{verb} {tools} \u{00b7} {}{more}", shown.join(", "))
+            }
+        }
+    }
+
+    /// The step still running, if any (a tool call without its result).
+    pub fn running(&self) -> Option<&Step> {
+        self.steps
+            .iter()
+            .rev()
+            .find(|s| matches!(s, Step::Tool { result: None, .. }))
+    }
+}
+
+/// `mcp__server__tool` → (Some(server), tool); anything else is kept.
+pub fn tool_name(raw: &str) -> (Option<String>, String) {
+    if let Some(rest) = raw.strip_prefix("mcp__")
+        && let Some((server, tool)) = rest.split_once("__")
+    {
+        return (Some(server.to_string()), tool.to_string());
+    }
+    (None, raw.to_string())
+}
+
+/// Whitespace collapsed to single spaces, cut at `max` characters.
+pub fn one_line(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        let mut out: String = flat.chars().take(max.saturating_sub(1)).collect();
+        out.push('\u{2026}');
+        out
+    }
+}
+
+pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item<'_>> {
+    use burrow_protocol::MessageKind;
+    let mut out: Vec<Item> = Vec::new();
+    // tool_use_id of each step of the activity being built (None: thinking).
+    let mut ids: Vec<Option<String>> = Vec::new();
+    for m in messages {
+        let (step, id) = match &m.kind {
+            MessageKind::Text | MessageKind::Notice => {
+                out.push(Item::Message(m));
+                ids.clear();
+                continue;
+            }
+            MessageKind::ToolResult {
+                tool_use_id,
+                is_error,
+            } => {
+                // A result fills in its call: by id, else the last open call.
+                if let Some(Item::Activity(a)) = out.last_mut() {
+                    let pos = ids
+                        .iter()
+                        .position(|i| i.as_deref() == Some(tool_use_id.as_str()))
+                        .or_else(|| {
+                            a.steps
+                                .iter()
+                                .rposition(|s| matches!(s, Step::Tool { result: None, .. }))
+                        });
+                    if let Some(Step::Tool { result, .. }) = pos.and_then(|p| a.steps.get_mut(p)) {
+                        *result = Some((one_line(&m.markdown, 220), *is_error));
+                    }
+                }
+                continue;
+            }
+            MessageKind::Thinking => (
+                Step::Thinking {
+                    text: m.markdown.clone(),
+                },
+                None,
+            ),
+            MessageKind::ToolUse { tool_use_id, name } => {
+                let (server, tool) = tool_name(name);
+                let detail = m
+                    .markdown
+                    .strip_prefix(name.as_str())
+                    .map(|r| r.strip_prefix(':').unwrap_or(r))
+                    .unwrap_or(&m.markdown)
+                    .trim()
+                    .to_string();
+                (
+                    Step::Tool {
+                        name: tool,
+                        server,
+                        detail,
+                        result: None,
+                    },
+                    Some(tool_use_id.clone()),
+                )
+            }
+        };
+        match out.last_mut() {
+            Some(Item::Activity(a)) => a.steps.push(step),
+            _ => {
+                ids.clear();
+                out.push(Item::Activity(Activity {
+                    key: m.uuid.clone(),
+                    steps: vec![step],
+                }));
+            }
+        }
+        ids.push(id);
+    }
+    out
+}
+
 // ---------------------------------------------------------------- left bar (§6.5)
 
 #[derive(Debug, Clone, PartialEq)]
@@ -636,6 +815,94 @@ mod tests {
             ],
         });
         m
+    }
+
+    #[test]
+    fn activity_groups_tools_and_thinking() {
+        use burrow_protocol::{Message, MessageKind};
+        let mk = |uuid: &str, kind: MessageKind, md: &str| Message {
+            kind,
+            ..text(uuid, Role::Assistant, md)
+        };
+        let msgs = vec![
+            text("u1", Role::User, "find shelly prices"),
+            mk("t1", MessageKind::Thinking, "Let me search."),
+            mk(
+                "c1",
+                MessageKind::ToolUse {
+                    tool_use_id: "a".into(),
+                    name: "mcp__kagi__kagi_search".into(),
+                },
+                "mcp__kagi__kagi_search: Shelly 1PM kopen",
+            ),
+            mk(
+                "c2",
+                MessageKind::ToolUse {
+                    tool_use_id: "b".into(),
+                    name: "Bash".into(),
+                },
+                "Bash: ls",
+            ),
+            mk(
+                "r2",
+                MessageKind::ToolResult {
+                    tool_use_id: "b".into(),
+                    is_error: true,
+                },
+                "no such\n  file",
+            ),
+            mk(
+                "r1",
+                MessageKind::ToolResult {
+                    tool_use_id: "a".into(),
+                    is_error: false,
+                },
+                "[\n  {\n    \"count\": 8\n  }\n]",
+            ),
+            text("a1", Role::Assistant, "Here are prices."),
+            mk(
+                "c3",
+                MessageKind::ToolUse {
+                    tool_use_id: "c".into(),
+                    name: "Read".into(),
+                },
+                "Read",
+            ),
+        ];
+        let items = transcript_items(&msgs);
+        assert_eq!(items.len(), 4);
+        let Item::Activity(a) = &items[1] else {
+            panic!()
+        };
+        assert_eq!(a.key, "t1");
+        assert_eq!(a.tool_count(), 2);
+        assert_eq!(
+            a.steps[1],
+            Step::Tool {
+                name: "kagi_search".into(),
+                server: Some("kagi".into()),
+                detail: "Shelly 1PM kopen".into(),
+                result: Some(("[ { \"count\": 8 } ]".into(), false)),
+            },
+            "results pair by id and show their content, not a lone bracket"
+        );
+        assert!(
+            matches!(&a.steps[2], Step::Tool { result: Some((r, true)), .. } if r == "no such file")
+        );
+        assert_eq!(
+            a.summary(),
+            "Thought, used 2 tools \u{00b7} kagi_search, Bash"
+        );
+        assert!(a.running().is_none());
+        let Item::Activity(b) = &items[3] else {
+            panic!()
+        };
+        assert!(
+            b.running().is_some(),
+            "a call without a result is still running"
+        );
+        assert_eq!(b.summary(), "Used 1 tool \u{00b7} Read");
+        assert_eq!(tool_name("Bash"), (None, "Bash".to_string()));
     }
 
     #[test]

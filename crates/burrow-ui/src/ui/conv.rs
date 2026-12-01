@@ -5,21 +5,22 @@
 
 use std::collections::HashMap;
 
+use super::theme::{self as th, ty};
 use burrow_client::locate;
 use burrow_client::selection::{self, SelectionError};
 use burrow_client::view::{self, HighlightKind};
+use burrow_protocol::settings::REPLY_FONT;
 use burrow_protocol::{
     ClientMsg, DeltaKind, Message, MessageKind, PermissionRequest, Role, Thread, ThreadState,
 };
-use rune::tok::{self, type_};
 use rune::{
-    Cursor, Cx, El, ElementInfo, ScrollPos, ScrollSpec, SelectionChange, Tx, col, el, row, text,
-    text_input,
+    Cursor, Cx, El, ElementInfo, ScrollPos, ScrollSpec, SelectionChange, TextStyle, Tx, col, el,
+    icon, row, text, text_input,
 };
 use rune_kit::markdown::{Highlight, Markdown, MarkdownStyle};
 use serde_json::Value;
 
-use super::{button, dot, link, rgb, state_color, thread_color};
+use super::{dot, icons, link, rgb, thread_color};
 use crate::State;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ fn pulse_alpha(base: f32, p: f32) -> f32 {
 }
 
 pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let mut pane = col()
         .key(format!("pane-{}", thread))
         .grow(1.0)
@@ -82,7 +83,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                 .center_y()
                 .child(
                     text(label)
-                        .font(type_::LABEL)
+                        .font(ty::UI)
                         .color(t.text_secondary)
                         .truncate()
                         .grow(1.0)
@@ -124,41 +125,112 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                 .map(|p| view::label(p, 8))
                 .unwrap_or_default();
             text(format!(
-                "\u{2442} Checkpoint branch \u{2014} continues from the end of {parent}"
+                "Checkpoint branch \u{2014} continues from the end of {parent}"
             ))
+            .font(ty::UI)
             .color(t.text_secondary)
             .wrap()
         } else {
-            text(a.quote.clone()).color(t.text_secondary).wrap()
+            text(a.quote.clone())
+                .font(
+                    TextStyle::new(15.0, 400.0)
+                        .lh(23.0)
+                        .family(th::SERIF)
+                        .italic(),
+                )
+                .color(t.text_secondary)
+                .wrap()
         };
         conv = conv.child(
             row()
                 .key("pinned-quote")
-                .gap(10.0)
+                .gap(12.0)
+                .padding(12.0)
+                .px(14.0)
+                .radius(12.0)
+                .fill(bar.alpha(0.08))
                 .child(el().w(3.0).h_full().radius(1.5).fill(bar))
-                .child(pinned.grow(1.0).min_w(0.0)),
+                .child(
+                    col()
+                        .gap(4.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(icon(&icons::BRANCH, 13.0).color(t.text3))
+                                .child(text("Branched from").font(ty::SMALL).color(t.text3)),
+                        )
+                        .child(pinned),
+                ),
         );
     }
     let hl = view::highlights(&s.model, thread);
     let checkpoints = view::checkpoints(&s.model, thread);
     let tr = s.model.transcript(thread);
+    let serif = s.model.setting(REPLY_FONT) != "sans";
+    let reply_md = th::markdown(&t, serif);
+    let prompt_md = th::markdown(&t, false);
+    // The failed turn's notice is shown once, in the error block below.
+    let error_text = th
+        .filter(|x| x.state == ThreadState::Error)
+        .and_then(|x| x.error.clone());
     if let Some(tr) = tr {
-        for m in &tr.messages {
-            let spans = hl.get(&m.uuid).map(Vec::as_slice).unwrap_or(&[]);
-            conv = conv.child(message(s, thread, m, spans, dark));
-            if let Some(kids) = checkpoints.get(&m.uuid) {
-                conv = conv.child(checkpoint_row(s, &m.uuid, kids, dark));
+        for item in view::transcript_items(&tr.messages) {
+            match item {
+                view::Item::Activity(a) => {
+                    let open = s.open_activity.contains(&a.key);
+                    conv = conv.child(activity(&a, open, &t));
+                }
+                view::Item::Message(m) => {
+                    if m.kind == MessageKind::Notice
+                        && error_text
+                            .as_deref()
+                            .is_some_and(|e| e.contains(m.markdown.trim()))
+                    {
+                        continue;
+                    }
+                    let spans = hl.get(&m.uuid).map(Vec::as_slice).unwrap_or(&[]);
+                    let md = if m.role == Role::User {
+                        &prompt_md
+                    } else {
+                        &reply_md
+                    };
+                    conv = conv.child(message(s, thread, m, spans, md, &t));
+                    if let Some(kids) = checkpoints.get(&m.uuid) {
+                        conv = conv.child(checkpoint_row(s, &m.uuid, kids, dark));
+                    }
+                }
             }
         }
         for l in &tr.live {
-            let md = Markdown::new(l.text.clone())
-                .streaming(!l.done)
-                .selectable(true)
-                .render(&MarkdownStyle::neutral(dark));
             let body = if l.kind == DeltaKind::Thinking {
-                el().opacity(0.6).child(md)
+                let tail: String = {
+                    let flat = view::one_line(&l.text, usize::MAX);
+                    let n = flat.chars().count();
+                    flat.chars().skip(n.saturating_sub(180)).collect()
+                };
+                col()
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .gap(7.0)
+                            .center_y()
+                            .child(icon(&icons::SPARK, 15.0).color(t.accent))
+                            .child(
+                                text("Thinking\u{2026}")
+                                    .font(ty::UI)
+                                    .color(t.text_secondary)
+                                    .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.45, 1.0)),
+                            ),
+                    )
+                    .child(text(tail).font(ty::SMALL).color(t.text3).wrap().px(22.0))
             } else {
-                md
+                Markdown::new(l.text.clone())
+                    .streaming(!l.done)
+                    .selectable(true)
+                    .render(&reply_md)
             };
             conv = conv.child(body.key(format!("live-{}", l.live_id)));
         }
@@ -170,10 +242,10 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             } else {
                 "Nothing here yet."
             };
-            conv = conv.child(text(note).color(t.text_secondary));
+            conv = conv.child(text(note).font(ty::UI).color(t.text3));
         }
     } else {
-        conv = conv.child(text("Loading\u{2026}").color(t.text_secondary));
+        conv = conv.child(text("Loading\u{2026}").font(ty::UI).color(t.text3));
     }
     if let Some(kids) = checkpoints.get("") {
         conv = conv.child(checkpoint_row(s, "end", kids, dark));
@@ -186,23 +258,13 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                 permission_card(thread, p, dark)
             });
         }
-        if th.state == ThreadState::Error {
-            conv = conv.child(
-                text(format!(
-                    "\u{26a0} {}",
-                    th.error.as_deref().unwrap_or("The last turn failed.")
-                ))
-                .font(type_::LABEL)
-                .color(state_color(ThreadState::Error, dark))
-                .wrap(),
-            );
+        if let Some(e) = &error_text {
+            conv = conv.child(error_block(e, &t));
         }
         if th.state == ThreadState::Running && tr.is_some_and(|t| t.live.is_empty()) {
-            conv = conv.child(
-                text("\u{2026}")
-                    .color(t.text_secondary)
-                    .looping(rune::LoopSpec::opacity(1.2, 0.0, 0.2, 1.0)),
-            );
+            conv = conv.child(row().gap(5.0).padding(4.0).children((0..3).map(|i| {
+                dot(t.text3, 6.0).looping(rune::LoopSpec::opacity(1.2, i as f64 * 0.2, 0.2, 1.0))
+            })));
         }
     }
     // Unread dots at the end of done & unread highlights (SPEC §6.3).
@@ -272,8 +334,15 @@ fn right_bar_sync(s: &State, cx: &mut Cx<State>, thread: &str) -> impl Fn(Scroll
     }
 }
 
-fn message(s: &State, thread: &str, m: &Message, spans: &[view::HighlightSpan], dark: bool) -> El {
-    let t = tok::theme(dark);
+fn message(
+    s: &State,
+    thread: &str,
+    m: &Message,
+    spans: &[view::HighlightSpan],
+    md_style: &MarkdownStyle,
+    t: &th::Theme,
+) -> El {
+    let dark = t.dark;
     match &m.kind {
         MessageKind::Text => {
             let items: Vec<(std::ops::Range<usize>, Highlight)> = spans
@@ -301,49 +370,214 @@ fn message(s: &State, thread: &str, m: &Message, spans: &[view::HighlightSpan], 
             let md = Markdown::new(m.markdown.clone())
                 .selectable(true)
                 .highlights(items)
-                .render(&MarkdownStyle::neutral(dark))
+                .render(md_style)
                 .key(md_key(&m.uuid));
             let bubble = if m.role == Role::User {
-                el().padding(10.0).radius(8.0).fill(t.card).child(md)
+                // Prompts sit in a soft bubble on the right, like Claude's apps.
+                row().w_full().child(el().grow(1.0)).child(
+                    el().padding(11.0)
+                        .px(15.0)
+                        .radius(16.0)
+                        .fill(t.raised)
+                        .max_w(620.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(md),
+                )
             } else {
                 md
             };
-            let (uuid, th) = (m.uuid.clone(), thread.to_string());
-            let (uuid2, th2) = (m.uuid.clone(), thread.to_string());
+            let (uuid, thr) = (m.uuid.clone(), thread.to_string());
+            let (uuid2, thr2) = (m.uuid.clone(), thread.to_string());
             let mut wrap = el().w_full().child(bubble).on_selection_change(
                 move |s: &mut State, ch: &SelectionChange, _tx: &mut Tx| {
-                    on_selection(s, &th, &uuid, ch)
+                    on_selection(s, &thr, &uuid, ch)
                 },
             );
             if !spans.is_empty() {
                 wrap = wrap
-                    .on_press_tx(move |s: &mut State, tx: &mut Tx| on_press(s, &th2, &uuid2, tx));
+                    .on_press_tx(move |s: &mut State, tx: &mut Tx| on_press(s, &thr2, &uuid2, tx));
             }
             wrap
         }
-        MessageKind::Thinking => text(view::words(&m.markdown, 30))
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary)
-            .wrap(),
-        MessageKind::ToolUse { .. } => text(format!("\u{2192} {}", m.markdown))
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary)
-            .truncate(),
-        MessageKind::ToolResult { is_error, .. } => {
-            let first = m.markdown.lines().next().unwrap_or("").to_string();
-            text(format!(
-                "{} {first}",
-                if *is_error { "\u{2717}" } else { "\u{2713}" }
-            ))
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary)
-            .truncate()
+        // Thinking and tools are folded into activity blocks before this.
+        MessageKind::Thinking | MessageKind::ToolUse { .. } | MessageKind::ToolResult { .. } => {
+            el()
         }
-        MessageKind::Notice => text(m.markdown.clone())
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary)
-            .wrap(),
+        MessageKind::Notice => row()
+            .gap(8.0)
+            .center_y()
+            .child(el().h(1.0).grow(1.0).fill(t.separator))
+            .child(
+                text(view::one_line(&m.markdown, 160))
+                    .font(ty::SMALL)
+                    .color(t.text3)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(el().h(1.0).grow(1.0).fill(t.separator)),
     }
+}
+
+/// A run of thinking and tool steps: one line when folded ("Used 4 tools ·
+/// kagi_search, navigate"), each step with its result when open.
+fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
+    let key = a.key.clone();
+    let running = a.running();
+    let glyph = if a.tool_count() == 0 {
+        &icons::SPARK
+    } else {
+        &icons::TOOL
+    };
+    let mut head = row()
+        .key(format!("activity-{}", a.key))
+        .gap(8.0)
+        .padding(6.0)
+        .px(10.0)
+        .radius(10.0)
+        .center_y()
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(if open { "Hide steps" } else { "Show steps" })
+        .on_press(move |s: &mut State| {
+            if !s.open_activity.remove(&key) {
+                s.open_activity.insert(key.clone());
+            }
+        })
+        .child(icon(glyph, 15.0).color(if running.is_some() { t.accent } else { t.text3 }));
+    let summary = match running {
+        Some(view::Step::Tool { name, detail, .. }) => {
+            format!("{name} \u{00b7} {}", view::one_line(detail, 80))
+        }
+        _ => a.summary(),
+    };
+    let mut label = text(summary)
+        .font(ty::UI)
+        .color(t.text_secondary)
+        .truncate()
+        .shrink()
+        .min_w(0.0);
+    if running.is_some() {
+        label = label.looping(rune::LoopSpec::opacity(1.6, 0.0, 0.5, 1.0));
+    }
+    head = head.child(label).child(
+        icon(
+            if open {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            },
+            14.0,
+        )
+        .color(t.text3),
+    );
+    let mut block = col().gap(2.0).child(row().child(head));
+    if open {
+        let mut steps = col()
+            .gap(8.0)
+            .padding(12.0)
+            .radius(12.0)
+            .fill(t.card)
+            .border(1.0, t.separator);
+        for step in &a.steps {
+            steps =
+                steps.child(match step {
+                    view::Step::Thinking { text: body } => col()
+                        .gap(3.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(icon(&icons::SPARK, 13.0).color(t.text3))
+                                .child(text("Thinking").font(ty::SMALL).color(t.text3)),
+                        )
+                        .child(
+                            text(body.trim().to_string())
+                                .font(ty::SMALL)
+                                .color(t.text_secondary)
+                                .wrap(),
+                        ),
+                    view::Step::Tool {
+                        name,
+                        server,
+                        detail,
+                        result,
+                    } => {
+                        let mut title = row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(text(name.clone()).font(ty::UI_STRONG).color(t.text));
+                        if let Some(sv) = server {
+                            title = title.child(text(sv.clone()).font(ty::SMALL).color(t.text3));
+                        }
+                        let mut c = col().gap(3.0).child(title);
+                        if !detail.is_empty() {
+                            c = c.child(
+                                text(view::one_line(detail, 300))
+                                    .font(ty::MONO)
+                                    .color(t.text_secondary)
+                                    .wrap(),
+                            );
+                        }
+                        c.child(match result {
+                            Some((preview, is_error)) => {
+                                row()
+                                    .gap(6.0)
+                                    .child(
+                                        icon(
+                                            if *is_error {
+                                                &icons::CLOSE
+                                            } else {
+                                                &icons::CHECK
+                                            },
+                                            13.0,
+                                        )
+                                        .color(if *is_error { t.danger } else { t.text3 }),
+                                    )
+                                    .child(
+                                        text(if preview.is_empty() {
+                                            "(no output)".to_string()
+                                        } else {
+                                            preview.clone()
+                                        })
+                                        .font(ty::MONO)
+                                        .color(if *is_error { t.danger } else { t.text3 })
+                                        .wrap()
+                                        .grow(1.0)
+                                        .min_w(0.0),
+                                    )
+                            }
+                            None => text("running\u{2026}")
+                                .font(ty::SMALL)
+                                .color(t.accent)
+                                .looping(rune::LoopSpec::opacity(1.4, 0.0, 0.4, 1.0)),
+                        })
+                    }
+                });
+        }
+        block = block.child(steps);
+    }
+    block
+}
+
+/// A failed turn: what happened and, when known, what to do.
+fn error_block(message: &str, t: &th::Theme) -> El {
+    row()
+        .key("turn-error")
+        .gap(10.0)
+        .padding(12.0)
+        .radius(12.0)
+        .fill(t.danger.alpha(0.10))
+        .border(1.0, t.danger.alpha(0.35))
+        .child(icon(&icons::WARNING, 17.0).color(t.danger))
+        .child(
+            Markdown::new(message.to_string())
+                .render(&th::markdown(t, false))
+                .grow(1.0)
+                .min_w(0.0),
+        )
 }
 
 /// Click on a message: if it lands on a highlight, open that thread
@@ -456,7 +690,7 @@ fn on_selection(s: &mut State, thread: &str, uuid: &str, ch: &SelectionChange) {
 
 /// Branch point after a turn: one chip per checkpoint branch forked there.
 fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let mut chips = row().gap(6.0).flex_wrap().grow(1.0).min_w(0.0);
     for k in kids {
         let style = view::HighlightStyle::for_thread(k);
@@ -472,8 +706,8 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
             .padding(6.0)
             .radius(12.0)
             .center_y()
-            .border(1.0, if flash { c } else { t.card_border })
-            .fill(if flash { c.alpha(0.25) } else { t.card })
+            .border(1.0, if flash { c } else { t.separator })
+            .fill(if flash { c.alpha(0.25) } else { t.raised })
             .hover_fill(t.hover)
             .cursor(Cursor::Pointer)
             .role("button")
@@ -485,16 +719,12 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
             .child(dot(c, 8.0))
             .child(
                 text(view::words(k.question.as_deref().unwrap_or("branch"), 7))
-                    .font(type_::LABEL)
+                    .font(ty::UI)
                     .color(t.text)
                     .truncate(),
             );
         if style.kind == HighlightKind::NeedsInput {
-            chip = chip.child(
-                text("needs input")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
-            );
+            chip = chip.child(text("needs input").font(ty::SMALL).color(t.text_secondary));
         }
         if style.dot {
             chip = chip.child(dot(c, 6.0));
@@ -506,45 +736,70 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(text("\u{2442}").font(type_::TITLE).color(t.text_secondary))
+        .child(icon(&icons::BRANCH, 16.0).color(t.text3))
         .child(chips)
 }
 
 fn permission_card(thread: &str, p: &PermissionRequest, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let (a, d) = (thread.to_string(), thread.to_string());
     let (ida, idd) = (p.id.clone(), p.id.clone());
     col()
         .key("permission")
-        .gap(8.0)
-        .padding(12.0)
-        .radius(8.0)
-        .border(1.0, t.card_border)
-        .child(text(format!("Allow {}?", p.summary)).color(t.text).wrap())
+        .gap(10.0)
+        .padding(14.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(1.0, t.accent.alpha(0.5))
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::TOOL, 16.0).color(t.accent))
+                .child(
+                    text("Claude wants to run a tool")
+                        .font(ty::UI_STRONG)
+                        .color(t.text),
+                ),
+        )
+        .child(
+            text(p.summary.clone())
+                .font(ty::MONO)
+                .color(t.text_secondary)
+                .wrap()
+                .padding(8.0)
+                .px(10.0)
+                .radius(8.0)
+                .fill(t.raised),
+        )
         .child(
             row()
                 .gap(8.0)
                 .child(
-                    button("Allow", "perm-allow", dark).on_press(move |s: &mut State| {
-                        s.send(ClientMsg::AnswerPermission {
-                            thread: a.clone(),
-                            req_id: ida.clone(),
-                            allow: true,
-                            updated_input: None,
-                            message: None,
-                        });
-                    }),
+                    th::primary("Allow", Some(&icons::CHECK), "perm-allow", &t).on_press(
+                        move |s: &mut State| {
+                            s.send(ClientMsg::AnswerPermission {
+                                thread: a.clone(),
+                                req_id: ida.clone(),
+                                allow: true,
+                                updated_input: None,
+                                message: None,
+                            });
+                        },
+                    ),
                 )
                 .child(
-                    button("Deny", "perm-deny", dark).on_press(move |s: &mut State| {
-                        s.send(ClientMsg::AnswerPermission {
-                            thread: d.clone(),
-                            req_id: idd.clone(),
-                            allow: false,
-                            updated_input: None,
-                            message: None,
-                        });
-                    }),
+                    th::secondary("Deny", Some(&icons::CLOSE), "perm-deny", &t).on_press(
+                        move |s: &mut State| {
+                            s.send(ClientMsg::AnswerPermission {
+                                thread: d.clone(),
+                                req_id: idd.clone(),
+                                allow: false,
+                                updated_input: None,
+                                message: None,
+                            });
+                        },
+                    ),
                 ),
         )
 }
@@ -608,13 +863,14 @@ pub(crate) fn answers(s: &State, p: &PermissionRequest) -> Value {
 }
 
 fn question_card(s: &State, thread: &str, p: &PermissionRequest, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let mut card = col()
         .key("question")
-        .gap(10.0)
-        .padding(12.0)
-        .radius(8.0)
-        .border(1.0, t.card_border);
+        .gap(12.0)
+        .padding(14.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(1.0, t.accent.alpha(0.5));
     let qs = questions(&p.input);
     let mut picks_map: HashMap<usize, Vec<String>> = HashMap::new();
     for (i, q) in qs.iter().enumerate() {
@@ -649,7 +905,7 @@ fn question_card(s: &State, thread: &str, p: &PermissionRequest, dark: bool) -> 
         if !q.header.is_empty() {
             block = block.child(
                 text(q.header.clone())
-                    .font(type_::SECTION)
+                    .font(ty::SECTION)
                     .color(t.text_secondary),
             );
         }
@@ -665,20 +921,21 @@ fn question_card(s: &State, thread: &str, p: &PermissionRequest, dark: bool) -> 
         if !descs.is_empty() {
             block = block.child(
                 text(descs.join("  \u{00b7}  "))
-                    .font(type_::MONO_CAPTION)
+                    .font(ty::SMALL)
                     .color(t.text_secondary)
                     .wrap(),
             );
         }
         block = block.child(
-            text_input(&s.other[i], type_::BODY)
+            text_input(&s.other[i], ty::INPUT)
                 .key(format!("q{i}-other"))
                 .label("Other answer")
-                .placeholder("Other\u{2026}", t.text_secondary)
+                .placeholder("Other\u{2026}", t.text3)
                 .w_full()
-                .padding(6.0)
-                .radius(6.0)
-                .border(1.0, t.card_border)
+                .padding(7.0)
+                .px(10.0)
+                .radius(8.0)
+                .fill(t.raised)
                 .on_edit(move |s: &mut State| &mut s.other[i]),
         );
         card = card.child(block);
@@ -689,7 +946,7 @@ fn question_card(s: &State, thread: &str, p: &PermissionRequest, dark: bool) -> 
     let (th, th2) = (thread.to_string(), thread.to_string());
     let (req, req2) = (p.id.clone(), p.id.clone());
     let pending = p.clone();
-    let mut submit = button("Answer", "q-submit", dark);
+    let mut submit = th::primary("Answer", Some(&icons::CHECK), "q-submit", &t);
     if ready {
         submit = submit.on_press(move |s: &mut State| {
             let input = answers(s, &pending);

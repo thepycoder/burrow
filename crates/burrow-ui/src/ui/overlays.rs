@@ -2,15 +2,16 @@
 //! at a selection (SPEC §6.2), and the modal pages — New session (§6.5),
 //! Import (§6.5) and Settings (§7).
 
+use super::theme::{self as th, ty};
 use burrow_protocol::{ClientMsg, ImportableProject, settings};
-use rune::tok::{self, type_};
 use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
-use super::{button, choice, link};
+use super::{button, choice, icons, link};
 use crate::{AfterAck, Overlay, State};
 
 pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
     s.selection.as_ref()?;
+    let t = th::theme(dark);
     let rects = cx.selection_rects();
     let last = rects.last()?;
     let win = cx.layout("root").unwrap_or([0.0, 0.0, 1280.0, 800.0]);
@@ -20,8 +21,8 @@ pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
         .unwrap_or(180.0);
     let x = (last[0] + last[2] / 2.0 - w / 2.0).clamp(4.0, (win[2] - w - 4.0).max(4.0));
     let below = last[1] + last[3] + 6.0;
-    let y = if below + 40.0 > win[3] {
-        (rects.first().map(|r| r[1]).unwrap_or(last[1]) - 40.0).max(4.0)
+    let y = if below + 48.0 > win[3] {
+        (rects.first().map(|r| r[1]).unwrap_or(last[1]) - 48.0).max(4.0)
     } else {
         below
     };
@@ -31,21 +32,24 @@ pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
             .gap(6.0)
             .absolute(x, y)
             .keeps_text_selection()
+            .padding(4.0)
+            .radius(12.0)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .shadow(6.0, 18.0, t.shadow)
             .child(
-                button("Branch", "branch-btn", dark)
-                    .fill(tok::theme(dark).card)
+                th::primary("Branch", Some(&icons::BRANCH), "branch-btn", &t)
                     .on_press_tx(|s: &mut State, tx: &mut Tx| s.start_branch(tx)),
             )
             .child(
-                button("Explain this", "explain-btn", dark)
-                    .fill(tok::theme(dark).card)
+                th::ghost("Explain this", Some(&icons::SPARK), "explain-btn", &t)
                     .on_press_tx(|s: &mut State, tx: &mut Tx| s.explain(tx)),
             ),
     )
 }
 
 pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let (title, body) = match o {
         Overlay::NewSession => ("New session", new_session(s, dark)),
         Overlay::Import => ("Import a Claude Code session", import(s, dark)),
@@ -53,19 +57,20 @@ pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
     };
     let card = col()
         .key("modal")
-        .w(620.0)
-        .max_h(640.0)
+        .w(640.0)
+        .max_h(680.0)
         .min_h(0.0)
-        .gap(12.0)
-        .padding(18.0)
-        .radius(12.0)
+        .gap(14.0)
+        .padding(22.0)
+        .radius(16.0)
         .fill(t.card)
         .border(1.0, t.card_border)
+        .shadow(18.0, 48.0, t.shadow)
         .child(
             row()
                 .w_full()
                 .center_y()
-                .child(text(title).font(type_::TITLE).color(t.text).grow(1.0))
+                .child(text(title).font(ty::TITLE).color(t.text).grow(1.0))
                 .child(
                     link("\u{2715}", "modal-close", dark)
                         .label("Close")
@@ -116,7 +121,7 @@ fn ago(ms: i64) -> String {
 
 /// A directory as its name, with the full path under it.
 fn dir_label(cwd: &str, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let name = cwd
         .trim_end_matches('/')
         .rsplit('/')
@@ -128,23 +133,23 @@ fn dir_label(cwd: &str, dark: bool) -> El {
         .min_w(0.0)
         .child(
             text(name.to_string())
-                .font(type_::TITLE)
+                .font(ty::TITLE)
                 .color(t.text)
                 .truncate(),
         )
         .child(
             text(cwd.to_string())
-                .font(type_::MONO_CAPTION)
+                .font(ty::SMALL)
                 .color(t.text_secondary)
                 .truncate(),
         )
 }
 
 fn new_session(s: &State, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let mut c = col().w_full().gap(10.0).min_h(0.0).child(
         text("Pick a working directory. Claude Code runs there with your settings, CLAUDE.md, skills and MCP servers.")
-            .font(type_::LABEL)
+            .font(ty::UI)
             .color(t.text_secondary)
             .wrap(),
     );
@@ -154,22 +159,23 @@ fn new_session(s: &State, dark: bool) -> El {
             .gap(8.0)
             .center_y()
             .child(
-                text_input(&s.path_edit, type_::BODY)
+                text_input(&s.path_edit, ty::INPUT)
                     .key("path-input")
                     .label("Working directory")
-                    .placeholder("/path/to/project", t.text_secondary)
+                    .placeholder("/path/to/project", t.text3)
                     .grow(1.0)
                     .min_w(0.0)
-                    .padding(6.0)
-                    .radius(6.0)
-                    .border(1.0, t.card_border)
+                    .padding(8.0)
+                    .px(10.0)
+                    .radius(10.0)
+                    .fill(t.raised)
                     .on_edit(|s: &mut State| &mut s.path_edit)
                     .on_submit(|s: &mut State, tx: &mut Tx| {
                         let p = s.path_edit.text.clone();
                         s.begin_new_root(p, tx)
                     }),
             )
-            .child(button("Start here", "path-go", dark).on_press_tx(
+            .child(th::primary("Start here", None, "path-go", &t).on_press_tx(
                 |s: &mut State, tx: &mut Tx| {
                     let p = s.path_edit.text.clone();
                     s.begin_new_root(p, tx)
@@ -178,7 +184,7 @@ fn new_session(s: &State, dark: bool) -> El {
     );
     c = c.child(
         text("RECENT DIRECTORIES")
-            .font(type_::SECTION)
+            .font(ty::SECTION)
             .color(t.text_secondary),
     );
     let mut list = col().w_full().gap(2.0);
@@ -199,7 +205,7 @@ fn new_session(s: &State, dark: bool) -> El {
                         .child(dir_label(&p.cwd, dark))
                         .child(
                             text(ago(p.updated_at))
-                                .font(type_::MONO_CAPTION)
+                                .font(ty::SMALL)
                                 .color(t.text_secondary),
                         )
                         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
@@ -221,7 +227,7 @@ fn new_session(s: &State, dark: bool) -> El {
 }
 
 fn import(s: &State, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let mut list = col().w_full().gap(2.0);
     match &s.model.importable {
         None => list = list.child(text("Loading\u{2026}").color(t.text_secondary)),
@@ -253,7 +259,7 @@ fn import(s: &State, dark: bool) -> El {
                                 p.sessions.len(),
                                 ago(p.updated_at)
                             ))
-                            .font(type_::MONO_CAPTION)
+                            .font(ty::SMALL)
                             .color(t.text_secondary),
                         )
                         .on_press(move |s: &mut State| {
@@ -308,7 +314,7 @@ fn import(s: &State, dark: bool) -> El {
                                         } else {
                                             ses.title.clone()
                                         })
-                                        .font(type_::LABEL)
+                                        .font(ty::UI)
                                         .color(t.text)
                                         .truncate(),
                                     )
@@ -318,7 +324,7 @@ fn import(s: &State, dark: bool) -> El {
                                             ses.message_count,
                                             ago(ses.updated_at)
                                         ))
-                                        .font(type_::MONO_CAPTION)
+                                        .font(ty::SMALL)
                                         .color(t.text_secondary),
                                     ),
                             )
@@ -334,7 +340,7 @@ fn import(s: &State, dark: bool) -> El {
         .min_h(0.0)
         .child(
             text("Opening a session makes it a tree in Burrow. The original is never modified: branching from it forks a new session.")
-                .font(type_::LABEL)
+                .font(ty::UI)
                 .color(t.text_secondary)
                 .wrap(),
         )
@@ -356,7 +362,7 @@ fn setting_row(
     current: &str,
     dark: bool,
 ) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let mut opts = row().gap(6.0).flex_wrap();
     for (value, name) in options {
         let v = value.to_string();
@@ -381,11 +387,11 @@ fn setting_row(
         .gap(2.0)
         .grow(1.0)
         .min_w(0.0)
-        .child(text(label.to_string()).font(type_::LABEL).color(t.text));
+        .child(text(label.to_string()).font(ty::UI).color(t.text));
     if !note.is_empty() {
         info = info.child(
             text(note.to_string())
-                .font(type_::MONO_CAPTION)
+                .font(ty::SMALL)
                 .color(t.text_secondary)
                 .wrap(),
         );
@@ -400,7 +406,7 @@ fn setting_row(
 }
 
 fn settings_page(s: &State, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let t = th::theme(dark);
     let m = &s.model;
     let on_off = [("true", "On"), ("false", "Off")];
     col()
@@ -447,6 +453,14 @@ fn settings_page(s: &State, dark: bool) -> El {
             dark,
         ))
         .child(setting_row(
+            "Reply font",
+            "Claude's replies in a serif, like Claude's apps, or in the interface font.",
+            &[("serif", "Serif"), ("sans", "Sans")],
+            settings::REPLY_FONT,
+            m.setting(settings::REPLY_FONT),
+            dark,
+        ))
+        .child(setting_row(
             "Permission mode for new sessions",
             "Branches inherit their parent's mode.",
             &[
@@ -478,7 +492,7 @@ fn settings_page(s: &State, dark: bool) -> El {
         ))
         .child(
             text("Phone: run `burrowd serve --listen <tailscale-ip>:7878 --web-root target/web` and `burrowd token --qr`, then open the address on the phone.")
-                .font(type_::MONO_CAPTION)
+                .font(ty::SMALL)
                 .color(t.text_secondary)
                 .wrap(),
         )
