@@ -58,15 +58,19 @@ async fn start_server(
 
 impl Harness {
     async fn new() -> Self {
+        Self::with_config(|_| {}).await
+    }
+
+    async fn with_config(tweak: impl FnOnce(&mut DaemonConfig)) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("work");
         let data_dir = tmp.path().join("data");
         let claude_dir = tmp.path().join("claude");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(claude_dir.join("projects")).unwrap();
-        let daemon = Daemon::start(daemon_config(data_dir.clone(), claude_dir.clone()))
-            .await
-            .unwrap();
+        let mut cfg = daemon_config(data_dir.clone(), claude_dir.clone());
+        tweak(&mut cfg);
+        let daemon = Daemon::start(cfg).await.unwrap();
         let token = "test-token".to_string();
         let (addr, server) = start_server(daemon.clone(), token.clone()).await;
         Harness {
@@ -1067,4 +1071,111 @@ async fn sessions_continued_outside_burrow_refresh() {
     }
     let n = c.transcripts[&root].len();
     assert!(n > before);
+}
+
+/// `BURROW_REAL_CLAUDE=mock`: the daemon drives the real `claude` binary
+/// against tools/mock-anthropic (no login, no network). Checks forks, a
+/// deferred fork, and that claude loads `burrowd mcp` via --mcp-config.
+#[tokio::test]
+async fn real_claude_via_mock_api() {
+    if std::env::var("BURROW_REAL_CLAUDE").ok().as_deref() != Some("mock") {
+        eprintln!("skipped: set BURROW_REAL_CLAUDE=mock");
+        return;
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let logdir = tempfile::tempdir().unwrap();
+    let log = logdir.path().join("mock.log");
+    let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/mock-anthropic/server.mjs");
+    let mut mock = std::process::Command::new("node")
+        .arg(server)
+        .arg(port.to_string())
+        .env("MOCK_LOG", &log)
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let home = logdir.path().join("home");
+    std::fs::create_dir_all(home.join(".claude/projects")).unwrap();
+    let h = Harness::with_config(|cfg| {
+        cfg.claude.bin = std::env::var_os("BURROW_CLAUDE_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "claude".into());
+        cfg.claude.config_dir = Some(home.join(".claude"));
+        cfg.claude.env_clear = true;
+        cfg.claude.extra_env = vec![
+            ("HOME".into(), home.display().to_string()),
+            (
+                "ANTHROPIC_BASE_URL".into(),
+                format!("http://127.0.0.1:{port}"),
+            ),
+            ("ANTHROPIC_API_KEY".into(), "sk-ant-dummy".into()),
+            (
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+                "1".into(),
+            ),
+            ("DISABLE_TELEMETRY".into(), "1".into()),
+            ("DISABLE_AUTOUPDATER".into(), "1".into()),
+        ];
+    })
+    .await;
+    let mut c = h.client().await;
+
+    let root = new_root(&mut c, &h, "first question", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    let msgs = c.open(&root).await;
+    let reply = msgs
+        .iter()
+        .find(|m| m.role == Role::Assistant && m.kind == MessageKind::Text)
+        .unwrap()
+        .clone();
+    assert!(
+        reply.markdown.contains("I see 1 user texts"),
+        "{}",
+        reply.markdown
+    );
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "second question".into(),
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await);
+
+    let child = c
+        .ack_thread(fork_msg(&root, &reply, "Mock reply", "what about this?"))
+        .await;
+    assert!(!c.wait_turn(&child).await);
+    let cm = c.open(&child).await;
+    assert!(
+        cm[0].is_fork_prompt && cm[0].markdown == "what about this?",
+        "{cm:?}"
+    );
+    let r = assistant_text(&cm)[0];
+    assert!(
+        r.contains("I see 2 user texts: [first question | > Mock reply"),
+        "{r}"
+    );
+    assert!(!r.contains("second question"), "{r}");
+
+    // Tool call in auto mode: runs without a prompt.
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "now TOOL:touch made.txt".into(),
+    })
+    .await;
+    let t = h.daemon.thread(&root).unwrap();
+    assert_eq!(t.permission_mode.as_deref(), Some("auto"));
+    c.wait_turn(&root).await; // auto mode: no prompt, tool runs
+    assert!(h.cwd.join("made.txt").exists());
+
+    // claude loaded our MCP server: its tools reached the model.
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        logged.contains("mcp__burrow__burrow_tree"),
+        "burrow MCP tools were not offered to the model"
+    );
+    let _ = mock.kill();
 }
