@@ -139,6 +139,20 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
 - **Crashes and API errors** move the thread to `error`, with `Thread.error` set.
 - **Idle processes** are reaped after `idle_timeout_secs` (default 300) and resumed on the next message.
 - **Bring-back** runs a throwaway fork of the child with `--no-session-persistence` and the prompt `BRING_BACK_PROMPT`. The result arrives as `BringBackReady { parent, chip }`.
+- **Model, effort and ultracode change a live `claude` without a restart.** `SetModel`, `SetEffort` and `SetUltracode` are sent to a running process as control requests: `set_model`, and one `apply_flag_settings` each for `effortLevel` and `ultracode` (`SessionControl::set_model` / `apply_settings`, request ids `burrow-opt-…`). Only what changed is sent.
+  - An idle process gets them at once, a busy one when its turn ends. Held messages wait for claude's answer, or up to 30 s (`OPTION_ANSWER_TIMEOUT`).
+  - Going back to "no model" restarts the process, because `set_model(null)` ignores the user's settings.
+  - A refused model or effort change also restarts it, so the next message resumes with the new flags. A refused ultracode change is undone on the thread.
+  - Refusals and timeouts reach clients as `Error { req: None, code: Backend, thread }`.
+- **Ultracode** (Claude Code's standing multi-agent workflow mode) is per thread: `Thread.ultracode`, an `ultracode` column, `SetUltracode`, `NewSession.ultracode`.
+  - Every launch passes `--settings {"ultracode":<bool>}`, so Burrow's switch wins over user and project settings.
+  - Passage forks and checkpoints inherit it. Mirrored and imported threads, and bring-back's summary fork, never have it.
+- **New sessions:** in `NewSession`, a missing `model`/`effort` means the Settings default, and `""` means Claude Code's own default.
+- **Uploads** (for clients that don't share the daemon's disk):
+  - `Upload { name, data }` carries standard base64, at most `MAX_UPLOAD_BYTES` (32 MiB) decoded. `crates/burrowd/src/uploads.rs` stores it at `<data_dir>/uploads/<ULID>/<cleaned name>`.
+  - The answer is `Uploaded { req, name, path }`, to the requester only (no Ack).
+  - Every spawned `claude` gets `--add-dir <data_dir>/uploads`, so it reads uploads without a permission prompt. Folders older than 30 days are deleted at start.
+  - `/ws` accepts messages up to about 46.7 MiB (`WS_MAX_MESSAGE`). A larger one closes the connection, so clients check `MAX_UPLOAD_BYTES` first.
 - **Watching.** The daemon watches `~/.claude/projects`, so sessions continued in `claude --resume` refresh live.
 
 ## Deviations from SPEC
@@ -146,12 +160,12 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
 - `anchor.fork_at_uuid` is nullable (§4 says NOT NULL): it is null while a fork waits for its parent's turn.
 - `Thread` on the wire carries derived fields: `anchor`, `question`, `last_answer_line`, `pending`, `error`. They save the UI a transcript read for cards and rows.
 - Protocol additions:
-  - client: `CloseThread`, `SetTitle`, `Hello`;
-  - server: `MessagesAppended`, `TurnComplete`, `Importable`, `Settings`, `Ack`;
+  - client: `CloseThread`, `SetTitle`, `Hello`, `SetModel`, `SetEffort`, `SetUltracode`, `Upload`;
+  - server: `MessagesAppended`, `TurnComplete`, `Importable`, `Settings`, `Ack`, `Uploaded`;
   - `Error` carries `code` and `thread`.
 - `seq` is per connection, not global. There is no replay in v1, so a global sequence bought nothing and was racy.
 - No `CLAUDE_CODE_ENTRYPOINT` is set by default; records say `sdk-cli`. Whether the sessions list in `claude --resume` is M0-CHECKLIST 6b. `BURROW_CLAUDE_ENTRYPOINT` overrides it.
-- **`ClientMsg::SetModel { thread, model }`**: stores the model and stops an idle `claude` (a busy one when its turn ends), so the next turn resumes with the new `--model`. Settings `reply_font` (`serif`/`sans`) is UI-only.
+- **`SetModel` / `SetEffort` / `SetUltracode`** store the option and change the live `claude` in place (see "Other behaviour"). Settings `reply_font` (`serif`/`sans`) is UI-only.
 - **Mirroring (D14)** was added on the user's request: the `mirror_sessions` setting, `DaemonConfig::mirror_sessions` (the integration tests turn it off, except `mirrors_claude_code_sessions`), and `Daemon::snapshot_threads`.
 - **Checkpoint branches (D13)** were added on the user's request: `ClientMsg::Checkpoint { parent, at, text }`, `Anchor.checkpoint` (wire field omitted when false), an `anchor.checkpoint` column, and the unique-passage index made partial (`WHERE checkpoint = 0`). `Store::open` migrates older databases.
 - A transcript's display unit is one **record**, i.e. one content block. A selection that crosses two assistant text blocks is not one anchor. In practice a reply's prose is a single text block.
@@ -175,10 +189,15 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
 - Checkpoint branches: ⑂ Branch from here, branch-point rows with chips, cards, labels [§6.2b].
 - Theme (`ui/theme.rs`): `theme(dark)` gives layered surfaces (`app` < `bg` < `card` < `raised`), three text tones and an accent. Controls are `primary` (accent fill), `secondary` (outlined), `ghost`, `icon_button`, `send_button` and `pill`. `markdown(theme, serif)` styles messages through a `Kit` built from the palette, so tables and code blocks match. Colours are sRGB hex converted with `rune::color::hex` (Rune works in linear light).
 - Activity blocks: `view::transcript_items` folds runs of thinking and tool calls into one `Activity`, pairs each call with its result by `tool_use_id`, shortens `mcp__server__tool` to `tool`, and previews results with whitespace collapsed (no more lone `[`). Blocks are collapsed by default (`State::open_activity`); while a turn runs, the block shows the running step.
-- Composer: rounded card with the input, attach (native file picker; files are sent as absolute paths for Claude to read with its tools), a model and effort pill, Branch from here, Stop and a round Send button.
-  - The picker lists exact versions per family from `view::MODELS` (Fable, Opus, Sonnet, Haiku) and the effort levels Claude Code accepts.
-  - It sends `ClientMsg::SetModel` / `SetEffort` for a thread, or sets the model and effort of a new session.
-  - Settings `default_model` and `default_effort` apply to new sessions.
+- Composer: rounded card with the attach paperclip in the input row, a model and effort pill, an Ultracode switch, Branch from here, Stop and a round Send button.
+  - Attachments: picked files and files dropped anywhere over the conversation, header or composer go through `State::attach_files` (absolute paths, no duplicates). They are sent as paths for Claude to read with its tools. The composer card lights up while files hover (`State::drop_hover`). Native only.
+  - The picker lists a "Latest" alias chip and the exact versions per family from `view::MODELS` / `MODEL_FAMILIES` (family, alias), and the effort levels Claude Code accepts. `ui::model_rows` and `ui::effort_row` build these rows for both the composer menu and Settings.
+  - It sends `ClientMsg::SetModel` / `SetEffort` / `SetUltracode` for a thread, or sets the model, effort and ultracode of a new session (`new_model`, `new_effort`, `new_ultracode`, reset by `begin_new_root`).
+  - The options follow `State::options_thread()`: a pending branch's parent, else the focused thread (a branch inherits its parent's options).
+  - On narrow windows Branch from here, Stop and Ultracode become icons and the hint line is hidden, so the controls fit at 360 pt.
+  - Settings `default_model` and `default_effort` apply to new sessions; the Settings page offers the same model and effort rows and scrolls inside the modal.
+- Left bar: each project row has a "+" (key `new-in-<cwd>`) that starts a new session in that folder. It shows on hover or keyboard focus, always on touch screens (`left::bar(.., touch)`), and never on Scratch chats.
+- Tooltips: Rune's `El::help()` (the "+", the paperclip, Ultracode). Use it for other icon-only controls.
 - Editing a sent prompt (hover → Edit): `view::edit_target` picks a checkpoint branch from the turn before (or a new session for a first prompt), `State::submit_edit` sends it, and the new branch opens. The original is never changed.
 - Links in messages open in the browser (`Markdown::on_link_tx` → `tx.open_url`).
 - The right bar only shows when the focused thread has branches; its cards are tinted with each thread's colour.
@@ -202,7 +221,7 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
    - Sending to it from Burrow at the same moment would run two `claude` processes on one session. Burrow could detect "active elsewhere" from recent writes without a finished turn.
    - Desktop forks and `/clear` (`derived-from` records) appear as separate trees rather than nested.
 6. Checkpoints can only be taken from the latest turn in the UI.
-7. **Attachments** are file paths, so they only work where the daemon runs (the desktop). The phone needs real uploads: send bytes to the daemon, which saves them under the session's cwd. The model list (Opus, Sonnet, Haiku) is fixed.
+7. **Attachments** from the Rune app are file paths, so they only work where the daemon runs (the desktop). Other clients use `Upload` (stored under `<data_dir>/uploads`).
 8. **Window icon:** Rune has no window-icon API. On Wayland KWin finds `burrow.desktop` through the app id `burrow` (checked: KWin reports `desktopFileName=burrow`).
    - A KWin running since before the install doesn't see icon folders created after login, so the icon name `burrow` didn't resolve.
    - The install now writes the icon as an absolute path in `burrow.desktop`, plus PNG sizes. The protocol's `at` supports earlier turns; a per-turn ⑂ affordance could expose it.

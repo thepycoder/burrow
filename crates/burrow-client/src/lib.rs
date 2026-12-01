@@ -236,7 +236,9 @@ impl Model {
                     Cue::Finished(thread.clone())
                 });
             }
-            ServerEvent::PermissionRequest { .. } | ServerEvent::ToolEvent { .. } => {}
+            ServerEvent::PermissionRequest { .. }
+            | ServerEvent::ToolEvent { .. }
+            | ServerEvent::Uploaded { .. } => {}
             ServerEvent::BringBackReady { parent, chip } => {
                 self.chips
                     .entry(parent.clone())
@@ -333,6 +335,7 @@ pub(crate) mod fixtures {
             last_answer_line: None,
             pending: None,
             error: None,
+            ultracode: false,
         }
     }
 

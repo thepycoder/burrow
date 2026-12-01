@@ -40,6 +40,7 @@ fn thread(
         last_answer_line: None,
         pending: None,
         error: None,
+        ultracode: false,
     }
 }
 

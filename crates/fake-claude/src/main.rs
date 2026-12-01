@@ -14,6 +14,14 @@
 //!   user record; `result` = error_during_execution; the process stays alive.
 //! * `--permission-prompt-tool stdio`: `control_request` `can_use_tool`.
 //! * `--no-session-persistence`: nothing is written.
+//! * `--settings <json-or-path>` (honours `ultracode`), repeatable `--add-dir`.
+//! * `$CLAUDE_CONFIG_DIR/settings.json`: its `model` without `--model`, its
+//!   `ultracode` unless `--settings` sets it.
+//! * Live control requests, as verified on 2.1.331: `set_model` (later
+//!   `system/init` events report the new model; answers `{"model": ...}`;
+//!   null picks the default, not the settings' `model`),
+//!   `apply_flag_settings` (`effortLevel`, `ultracode`; a null resets; no
+//!   answer body) and `get_settings` (`response.applied`).
 //!
 //! Prompt directives (anywhere in the prompt):
 //!   [[slow]]          stream a long reply slowly (interrupt tests)
@@ -24,11 +32,16 @@
 //!   [[reply:TEXT]]    reply with exactly TEXT (to the end of the line)
 //!   [[error]]         end the turn with an API error
 //!   [[crash]]         exit(3) in the middle of streaming
+//!   [[settings]]      reply with the process's current options and launch
+//!                     marker: `model=M effort=E ultracode=B add_dirs=A,B pid=P`
+//!                     (proves a live change reached the same process)
 //! Default reply: `Fake reply N. I see K user texts: [a | b | ...]` — what
 //! the "model" saw, so tests can check fork/resume context.
 //!
 //! Env: CLAUDE_CONFIG_DIR, FAKE_CLAUDE_LOG (append argv as JSON lines),
-//! FAKE_CLAUDE_DELAY_MS (per streamed chunk, default 2), FAKE_CLAUDE_LOGGED_OUT=1.
+//! FAKE_CLAUDE_DELAY_MS (per streamed chunk, default 2), FAKE_CLAUDE_LOGGED_OUT=1,
+//! FAKE_CLAUDE_REFUSE_CONTROL=1 (answer `set_model` and `apply_flag_settings`
+//! with an error, like a CLI without them).
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
@@ -40,6 +53,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 const VERSION: &str = "2.1.999 (Claude Code fake)";
+/// The model reported without `--model` and without a `model` in the
+/// user's settings, and after `set_model` to null (which, like the real
+/// CLI's, ignores those settings).
+const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
 const VALUE_FLAGS: &[&str] = &[
     "--input-format",
@@ -53,6 +70,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--model",
     "--effort",
     "--mcp-config",
+    "--settings",
+    "--add-dir",
 ];
 const BOOL_FLAGS: &[&str] = &[
     "-p",
@@ -76,8 +95,12 @@ struct Args {
     fork: bool,
     session_id: Option<String>,
     model: Option<String>,
+    effort: Option<String>,
+    /// `--settings`, as given (JSON or a file path).
+    settings: Option<String>,
     no_persist: bool,
     mcp_configs: Vec<String>,
+    add_dirs: Vec<String>,
 }
 
 fn help() -> String {
@@ -109,7 +132,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 "--resume-session-at" => a.resume_at = Some(v),
                 "--session-id" => a.session_id = Some(v),
                 "--model" => a.model = Some(v),
+                "--effort" => a.effort = Some(v),
+                "--settings" => a.settings = Some(v),
                 "--mcp-config" => a.mcp_configs.push(v),
+                "--add-dir" => a.add_dirs.push(v),
                 _ => {}
             }
             i += 2;
@@ -129,6 +155,17 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
+/// `--settings` takes a JSON string or the path of a JSON file.
+fn load_settings(raw: &str) -> Result<Value, String> {
+    let text = if raw.trim_start().starts_with('{') {
+        raw.to_string()
+    } else {
+        std::fs::read_to_string(raw)
+            .map_err(|e| format!("error: cannot read settings file {raw}: {e}"))?
+    };
+    serde_json::from_str(&text).map_err(|e| format!("error: invalid settings JSON: {e}"))
+}
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -143,11 +180,23 @@ fn slug(cwd: &str) -> String {
         .collect()
 }
 
-fn projects_dir() -> PathBuf {
+fn config_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude"))
-        .join("projects")
+}
+
+fn projects_dir() -> PathBuf {
+    config_dir().join("projects")
+}
+
+/// The user's `settings.json`, which the real CLI layers under `--model`
+/// and `--settings`.
+fn user_settings() -> Value {
+    std::fs::read_to_string(config_dir().join("settings.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null)
 }
 
 fn find_session(id: &str) -> Option<PathBuf> {
@@ -172,6 +221,8 @@ struct Session {
     id: String,
     cwd: String,
     model: String,
+    effort: Option<String>,
+    ultracode: bool,
     mode: String,
     path: Option<PathBuf>,
     /// The conversation as the "model" sees it (chain records), for replies.
@@ -269,16 +320,70 @@ impl Session {
             }
             Some("control_request") => {
                 let rid = v.get("request_id").cloned().unwrap_or(Value::Null);
-                if v.pointer("/request/subtype").and_then(Value::as_str) == Some("interrupt") {
+                let req = v.get("request").unwrap_or(&Value::Null);
+                if req.get("subtype").and_then(Value::as_str) == Some("interrupt") {
                     self.out(json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"still_queued": []}}}));
-                    true
-                } else {
-                    self.out(json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}}));
-                    false
+                    return true;
                 }
+                let response = match self.control_answer(req) {
+                    Ok(Value::Null) => json!({"subtype": "success", "request_id": rid}),
+                    Ok(body) => json!({"subtype": "success", "request_id": rid, "response": body}),
+                    Err(e) => json!({"subtype": "error", "request_id": rid, "error": e}),
+                };
+                self.out(json!({"type": "control_response", "response": response}));
+                false
             }
             _ => false,
         }
+    }
+
+    /// Answers a control request other than an interrupt, like the real
+    /// CLI. `Ok(Null)` is a success without a body.
+    fn control_answer(&mut self, req: &Value) -> Result<Value, String> {
+        let subtype = req.get("subtype").and_then(Value::as_str).unwrap_or("");
+        let refuse = std::env::var_os("FAKE_CLAUDE_REFUSE_CONTROL").is_some();
+        match subtype {
+            "set_model" | "apply_flag_settings" if refuse => {
+                Err(format!("Unsupported control request subtype: {subtype}"))
+            }
+            "set_model" => {
+                let model = req.get("model").and_then(Value::as_str);
+                self.model = model.unwrap_or(DEFAULT_MODEL).to_string();
+                Ok(json!({ "model": model }))
+            }
+            "apply_flag_settings" => {
+                let settings = req.get("settings").unwrap_or(&Value::Null);
+                if let Some(e) = settings.get("effortLevel") {
+                    self.effort = e.as_str().map(str::to_string);
+                }
+                if let Some(u) = settings.get("ultracode") {
+                    self.ultracode = u.as_bool().unwrap_or(false);
+                }
+                Ok(Value::Null)
+            }
+            "get_settings" => Ok(json!({ "applied": {
+                "model": self.model, "effort": self.effort, "ultracode": self.ultracode,
+                "ultracodeRequested": self.ultracode, "ultracodeAvailable": true,
+            }})),
+            _ => Ok(json!({})),
+        }
+    }
+
+    /// The `[[settings]]` reply: the options this process runs with now and
+    /// its pid, so a test can tell a live change from a restart.
+    fn settings_line(&self) -> String {
+        let add_dirs = if self.args.add_dirs.is_empty() {
+            "none".to_string()
+        } else {
+            self.args.add_dirs.join(",")
+        };
+        format!(
+            "model={} effort={} ultracode={} add_dirs={add_dirs} pid={}",
+            self.model,
+            self.effort.as_deref().unwrap_or("none"),
+            self.ultracode,
+            std::process::id()
+        )
     }
 
     fn user_texts(&self) -> Vec<String> {
@@ -602,6 +707,8 @@ impl Session {
 
         let text = if let Some(t) = directive("reply") {
             t
+        } else if has("[[settings]]") {
+            self.settings_line()
         } else if has("[[long]]") {
             LONG_REPLY.to_string()
         } else {
@@ -785,14 +892,29 @@ fn main() {
         .permission_mode
         .clone()
         .unwrap_or_else(|| "default".into());
+    let user = user_settings();
     let model = args
         .model
         .clone()
-        .unwrap_or_else(|| "claude-opus-5-5".into());
+        .or_else(|| user.get("model")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| DEFAULT_MODEL.into());
+    let settings = match args.settings.as_deref().map(load_settings).transpose() {
+        Ok(s) => s.unwrap_or(Value::Null),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
     let mut s = Session {
         id,
         cwd,
         model,
+        effort: args.effort.clone(),
+        ultracode: settings
+            .get("ultracode")
+            .or_else(|| user.get("ultracode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         mode,
         path,
         chain,

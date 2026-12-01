@@ -13,12 +13,17 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use burrow_protocol::{ClientEnvelope, ErrorCode, ServerEvent, ServerMsg};
+use burrow_protocol::{ClientEnvelope, ErrorCode, MAX_UPLOAD_BYTES, ServerEvent, ServerMsg};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use crate::core::Daemon;
+
+/// Largest WebSocket message (and frame: browsers send a message as one
+/// frame) a client may send: an `Upload`'s base64 data (4/3 of
+/// `MAX_UPLOAD_BYTES`) plus room for the JSON around it.
+const WS_MAX_MESSAGE: usize = MAX_UPLOAD_BYTES.div_ceil(3) * 4 + 4 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AppState {
@@ -66,7 +71,9 @@ async fn ws_handler(
     if !token_ok(q.token.as_deref(), &s.token) {
         return (StatusCode::UNAUTHORIZED, "bad or missing token").into_response();
     }
-    ws.on_upgrade(move |socket| connection(socket, s.daemon))
+    ws.max_message_size(WS_MAX_MESSAGE)
+        .max_frame_size(WS_MAX_MESSAGE)
+        .on_upgrade(move |socket| connection(socket, s.daemon))
 }
 
 async fn connection(socket: WebSocket, daemon: Daemon) {
@@ -101,13 +108,26 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
     loop {
         tokio::select! {
             incoming = rx.next() => {
-                let Some(Ok(msg)) = incoming else { break };
+                let msg = match incoming {
+                    Some(Ok(msg)) => msg,
+                    // E.g. a message over WS_MAX_MESSAGE: the client sees the
+                    // connection close.
+                    Some(Err(e)) => {
+                        tracing::debug!("websocket read: {e}");
+                        break;
+                    }
+                    None => break,
+                };
                 let text = match msg {
-                    WsMessage::Text(t) => t.to_string(),
+                    WsMessage::Text(t) => t,
                     WsMessage::Close(_) => break,
                     _ => continue,
                 };
-                let replies = match serde_json::from_str::<ClientEnvelope>(&text) {
+                // Parsed in place and freed before handling: an upload can be
+                // tens of megabytes.
+                let parsed = serde_json::from_str::<ClientEnvelope>(text.as_str());
+                drop(text);
+                let replies = match parsed {
                     Ok(env) => daemon.handle(env).await,
                     Err(e) => vec![ServerEvent::Error {
                         req: None,

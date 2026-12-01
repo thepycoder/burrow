@@ -201,7 +201,14 @@ pub const MODELS: &[ModelChoice] = &[
     m("claude-haiku-4-5", "Haiku", "4.5"),
 ];
 
-pub const MODEL_FAMILIES: &[&str] = &["Fable", "Opus", "Sonnet", "Haiku"];
+/// Model families, newest first, with Claude Code's alias for each one's
+/// latest model (`--model opus`).
+pub const MODEL_FAMILIES: &[(&str, &str)] = &[
+    ("Fable", "fable"),
+    ("Opus", "opus"),
+    ("Sonnet", "sonnet"),
+    ("Haiku", "haiku"),
+];
 
 /// Effort levels Claude Code accepts (`--effort`): (value, label).
 pub const EFFORTS: &[(&str, &str)] = &[
@@ -221,7 +228,10 @@ pub fn model_label(id: Option<&str>) -> String {
     if let Some(c) = MODELS.iter().find(|c| c.id == id) {
         return format!("{} {}", c.family, c.version);
     }
-    if let Some(f) = MODEL_FAMILIES.iter().find(|f| f.eq_ignore_ascii_case(id)) {
+    if let Some((f, _)) = MODEL_FAMILIES
+        .iter()
+        .find(|(_, a)| a.eq_ignore_ascii_case(id))
+    {
         return format!("{f} (latest)");
     }
     id.to_string()
@@ -1025,8 +1035,9 @@ mod tests {
         assert_eq!(model_label(Some("some-new-model")), "some-new-model");
         assert_eq!(effort_label(Some("xhigh")), Some("Extra high"));
         assert_eq!(effort_label(None), None);
-        for f in MODEL_FAMILIES {
+        for (f, alias) in MODEL_FAMILIES {
             assert!(MODELS.iter().any(|m| m.family == *f));
+            assert_eq!(model_label(Some(alias)), format!("{f} (latest)"));
         }
     }
 

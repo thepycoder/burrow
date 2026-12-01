@@ -86,6 +86,11 @@ outline!(
     "spark",
     r#"<path d="M12 4.5 13.6 9a2 2 0 0 0 1.4 1.4l4.5 1.6-4.5 1.6a2 2 0 0 0-1.4 1.4L12 19.5 10.4 15A2 2 0 0 0 9 13.6L4.5 12 9 10.4A2 2 0 0 0 10.4 9z"/>"#
 );
+outline!(
+    AGENTS,
+    "agents",
+    r#"<circle cx="12" cy="5.8" r="2.3"/><circle cx="5.8" cy="17.6" r="2.3"/><circle cx="18.2" cy="17.6" r="2.3"/><path d="M10.8 7.8 7 15.6M13.2 7.8l3.8 7.8M8.1 17.6h7.8"/>"#
+);
 outline!(MENU, "menu", r#"<path d="M4.5 7h15M4.5 12h15M4.5 17h15"/>"#);
 outline!(
     IMPORT,

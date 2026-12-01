@@ -5,6 +5,8 @@
 //!   burrow-debug show <thread>                       # transcript, highlights as [[text]]{child}
 //!   burrow-debug fork <thread> "quoted passage" "question?"
 //!   burrow-debug send <thread> "follow-up"
+//!   burrow-debug ultracode <thread> on               # ultracode for its next turns
+//!   burrow-debug upload ./photo.jpg                  # prints the path the daemon stored
 //!   burrow-debug watch                               # every event, one per line
 //!
 //! The token is read from `<data dir>/config.toml` unless `--token` is given.
@@ -13,9 +15,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
 use burrow_client::{Model, Requests, selection, view};
-use burrow_protocol::{ClientMsg, MessageKind, Role, ServerEvent, ServerMsg};
-use clap::{Parser, Subcommand};
+use burrow_protocol::{ClientMsg, MAX_UPLOAD_BYTES, MessageKind, Role, ServerEvent, ServerMsg};
+use clap::{Parser, Subcommand, ValueEnum};
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as Ws;
 
@@ -51,6 +54,9 @@ enum Cmd {
         mode: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Run the session in ultracode (multi-agent workflow) mode.
+        #[arg(long)]
+        ultracode: bool,
     },
     Send {
         thread: String,
@@ -98,6 +104,15 @@ enum Cmd {
     Reroll {
         thread: String,
     },
+    /// Turn ultracode on or off for a thread's next turns.
+    Ultracode {
+        thread: String,
+        state: Switch,
+    },
+    /// Upload a file to the daemon; prints where it was stored.
+    Upload {
+        file: PathBuf,
+    },
     Importable,
     Import {
         session_id: String,
@@ -109,6 +124,12 @@ enum Cmd {
     },
     /// Print every event.
     Watch,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 struct Conn {
@@ -143,13 +164,17 @@ impl Conn {
 
     /// Sends and waits for Ack (returns the created thread, if any).
     async fn request(&mut self, msg: ClientMsg) -> Result<Option<String>> {
+        match self.call(msg).await? {
+            ServerEvent::Ack { thread, .. } => Ok(thread),
+            other => bail!("unexpected answer: {other:?}"),
+        }
+    }
+
+    /// Sends and waits for the event that answers it (an Error fails).
+    async fn call(&mut self, msg: ClientMsg) -> Result<ServerEvent> {
         let req = self.send(msg).await?;
         loop {
             match self.next().await? {
-                ServerEvent::Ack {
-                    req: Some(r),
-                    thread,
-                } if r == req => return Ok(thread),
                 ServerEvent::Error {
                     req: Some(r),
                     code,
@@ -160,6 +185,12 @@ impl Conn {
                         "{code:?}: {message}{}",
                         thread.map(|t| format!(" (thread {t})")).unwrap_or_default()
                     )
+                }
+                ev @ (ServerEvent::Ack { req: Some(r), .. }
+                | ServerEvent::Uploaded { req: Some(r), .. })
+                    if r == req =>
+                {
+                    return Ok(ev);
                 }
                 _ => {}
             }
@@ -330,6 +361,7 @@ async fn main() -> Result<()> {
             text,
             mode,
             model,
+            ultracode,
         } => {
             let cwd = std::fs::canonicalize(&cwd)?;
             let id = c
@@ -339,6 +371,7 @@ async fn main() -> Result<()> {
                     model,
                     effort: None,
                     permission_mode: mode,
+                    ultracode,
                 })
                 .await?
                 .context("no thread id")?;
@@ -490,6 +523,34 @@ async fn main() -> Result<()> {
                 "{:?}",
                 c.model.thread(&thread).and_then(|t| t.color.clone())
             );
+        }
+        Cmd::Ultracode { thread, state } => {
+            c.request(ClientMsg::SetUltracode {
+                thread,
+                on: matches!(state, Switch::On),
+            })
+            .await?;
+        }
+        Cmd::Upload { file } => {
+            let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+            // Checked here: the daemon closes a connection whose message is
+            // too large, without an answer.
+            if bytes.len() > MAX_UPLOAD_BYTES {
+                bail!(
+                    "{} is larger than the {} MiB the daemon accepts",
+                    file.display(),
+                    MAX_UPLOAD_BYTES / (1024 * 1024)
+                );
+            }
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            match c.call(ClientMsg::Upload { name, data }).await? {
+                ServerEvent::Uploaded { path, .. } => println!("{path}"),
+                other => bail!("unexpected answer: {other:?}"),
+            }
         }
         Cmd::Importable => {
             c.send(ClientMsg::ListImportable).await?;

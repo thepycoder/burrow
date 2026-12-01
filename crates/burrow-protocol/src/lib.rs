@@ -130,6 +130,10 @@ pub struct Thread {
     pub pending: Option<PermissionRequest>,
     /// Human-readable reason when `state == Error`.
     pub error: Option<String>,
+    /// Ultracode (Claude Code's standing multi-agent workflow mode) for this
+    /// thread's turns. Branches started from it inherit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ultracode: bool,
 }
 
 impl Thread {
@@ -387,12 +391,18 @@ pub enum ClientMsg {
     NewSession {
         cwd: String,
         text: String,
+        /// Missing: the `default_model` setting; empty: Claude Code's own
+        /// default, whatever the setting says.
         #[serde(default)]
         model: Option<String>,
+        /// Like `model`, with the `default_effort` setting.
         #[serde(default)]
         effort: Option<String>,
         #[serde(default)]
         permission_mode: Option<String>,
+        /// Run the session in ultracode (see [`ClientMsg::SetUltracode`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ultracode: bool,
     },
     SendMessage {
         thread: ThreadId,
@@ -477,7 +487,30 @@ pub enum ClientMsg {
         #[serde(default)]
         effort: Option<String>,
     },
+    /// Ultracode on or off for the thread's next turns: Claude Code's
+    /// standing multi-agent workflow mode (its `ultracode` settings key).
+    /// Branches started from it later inherit it.
+    SetUltracode {
+        thread: ThreadId,
+        on: bool,
+    },
+    /// Uploads a file (from a client that doesn't share the daemon's disk,
+    /// e.g. a phone). `data` is the file's bytes in standard base64, at most
+    /// [`MAX_UPLOAD_BYTES`] once decoded. The daemon stores it and answers with
+    /// [`ServerEvent::Uploaded`]; the client then mentions the returned path in
+    /// a message, as the desktop does for local files. Sessions can read
+    /// uploads without a permission prompt.
+    Upload {
+        name: String,
+        data: String,
+    },
 }
+
+/// Largest file [`ClientMsg::Upload`] accepts, in bytes (decoded). Clients
+/// check it before sending: the daemon answers a slightly larger file with
+/// an error, but closes the connection on a WebSocket message much larger
+/// than this file's base64.
+pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 // ---------------------------------------------------------------- daemon → client
 
@@ -552,6 +585,13 @@ pub enum ServerEvent {
     },
     Settings {
         settings: Vec<(String, String)>,
+    },
+    /// Answer to [`ClientMsg::Upload`]: where the daemon stored the file
+    /// (an absolute path on the daemon's machine).
+    Uploaded {
+        req: Option<u64>,
+        name: String,
+        path: String,
     },
     /// Answer to a request that carried `req`. `thread` is set for requests
     /// that create one (NewSession, Fork, Import).

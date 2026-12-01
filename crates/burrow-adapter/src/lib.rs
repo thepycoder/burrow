@@ -28,6 +28,11 @@ pub struct RunOpts {
     pub no_persist: bool,
     /// Pre-assign the new session id (`--session-id`) for start/fork.
     pub session_id: Option<String>,
+    /// Ultracode (Claude Code's multi-agent workflow mode) for the session.
+    pub ultracode: bool,
+    /// Directories Claude may read without asking (`--add-dir`), such as the
+    /// daemon's uploads folder.
+    pub add_dirs: Vec<PathBuf>,
 }
 
 /// How to launch a live session.
@@ -104,6 +109,14 @@ pub enum AgentEvent {
         result: Option<String>,
         cost_usd: Option<f64>,
     },
+    /// The process answered a live option change ([`SessionControl::set_model`]
+    /// or [`SessionControl::apply_settings`]). With `error` it refused and
+    /// still runs with its old options. Answers to other control requests
+    /// are not reported.
+    OptionAnswered {
+        request_id: String,
+        error: Option<String>,
+    },
     /// Non-fatal protocol error or a stderr line worth surfacing.
     Error {
         message: String,
@@ -134,6 +147,17 @@ pub trait SessionControl: Send + Sync {
     fn send_user(&self, text: &str) -> anyhow::Result<()>;
     fn interrupt(&self) -> anyhow::Result<()>;
     fn answer_permission(&self, request_id: &str, answer: PermissionAnswer) -> anyhow::Result<()>;
+    /// Switches the running process to `model` without restarting it.
+    /// Returns the request's id; the answer arrives later as
+    /// [`AgentEvent::OptionAnswered`]. (There is no live way back to "no
+    /// `--model`": Claude Code's `set_model(null)` picks the account's
+    /// default, ignoring the `model` in its settings.)
+    fn set_model(&self, model: &str) -> anyhow::Result<String>;
+    /// Merges flag-level settings into the running process, as `--settings`
+    /// does at launch (e.g. `{"effortLevel": "high"}`; a null value resets
+    /// that setting). Returns the request's id; the answer arrives later as
+    /// [`AgentEvent::OptionAnswered`].
+    fn apply_settings(&self, settings: serde_json::Value) -> anyhow::Result<String>;
     /// Close stdin and let the process exit; kill it if it lingers.
     fn shutdown(&self);
 }

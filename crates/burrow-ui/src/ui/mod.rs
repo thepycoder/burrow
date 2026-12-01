@@ -122,14 +122,135 @@ pub(crate) fn choice(label: &str, key: String, on: bool, dark: bool) -> El {
     }
 }
 
+/// A captioned row of choices (a model family, "Effort"). The choices wrap
+/// among themselves, staying clear of the caption column.
+fn choice_row(caption: &str, choices: Vec<El>, dark: bool) -> El {
+    row()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(caption.to_string())
+                .font(ty::SMALL)
+                .color(theme::theme(dark).text3)
+                .w(64.0)
+                .padding(6.0)
+                .px(0.0),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .flex_wrap()
+                .grow(1.0)
+                .min_w(0.0)
+                .children(choices),
+        )
+}
+
+/// The models on offer: Claude Code's default, then one row per family with
+/// "Latest" (the family's alias, which follows new releases) and its exact
+/// versions (newest first). The composer's picker and Settings show the
+/// same list; `pick` makes the handler for a model id or alias (None: the
+/// default). Keys are `{prefix}{id}`, `{prefix}{alias}` and
+/// `{prefix}default`.
+pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
+    current: Option<&str>,
+    prefix: &str,
+    dark: bool,
+    pick: impl Fn(Option<&'static str>) -> H,
+) -> Vec<El> {
+    let current = current.unwrap_or("");
+    let default = choice(
+        "Claude Code's default",
+        format!("{prefix}default"),
+        current.is_empty(),
+        dark,
+    )
+    .on_press(pick(None));
+    let mut rows = vec![choice_row("", vec![default], dark)];
+    for (family, alias) in view::MODEL_FAMILIES {
+        let latest = choice(
+            "Latest",
+            format!("{prefix}{alias}"),
+            current.eq_ignore_ascii_case(alias),
+            dark,
+        )
+        .label(format!("{family} (latest)"))
+        .on_press(pick(Some(alias)));
+        let versions = view::MODELS
+            .iter()
+            .filter(|m| m.family == *family)
+            .map(|m| {
+                choice(
+                    m.version,
+                    format!("{prefix}{}", m.id),
+                    current == m.id,
+                    dark,
+                )
+                .label(format!("{} {}", m.family, m.version))
+                .on_press(pick(Some(m.id)))
+            });
+        let choices = std::iter::once(latest).chain(versions).collect();
+        rows.push(choice_row(family, choices, dark));
+    }
+    rows
+}
+
+/// "Default" and the effort levels Claude Code accepts, after `caption`;
+/// keyed like [`model_rows`].
+pub(crate) fn effort_row<H: Fn(&mut State) + 'static>(
+    caption: &str,
+    current: Option<&str>,
+    prefix: &str,
+    dark: bool,
+    pick: impl Fn(Option<&'static str>) -> H,
+) -> El {
+    let current = current.unwrap_or("");
+    let mut choices = vec![
+        choice(
+            "Default",
+            format!("{prefix}default"),
+            current.is_empty(),
+            dark,
+        )
+        .on_press(pick(None)),
+    ];
+    for (value, name) in view::EFFORTS {
+        choices.push(
+            choice(name, format!("{prefix}{value}"), current == *value, dark)
+                .on_press(pick(Some(value))),
+        );
+    }
+    choice_row(caption, choices, dark)
+}
+
+/// Files dragged from another app anywhere over the conversation or the
+/// composer become attachments, with the composer lit while they hover.
+/// Native only: the web build gets no paths (phones will upload instead).
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_dropped_files(e: El) -> El {
+    e.on_drop_files(
+        |s: &mut State, files: &[std::path::PathBuf], _tx: &mut Tx| {
+            s.attach_files(files.iter().cloned())
+        },
+    )
+    .on_drop_hover(|s: &mut State, over: bool, _tx: &mut Tx| s.drop_hover = over)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn takes_dropped_files(e: El) -> El {
+    e
+}
+
 pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.model.dark_with(cx.system_dark());
     let t = theme::theme(dark);
     let narrow = cx.layout_with("root", |r| r[2] < NARROW_W).unwrap_or(false);
     s.narrow.set(narrow);
     let mut main = row().w_full().h_full().fill(t.app);
+    // Without hover (touch), row actions show at rest.
+    let touch = narrow || cx.hover_none();
     if !narrow && s.left_open {
-        main = main.child(left::bar(s, dark).w(LEFT_W));
+        main = main.child(left::bar(s, dark, touch).w(LEFT_W));
     }
     main = main.child(center(s, cx, dark, narrow));
     // The right bar only when the thread has branches to list.
@@ -141,7 +262,7 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     }
     let mut root = el().key("root").w_full().h_full().child(main);
     if narrow && s.drawer {
-        root = root.child(drawer(s, dark));
+        root = root.child(drawer(s, dark, touch));
     }
     if let Some(tb) = overlays::branch_toolbar(s, cx, dark) {
         root = root.child(tb);
@@ -152,7 +273,7 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     root
 }
 
-fn drawer(s: &State, dark: bool) -> El {
+fn drawer(s: &State, dark: bool, touch: bool) -> El {
     el().absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -170,7 +291,7 @@ fn drawer(s: &State, dark: bool) -> El {
                 .on_press(|s: &mut State| s.drawer = false),
         )
         .child(
-            left::bar(s, dark)
+            left::bar(s, dark, touch)
                 .absolute(0.0, 0.0)
                 .w(LEFT_W.min(300.0))
                 .h_full(),
@@ -192,7 +313,7 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
         c = c.child(error_banner(e, dark));
     }
     if let Some(cwd) = &s.new_root {
-        return c
+        return takes_dropped_files(c)
             .child(
                 header_bar(dark)
                     .child(menu_button(narrow, s.left_open, dark))
@@ -223,7 +344,7 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
                     )
                     .child(link("Cancel", "new-root-cancel", dark).on_press(|s: &mut State| s.new_root = None)),
             )
-            .child(composer::composer(s, None, dark));
+            .child(composer::composer(s, None, dark, narrow));
     }
     let Some(focus) = s.focused().map(str::to_string) else {
         let note = if s.status.is_empty() {
@@ -274,8 +395,9 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
             .child(el().w(1.0).h_full().fill(t.separator));
     }
     panes = panes.child(conv::pane(s, cx, &focus, conv::PaneRole::Focused, dark));
-    c.child(panes)
-        .child(composer::composer(s, Some(&focus), dark))
+    takes_dropped_files(c)
+        .child(panes)
+        .child(composer::composer(s, Some(&focus), dark, narrow))
 }
 
 fn header_bar(dark: bool) -> El {

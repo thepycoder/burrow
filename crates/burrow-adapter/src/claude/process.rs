@@ -25,6 +25,13 @@ pub struct ProcessControl {
 }
 
 impl ProcessControl {
+    /// A fresh id for a live option change (the parser reports answers to
+    /// these by their prefix).
+    fn option_request_id(&self) -> String {
+        let n = self.next_req.fetch_add(1, Ordering::Relaxed);
+        format!("{}{n}", stream::OPTION_REQUEST_PREFIX)
+    }
+
     fn write(&self, v: Value) -> anyhow::Result<()> {
         let guard = self.stdin_tx.lock().unwrap();
         let tx = guard
@@ -48,6 +55,18 @@ impl SessionControl for ProcessControl {
 
     fn answer_permission(&self, request_id: &str, answer: PermissionAnswer) -> anyhow::Result<()> {
         self.write(stream::permission_response(request_id, &answer))
+    }
+
+    fn set_model(&self, model: &str) -> anyhow::Result<String> {
+        let id = self.option_request_id();
+        self.write(stream::set_model_request(&id, model))?;
+        Ok(id)
+    }
+
+    fn apply_settings(&self, settings: Value) -> anyhow::Result<String> {
+        let id = self.option_request_id();
+        self.write(stream::apply_settings_request(&id, settings))?;
+        Ok(id)
     }
 
     fn shutdown(&self) {

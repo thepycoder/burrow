@@ -13,7 +13,9 @@
 #   (cd crates/burrow-ui && BURROW_DATA_DIR=/tmp/burrow-dev/data cargo run -- --addr 127.0.0.1:7979)
 #
 # fake-claude prompt directives: [[long]] [[slow]] [[thinking]] [[tool:CMD]]
-# [[question]] [[reply:TEXT]] [[error]] [[crash]] (see crates/fake-claude).
+# [[question]] [[reply:TEXT]] [[error]] [[crash]] [[settings]] (the live
+# model/effort/ultracode); FAKE_CLAUDE_REFUSE_CONTROL=1 makes it refuse live
+# option changes (see crates/fake-claude).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DEV=${BURROW_DEV_DIR:-/tmp/burrow-dev}

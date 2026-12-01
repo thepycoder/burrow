@@ -118,9 +118,14 @@ pub struct State {
     pub attachments: Vec<String>,
     /// Model picker menu is open.
     pub model_menu: bool,
-    /// Model and effort for a new root session (None: the default settings).
+    /// Model and effort for a new root session: None for the Settings
+    /// defaults, "" for Claude Code's own (picked in the menu).
     pub new_model: Option<String>,
     pub new_effort: Option<String>,
+    /// Ultracode for the new root session being composed.
+    pub new_ultracode: bool,
+    /// A file drag from another app is over the conversation (drop highlight).
+    pub drop_hover: bool,
     /// User message under the pointer (shows its Edit button).
     pub hover_msg: Option<String>,
     /// Message being edited: (thread, message uuid), and the edit.
@@ -192,6 +197,8 @@ impl Default for State {
             model_menu: false,
             new_model: None,
             new_effort: None,
+            new_ultracode: false,
+            drop_hover: false,
             hover_msg: None,
             editing: None,
             edit_text: TextEdit::new(""),
@@ -429,14 +436,17 @@ impl State {
         }
         self.model_menu = false;
         if let Some(cwd) = self.new_root.take() {
-            let model = self.new_model.take().filter(|m| !m.is_empty());
-            let effort = self.new_effort.take().filter(|e| !e.is_empty());
+            // None: the Settings defaults; "": Claude Code's, as picked.
+            let model = self.new_model.take();
+            let effort = self.new_effort.take();
+            let ultracode = std::mem::take(&mut self.new_ultracode);
             let r = self.send(ClientMsg::NewSession {
                 cwd,
                 text,
                 model,
                 effort,
                 permission_mode: None,
+                ultracode,
             });
             self.pending_nav.push((r, AfterAck::NewRoot));
         } else if let Some(b) = self.branch.take() {
@@ -520,12 +530,15 @@ impl State {
             }
             Some(burrow_client::view::EditTarget::NewRoot { cwd }) => {
                 let t = self.model.thread(&thread);
+                // The original's options ("": it had Claude Code's default,
+                // whatever the Settings say now).
                 ClientMsg::NewSession {
                     cwd,
                     text,
-                    model: t.and_then(|t| t.model.clone()),
-                    effort: t.and_then(|t| t.effort.clone()),
+                    model: Some(t.and_then(|t| t.model.clone()).unwrap_or_default()),
+                    effort: Some(t.and_then(|t| t.effort.clone()).unwrap_or_default()),
                     permission_mode: t.and_then(|t| t.permission_mode.clone()),
+                    ultracode: t.is_some_and(|t| t.ultracode),
                 }
             }
             None => return,
@@ -555,8 +568,49 @@ impl State {
         }
         self.overlay = None;
         self.branch = None;
+        self.drawer = false;
         self.new_root = Some(cwd);
+        // Fresh options: a cancelled session's choices don't carry over.
+        self.new_model = None;
+        self.new_effort = None;
+        self.new_ultracode = false;
         tx.focus("composer-input", false);
+    }
+
+    /// The thread whose model, effort and ultracode the composer shows and
+    /// changes: the focused one, or a pending branch's parent (the branch
+    /// inherits them; in a split it may not be the focused thread).
+    pub fn options_thread(&self) -> Option<&str> {
+        self.branch
+            .as_ref()
+            .map(PendingBranch::parent)
+            .or_else(|| self.focused())
+    }
+
+    /// Ultracode pill: flips the mode of the composer's thread (the daemon
+    /// echoes `ThreadUpdated`), or of the new session being composed.
+    pub fn toggle_ultracode(&mut self) {
+        if self.new_root.is_some() {
+            self.new_ultracode = !self.new_ultracode;
+        } else if let Some(t) = self.options_thread().and_then(|f| self.model.thread(f)) {
+            let msg = ClientMsg::SetUltracode {
+                thread: t.id.clone(),
+                on: !t.ultracode,
+            };
+            self.send(msg);
+        }
+    }
+
+    /// Adds files (picked or dropped) to the next message, once each, as
+    /// absolute paths: Claude reads them with its own tools on this machine.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_files(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
+        for p in paths {
+            let p = std::path::absolute(&p).unwrap_or(p).display().to_string();
+            if !self.attachments.contains(&p) {
+                self.attachments.push(p);
+            }
+        }
     }
 
     /// Threads whose conversation is on screen.

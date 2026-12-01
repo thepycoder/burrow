@@ -420,3 +420,392 @@ fn links_open_in_the_browser() {
     assert_eq!(urls.len(), 1, "{urls:?}");
     assert!(format!("{:?}", urls[0]).contains("https://example.com/docs"));
 }
+
+/// Drawn opacity of the element keyed `key`, ancestors included.
+fn opacity(rt: &Runtime<State>, key: &str) -> f32 {
+    rt.presented(key)
+        .unwrap_or_else(|| panic!("no element {key:?}"))
+        .1
+}
+
+#[test]
+fn plus_on_a_project_starts_a_session_in_its_folder() {
+    let mut rt = runtime();
+    let key = "new-in-/home/me/project";
+    // Hidden until the row is hovered, so the list stays calm.
+    assert!(opacity(&rt, key) < 0.01);
+    let (x, y) = rt.find("project-/home/me/project").unwrap();
+    rt.pointer_move(x, y);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(opacity(&rt, key) > 0.99, "shown on hover");
+    click(&mut rt, key);
+    assert_eq!(rt.state.new_root.as_deref(), Some("/home/me/project"));
+    assert!(rt.state.overlay.is_none(), "no folder picker");
+    // The press is the button's alone: the project stays open.
+    assert!(rt.state.closed_projects.is_empty());
+    assert!(rt.find("tree-root").is_some());
+    assert!(rt.find("composer-input").is_some());
+
+    // Scratch chats have no single folder, so no "+".
+    rt.update(|s, _| {
+        let mut t = s.model.thread("root").unwrap().clone();
+        t.id = "scratch".into();
+        t.tree_id = "scratch".into();
+        t.cwd = "/home/me/.config/Claude/scratch-workspaces/chat-1".into();
+        s.model.threads.insert(t.id.clone(), t);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("project-scratch-chats").is_some());
+    assert!(rt.find("new-in-scratch-chats").is_none());
+}
+
+#[test]
+fn plus_in_the_phone_drawer_closes_it() {
+    let mut rt = runtime_sized((380.0, 800.0));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "menu");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let key = "new-in-/home/me/project";
+    assert!(opacity(&rt, key) > 0.99, "no hover on touch");
+    click(&mut rt, key);
+    assert_eq!(rt.state.new_root.as_deref(), Some("/home/me/project"));
+    assert!(!rt.state.drawer);
+    assert!(rt.find("left-bar").is_none());
+}
+
+#[test]
+fn settings_offer_exact_models_and_efforts() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    click(&mut rt, "settings");
+    let modal = rt.presented("modal").unwrap().0;
+    // Every version fits in the modal, one row per family.
+    for key in [
+        "set-default_model-claude-opus-4-6",
+        "set-default_model-claude-fable-5",
+        "set-default_effort-max",
+    ] {
+        let (r, _) = rt.presented(key).unwrap_or_else(|| panic!("no {key}"));
+        assert!(r[0] + r[2] <= modal[0] + modal[2], "{key} inside the modal");
+    }
+    let opus = rt.presented("set-default_model-claude-opus-5-5").unwrap().0;
+    let opus_old = rt.presented("set-default_model-claude-opus-4-6").unwrap().0;
+    assert_eq!(opus[1], opus_old[1], "a family's versions share a row");
+    click(&mut rt, "set-default_model-claude-opus-5-5");
+    // The page scrolls inside the modal.
+    rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -5000.0);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let effort = rt.presented("set-default_effort-high").unwrap().0;
+    assert!(
+        effort[1] + effort[3] <= modal[1] + modal[3],
+        "scrolled into view"
+    );
+    click(&mut rt, "set-default_effort-high");
+    let msgs = sent(&rt);
+    assert!(msgs.contains(&ClientMsg::SetSetting {
+        key: "default_model".into(),
+        value: "claude-opus-5-5".into()
+    }));
+    assert!(msgs.contains(&ClientMsg::SetSetting {
+        key: "default_effort".into(),
+        value: "high".into()
+    }));
+    assert_eq!(rt.state.model.setting("default_model"), "claude-opus-5-5");
+    // Back to Claude Code's default.
+    click(&mut rt, "set-default_model-default");
+    click(&mut rt, "set-default_effort-default");
+    let msgs = sent(&rt);
+    assert_eq!(
+        &msgs[msgs.len() - 2..],
+        &[
+            ClientMsg::SetSetting {
+                key: "default_model".into(),
+                value: String::new()
+            },
+            ClientMsg::SetSetting {
+                key: "default_effort".into(),
+                value: String::new()
+            }
+        ]
+    );
+}
+
+#[test]
+fn dropped_files_become_attachments() {
+    let mut rt = runtime();
+    let files = vec![
+        std::path::PathBuf::from("/tmp/notes.md"),
+        std::path::PathBuf::from("relative/plan.txt"),
+    ];
+    // Over the conversation, not only the composer.
+    let (x, y) = rt.find("md-m-reply").unwrap();
+    rt.drag_files(files.clone(), Some((x, y)));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drop_hover, "drop highlight while hovering");
+    rt.drop_files(files.clone(), Some((x, y)));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.drop_hover);
+    let cwd = std::env::current_dir().unwrap();
+    let relative = cwd.join("relative/plan.txt").display().to_string();
+    assert_eq!(rt.state.attachments, ["/tmp/notes.md", relative.as_str()]);
+    // Dropping the same file again doesn't attach it twice.
+    let (x, y) = rt.find("composer-input").unwrap();
+    rt.drag_files(files[..1].to_vec(), Some((x, y)));
+    rt.drop_files(files[..1].to_vec(), Some((x, y)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.attachments.len(), 2);
+    assert!(rt.find("attachment-1").is_some(), "shown as chips");
+    click(&mut rt, "send");
+    match sent(&rt).last() {
+        Some(ClientMsg::SendMessage { thread, text }) => {
+            assert_eq!(thread, "root");
+            assert!(text.contains("\n- /tmp/notes.md"), "{text}");
+            assert!(text.contains(&relative), "{text}");
+        }
+        other => panic!("expected a message, got {other:?}"),
+    }
+    assert!(rt.state.attachments.is_empty());
+}
+
+#[test]
+fn ultracode_toggles_the_thread() {
+    let mut rt = runtime();
+    click(&mut rt, "ultracode");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetUltracode {
+            thread: "root".into(),
+            on: true
+        })
+    );
+    // The daemon echoes the thread with ultracode on; the pill turns it off.
+    rt.update(|s, _| s.model.threads.get_mut("root").unwrap().ultracode = true);
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "ultracode");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetUltracode {
+            thread: "root".into(),
+            on: false
+        })
+    );
+}
+
+#[test]
+fn ultracode_for_a_new_session() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.begin_new_root("/home/me/other".into(), tx));
+    rt.frame(1.0 / 60.0);
+    let before = sent(&rt).len();
+    click(&mut rt, "ultracode");
+    assert!(rt.state.new_ultracode);
+    assert_eq!(
+        sent(&rt).len(),
+        before,
+        "nothing sent until the first prompt"
+    );
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Plan the migration"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    match sent(&rt).last() {
+        Some(ClientMsg::NewSession {
+            cwd,
+            text,
+            ultracode,
+            ..
+        }) => {
+            assert_eq!(cwd, "/home/me/other");
+            assert_eq!(text, "Plan the migration");
+            assert!(ultracode);
+        }
+        other => panic!("expected a new session, got {other:?}"),
+    }
+    assert!(!rt.state.new_ultracode, "reset for the next session");
+}
+
+#[test]
+fn composer_controls_fit_on_a_phone() {
+    let mut rt = runtime_sized((380.0, 800.0));
+    rt.update(|s, _| {
+        s.model.threads.get_mut("root").unwrap().state = burrow_protocol::ThreadState::Running;
+        s.attachments
+            .push("/tmp/a-rather-long-file-name.txt".into());
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let card = rt.presented("composer-card").unwrap().0;
+    let right = card[0] + card[2];
+    for key in [
+        "attach",
+        "model",
+        "ultracode",
+        "checkpoint",
+        "interrupt",
+        "send",
+    ] {
+        let (r, _) = rt.presented(key).unwrap_or_else(|| panic!("no {key}"));
+        assert!(
+            r[0] >= card[0] && r[0] + r[2] <= right + 0.5,
+            "{key} {r:?} inside the composer {card:?}"
+        );
+    }
+}
+
+/// Whether the choice keyed `key` is drawn as the chosen one (accent fill).
+fn chosen(rt: &Runtime<State>, key: &str) -> bool {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element {key:?}"))
+        .fill
+        .a
+        > 0.0
+}
+
+fn set_setting(rt: &mut Runtime<State>, key: &str, value: &str) {
+    rt.update(|s, _| {
+        s.model.settings.retain(|(k, _)| k != key);
+        s.model.settings.push((key.into(), value.into()));
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn a_family_alias_shows_as_latest() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    // What the old Settings page stored.
+    set_setting(&mut rt, "default_model", "opus");
+    click(&mut rt, "settings");
+    assert!(chosen(&rt, "set-default_model-opus"));
+    assert!(!chosen(&rt, "set-default_model-default"));
+    assert!(!chosen(&rt, "set-default_model-claude-opus-5-5"));
+    let modal = rt.presented("modal").unwrap().0;
+    rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -5000.0);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "set-default_model-sonnet");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetSetting {
+            key: "default_model".into(),
+            value: "sonnet".into()
+        })
+    );
+}
+
+#[test]
+fn settings_fit_a_short_window() {
+    let (w, h) = (360.0, 560.0);
+    let mut rt = runtime_sized((w, h));
+    rt.update(|s, _| s.show_overlay(burrow_ui::Overlay::Settings));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let modal = rt.presented("modal").unwrap().0;
+    assert!(
+        modal[1] >= 0.0 && modal[1] + modal[3] <= h,
+        "{modal:?} within the window"
+    );
+    assert!(modal[0] >= 0.0 && modal[0] + modal[2] <= w);
+    let close = rt.presented("modal-close").unwrap().0;
+    assert!(close[1] >= 0.0, "Close on screen: {close:?}");
+    let page = rt.presented("settings-scroll").unwrap().0;
+    assert!(
+        page[1] + page[3] <= modal[1] + modal[3],
+        "the page scrolls inside"
+    );
+    click(&mut rt, "modal-close");
+    assert!(rt.state.overlay.is_none());
+}
+
+#[test]
+fn plus_shows_at_rest_without_hover() {
+    // A tablet: wide, but touch.
+    let mut rt = runtime();
+    rt.set_touch_controls(true);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(opacity(&rt, "new-in-/home/me/project") > 0.99);
+}
+
+#[test]
+fn a_cancelled_new_session_leaves_no_options_behind() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    rt.update(|s, tx| s.begin_new_root("/home/me/a".into(), tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "ultracode");
+    click(&mut rt, "model");
+    click(&mut rt, "model-claude-haiku-4-5");
+    click(&mut rt, "effort-max");
+    click(&mut rt, "new-root-cancel");
+    rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+    rt.update(|s, _| s.composer = rune::TextEdit::new("hi"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    match sent(&rt).last() {
+        Some(ClientMsg::NewSession {
+            cwd,
+            model,
+            effort,
+            ultracode,
+            ..
+        }) => {
+            assert_eq!(cwd, "/home/me/b");
+            assert_eq!((model, effort), (&None, &None), "the Settings defaults");
+            assert!(!ultracode);
+        }
+        other => panic!("expected a new session, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_new_session_can_pick_claude_codes_default_over_the_settings() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    set_setting(&mut rt, "default_model", "claude-opus-5-5");
+    rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "model");
+    click(&mut rt, "model-default");
+    assert!(chosen(&rt, "model-default"));
+    rt.update(|s, _| s.composer = rune::TextEdit::new("hi"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    match sent(&rt).last() {
+        Some(ClientMsg::NewSession { model, .. }) => {
+            assert_eq!(model.as_deref(), Some(""), "no --model, as shown")
+        }
+        other => panic!("expected a new session, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_pending_branch_shows_its_parents_options() {
+    let mut rt = runtime();
+    // Split layout: the child is focused, the root shown beside it.
+    click(&mut rt, "hl-c-read");
+    assert_eq!(rt.state.focused(), Some("c-read"));
+    rt.update(|s, _| {
+        s.model.threads.get_mut("root").unwrap().ultracode = true;
+        s.branch = Some(burrow_ui::PendingBranch::Checkpoint {
+            parent: "root".into(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    // The pill shows what the branch inherits, and changes the root.
+    click(&mut rt, "ultracode");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetUltracode {
+            thread: "root".into(),
+            on: false
+        })
+    );
+}

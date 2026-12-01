@@ -233,6 +233,7 @@ name = "burrow-debug"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "burrow-client",
  "burrow-protocol",
  "clap",
@@ -259,6 +260,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "burrow-adapter",
  "burrow-protocol",
  "chrono",

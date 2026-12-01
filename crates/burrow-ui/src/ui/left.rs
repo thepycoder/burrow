@@ -18,7 +18,9 @@ fn section(label: &str, dark: bool) -> El {
         .px(8.0)
 }
 
-pub fn bar(s: &State, dark: bool) -> El {
+/// `touch`: the pointer can't hover (a phone, a tablet), so row actions
+/// show at rest.
+pub fn bar(s: &State, dark: bool, touch: bool) -> El {
     let t = th::theme(dark);
     let mut list = col().w_full().gap(4.0);
 
@@ -170,7 +172,7 @@ pub fn bar(s: &State, dark: bool) -> El {
             let open = s.open_projects.contains(&p.cwd)
                 || (focus_cwd.as_deref() == Some(p.cwd.as_str())
                     && !s.closed_projects.contains(&p.cwd));
-            list = list.child(project_row(p, open, dark));
+            list = list.child(project_row(p, open, touch, dark));
             if !open {
                 continue;
             }
@@ -239,7 +241,8 @@ pub fn bar(s: &State, dark: bool) -> El {
 /// Trees shown per open project before "Show all".
 const PROJECT_TREES: usize = 8;
 
-fn project_row(p: &view::Project, open: bool, dark: bool) -> El {
+/// `touch`: nothing hovers, so "+" always shows.
+fn project_row(p: &view::Project, open: bool, touch: bool, dark: bool) -> El {
     let t = th::theme(dark);
     let cwd = p.cwd.clone();
     let mut r = row()
@@ -250,6 +253,7 @@ fn project_row(p: &view::Project, open: bool, dark: bool) -> El {
         .px(8.0)
         .radius(8.0)
         .center_y()
+        .hover_group()
         .hover_fill(t.hover)
         .cursor(Cursor::Pointer)
         .role("button")
@@ -292,12 +296,16 @@ fn project_row(p: &view::Project, open: bool, dark: bool) -> El {
                 .fill(t.text_secondary),
         );
     }
-    r.child(
+    r = r.child(
         text(p.trees.len().to_string())
             .font(ty::SMALL)
             .color(t.text3),
-    )
-    .on_press(move |s: &mut State| {
+    );
+    // Scratch chats share no folder to start in.
+    if p.cwd != view::SCRATCH_GROUP {
+        r = r.child(new_in_project(p, touch, &t));
+    }
+    r.on_press(move |s: &mut State| {
         let focus_cwd = s
             .focused()
             .and_then(|f| s.model.thread(f))
@@ -312,6 +320,25 @@ fn project_row(p: &view::Project, open: bool, dark: bool) -> El {
             s.closed_projects.remove(&cwd);
         }
     })
+}
+
+/// "+": a new session in the project's folder, skipping the folder picker.
+/// Shown while the row is hovered (or focused), so the list stays calm.
+fn new_in_project(p: &view::Project, touch: bool, t: &th::Theme) -> El {
+    let cwd = p.cwd.clone();
+    let label = format!("New session in {}", p.name);
+    el().key(format!("new-in-{}", p.cwd))
+        .size(22.0, 22.0)
+        .radius(6.0)
+        .center()
+        .hover_fill(t.card_border)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(label.clone())
+        .help(label)
+        .group_opacity(if touch { 1.0 } else { 0.0 }, 1.0)
+        .child(icon(&icons::PLUS, 14.0).color(t.text_secondary))
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.begin_new_root(cwd.clone(), tx))
 }
 
 fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {

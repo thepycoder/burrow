@@ -181,14 +181,17 @@ impl Client {
         req
     }
 
-    /// Sends and waits for the matching Ack/Error (other events are kept).
+    /// Sends and waits for the matching Ack/Uploaded/Error (other events
+    /// are kept).
     async fn request(&mut self, msg: ClientMsg) -> ServerEvent {
         let req = self.send(msg).await;
         let mut skipped = VecDeque::new();
         let found = loop {
             let ev = self.recv().await;
             match &ev {
-                ServerEvent::Ack { req: Some(r), .. } | ServerEvent::Error { req: Some(r), .. }
+                ServerEvent::Ack { req: Some(r), .. }
+                | ServerEvent::Uploaded { req: Some(r), .. }
+                | ServerEvent::Error { req: Some(r), .. }
                     if *r == req =>
                 {
                     break ev;
@@ -335,6 +338,7 @@ async fn new_root(c: &mut Client, h: &Harness, text: &str, mode: &str) -> String
         model: None,
         effort: None,
         permission_mode: Some(mode.into()),
+        ultracode: false,
     })
     .await
 }
@@ -1186,54 +1190,130 @@ async fn sessions_continued_outside_burrow_refresh() {
     assert!(n > before);
 }
 
-#[tokio::test]
-async fn switching_models_restarts_the_process() {
-    let h = Harness::new().await;
-    let mut c = h.client().await;
-    let root = new_root(&mut c, &h, "first", "auto").await;
-    assert!(!c.wait_turn(&root).await);
-    assert_eq!(
-        h.daemon.live_count(),
-        1,
-        "idle process kept for the next turn"
-    );
-    c.request(ClientMsg::SetModel {
-        thread: root.clone(),
-        model: Some("haiku".into()),
-    })
-    .await;
-    let t = c.wait_thread(&root, |t| t.model.is_some()).await;
-    assert_eq!(t.model.as_deref(), Some("haiku"));
-    assert_eq!(h.daemon.live_count(), 0, "stopped so --model applies");
-    // The next message resumes the session with the new model.
+/// What fake-claude's `[[settings]]` reply says about the process that ran
+/// the turn (`model=… effort=… ultracode=… add_dirs=… pid=…`).
+fn parse_settings(reply: &str) -> std::collections::HashMap<String, String> {
+    reply
+        .split_whitespace()
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// The options reported by the `[[settings]]` reply ending `thread`'s view.
+async fn reported_settings(
+    c: &mut Client,
+    thread: &str,
+) -> std::collections::HashMap<String, String> {
+    let msgs = c.open(thread).await;
+    parse_settings(assistant_text(&msgs).last().expect("a reply"))
+}
+
+/// Asks `thread`'s process for the options it runs with now.
+async fn live_settings(c: &mut Client, thread: &str) -> std::collections::HashMap<String, String> {
     c.request(ClientMsg::SendMessage {
-        thread: root.clone(),
-        text: "second".into(),
+        thread: thread.into(),
+        text: "[[settings]]".into(),
     })
     .await;
+    assert!(!c.wait_turn(thread).await);
+    reported_settings(c, thread).await
+}
+
+/// Waits until the daemon has told clients about `thread` with an error
+/// containing `needle` (it may have arrived already).
+async fn wait_thread_error(c: &mut Client, thread: &str, needle: &str) {
+    let told = |c: &Client| {
+        c.seen.iter().any(|e| {
+            matches!(e, ServerEvent::Error { req: None, thread: Some(t), message, .. }
+                if t == thread && message.contains(needle))
+        })
+    };
+    while !told(c) {
+        c.recv().await;
+    }
+}
+
+#[tokio::test]
+async fn model_and_effort_change_the_live_process() {
+    let h = Harness::new().await;
+    // Without --model, claude takes the model in the user's settings.
+    std::fs::write(
+        h.claude_dir.join("settings.json"),
+        r#"{"model": "claude-sonnet-5"}"#,
+    )
+    .unwrap();
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[settings]]", "auto").await;
     assert!(!c.wait_turn(&root).await);
-    let msgs = c.open(&root).await;
-    assert!(
-        assistant_text(&msgs)
-            .last()
-            .unwrap()
-            .contains("I see 2 user texts")
+    let first = reported_settings(&mut c, &root).await;
+    assert_eq!(
+        (first["model"].as_str(), first["effort"].as_str()),
+        ("claude-sonnet-5", "none")
     );
-    // Back to the default.
-    c.request(ClientMsg::SetModel {
-        thread: root.clone(),
-        model: None,
-    })
-    .await;
-    c.wait_thread(&root, |t| t.model.is_none()).await;
-    // Effort works the same way, and only takes Claude Code's levels.
+
+    // Effort and ultracode change live and leave the model alone.
     c.request(ClientMsg::SetEffort {
         thread: root.clone(),
         effort: Some("xhigh".into()),
     })
     .await;
-    let t = c.wait_thread(&root, |t| t.effort.is_some()).await;
-    assert_eq!(t.effort.as_deref(), Some("xhigh"));
+    c.request(ClientMsg::SetUltracode {
+        thread: root.clone(),
+        on: true,
+    })
+    .await;
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!(
+        (
+            s["model"].as_str(),
+            s["effort"].as_str(),
+            s["ultracode"].as_str()
+        ),
+        ("claude-sonnet-5", "xhigh", "true")
+    );
+    assert_eq!(s["pid"], first["pid"], "same process");
+
+    // So does a model, sent right before a message: the message waits for
+    // claude's answer.
+    c.request(ClientMsg::SetModel {
+        thread: root.clone(),
+        model: Some("haiku".into()),
+    })
+    .await;
+    assert_eq!(
+        h.daemon.thread(&root).unwrap().model.as_deref(),
+        Some("haiku")
+    );
+    assert_eq!(h.daemon.live_count(), 1, "still running");
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!(
+        (s["model"].as_str(), s["effort"].as_str()),
+        ("haiku", "xhigh")
+    );
+    assert_eq!(s["pid"], first["pid"], "same process");
+
+    // Back to the defaults. Claude Code's default model can't be asked for
+    // live (it would skip the user's settings): a restart.
+    c.request(ClientMsg::SetModel {
+        thread: root.clone(),
+        model: None,
+    })
+    .await;
+    c.request(ClientMsg::SetEffort {
+        thread: root.clone(),
+        effort: None,
+    })
+    .await;
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!(
+        (s["model"].as_str(), s["effort"].as_str()),
+        ("claude-sonnet-5", "none")
+    );
+    assert_ne!(s["pid"], first["pid"], "restarted");
+    let pid = s["pid"].clone();
+
+    // Only Claude Code's effort levels (a live claude takes any string).
     match c
         .request(ClientMsg::SetEffort {
             thread: root.clone(),
@@ -1244,12 +1324,339 @@ async fn switching_models_restarts_the_process() {
         ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
         other => panic!("expected an error, got {other:?}"),
     }
+
+    // Changed mid-turn: the running turn keeps its model; the process gets
+    // the new one when the turn ends, before a message held meanwhile.
     c.request(ClientMsg::SendMessage {
         thread: root.clone(),
-        text: "third".into(),
+        text: "long [[slow]]".into(),
     })
     .await;
-    assert!(!c.wait_turn(&root).await, "resumes with --effort xhigh");
+    c.wait_thread(&root, |t| t.state == ThreadState::Running)
+        .await;
+    c.request(ClientMsg::SetModel {
+        thread: root.clone(),
+        model: Some("sonnet".into()),
+    })
+    .await;
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "[[settings]]".into(),
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await);
+    assert!(!c.wait_turn(&root).await);
+    let s = reported_settings(&mut c, &root).await;
+    assert_eq!(
+        (s["model"].as_str(), s["pid"].as_str()),
+        ("sonnet", pid.as_str())
+    );
+    let sid = h.daemon.thread(&root).unwrap().session_id;
+    let slow_models: Vec<String> = std::fs::read_to_string(session_file(&h, &sid))
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|r| r["type"] == "assistant" && r.to_string().contains(" tick"))
+        .map(|r| {
+            r["message"]["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(slow_models, ["claude-sonnet-5"], "not switched mid-turn");
+    assert!(
+        !c.seen
+            .iter()
+            .any(|e| matches!(e, ServerEvent::Error { req: None, .. })),
+        "nothing refused"
+    );
+}
+
+#[tokio::test]
+async fn new_sessions_fall_back_to_the_settings() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    for (key, value) in [("default_model", "haiku"), ("default_effort", "low")] {
+        c.request(ClientMsg::SetSetting {
+            key: key.into(),
+            value: value.into(),
+        })
+        .await;
+    }
+    let new = |model: Option<&str>, effort: Option<&str>| ClientMsg::NewSession {
+        cwd: h.cwd(),
+        text: "hi [[settings]]".into(),
+        model: model.map(Into::into),
+        effort: effort.map(Into::into),
+        permission_mode: Some("auto".into()),
+        ultracode: false,
+    };
+    // Not given: the settings.
+    let given_none = c.ack_thread(new(None, None)).await;
+    // Empty: Claude Code's own default, whatever the settings say.
+    let given_empty = c.ack_thread(new(Some(""), Some(""))).await;
+    for t in [&given_none, &given_empty] {
+        assert!(!c.wait_turn(t).await);
+    }
+    let t = h.daemon.thread(&given_none).unwrap();
+    assert_eq!(
+        (t.model.as_deref(), t.effort.as_deref()),
+        (Some("haiku"), Some("low"))
+    );
+    let t = h.daemon.thread(&given_empty).unwrap();
+    assert_eq!((t.model, t.effort), (None, None));
+    let s = reported_settings(&mut c, &given_empty).await;
+    assert_eq!(
+        (s["model"].as_str(), s["effort"].as_str()),
+        ("claude-opus-5-5", "none")
+    );
+}
+
+#[tokio::test]
+async fn refused_live_change_restarts_the_process() {
+    // A claude without the control requests: fall back to a restart.
+    let h = Harness::with_config(|cfg| {
+        cfg.claude
+            .extra_env
+            .push(("FAKE_CLAUDE_REFUSE_CONTROL".into(), "1".into()))
+    })
+    .await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[settings]]", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    let first = reported_settings(&mut c, &root).await;
+
+    // A message sent right after the change waits for claude's answer, so
+    // it runs on a restarted process with the new model.
+    c.request(ClientMsg::SetModel {
+        thread: root.clone(),
+        model: Some("haiku".into()),
+    })
+    .await;
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!(s["model"], "haiku");
+    assert_ne!(s["pid"], first["pid"], "a new process");
+    let msgs = c.open(&root).await;
+    assert_eq!(assistant_text(&msgs).len(), 2, "same session, resumed");
+    // The user is told.
+    wait_thread_error(&mut c, &root, "could not switch the model").await;
+
+    // Refused when a turn ends: a message held during the turn still gets
+    // the new model.
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "long [[slow]]".into(),
+    })
+    .await;
+    c.wait_thread(&root, |t| t.state == ThreadState::Running)
+        .await;
+    c.request(ClientMsg::SetEffort {
+        thread: root.clone(),
+        effort: Some("high".into()),
+    })
+    .await;
+    for text in ["held [[settings]]", "held too [[settings]]"] {
+        c.request(ClientMsg::SendMessage {
+            thread: root.clone(),
+            text: text.into(),
+        })
+        .await;
+    }
+    for _ in 0..3 {
+        assert!(!c.wait_turn(&root).await);
+    }
+    let held = reported_settings(&mut c, &root).await;
+    assert_eq!(held["effort"], "high");
+    assert_ne!(held["pid"], s["pid"], "restarted before the held message");
+
+    // Ultracode refused: a relaunch wouldn't get it either, so the thread
+    // shows it off again and the process keeps running.
+    c.request(ClientMsg::SetUltracode {
+        thread: root.clone(),
+        on: true,
+    })
+    .await;
+    wait_thread_error(&mut c, &root, "could not turn ultracode on").await;
+    c.wait_thread(&root, |t| !t.ultracode).await;
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!(s["ultracode"], "false");
+    assert_eq!(s["pid"], held["pid"], "not restarted");
+}
+
+#[tokio::test]
+async fn ultracode_per_thread() {
+    let mut h = Harness::new().await;
+    // The thread decides, whatever the user's own settings say.
+    std::fs::write(h.claude_dir.join("settings.json"), r#"{"ultracode": true}"#).unwrap();
+    let mut c = h.client().await;
+
+    // A new session can start in ultracode (a launch flag).
+    let on = c
+        .ack_thread(ClientMsg::NewSession {
+            cwd: h.cwd(),
+            text: "go [[settings]]".into(),
+            model: None,
+            effort: None,
+            permission_mode: Some("auto".into()),
+            ultracode: true,
+        })
+        .await;
+    assert!(!c.wait_turn(&on).await);
+    assert!(h.daemon.thread(&on).unwrap().ultracode);
+    assert_eq!(reported_settings(&mut c, &on).await["ultracode"], "true");
+
+    // Turned on for an idle thread: its live process gets it, no restart.
+    let root = new_root(&mut c, &h, "first [[reply:Alpha beta gamma.]]", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    let before = live_settings(&mut c, &root).await;
+    assert_eq!(
+        before["ultracode"], "false",
+        "off overrides the user's settings"
+    );
+    c.request(ClientMsg::SetUltracode {
+        thread: root.clone(),
+        on: true,
+    })
+    .await;
+    c.wait_thread(&root, |t| t.ultracode).await;
+    let after = live_settings(&mut c, &root).await;
+    assert_eq!(after["ultracode"], "true");
+    assert_eq!(after["pid"], before["pid"], "same process");
+
+    // Branches inherit it.
+    let msgs = c.open(&root).await;
+    let reply = msgs
+        .iter()
+        .find(|m| m.markdown == "Alpha beta gamma.")
+        .unwrap()
+        .clone();
+    let child = c
+        .ack_thread(fork_msg(&root, &reply, "beta", "why? [[settings]]"))
+        .await;
+    let checkpoint = c
+        .ack_thread(ClientMsg::Checkpoint {
+            parent: root.clone(),
+            at: None,
+            text: "next [[settings]]".into(),
+        })
+        .await;
+    for b in [&child, &checkpoint] {
+        assert!(h.daemon.thread(b).unwrap().ultracode);
+        assert!(!c.wait_turn(b).await);
+        assert_eq!(reported_settings(&mut c, b).await["ultracode"], "true");
+    }
+
+    // Turned off mid-turn: applied when the turn ends, before the held message.
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "long [[slow]]".into(),
+    })
+    .await;
+    c.wait_thread(&root, |t| t.state == ThreadState::Running)
+        .await;
+    c.request(ClientMsg::SetUltracode {
+        thread: root.clone(),
+        on: false,
+    })
+    .await;
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "[[settings]]".into(),
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await);
+    assert!(!c.wait_turn(&root).await);
+    let s = reported_settings(&mut c, &root).await;
+    assert_eq!(s["ultracode"], "false");
+    assert_eq!(s["pid"], before["pid"]);
+
+    // Stored per thread: survives a daemon restart.
+    h.restart().await;
+    assert!(!h.daemon.thread(&root).unwrap().ultracode);
+    for t in [&on, &child, &checkpoint] {
+        assert!(h.daemon.thread(t).unwrap().ultracode);
+    }
+    let mut c = h.client().await;
+    let s = live_settings(&mut c, &child).await;
+    assert_eq!(s["ultracode"], "true", "resumed with --settings");
+}
+
+#[tokio::test]
+async fn uploads_are_stored_for_sessions() {
+    use base64::Engine;
+    use burrow_protocol::MAX_UPLOAD_BYTES;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let mut other = h.client().await;
+    let uploads = std::fs::canonicalize(h.data_dir.join("uploads")).unwrap();
+
+    let (name, path) = match c
+        .request(ClientMsg::Upload {
+            name: "../../etc/notes.txt".into(),
+            data: b64(b"hello upload"),
+        })
+        .await
+    {
+        ServerEvent::Uploaded { name, path, .. } => (name, PathBuf::from(path)),
+        other => panic!("expected Uploaded, got {other:?}"),
+    };
+    assert_eq!(name, "notes.txt", "a safe basename");
+    assert_eq!(path.parent().unwrap().parent().unwrap(), uploads);
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello upload");
+    // No hidden files; equal names don't collide.
+    match c
+        .request(ClientMsg::Upload {
+            name: ".notes.txt".into(),
+            data: b64(b"second"),
+        })
+        .await
+    {
+        ServerEvent::Uploaded { name, path: p2, .. } => {
+            assert_eq!(name, "notes.txt");
+            assert_ne!(PathBuf::from(&p2), path);
+            assert_eq!(std::fs::read(&p2).unwrap(), b"second");
+        }
+        other => panic!("expected Uploaded, got {other:?}"),
+    }
+
+    // Bad payloads are refused. The oversized one is far bigger than a
+    // default WebSocket frame: it must still reach the daemon.
+    for data in [
+        "not base64!".to_string(),
+        b64(&vec![0u8; MAX_UPLOAD_BYTES + 1]),
+    ] {
+        match c
+            .request(ClientMsg::Upload {
+                name: "x.bin".into(),
+                data,
+            })
+            .await
+        {
+            ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    // Only the uploader hears about it.
+    other
+        .request(ClientMsg::CloseThread { thread: "-".into() })
+        .await;
+    assert!(
+        !other
+            .seen
+            .iter()
+            .any(|e| matches!(e, ServerEvent::Uploaded { .. }))
+    );
+
+    // Sessions may read uploads without asking.
+    let root = new_root(&mut c, &h, "look [[settings]]", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    assert_eq!(
+        reported_settings(&mut c, &root).await["add_dirs"],
+        uploads.display().to_string()
+    );
 }
 
 /// Runs one turn of `claude` outside Burrow: a new session `sid` (or a

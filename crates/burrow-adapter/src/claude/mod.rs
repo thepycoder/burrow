@@ -37,6 +37,8 @@ pub const REQUIRED_FLAGS: &[&str] = &[
     "--session-id",
     "--permission-mode",
     "--mcp-config",
+    "--settings",
+    "--add-dir",
 ];
 
 /// Inherited variables that would make the child think it is nested inside
@@ -205,6 +207,16 @@ impl ClaudeAdapter {
         }
         if let Some(pm) = &opts.permission_mode {
             a.extend(["--permission-mode".into(), pm.clone()]);
+        }
+        // Ultracode is a session-scoped settings key, not a flag of its own.
+        // Passed either way: off must win over an `ultracode: true` in the
+        // user's or project's settings, as it does when switched live.
+        a.extend([
+            "--settings".into(),
+            serde_json::json!({ "ultracode": opts.ultracode }).to_string(),
+        ]);
+        for d in &opts.add_dirs {
+            a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
         }
         // Route permission prompts to us over stdio, except in modes that
         // never prompt (SPEC §5.2).
@@ -474,5 +486,32 @@ mod tests {
         assert!(!joined.contains("--permission-prompt-tool"));
         let args = a.args(&Launch::New, &RunOpts::default());
         assert!(args.join(" ").contains("--permission-prompt-tool stdio"));
+        assert!(
+            args.join(" ").contains(r#"--settings {"ultracode":false}"#),
+            "ultracode off overrides the user's settings"
+        );
+        assert!(!args.contains(&"--add-dir".to_string()));
+    }
+
+    #[test]
+    fn ultracode_and_add_dir_args() {
+        let a = ClaudeAdapter::new(ClaudeConfig::default());
+        let args = a.args(
+            &Launch::New,
+            &RunOpts {
+                ultracode: true,
+                add_dirs: vec!["/data/uploads".into(), "/other".into()],
+                ..Default::default()
+            },
+        );
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(r#"--settings {"ultracode":true}"#),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--add-dir /data/uploads --add-dir /other"),
+            "{joined}"
+        );
     }
 }

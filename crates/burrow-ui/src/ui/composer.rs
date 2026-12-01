@@ -1,17 +1,19 @@
 //! The composer: identical in every thread (SPEC §6.2 step 3), whether it
 //! sends a message, a branch's first question, a checkpoint branch's first
-//! message or a new session's first prompt. A rounded card: the input on
-//! top, then attach, the model picker, Branch from here, Stop and Send.
+//! message or a new session's first prompt. A rounded card: attach and the
+//! input on top (files can also be dropped anywhere over the conversation),
+//! then the model picker, Ultracode, Branch from here, Stop and Send.
 
 use burrow_client::view;
 use burrow_protocol::{ClientMsg, settings};
 use rune::{Cursor, El, Tx, col, el, icon, row, text, text_input};
 
 use super::theme::{self as th, ty};
-use super::{choice, icons, swatch_rgb};
+use super::{effort_row, icons, model_rows, swatch_rgb};
 use crate::{PendingBranch, State};
 
-pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
+/// `narrow`: the phone layout, where the controls show as icons.
+pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El {
     let t = th::theme(dark);
     let mut card = col()
         .key("composer-card")
@@ -20,9 +22,13 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
         .gap(8.0)
         .padding(10.0)
         .px(12.0)
-        .radius(18.0)
-        .fill(t.card)
-        .border(1.0, t.card_border);
+        .radius(18.0);
+    // Lit while files dragged from another app hover the conversation.
+    card = if s.drop_hover {
+        card.fill(t.accent_soft()).border(1.5, t.accent)
+    } else {
+        card.fill(t.card).border(1.0, t.card_border)
+    };
 
     // What the message will start (a branch, a checkpoint), with Cancel.
     let banner = |glyph: &'static rune::Icon, label: String| {
@@ -156,27 +162,42 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
     let thread = focus.and_then(|f| s.model.thread(f));
     let busy = thread.is_some_and(|t| t.state.is_busy());
     let placeholder = match (&s.branch, &s.new_root, busy) {
+        _ if s.drop_hover => "Drop to attach the files",
         (Some(_), _, _) => "Ask about this\u{2026}",
         (None, Some(_), _) => "What should Claude work on?",
         (None, None, true) => "Reply\u{2026} (sent when the current turn ends)",
         (None, None, false) => "Reply\u{2026}",
     };
+    // The paperclip sits in the input row, left of the text, where the eye
+    // already is when writing.
     card = card.child(
-        text_input(&s.composer, ty::INPUT)
-            .key("composer-input")
-            .label("Message")
-            .placeholder(placeholder, t.text3)
+        row()
             .w_full()
-            .padding(4.0)
-            .px(4.0)
-            .on_edit(|s: &mut State| &mut s.composer)
-            .on_submit(|s: &mut State, tx: &mut Tx| s.submit(tx)),
+            .gap(4.0)
+            .items_start()
+            .children(attach_button(&t))
+            .child(
+                text_input(&s.composer, ty::INPUT)
+                    .key("composer-input")
+                    .label("Message")
+                    .placeholder(placeholder, t.text3)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .padding(4.0)
+                    .px(4.0)
+                    .on_edit(|s: &mut State| &mut s.composer)
+                    .on_submit(|s: &mut State, tx: &mut Tx| s.submit(tx)),
+            ),
     );
 
-    // Model and effort: the thread's, or for a new session the defaults.
-    let (model, effort) = match (focus, thread) {
-        (_, Some(th_)) => (th_.model.clone(), th_.effort.clone()),
-        _ => (
+    // Model, effort and ultracode: those of the composer's thread (a
+    // pending branch's parent: see `State::options_thread`), or for a new
+    // session the defaults.
+    let options = focus.and(s.options_thread());
+    let options_thread = options.and_then(|f| s.model.thread(f));
+    let (model, effort) = match options_thread {
+        Some(th_) => (th_.model.clone(), th_.effort.clone()),
+        None => (
             s.new_model.clone().or_else(|| {
                 let m = s.model.setting(settings::DEFAULT_MODEL);
                 (!m.is_empty()).then(|| m.to_string())
@@ -188,33 +209,15 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
         ),
     };
     if s.model_menu {
-        card = card.child(model_menu(focus, model.as_deref(), effort.as_deref(), dark));
+        card = card.child(model_menu(
+            options,
+            model.as_deref(),
+            effort.as_deref(),
+            dark,
+        ));
     }
 
     let mut controls = row().w_full().gap(4.0).center_y();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        controls = controls.child(
-            th::icon_button(&icons::PAPERCLIP, "Attach files", "attach", &t).on_press_tx(
-                |_s: &mut State, tx: &mut Tx| {
-                    let options = rune::FileDialogOptions {
-                        title: "Attach files".into(),
-                        ..Default::default()
-                    };
-                    tx.open_files(options, |s: &mut State, result, _tx: &mut Tx| {
-                        if let Ok(Some(paths)) = result {
-                            for p in paths {
-                                let p = p.display().to_string();
-                                if !s.attachments.contains(&p) {
-                                    s.attachments.push(p);
-                                }
-                            }
-                        }
-                    });
-                },
-            ),
-        );
-    }
     let mut pill_label = view::model_label(model.as_deref());
     if let Some(e) = view::effort_label(effort.as_deref()) {
         pill_label.push_str(" \u{00b7} ");
@@ -222,6 +225,8 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
     }
     controls = controls.child(
         th::pill(&pill_label, Some(&icons::SPARK), "model", &t)
+            .shrink()
+            .min_w(0.0)
             .child(
                 icon(
                     if s.model_menu {
@@ -235,6 +240,21 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
             )
             .on_press(|s: &mut State| s.model_menu = !s.model_menu),
     );
+    let (ultracode, help) = match (options_thread, &s.branch) {
+        (None, _) => (
+            s.new_ultracode,
+            "Ultracode: Claude orchestrates multi-agent workflows in this session",
+        ),
+        (Some(o), Some(_)) => (
+            o.ultracode,
+            "Ultracode: Claude orchestrates multi-agent workflows for the thread you branch from, so for the branch too",
+        ),
+        (Some(o), None) => (
+            o.ultracode,
+            "Ultracode: Claude orchestrates multi-agent workflows for this thread's next turns",
+        ),
+    };
+    controls = controls.child(ultracode_pill(ultracode, help, narrow, &t));
     controls = controls.child(el().grow(1.0));
     if let Some(f) = focus {
         let has_messages = s
@@ -242,20 +262,25 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
             .transcript(f)
             .is_some_and(|t| !t.messages.is_empty());
         if s.branch.is_none() && has_messages {
-            controls = controls.child(
-                th::ghost("Branch from here", Some(&icons::BRANCH), "checkpoint", &t)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.start_checkpoint(tx)),
-            );
+            let label = "Branch from here";
+            let branch = if narrow {
+                th::icon_button(&icons::BRANCH, label, "checkpoint", &t)
+            } else {
+                th::ghost(label, Some(&icons::BRANCH), "checkpoint", &t)
+            };
+            controls = controls
+                .child(branch.on_press_tx(|s: &mut State, tx: &mut Tx| s.start_checkpoint(tx)));
         }
         if busy {
             let id = f.to_string();
-            controls = controls.child(
-                th::secondary("Stop", Some(&icons::STOP), "interrupt", &t).on_press(
-                    move |s: &mut State| {
-                        s.send(ClientMsg::Interrupt { thread: id.clone() });
-                    },
-                ),
-            );
+            let stop = if narrow {
+                th::icon_button(&icons::STOP, "Stop", "interrupt", &t)
+            } else {
+                th::secondary("Stop", Some(&icons::STOP), "interrupt", &t)
+            };
+            controls = controls.child(stop.on_press(move |s: &mut State| {
+                s.send(ClientMsg::Interrupt { thread: id.clone() });
+            }));
         }
     }
     let can_send = !s.composer.text.trim().is_empty() || !s.attachments.is_empty();
@@ -266,24 +291,61 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool) -> El {
     controls = controls.child(send);
     card = card.child(controls);
 
-    // Centred under the conversation, with a quiet hint below.
-    col()
+    // Centred under the conversation, with a quiet hint below (not on a
+    // phone: no Shift key there, and no room).
+    let mut c = col()
         .key("composer")
         .w_full()
         .gap(6.0)
         .padding(12.0)
         .px(16.0)
         .items_center()
-        .child(card)
-        .child(
+        .child(card);
+    if !narrow {
+        c = c.child(
             text("Enter to send \u{00b7} Shift+Enter for a new line \u{00b7} select any text to branch from it")
                 .font(ty::SMALL)
                 .color(t.text3),
-        )
+        );
+    }
+    c
+}
+
+/// The paperclip: picks files to attach (native file dialog).
+#[cfg(not(target_arch = "wasm32"))]
+fn attach_button(t: &th::Theme) -> Option<El> {
+    let b = th::icon_button(&icons::PAPERCLIP, "Attach files", "attach", t)
+        .help("Attach files (or drop them here)")
+        .on_press_tx(|_s: &mut State, tx: &mut Tx| {
+            let options = rune::FileDialogOptions {
+                title: "Attach files".into(),
+                ..Default::default()
+            };
+            tx.open_files(options, |s: &mut State, result, _tx: &mut Tx| {
+                if let Ok(Some(paths)) = result {
+                    s.attach_files(paths);
+                }
+            });
+        });
+    Some(b)
+}
+
+/// The web build has no local paths to attach (phones will upload instead).
+#[cfg(target_arch = "wasm32")]
+fn attach_button(_t: &th::Theme) -> Option<El> {
+    None
+}
+
+/// Ultracode on or off: Claude Code's multi-agent workflow mode, for the
+/// thread's next turns or for the new session. On a phone only its icon.
+fn ultracode_pill(on: bool, help: &str, narrow: bool, t: &th::Theme) -> El {
+    th::toggle_pill("Ultracode", !narrow, &icons::AGENTS, on, "ultracode", t)
+        .help(help)
+        .on_press(|s: &mut State| s.toggle_ultracode())
 }
 
 /// The model and effort panel: one row per family with its versions, then
-/// the effort levels. Applies to the thread's next turns (branches started
+/// the effort levels. Applies to `focus`'s next turns (branches started
 /// from it inherit it), or to the new session being written.
 fn model_menu(focus: Option<&str>, model: Option<&str>, effort: Option<&str>, dark: bool) -> El {
     let t = th::theme(dark);
@@ -317,8 +379,7 @@ fn model_menu(focus: Option<&str>, model: Option<&str>, effort: Option<&str>, da
             }
         }
     };
-    let label = |l: &str| text(l.to_string()).font(ty::SMALL).color(t.text3).w(64.0);
-    let mut panel = col()
+    let panel = col()
         .key("model-menu")
         .w_full()
         .gap(8.0)
@@ -335,58 +396,8 @@ fn model_menu(focus: Option<&str>, model: Option<&str>, effort: Option<&str>, da
                         .on_press(|s: &mut State| s.model_menu = false),
                 ),
         )
-        .child(
-            row().gap(6.0).center_y().child(label("")).child(
-                choice(
-                    "Claude Code's default",
-                    "model-default".into(),
-                    model.unwrap_or("").is_empty(),
-                    dark,
-                )
-                .on_press(set_model(None)),
-            ),
-        );
-    for family in view::MODEL_FAMILIES {
-        let mut r = row().gap(6.0).center_y().flex_wrap().child(label(family));
-        for m in view::MODELS.iter().filter(|m| m.family == *family) {
-            r = r.child(
-                choice(
-                    m.version,
-                    format!("model-{}", m.id),
-                    model == Some(m.id),
-                    dark,
-                )
-                .label(format!("{} {}", m.family, m.version))
-                .on_press(set_model(Some(m.id))),
-            );
-        }
-        panel = panel.child(r);
-    }
-    let mut efforts = row()
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(label("Effort"))
-        .child(
-            choice(
-                "Default",
-                "effort-default".into(),
-                effort.unwrap_or("").is_empty(),
-                dark,
-            )
-            .on_press(set_effort(None)),
-        );
-    for (value, name) in view::EFFORTS {
-        efforts = efforts.child(
-            choice(
-                name,
-                format!("effort-{value}"),
-                effort == Some(*value),
-                dark,
-            )
-            .on_press(set_effort(Some(value))),
-        );
-    }
+        .children(model_rows(model, "model-", dark, set_model));
+    let efforts = effort_row("Effort", effort, "effort-", dark, set_effort);
     panel
         .child(el().h(1.0).w_full().fill(t.separator))
         .child(efforts)

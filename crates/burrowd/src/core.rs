@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig};
@@ -24,6 +24,7 @@ use burrow_protocol::{
 use tokio::sync::{broadcast, mpsc};
 
 use crate::store::Store;
+use crate::uploads::{self, UploadError};
 
 pub const BRING_BACK_PROMPT: &str = "Summarize what this branch of the conversation found, for the parent \
 conversation it was forked from. Be concise: 2-6 sentences or a short bullet list, no preamble, and do not \
@@ -89,11 +90,102 @@ impl From<anyhow::Error> for ApiError {
 
 type ApiResult<T> = Result<T, ApiError>;
 
+/// Options of a new session. A missing model or effort falls back to the
+/// settings; an empty one is Claude Code's own default.
+#[derive(Debug, Clone, Default)]
+pub struct NewOptions {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub ultracode: bool,
+}
+
 struct Live {
     generation: u64,
     control: Arc<dyn SessionControl>,
     turn_running: bool,
     last_activity: Instant,
+    /// The model, effort and ultracode this process was launched with, then
+    /// each live change asked of it.
+    options: LiveOptions,
+    /// Live option changes `claude` hasn't answered yet, by request id.
+    /// Messages wait for them: one may still be refused.
+    unanswered: HashMap<String, OptionChange>,
+    /// A change can't be made live (or was refused): stop the process once
+    /// every answer is in, and resume with the thread's options as flags.
+    restart: bool,
+}
+
+/// What a live process runs with, compared with its thread's settings.
+#[derive(Debug, Clone, PartialEq)]
+struct LiveOptions {
+    model: Option<String>,
+    effort: Option<String>,
+    ultracode: bool,
+}
+
+impl LiveOptions {
+    fn of(t: &Thread) -> Self {
+        Self {
+            model: t.model.clone(),
+            effort: t.effort.clone(),
+            ultracode: t.ultracode,
+        }
+    }
+}
+
+/// One live option change waiting for `claude`'s answer.
+#[derive(Debug, Clone, Copy)]
+enum OptionChange {
+    Model,
+    Effort,
+    /// Turning ultracode on (`true`) or off.
+    Ultracode(bool),
+}
+
+impl Live {
+    /// Asks the process for the options it lacks, returning the requests'
+    /// ids. Sets `restart` for what can't be done live.
+    fn request_options(&mut self, want: &LiveOptions) -> Vec<String> {
+        // Back to no `--model`: claude's `set_model(null)` would pick the
+        // account's default, not the `model` in its settings.
+        if want.model.is_none() && self.options.model.is_some() {
+            self.restart = true;
+        }
+        if self.restart {
+            return Vec::new();
+        }
+        let mut sent = Vec::new();
+        let c = &self.control;
+        if let Some(m) = want
+            .model
+            .as_deref()
+            .filter(|_| want.model != self.options.model)
+        {
+            sent.push((c.set_model(m), OptionChange::Model));
+        }
+        if want.effort != self.options.effort {
+            let r = c.apply_settings(serde_json::json!({ "effortLevel": want.effort }));
+            sent.push((r, OptionChange::Effort));
+        }
+        if want.ultracode != self.options.ultracode {
+            let r = c.apply_settings(serde_json::json!({ "ultracode": want.ultracode }));
+            sent.push((r, OptionChange::Ultracode(want.ultracode)));
+        }
+        self.options = want.clone();
+        let mut ids = Vec::new();
+        for (r, change) in sent {
+            match r {
+                Ok(id) => {
+                    self.unanswered.insert(id.clone(), change);
+                    ids.push(id);
+                }
+                // The process is gone or going: relaunch with flags.
+                Err(_) => self.restart = true,
+            }
+        }
+        ids
+    }
 }
 
 #[derive(Default)]
@@ -109,8 +201,6 @@ struct State {
     transcripts: HashMap<ThreadId, Vec<Message>>,
     interrupting: HashSet<ThreadId>,
     refresh_pending: HashSet<ThreadId>,
-    /// Processes to stop when their turn ends (their model changed).
-    restart_after_turn: HashSet<ThreadId>,
     /// A mirror sync is scheduled.
     sync_pending: bool,
     /// Claude Code's title for each mirrored session at the last sync, so a
@@ -121,6 +211,8 @@ struct State {
 struct Inner {
     cfg: DaemonConfig,
     adapter: Arc<ClaudeAdapter>,
+    /// Absolute `<data dir>/uploads`, readable by every session (`--add-dir`).
+    uploads: PathBuf,
     store: Mutex<Store>,
     st: Mutex<State>,
     bus: broadcast::Sender<ServerMsg>,
@@ -137,6 +229,11 @@ pub struct Daemon(Arc<Inner>);
 
 /// Quiet period before a mirror sync runs after Claude Code writes a session.
 const MIRROR_DEBOUNCE: Duration = Duration::from_millis(750);
+
+/// How long `claude` may take to answer a live option change before the
+/// daemon restarts it instead: longer than the 15 s its model switch may
+/// spend confirming the model with the server.
+const OPTION_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `claude` failed because it isn't signed in (or its login expired).
 fn is_auth_failure(message: &str) -> bool {
@@ -207,6 +304,10 @@ impl Daemon {
     pub async fn start(cfg: DaemonConfig) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&cfg.data_dir)?;
         std::fs::create_dir_all(cfg.data_dir.join("mcp"))?;
+        // Absolute: sessions run in their own cwd.
+        let uploads = cfg.data_dir.join("uploads");
+        std::fs::create_dir_all(&uploads)?;
+        let uploads = std::fs::canonicalize(&uploads)?;
         let store = Store::open(&cfg.data_dir.join("burrow.db")).context("open burrow.db")?;
         let mut threads = store.load_threads()?;
         for t in threads.iter_mut() {
@@ -229,6 +330,7 @@ impl Daemon {
         let d = Daemon(Arc::new(Inner {
             cfg,
             adapter,
+            uploads,
             store: Mutex::new(store),
             st: Mutex::new(State {
                 threads: threads.into_iter().map(|t| (t.id.clone(), t)).collect(),
@@ -259,6 +361,7 @@ impl Daemon {
             }
         }
         d.spawn_reaper();
+        d.spawn_upload_pruning();
         if d.0.cfg.watch_sessions
             && let Err(e) = d.start_watcher()
         {
@@ -389,8 +492,18 @@ impl Daemon {
                 model,
                 effort,
                 permission_mode,
+                ultracode,
             } => self
-                .new_session(&cwd, &text, model, effort, permission_mode)
+                .new_session(
+                    &cwd,
+                    &text,
+                    NewOptions {
+                        model,
+                        effort,
+                        permission_mode,
+                        ultracode,
+                    },
+                )
                 .await
                 .map(|id| vec![ack(Some(id))]),
             ClientMsg::SendMessage { thread, text } => self
@@ -440,7 +553,20 @@ impl Daemon {
                 .update(&thread, |t| t.title = Some(title))
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
+            ClientMsg::SetUltracode { thread, on } => {
+                self.set_ultracode(&thread, on).map(|_| vec![ack(None)])
+            }
             ClientMsg::BringBack { thread } => self.bring_back(&thread).map(|_| vec![ack(None)]),
+            ClientMsg::Upload { name, data } => self.upload(&name, data).await.map(|path| {
+                vec![ServerEvent::Uploaded {
+                    req,
+                    name: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    path: path.display().to_string(),
+                }]
+            }),
             ClientMsg::ListImportable => self
                 .list_importable()
                 .await
@@ -512,14 +638,25 @@ impl Daemon {
         })
     }
 
+    /// A new session's model or effort: the one asked for (empty: Claude
+    /// Code's default), else the setting `key` (empty: the same).
+    fn option_or_setting(&self, asked: Option<String>, key: &str) -> Option<String> {
+        let value = asked.unwrap_or_else(|| self.setting(key));
+        (!value.is_empty()).then_some(value)
+    }
+
     pub async fn new_session(
         &self,
         cwd: &str,
         text: &str,
-        model: Option<String>,
-        effort: Option<String>,
-        permission_mode: Option<String>,
+        opts: NewOptions,
     ) -> ApiResult<ThreadId> {
+        let NewOptions {
+            model,
+            effort,
+            permission_mode,
+            ultracode,
+        } = opts;
         let cwd_path = Path::new(cwd);
         if !cwd_path.is_absolute() || !cwd_path.is_dir() {
             return Err(ApiError::new(
@@ -532,10 +669,7 @@ impl Daemon {
         }
         let id = ulid::Ulid::new().to_string();
         let now = now_ms();
-        let model = model.filter(|m| !m.is_empty()).or_else(|| {
-            let m = self.setting(settings::DEFAULT_MODEL);
-            (!m.is_empty()).then_some(m)
-        });
+        let model = self.option_or_setting(model, settings::DEFAULT_MODEL);
         let t = Thread {
             id: id.clone(),
             backend: "claude".into(),
@@ -548,10 +682,7 @@ impl Daemon {
             state: ThreadState::Running,
             unread: false,
             model,
-            effort: effort.filter(|e| !e.is_empty()).or_else(|| {
-                let e = self.setting(settings::DEFAULT_EFFORT);
-                (!e.is_empty()).then_some(e)
-            }),
+            effort: self.option_or_setting(effort, settings::DEFAULT_EFFORT),
             permission_mode: self.default_permission_mode(permission_mode),
             imported: false,
             created_at: now,
@@ -561,6 +692,7 @@ impl Daemon {
             last_answer_line: None,
             pending: None,
             error: None,
+            ultracode,
         };
         let session_id = t.session_id.clone();
         self.insert_thread(t)?;
@@ -579,13 +711,17 @@ impl Daemon {
         if text.trim().is_empty() {
             return Err(ApiError::new(ErrorCode::BadRequest, "empty message"));
         }
-        let (has_live, deferred) = {
+        let (has_live, held) = {
             let st = self.0.st.lock().unwrap();
-            (st.live.contains_key(id), st.deferred.contains_key(id))
+            let live = st.live.get(id);
+            let held =
+                st.deferred.contains_key(id) || live.is_some_and(|l| !l.unanswered.is_empty());
+            (live.is_some(), held)
         };
         // Never queue into a running turn (SPEC §5.3: queued mid-turn messages
-        // are lost on resume and would blur fork points). Hold it instead.
-        if t.state.is_busy() || deferred {
+        // are lost on resume and would blur fork points). Hold it instead,
+        // also while a live option change may still be refused.
+        if t.state.is_busy() || held {
             self.0
                 .st
                 .lock()
@@ -738,6 +874,7 @@ impl Daemon {
             last_answer_line: None,
             pending: None,
             error: None,
+            ultracode: parent.ultracode,
         };
         let child_session = child.session_id.clone();
         self.insert_thread(child)?;
@@ -845,6 +982,7 @@ impl Daemon {
             last_answer_line: None,
             pending: None,
             error: None,
+            ultracode: parent.ultracode,
         };
         let child_session = child.session_id.clone();
         self.insert_thread(child)?;
@@ -1121,6 +1259,8 @@ impl Daemon {
             mcp_configs: self.mcp_config(id).into_iter().collect(),
             no_persist: false,
             session_id,
+            ultracode: t.ultracode,
+            add_dirs: vec![self.0.uploads.clone()],
         };
         let live = self
             .0
@@ -1138,6 +1278,9 @@ impl Daemon {
                     control: live.control.clone(),
                     turn_running: false,
                     last_activity: Instant::now(),
+                    options: LiveOptions::of(&t),
+                    unanswered: HashMap::new(),
+                    restart: false,
                 },
             );
             generation
@@ -1174,22 +1317,21 @@ impl Daemon {
         Ok(())
     }
 
-    /// Sets the model for a thread's next turns. A live `claude` keeps the
-    /// `--model` it started with, so an idle one is stopped now (the next
-    /// message resumes the session with the new model) and a busy one when
-    /// its turn ends.
+    /// Sets the model for a thread's next turns. A live process switches
+    /// without a restart (see [`Self::sync_options`]).
     pub fn set_model(&self, id: &str, model: Option<String>) -> ApiResult<()> {
         let model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
         self.update(id, |t| t.model = model.clone())
             .ok_or_else(|| ApiError::not_found("thread"))?;
-        self.restart_for_new_options(id);
+        self.sync_options(id);
         Ok(())
     }
 
-    /// Sets the effort for a thread's next turns (`--effort`), like
-    /// [`Self::set_model`].
+    /// Sets the effort for a thread's next turns, like [`Self::set_model`].
+    /// Only Claude Code's levels are accepted: a live `claude` takes any
+    /// string silently.
     pub fn set_effort(&self, id: &str, effort: Option<String>) -> ApiResult<()> {
         let effort = effort
             .map(|e| e.trim().to_string())
@@ -1204,27 +1346,163 @@ impl Daemon {
         }
         self.update(id, |t| t.effort = effort.clone())
             .ok_or_else(|| ApiError::not_found("thread"))?;
-        self.restart_for_new_options(id);
+        self.sync_options(id);
         Ok(())
     }
 
-    /// A live `claude` keeps the flags it started with: stop an idle one
-    /// now, a busy one when its turn ends.
-    fn restart_for_new_options(&self, id: &str) {
-        let idle = {
+    /// Turns ultracode on or off for a thread's next turns, like
+    /// [`Self::set_model`]. Branches started from it later inherit it.
+    pub fn set_ultracode(&self, id: &str, on: bool) -> ApiResult<()> {
+        self.update(id, |t| t.ultracode = on)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        self.sync_options(id);
+        Ok(())
+    }
+
+    /// Brings an idle `claude` in line with its thread's model, effort and
+    /// ultracode over its control channel, which spares a restart and a
+    /// session reload. A busy one gets them when its turn ends (so a running
+    /// turn isn't switched halfway); without a process the next launch
+    /// passes them as flags. What can't be changed live stops the process,
+    /// so the next message resumes with flags.
+    fn sync_options(&self, id: &str) {
+        let Some(t) = self.thread(id) else { return };
+        let want = LiveOptions::of(&t);
+        let (sent, generation, stop) = {
             let mut st = self.0.st.lock().unwrap();
-            match st.live.get(id) {
-                Some(l) if !l.turn_running => st.live.remove(id).map(|l| l.control),
-                Some(_) => {
-                    st.restart_after_turn.insert(id.to_string());
-                    None
-                }
-                None => None,
+            let Some(live) = st.live.get_mut(id) else {
+                return;
+            };
+            if live.turn_running || (live.options == want && !live.restart) {
+                return;
             }
+            let sent = live.request_options(&want);
+            let generation = live.generation;
+            let stop = live.restart && live.unanswered.is_empty();
+            let stop = if stop {
+                st.live.remove(id).map(|l| l.control)
+            } else {
+                None
+            };
+            (sent, generation, stop)
         };
-        if let Some(control) = idle {
+        if let Some(control) = stop {
             control.shutdown();
         }
+        if !sent.is_empty() {
+            let weak = Arc::downgrade(&self.0);
+            let id = id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(OPTION_ANSWER_TIMEOUT).await;
+                if let Some(inner) = weak.upgrade() {
+                    Daemon(inner).options_overdue(&id, generation, &sent).await;
+                }
+            });
+        }
+    }
+
+    /// `claude` answered a live option change. A refused ultracode change is
+    /// undone on the thread (relaunching wouldn't help: the model or account
+    /// lacks it); any other refusal restarts the process with flags. Either
+    /// way the user is told why.
+    async fn option_answered(&self, id: &str, request_id: &str, error: Option<String>) {
+        let (change, settled) = {
+            let mut st = self.0.st.lock().unwrap();
+            let Some(live) = st.live.get_mut(id) else {
+                return;
+            };
+            let Some(change) = live.unanswered.remove(request_id) else {
+                return;
+            };
+            match (&error, change) {
+                (None, _) => {}
+                (Some(_), OptionChange::Ultracode(on)) => live.options.ultracode = !on,
+                (Some(_), _) => live.restart = true,
+            }
+            (change, live.unanswered.is_empty())
+        };
+        if let Some(error) = error {
+            tracing::warn!(thread = %id, "claude refused a live option change ({request_id}): {error}");
+            let restarts = |what: &str| {
+                format!(
+                    "Claude Code could not switch the {what} live ({error}); \
+                     it restarts with the new one for the next message."
+                )
+            };
+            let message = match change {
+                OptionChange::Ultracode(on) => {
+                    self.update(id, |t| t.ultracode = !on);
+                    let what = if on { "on" } else { "off" };
+                    format!("Claude Code could not turn ultracode {what}: {error}")
+                }
+                OptionChange::Model => restarts("model"),
+                OptionChange::Effort => restarts("effort"),
+            };
+            self.tell(id, message);
+        }
+        if settled {
+            self.options_settled(id).await;
+        }
+    }
+
+    /// `claude` hasn't answered option changes in time: restart it rather
+    /// than keep the thread's messages waiting.
+    async fn options_overdue(&self, id: &str, generation: u64, sent: &[String]) {
+        let settled = {
+            let mut st = self.0.st.lock().unwrap();
+            let Some(live) = st.live.get_mut(id).filter(|l| l.generation == generation) else {
+                return;
+            };
+            let before = live.unanswered.len();
+            live.unanswered.retain(|r, _| !sent.contains(r));
+            if live.unanswered.len() == before {
+                return;
+            }
+            live.restart = true;
+            live.unanswered.is_empty()
+        };
+        tracing::warn!(thread = %id, "claude did not answer a live option change; restarting it");
+        self.tell(
+            id,
+            "Claude Code did not answer a model, effort or ultracode change in time; \
+             it restarts with them for the next message."
+                .into(),
+        );
+        if settled {
+            self.options_settled(id).await;
+        }
+    }
+
+    /// Shows every client a problem with `id` that no request caused.
+    fn tell(&self, id: &str, message: String) {
+        self.emit(ServerEvent::Error {
+            req: None,
+            code: ErrorCode::Backend,
+            message,
+            thread: Some(id.to_string()),
+        });
+    }
+
+    /// Every live option change is answered: stop a process that couldn't
+    /// take one (the next message resumes it with flags), then send a
+    /// message held meanwhile.
+    async fn options_settled(&self, id: &str) {
+        let stop = {
+            let mut st = self.0.st.lock().unwrap();
+            let restart = st
+                .live
+                .get(id)
+                .is_some_and(|l| l.restart && !l.turn_running);
+            if restart {
+                st.live.remove(id).map(|l| l.control)
+            } else {
+                None
+            }
+        };
+        if let Some(control) = stop {
+            control.shutdown();
+        }
+        self.deliver_held(id).await;
     }
 
     /// Records backend problems found by `ClaudeAdapter::check` at startup.
@@ -1370,6 +1648,10 @@ impl Daemon {
                 self.finish_turn(id, is_error, result).await;
             }
             AgentEvent::TurnComplete { .. } => {}
+            AgentEvent::OptionAnswered { request_id, error } if current => {
+                self.option_answered(id, &request_id, error).await;
+            }
+            AgentEvent::OptionAnswered { .. } => {}
             AgentEvent::Error { message } => tracing::warn!(thread = %id, "claude: {message}"),
             AgentEvent::Exited { code, stderr_tail } => {
                 let was_current = {
@@ -1390,6 +1672,9 @@ impl Daemon {
                     let _ = self.refresh(id).await;
                     self.fail(id, msg);
                     self.start_deferred_forks(id).await;
+                } else if was_current {
+                    // It died while a message waited for its option answers.
+                    self.deliver_held(id).await;
                 }
             }
             AgentEvent::MessageStart { .. } | AgentEvent::BlockStart { .. } => {}
@@ -1409,19 +1694,8 @@ impl Daemon {
         }
         let interrupted = self.0.st.lock().unwrap().interrupting.remove(id);
         let failed = is_error && !interrupted;
-        // The model changed during the turn: stop the process so the next
-        // turn starts with the new one.
-        let restart = {
-            let mut st = self.0.st.lock().unwrap();
-            if st.restart_after_turn.remove(id) {
-                st.live.remove(id).map(|l| l.control)
-            } else {
-                None
-            }
-        };
-        if let Some(control) = restart {
-            control.shutdown();
-        }
+        // Options changed during the turn, before a held message is sent.
+        self.sync_options(id);
         let result = result.map(|r| if failed { self.explain_failure(&r) } else { r });
         let needs_color = !failed && self.thread(id).is_some_and(|t| t.color.is_none());
         let color = needs_color.then(|| self.pick_color(id, None));
@@ -1449,26 +1723,34 @@ impl Daemon {
             is_error: failed,
         });
         self.start_deferred_forks(id).await;
-        // Deliver a message held while the turn ran.
-        let next = self
-            .0
-            .st
-            .lock()
-            .unwrap()
-            .queued
-            .get_mut(id)
-            .and_then(|q| q.pop_front());
-        if let Some(text) = next {
-            let live = self.0.st.lock().unwrap().live.contains_key(id);
-            let res = if live {
-                self.start_turn(id, &text)
-            } else {
-                // Stopped for a model change: resume with the new model.
-                self.resume_and_send(id, &text).await
-            };
-            if let Err(e) = res {
-                self.fail(id, e.message);
+        self.deliver_held(id).await;
+    }
+
+    /// Sends the next message held while the thread was busy, unless
+    /// something still holds it: a turn, or option changes `claude` hasn't
+    /// answered (they decide whether the process is restarted first).
+    async fn deliver_held(&self, id: &str) {
+        let next = {
+            let mut st = self.0.st.lock().unwrap();
+            if st
+                .live
+                .get(id)
+                .is_some_and(|l| l.turn_running || !l.unanswered.is_empty())
+            {
+                return;
             }
+            st.queued.get_mut(id).and_then(|q| q.pop_front())
+        };
+        let Some(text) = next else { return };
+        let live = self.0.st.lock().unwrap().live.contains_key(id);
+        let res = if live {
+            self.start_turn(id, &text)
+        } else {
+            // Stopped for new options: resume with them as flags.
+            self.resume_and_send(id, &text).await
+        };
+        if let Err(e) = res {
+            self.fail(id, e.message);
         }
     }
 
@@ -1490,7 +1772,13 @@ impl Daemon {
                     let ids: Vec<ThreadId> = st
                         .live
                         .iter()
-                        .filter(|(_, l)| !l.turn_running && l.last_activity.elapsed() >= timeout)
+                        .filter(|(_, l)| {
+                            // Not while option answers decide what a held
+                            // message runs on.
+                            !l.turn_running
+                                && l.unanswered.is_empty()
+                                && l.last_activity.elapsed() >= timeout
+                        })
                         .map(|(k, _)| k.clone())
                         .collect();
                     ids.into_iter()
@@ -1508,6 +1796,35 @@ impl Daemon {
     /// Number of live `claude` processes (for tests and diagnostics).
     pub fn live_count(&self) -> usize {
         self.0.st.lock().unwrap().live.len()
+    }
+
+    // ------------------------------------------------------------ uploads
+
+    /// Stores an uploaded file and returns its path. Decoding and writing
+    /// (up to `MAX_UPLOAD_BYTES`) run off the async executor.
+    pub async fn upload(&self, name: &str, data: String) -> ApiResult<PathBuf> {
+        let dir = self.0.uploads.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || uploads::store(&dir, &name, &data))
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("upload: {e}")))?
+            .map_err(|e| match e {
+                UploadError::Invalid(m) => ApiError::new(ErrorCode::BadRequest, m),
+                UploadError::Io(e) => {
+                    ApiError::new(ErrorCode::Internal, format!("storing the upload: {e}"))
+                }
+            })
+    }
+
+    /// Deletes uploads past their retention, in the background.
+    fn spawn_upload_pruning(&self) {
+        let dir = self.0.uploads.clone();
+        tokio::task::spawn_blocking(move || {
+            let n = uploads::prune(&dir, SystemTime::now());
+            if n > 0 {
+                tracing::info!("deleted {n} expired uploads");
+            }
+        });
     }
 
     // ------------------------------------------------------------ transcripts
@@ -1749,6 +2066,7 @@ impl Daemon {
                             last_answer_line: None,
                             pending: None,
                             error: None,
+                            ultracode: false,
                         });
                     }
                     Some(id) => {
@@ -1886,6 +2204,7 @@ impl Daemon {
             last_answer_line: None,
             pending: None,
             error: None,
+            ultracode: false,
         })?;
         let _ = self.refresh(&id).await;
         Ok(id)
@@ -1955,6 +2274,9 @@ impl Daemon {
             mcp_configs: vec![],
             no_persist: true,
             session_id: None,
+            // A short summary, without tools: no multi-agent workflow.
+            ultracode: false,
+            add_dirs: vec![],
         };
         let launch = Launch::Fork {
             parent_session_id: child.session_id.clone(),

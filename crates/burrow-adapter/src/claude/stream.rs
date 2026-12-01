@@ -137,7 +137,12 @@ impl StreamParser {
                         .push(AgentEvent::PermissionCancelled { request_id: id });
                 }
             }
-            _ => {} // control_response, keep_alive, rate_limit_event, ...
+            "control_response" => {
+                if let Some(ev) = option_answer(v.get("response").unwrap_or(&Value::Null)) {
+                    out.events.push(ev);
+                }
+            }
+            _ => {} // keep_alive, rate_limit_event, ...
         }
         out
     }
@@ -216,6 +221,32 @@ pub fn user_message(text: &str, session_id: &str) -> Value {
 
 pub fn interrupt_request(request_id: &str) -> Value {
     json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "interrupt" } })
+}
+
+/// Request ids of live option changes start with this, so the parser can
+/// tell their answers from those to other requests (e.g. interrupts).
+pub const OPTION_REQUEST_PREFIX: &str = "burrow-opt-";
+
+/// Switches the model of a running process.
+pub fn set_model_request(request_id: &str, model: &str) -> Value {
+    json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "set_model", "model": model } })
+}
+
+/// Merges flag-level settings (`effortLevel`, `ultracode`, ...) into a
+/// running process.
+pub fn apply_settings_request(request_id: &str, settings: Value) -> Value {
+    json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "apply_flag_settings", "settings": settings } })
+}
+
+/// The answer to one of our option requests: the daemon holds messages
+/// until these arrive. Answers to other requests need no action.
+fn option_answer(response: &Value) -> Option<AgentEvent> {
+    let request_id = s(response, "request_id").filter(|r| r.starts_with(OPTION_REQUEST_PREFIX))?;
+    let failed = s(response, "subtype").as_deref() == Some("error");
+    Some(AgentEvent::OptionAnswered {
+        request_id,
+        error: failed.then(|| s(response, "error").unwrap_or_default()),
+    })
 }
 
 pub fn permission_response(request_id: &str, answer: &PermissionAnswer) -> Value {
@@ -350,6 +381,34 @@ mod tests {
         );
         assert_eq!(user_message("hi", "")["message"]["content"], "hi");
         assert_eq!(interrupt_request("x")["request"]["subtype"], "interrupt");
+        let m = set_model_request("burrow-opt-1", "claude-sonnet-5-5");
+        assert_eq!(m["request"]["subtype"], "set_model");
+        assert_eq!(m["request"]["model"], "claude-sonnet-5-5");
+        let a = apply_settings_request("burrow-opt-2", json!({"effortLevel": null}));
+        assert_eq!(a["request"]["subtype"], "apply_flag_settings");
+        assert!(a["request"]["settings"]["effortLevel"].is_null());
+    }
+
+    #[test]
+    fn only_answers_to_option_changes_are_reported() {
+        let ev = parse_all(&[
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"burrow-opt-1","response":{"model":"claude-sonnet-5-5"}}}"#,
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"burrow-int-1","error":"no turn running"}}"#,
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"burrow-opt-2","error":"unknown subtype"}}"#,
+        ]);
+        assert_eq!(
+            ev,
+            vec![
+                AgentEvent::OptionAnswered {
+                    request_id: "burrow-opt-1".into(),
+                    error: None
+                },
+                AgentEvent::OptionAnswered {
+                    request_id: "burrow-opt-2".into(),
+                    error: Some("unknown subtype".into())
+                }
+            ]
+        );
     }
 
     #[test]

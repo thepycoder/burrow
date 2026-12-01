@@ -6,7 +6,7 @@ use super::theme::{self as th, ty};
 use burrow_protocol::{ClientMsg, ImportableProject, settings};
 use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
-use super::{button, choice, icons, link};
+use super::{button, choice, effort_row, icons, link, model_rows};
 use crate::{AfterAck, Overlay, State};
 
 pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
@@ -55,11 +55,15 @@ pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
         Overlay::Import => ("Import a Claude Code session", import(s, dark)),
         Overlay::Settings => ("Settings", settings_page(s, dark)),
     };
+    // Fits the window both ways: 640 wide at most (narrower on a phone), and
+    // shrinking with a short window, where a long page scrolls inside it.
     let card = col()
         .key("modal")
-        .w(640.0)
+        .w_full()
+        .max_w(640.0)
         .max_h(680.0)
         .min_h(0.0)
+        .shrink()
         .gap(14.0)
         .padding(22.0)
         .radius(16.0)
@@ -78,7 +82,8 @@ pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
                 ),
         )
         .child(body);
-    el().key("overlay")
+    col()
+        .key("overlay")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -96,7 +101,7 @@ pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
                 })
                 .on_press(|s: &mut State| s.overlay = None),
         )
-        .child(card.shrink().max_w(10_000.0))
+        .child(card)
 }
 
 fn projects(s: &State) -> Vec<ImportableProject> {
@@ -361,33 +366,47 @@ fn setting_row(
     key: &'static str,
     current: &str,
     dark: bool,
+    narrow: bool,
 ) -> El {
-    let t = th::theme(dark);
     let mut opts = row().gap(6.0).flex_wrap();
     for (value, name) in options {
         let v = value.to_string();
         opts = opts.child(
-            choice(name, format!("set-{key}-{value}"), current == *value, dark).on_press(
-                move |s: &mut State| {
-                    s.send(ClientMsg::SetSetting {
-                        key: key.to_string(),
-                        value: v.clone(),
-                    });
-                    // Optimistic: the daemon echoes Settings right after.
-                    if let Some(e) = s.model.settings.iter_mut().find(|(k, _)| k == key) {
-                        e.1 = v.clone();
-                    } else {
-                        s.model.settings.push((key.to_string(), v.clone()));
-                    }
-                },
-            ),
+            choice(name, format!("set-{key}-{value}"), current == *value, dark)
+                .on_press(move |s: &mut State| set_setting(s, key, &v)),
         );
     }
+    // On a phone the choices go under the name, not squeezing it.
+    if narrow {
+        return setting_block(label, note, vec![opts], dark);
+    }
+    row()
+        .w_full()
+        .gap(12.0)
+        .padding(4.0)
+        .center_y()
+        .child(setting_info(label, note, dark))
+        .child(opts)
+}
+
+/// A setting whose choices don't fit beside it: its name and note on top,
+/// the rows of choices under them.
+fn setting_block(label: &str, note: &str, rows: Vec<El>, dark: bool) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .padding(4.0)
+        .child(setting_info(label, note, dark))
+        .children(rows)
+}
+
+fn setting_info(label: &str, note: &str, dark: bool) -> El {
+    let t = th::theme(dark);
     let mut info = col()
         .gap(2.0)
         .grow(1.0)
         .min_w(0.0)
-        .child(text(label.to_string()).font(ty::UI).color(t.text));
+        .child(text(label.to_string()).font(ty::UI).color(t.text).wrap());
     if !note.is_empty() {
         info = info.child(
             text(note.to_string())
@@ -396,20 +415,43 @@ fn setting_row(
                 .wrap(),
         );
     }
-    row()
-        .w_full()
-        .gap(12.0)
-        .padding(4.0)
-        .center_y()
-        .child(info)
-        .child(opts)
+    info
+}
+
+fn set_setting(s: &mut State, key: &str, value: &str) {
+    s.send(ClientMsg::SetSetting {
+        key: key.to_string(),
+        value: value.to_string(),
+    });
+    // Optimistic: the daemon echoes Settings right after.
+    if let Some(e) = s.model.settings.iter_mut().find(|(k, _)| k == key) {
+        e.1 = value.to_string();
+    } else {
+        s.model.settings.push((key.to_string(), value.to_string()));
+    }
 }
 
 fn settings_page(s: &State, dark: bool) -> El {
     let t = th::theme(dark);
     let m = &s.model;
+    let narrow = s.narrow.get();
     let on_off = [("true", "On"), ("false", "Off")];
-    col()
+    let model = m.setting(settings::DEFAULT_MODEL);
+    let effort = m.setting(settings::DEFAULT_EFFORT);
+    // A model or effort choice stores its setting ("" = Claude Code's default).
+    let pick = |key: &'static str| {
+        move |value: Option<&'static str>| {
+            move |s: &mut State| set_setting(s, key, value.unwrap_or(""))
+        }
+    };
+    let efforts = effort_row(
+        "",
+        Some(effort),
+        "set-default_effort-",
+        dark,
+        pick(settings::DEFAULT_EFFORT),
+    );
+    let page = col()
         .w_full()
         .gap(8.0)
         .child(setting_row(
@@ -419,6 +461,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             settings::MIRROR_SESSIONS,
             m.setting(settings::MIRROR_SESSIONS),
             dark,
+            narrow,
         ))
         .child(setting_row(
             "Return to parent after sending",
@@ -427,6 +470,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             settings::RETURN_TO_PARENT,
             m.setting(settings::RETURN_TO_PARENT),
             dark,
+            narrow,
         ))
         .child(setting_row(
             "Open branches",
@@ -435,6 +479,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             settings::CHILD_LAYOUT,
             m.setting(settings::CHILD_LAYOUT),
             dark,
+            narrow,
         ))
         .child(setting_row(
             "Sound",
@@ -443,6 +488,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             settings::SOUND,
             m.setting(settings::SOUND),
             dark,
+            narrow,
         ))
         .child(setting_row(
             "Theme",
@@ -451,6 +497,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             settings::THEME,
             m.setting(settings::THEME),
             dark,
+            narrow,
         ))
         .child(setting_row(
             "Font",
@@ -459,6 +506,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             settings::UI_FONT,
             m.setting(settings::UI_FONT),
             dark,
+            narrow,
         ))
         .child(setting_row(
             "Reply font",
@@ -467,6 +515,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             settings::REPLY_FONT,
             m.setting(settings::REPLY_FONT),
             dark,
+            narrow,
         ))
         .child(setting_row(
             "Permission mode for new sessions",
@@ -481,13 +530,23 @@ fn settings_page(s: &State, dark: bool) -> El {
             settings::DEFAULT_PERMISSION_MODE,
             m.setting(settings::DEFAULT_PERMISSION_MODE),
             dark,
+            narrow,
         ))
-        .child(setting_row(
+        .child(setting_block(
             "Model for new sessions",
-            "",
-            &[("", "Default"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")],
-            settings::DEFAULT_MODEL,
-            m.setting(settings::DEFAULT_MODEL),
+            "Change it per thread from the composer; branches inherit their parent's.",
+            model_rows(
+                Some(model),
+                "set-default_model-",
+                dark,
+                pick(settings::DEFAULT_MODEL),
+            ),
+            dark,
+        ))
+        .child(setting_block(
+            "Effort for new sessions",
+            "Higher effort thinks longer and uses more of your usage.",
+            vec![efforts],
             dark,
         ))
         .child(setting_row(
@@ -497,11 +556,20 @@ fn settings_page(s: &State, dark: bool) -> El {
             settings::IDLE_TIMEOUT_SECS,
             m.setting(settings::IDLE_TIMEOUT_SECS),
             dark,
+            narrow,
         ))
         .child(
             text("Phone: run `burrowd serve --listen <tailscale-ip>:7878 --web-root target/web` and `burrowd token --qr`, then open the address on the phone.")
                 .font(ty::SMALL)
                 .color(t.text_secondary)
                 .wrap(),
-        )
+        );
+    // Scrolls within the modal: the page is taller than a laptop screen.
+    col()
+        .key("settings-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(page)
 }

@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS thread (
   unread        INTEGER NOT NULL DEFAULT 0,
   model         TEXT, effort TEXT, permission_mode TEXT,
   imported      INTEGER NOT NULL DEFAULT 0,
-  created_at    INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  created_at    INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  ultracode     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS thread_session ON thread(backend, session_id);
 CREATE INDEX IF NOT EXISTS thread_tree ON thread(tree_id);
@@ -74,6 +75,8 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         last_answer_line: None,
         pending: None,
         error: None,
+        // Absent in a database a newer burrowd hasn't migrated yet.
+        ultracode: r.get::<_, i64>("ultracode").unwrap_or(0) != 0,
     })
 }
 
@@ -95,13 +98,19 @@ fn row_to_anchor(r: &rusqlite::Row) -> rusqlite::Result<(String, Anchor)> {
     ))
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn
+        .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+        .exists(params![table, column])?)
+}
+
 /// Brings an existing database up to the current schema. Idempotent.
 fn migrate(conn: &Connection) -> Result<()> {
-    let has_checkpoint = conn
-        .prepare("SELECT 1 FROM pragma_table_info('anchor') WHERE name = 'checkpoint'")?
-        .exists([])?;
-    if !has_checkpoint {
+    if !has_column(conn, "anchor", "checkpoint")? {
         conn.execute_batch("ALTER TABLE anchor ADD COLUMN checkpoint INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    if !has_column(conn, "thread", "ultracode")? {
+        conn.execute_batch("ALTER TABLE thread ADD COLUMN ultracode INTEGER NOT NULL DEFAULT 0;")?;
     }
     // One thread per passage (D11), but any number of checkpoints per turn.
     conn.execute_batch(
@@ -141,8 +150,8 @@ impl Store {
     pub fn insert_thread(&self, t: &Thread) -> Result<()> {
         self.conn.execute(
             "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
-                                 model, effort, permission_mode, imported, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                 model, effort, permission_mode, imported, created_at, updated_at, ultracode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 t.id,
                 t.backend,
@@ -159,7 +168,8 @@ impl Store {
                 t.permission_mode,
                 t.imported as i64,
                 t.created_at,
-                t.updated_at
+                t.updated_at,
+                t.ultracode as i64
             ],
         )?;
         Ok(())
@@ -169,7 +179,8 @@ impl Store {
     pub fn update_thread(&self, t: &Thread) -> Result<()> {
         self.conn.execute(
             "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
-                               model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10
+                               model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
+                               ultracode = ?11
              WHERE id = ?1",
             params![
                 t.id,
@@ -181,7 +192,8 @@ impl Store {
                 t.model,
                 t.effort,
                 t.permission_mode,
-                t.updated_at
+                t.updated_at,
+                t.ultracode as i64
             ],
         )?;
         Ok(())
@@ -312,6 +324,7 @@ mod tests {
             last_answer_line: None,
             pending: None,
             error: None,
+            ultracode: false,
         }
     }
 
@@ -350,12 +363,14 @@ mod tests {
         root.color = Some("red".into());
         root.state = ThreadState::Idle;
         root.unread = true;
+        root.ultracode = true;
         s.update_thread(&root).unwrap();
         let all = s.load_threads().unwrap();
         assert_eq!(all.len(), 2);
         let get = |id: &str| all.iter().find(|t| t.id == id).unwrap();
         assert_eq!(get("root").color.as_deref(), Some("red"));
         assert!(get("root").unread);
+        assert!(get("root").ultracode && !get("c1").ultracode);
         assert_eq!(
             get("c1").anchor.as_ref().unwrap().fork_at_uuid.as_deref(),
             Some("f1")
@@ -381,13 +396,22 @@ mod tests {
     }
 
     #[test]
-    fn migrates_an_old_anchor_table() {
+    fn migrates_old_tables() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.db");
         {
             let c = Connection::open(&path).unwrap();
             c.execute_batch(
-                "CREATE TABLE anchor (child_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL,
+                "CREATE TABLE thread (id TEXT PRIMARY KEY, backend TEXT NOT NULL,
+                   session_id TEXT NOT NULL, cwd TEXT NOT NULL, tree_id TEXT NOT NULL,
+                   parent_id TEXT REFERENCES thread(id), title TEXT, color TEXT,
+                   state TEXT NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                   model TEXT, effort TEXT, permission_mode TEXT,
+                   imported INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO thread (id, backend, session_id, cwd, tree_id, state, created_at, updated_at)
+                   VALUES ('old', 'claude', 's-old', '/w', 'old', 'idle', 1, 1);
+                 CREATE TABLE anchor (child_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL,
                    message_uuid TEXT NOT NULL, fork_at_uuid TEXT, start_offset INTEGER NOT NULL,
                    end_offset INTEGER NOT NULL, quote TEXT NOT NULL, prefix TEXT NOT NULL,
                    suffix TEXT NOT NULL);
@@ -402,8 +426,15 @@ mod tests {
             s.insert_thread(&thread(c, Some("root"))).unwrap();
             s.insert_anchor(c, &checkpoint()).unwrap();
         }
+        let mut uc = thread("uc", None);
+        uc.ultracode = true;
+        s.insert_thread(&uc).unwrap();
         drop(s);
-        Store::open(&path).unwrap(); // idempotent
+        let s = Store::open(&path).unwrap(); // idempotent
+        let all = s.load_threads().unwrap();
+        let get = |id: &str| all.iter().find(|t| t.id == id).unwrap();
+        assert!(!get("old").ultracode, "existing threads default to off");
+        assert!(get("uc").ultracode);
     }
 
     #[test]

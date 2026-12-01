@@ -291,9 +291,52 @@ pub fn pill(
     if let Some(g) = glyph {
         r = r.child(icon(g, 13.0).color(t.text_secondary));
     }
+    // Truncates when the pill is let shrink (a narrow composer).
     r.child(
         text(label.to_string())
             .font(ty::SMALL)
-            .color(t.text_secondary),
+            .color(t.text_secondary)
+            .truncate(),
     )
+}
+
+/// An on/off pill beside [`pill`]s (Ultracode): quiet when off, accent when
+/// on. `show_label: false` leaves only the icon (narrow layouts); `label`
+/// still names it for assistive technology.
+pub fn toggle_pill(
+    label: &str,
+    show_label: bool,
+    glyph: &'static rune::Icon,
+    on: bool,
+    key: impl Into<String>,
+    t: &Theme,
+) -> El {
+    let ink = if on { t.accent } else { t.text_secondary };
+    let mut r = row()
+        .key(key.into())
+        .gap(5.0)
+        .padding(4.0)
+        .px(if show_label { 9.0 } else { 7.0 })
+        .radius(999.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .role("switch")
+        .checked(on)
+        .label(label.to_string())
+        .child(icon(glyph, 13.0).color(ink));
+    r = if on {
+        r.fill(t.accent_soft())
+            .border(1.0, t.accent)
+            .hover_fill(t.accent.alpha(0.26))
+    } else {
+        r.fill(t.raised).hover_fill(t.hover)
+    };
+    if show_label {
+        r = r.child(text(label.to_string()).font(ty::SMALL).color(if on {
+            t.text
+        } else {
+            t.text_secondary
+        }));
+    }
+    r
 }
