@@ -1545,7 +1545,7 @@ impl Daemon {
         let d = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             d.0.st.lock().unwrap().refresh_pending.remove(&id);
             if let Err(e) = d.refresh(&id).await {
                 tracing::debug!(thread = %id, "refresh: {e:#}");

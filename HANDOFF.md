@@ -215,6 +215,6 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
 - **No sidechain (subagent) display.** Hidden by design.
 - **No `/compact` handling while live.** Pre-compact text is marked unanchorable from the JSONL; untested against a real compaction.
 - **Mid-turn queued messages** (`queue-operation`/`queued_command`) are parsed, but Burrow never creates them itself.
-- **The transcript is re-parsed in full on every refresh.** That's fine for normal sessions; make it incremental if huge sessions get slow.
+- **Transcripts are read incrementally** (`claude/incremental.rs`): session files only grow, so after the first read only appended lines are parsed (`LineState::feed`), and the chain is rebuilt cheaply (`LineState::finish`). A file that shrinks or is replaced is read from the start. A 28 MB session being written live took ~1 core with full re-parses and takes ~3% now. Open threads refresh at most every 150 ms.
 - **Bring-back's summary prompt is a first draft:** `burrowd/src/core.rs` `BRING_BACK_PROMPT`.
 - **MCP server:** read-only, stdio, scoped to the thread's own tree.

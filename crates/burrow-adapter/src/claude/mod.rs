@@ -6,6 +6,7 @@
 //! binary with the user's own login (SPEC §5.2, §12 policy).
 
 pub mod clean;
+pub mod incremental;
 pub mod process;
 pub mod stream;
 pub mod transcript;
@@ -88,6 +89,8 @@ pub const SIGN_IN_PROBLEM: &str = "The Claude CLI isn't signed in, so Burrow can
 pub struct ClaudeAdapter {
     pub cfg: ClaudeConfig,
     summary_cache: Mutex<HashMap<PathBuf, (SystemTime, u64, SessionSummary)>>,
+    /// Parses session files incrementally (they only grow).
+    reader: std::sync::Arc<incremental::IncrementalReader>,
 }
 
 /// `/home/u/my.proj` → `-home-u-my-proj` (Claude Code's project dir name).
@@ -124,6 +127,7 @@ impl ClaudeAdapter {
         Self {
             cfg,
             summary_cache: Mutex::new(HashMap::new()),
+            reader: Default::default(),
         }
     }
 
@@ -296,7 +300,7 @@ impl ClaudeAdapter {
         {
             return Some(sum.clone());
         }
-        let parsed = ParsedSession::parse_file(path).ok()?;
+        let parsed = self.reader.parse(path).ok()?;
         let sid = path.file_stem()?.to_string_lossy().into_owned();
         let sum = SessionSummary {
             session_id: sid,
@@ -411,8 +415,10 @@ impl AgentAdapter for ClaudeAdapter {
                 self.projects_dir().display()
             )
         })?;
-        let parsed =
-            tokio::task::spawn_blocking(move || ParsedSession::parse_file(&path)).await??;
+        let parsed = {
+            let reader = self.reader.clone();
+            tokio::task::spawn_blocking(move || reader.parse(&path)).await??
+        };
         Ok(parsed)
     }
 

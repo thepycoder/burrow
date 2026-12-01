@@ -308,19 +308,29 @@ fn classify_prompt_text(raw: &str) -> (RecKind, String) {
     }
 }
 
-impl ParsedSession {
-    pub fn parse_file(path: &Path) -> std::io::Result<Self> {
-        let raw = std::fs::read_to_string(path)?;
-        Ok(Self::parse_str(&raw))
-    }
+/// What parsing a session file's lines has found so far. JSONL session
+/// files only grow at the end, so this can be fed new lines as they are
+/// appended ([`LineState::feed`]) and turned into a [`ParsedSession`]
+/// cheaply ([`LineState::finish`]) without re-reading the file.
+#[derive(Debug, Clone, Default)]
+pub struct LineState {
+    all: Vec<ChainRecord>,
+    custom_title: Option<String>,
+    updated_at: i64,
+    session_id: Option<String>,
+    cwd: Option<String>,
+    last_compact_line: Option<usize>,
+    /// Lines seen so far (the next line's number).
+    lines: usize,
+}
 
-    pub fn parse_str(raw: &str) -> Self {
-        let mut out = ParsedSession::default();
-        let mut custom_title: Option<String> = None;
-        let mut all: Vec<ChainRecord> = Vec::new();
-        let mut last_compact_line: Option<usize> = None;
-
-        for (line_no, line) in raw.lines().enumerate() {
+impl LineState {
+    /// Parses whole lines. A line that isn't valid JSON (a torn write) is
+    /// skipped, as a full parse would.
+    pub fn feed(&mut self, chunk: &str) {
+        for line in chunk.lines() {
+            let line_no = self.lines;
+            self.lines += 1;
             if line.trim().is_empty() {
                 continue;
             }
@@ -328,12 +338,12 @@ impl ParsedSession {
                 continue; // torn last line of a session being written
             };
             if let Some(ts) = parse_ts(&v) {
-                out.updated_at = out.updated_at.max(ts);
+                self.updated_at = self.updated_at.max(ts);
             }
             let rtype = str_field(&v, "type").unwrap_or("").to_string();
             if rtype == "custom-title" {
                 if let Some(t) = str_field(&v, "customTitle") {
-                    custom_title = Some(t.to_string());
+                    self.custom_title = Some(t.to_string());
                 }
                 continue;
             }
@@ -343,18 +353,18 @@ impl ParsedSession {
             if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
-            if out.session_id.is_none() {
-                out.session_id = str_field(&v, "sessionId").map(str::to_string);
+            if self.session_id.is_none() {
+                self.session_id = str_field(&v, "sessionId").map(str::to_string);
             }
-            if out.cwd.is_none() {
-                out.cwd = str_field(&v, "cwd").map(str::to_string);
+            if self.cwd.is_none() {
+                self.cwd = str_field(&v, "cwd").map(str::to_string);
             }
             let parent = str_field(&v, "parentUuid")
                 .or_else(|| str_field(&v, "logicalParentUuid"))
                 .map(str::to_string);
             let (kind, text) = classify(&v);
             if kind == RecKind::CompactBoundary {
-                last_compact_line = Some(line_no);
+                self.last_compact_line = Some(line_no);
             }
             let api_id = v
                 .pointer("/message/id")
@@ -364,7 +374,7 @@ impl ParsedSession {
                 .get("apiBlockIndex")
                 .and_then(Value::as_u64)
                 .map(|n| n as u32);
-            all.push(ChainRecord {
+            self.all.push(ChainRecord {
                 uuid,
                 parent,
                 rtype,
@@ -381,52 +391,59 @@ impl ParsedSession {
                 line: line_no,
             });
         }
+    }
 
-        // Block indexes: if the writer didn't record apiBlockIndex, number the
-        // records of each API message in order.
-        let mut seen_per_msg: HashMap<String, u32> = HashMap::new();
-        for r in all.iter_mut() {
-            if let Some(id) = &r.api_id {
-                let n = seen_per_msg.entry(id.clone()).or_insert(0);
-                if r.block_index.is_none() {
-                    r.block_index = Some(*n);
-                }
-                *n += 1;
-            }
-        }
-
+    /// The session as parsed so far: the active chain, title and metadata.
+    pub fn finish(&self) -> ParsedSession {
+        let mut out = ParsedSession {
+            session_id: self.session_id.clone(),
+            cwd: self.cwd.clone(),
+            updated_at: self.updated_at,
+            ..Default::default()
+        };
+        let all = &self.all;
         // Active chain: ancestors of the leaf (last record in file order),
         // plus tool_result siblings hanging off an ancestor.
-        let Some(leaf) = all.last().map(|r| r.uuid.clone()) else {
-            out.title = custom_title;
+        let Some(leaf) = all.last().map(|r| r.uuid.as_str()) else {
+            out.title = self.custom_title.clone();
             return out;
         };
         let parent_of: HashMap<&str, Option<&str>> = all
             .iter()
             .map(|r| (r.uuid.as_str(), r.parent.as_deref()))
             .collect();
-        let mut ancestors: HashSet<String> = HashSet::new();
-        let mut cur = Some(leaf.as_str());
+        let mut ancestors: HashSet<&str> = HashSet::new();
+        let mut cur = Some(leaf);
         while let Some(u) = cur {
-            if !ancestors.insert(u.to_string()) {
+            if !ancestors.insert(u) {
                 break; // cycle guard
             }
             cur = parent_of.get(u).copied().flatten();
         }
-        let chain: Vec<ChainRecord> = all
-            .into_iter()
-            .filter(|r| {
-                ancestors.contains(&r.uuid)
-                    || (matches!(r.kind, RecKind::ToolResult { .. })
-                        && r.parent.as_deref().is_some_and(|p| ancestors.contains(p)))
-            })
-            .map(|mut r| {
-                r.pre_compact = last_compact_line.is_some_and(|l| r.line < l);
-                r
-            })
-            .collect();
-
-        out.title = custom_title.or_else(|| {
+        // Block indexes: if the writer didn't record apiBlockIndex, number
+        // the records of each API message in order (over all records).
+        let mut seen_per_msg: HashMap<&str, u32> = HashMap::new();
+        let mut chain: Vec<ChainRecord> = Vec::new();
+        for r in all {
+            let mut block_index = r.block_index;
+            if let Some(id) = &r.api_id {
+                let n = seen_per_msg.entry(id.as_str()).or_insert(0);
+                if block_index.is_none() {
+                    block_index = Some(*n);
+                }
+                *n += 1;
+            }
+            let keep = ancestors.contains(r.uuid.as_str())
+                || (matches!(r.kind, RecKind::ToolResult { .. })
+                    && r.parent.as_deref().is_some_and(|p| ancestors.contains(p)));
+            if keep {
+                let mut r = r.clone();
+                r.block_index = block_index;
+                r.pre_compact = self.last_compact_line.is_some_and(|l| r.line < l);
+                chain.push(r);
+            }
+        }
+        out.title = self.custom_title.clone().or_else(|| {
             chain
                 .iter()
                 .find(|r| r.kind == RecKind::UserPrompt)
@@ -436,6 +453,19 @@ impl ParsedSession {
         });
         out.chain = chain;
         out
+    }
+}
+
+impl ParsedSession {
+    pub fn parse_file(path: &Path) -> std::io::Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        Ok(Self::parse_str(&raw))
+    }
+
+    pub fn parse_str(raw: &str) -> Self {
+        let mut st = LineState::default();
+        st.feed(raw);
+        st.finish()
     }
 
     pub fn index_of(&self, uuid: &str) -> Option<usize> {
