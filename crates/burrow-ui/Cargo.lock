@@ -505,6 +505,7 @@ name = "burrow-client"
 version = "0.1.0"
 dependencies = [
  "burrow-protocol",
+ "pulldown-cmark",
  "serde_json",
 ]
 
