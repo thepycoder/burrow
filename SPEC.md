@@ -1,0 +1,344 @@
+# Burrow — specification
+
+Status: agreed design, 2026-12-01. Supersedes the opencode-plugin idea in `README.md` / `SPIKE.md` (see §11, step 0).
+
+## 1. What Burrow is
+
+Claude Code, but branching. You read an agent's reply, **select any passage, and fork a full new session from that point** with the quote as its anchor. Forks nest without limit. The highlighted passage stays in the parent text, clickable, and its look tells you the fork's state. You keep reading the parent while forks work in the background, and jump into a fork when it's done.
+
+Why: one answer usually raises several follow-up questions that go in different directions. Asking them all in one prompt breaks flow; a thread attached to the passage that spawned it keeps each question in its own context.
+
+### Goals
+
+- Native-fast UI (Rust, GPU-rendered), no Electron.
+- Uses the user's **own Claude subscription through the unmodified `claude` binary**, with their full Claude Code setup (settings, CLAUDE.md, skills, MCP servers, hooks, auto permission mode).
+- Every Burrow thread is a real Claude Code session: it can also be continued with `claude --resume` or in the Claude desktop app, and existing Claude Code sessions can be opened and branched in Burrow.
+- Backend-agnostic: Codex next, others (e.g. antigravity) later, behind one adapter trait.
+- Desktop first; phone via the web build over Tailscale; Android APK later.
+
+### Non-goals (v1)
+
+- System-wide / push notifications.
+- Codex adapter, per-branch git worktrees, canvas view (v2).
+- NAS hosting, multiple threads per passage, multi-user, auth beyond a local token.
+- Syncing Burrow's branch structure back into Claude Code (Claude Code only sees plain sessions).
+
+## 2. Decisions (with rationale)
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | Primary use is thinking/research; code editing later. | Branches that write to the same dir conflict; worktrees solve that in v2. |
+| D2 | A fork is a **true fork**: full parent history up to and including the anchored message, plus the quote. | The model knows what "this" refers to; shared prefix hits the prompt cache. |
+| D3 | Branches are independent. **Bring back** is explicit: the child produces a summary that lands in the parent's composer as an editable chip. | No surprise context pollution. |
+| D4 | Navigation is by highlights (Google-Docs-comment style), not tabs. Canvas is a later extra. | The text that spawned a thread is the best handle for it. |
+| D5 | Local Rust daemon + clients. Desktop is the primary host (it has the files, browser, `claude` login). Phone reaches it over Tailscale. | Agent capabilities live where the daemon runs. |
+| D6 | Transcripts are owned by each CLI's own store (`~/.claude/projects/...`). Burrow's DB only stores tree, anchors, colours, read state. | Two-way with Claude Code for free; backend-agnostic. |
+| D7 | Build our own backend (not opencode). | opencode's Claude provider disables Claude Code's own tools/CLAUDE.md/skills/MCP/hooks and owns history in its DB; its API churns weekly. |
+| D8 | Claude driver: our own thin Rust adapter around `claude -p` stream-json. | No Rust Agent SDK; we need `--fork-session` / `--resume-session-at` / permission-over-stdio control. |
+| D9 | UI: **Rune** (anomalyco/rune) everywhere, decided after a 1-day prototype; fallback Tauri 2 + SolidJS with the same daemon. | Rune's Markdown already supports cross-block selection, source-range highlights, selection rects; targets Linux, web (WebGPU), Android. |
+| D10 | Permissions: forks inherit the parent's mode (user runs auto mode almost always). | User's call to loosen/tighten. |
+| D11 | Any text (assistant's or user's own) can be highlighted. **One thread per passage**; overlapping selections are refused. | Keep UX simple; revisit if needed. |
+| D12 | No OS notifications. In-app cues + an optional subtle sound (never the only cue). | |
+
+## 3. Architecture
+
+```
+┌────────────── clients ───────────────┐
+│ burrow-ui (Rune)                     │  desktop (Wayland/X11)
+│   same crate → web (WebGPU/WASM)     │  phone browser via Tailscale
+│   later → Android APK                │
+└──────────────┬───────────────────────┘
+               │ WebSocket (JSON, burrow-protocol crate) + HTTP for static/web build
+┌──────────────┴───────────────────────┐
+│ burrowd (Rust, tokio + axum)         │
+│  ├─ tree store (SQLite, rusqlite/sqlx)│
+│  ├─ session index (reads CLI stores) │
+│  ├─ adapters: ClaudeAdapter (v1),    │
+│  │            CodexAdapter (v2)      │
+│  ├─ MCP server: burrow_tree tools    │
+│  └─ event bus → clients              │
+└──────────────┬───────────────────────┘
+               │ spawns, stdin/stdout stream-json
+        claude -p … (unmodified binary, user's login)
+               │ writes
+        ~/.claude/projects/<cwd-slug>/<session-id>.jsonl
+```
+
+Cargo workspace:
+
+- `crates/burrow-protocol` — serde types for every client↔daemon message and event. The only contract between UI and daemon; keeps the UI swappable (Rune ↔ Tauri).
+- `crates/burrowd` — daemon binary.
+- `crates/burrow-adapter` — `AgentAdapter` trait + `claude` implementation (+ `codex` in v2).
+- `crates/burrow-ui` — Rune client.
+- `crates/fake-claude` — test double that speaks the `claude -p` stream-json protocol and writes JSONL like the real CLI (see §9).
+
+Daemon binds `127.0.0.1` by default; `--listen` to expose on the Tailscale interface. A random token (stored in config, shown on first run / as a QR code) is required on the WebSocket. The daemon also serves the web build of the UI.
+
+## 4. Data model
+
+Transcript content is **never copied** into Burrow's DB; it's read from the CLI store and cached in memory.
+
+```sql
+-- One row per Burrow-known session (native or imported)
+CREATE TABLE thread (
+  id            TEXT PRIMARY KEY,      -- Burrow ULID
+  backend       TEXT NOT NULL,         -- 'claude' | 'codex' ...
+  session_id    TEXT NOT NULL,         -- backend session id (Claude UUID)
+  cwd           TEXT NOT NULL,
+  tree_id       TEXT NOT NULL,         -- id of root thread
+  parent_id     TEXT REFERENCES thread(id),  -- NULL for roots
+  title         TEXT,
+  color         TEXT,                  -- palette key, assigned when first done; NULL while not yet done
+  state         TEXT NOT NULL,         -- idle | running | needs_input | error
+  unread        INTEGER NOT NULL DEFAULT 0, -- finished since last viewed
+  model         TEXT, effort TEXT, permission_mode TEXT,
+  imported      INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+
+-- The highlight in the parent that spawned a child. 1:1 with non-root threads.
+CREATE TABLE anchor (
+  child_id          TEXT PRIMARY KEY REFERENCES thread(id),
+  parent_id         TEXT NOT NULL REFERENCES thread(id),
+  message_uuid      TEXT NOT NULL,     -- uuid of the JSONL record containing the passage
+  fork_at_uuid      TEXT NOT NULL,     -- record passed to --resume-session-at (last record of that turn, see §5.3)
+  start_offset      INTEGER NOT NULL,  -- byte offsets into the message's markdown source
+  end_offset        INTEGER NOT NULL,
+  quote             TEXT NOT NULL,     -- exact selected source text (for re-anchoring)
+  prefix            TEXT NOT NULL,     -- ~32 chars before, ~32 after (text-quote selector)
+  suffix            TEXT NOT NULL
+);
+CREATE UNIQUE INDEX one_thread_per_passage ON anchor(parent_id, message_uuid, start_offset, end_offset);
+
+CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+```
+
+Rules:
+
+- **No overlap**: creating an anchor whose `[start,end)` overlaps an existing anchor on the same `(parent_id, message_uuid)` is rejected (daemon-side check, UI also prevents it).
+- **Re-anchoring**: offsets are primary; if the source at those offsets no longer equals `quote` (shouldn't happen — messages are immutable), fall back to text-quote search with prefix/suffix.
+- **Colour** (§6.4) is assigned the first time the thread reaches `idle` after running, and never changes unless the user re-rolls it.
+
+## 5. Agent adapter
+
+### 5.1 Trait
+
+```rust
+#[async_trait]
+trait AgentAdapter {
+    async fn list_sessions(&self) -> Result<Vec<SessionSummary>>;            // for the import browser
+    async fn read_session(&self, id: &SessionId) -> Result<Transcript>;      // parsed messages, stable uuids
+    async fn start(&self, cwd: &Path, opts: RunOpts) -> Result<LiveSession>; // new root session
+    async fn fork(&self, parent: &SessionId, at: &MessageUuid, opts: RunOpts) -> Result<LiveSession>;
+    // LiveSession: send(user_msg), interrupt(), answer_permission(..), events() -> Stream<AgentEvent>
+}
+```
+
+`AgentEvent`: `TextDelta`, `MessageComplete{uuid}`, `ToolUse`, `ToolResult`, `PermissionRequest{id, tool, input}`, `AskUser{..}`, `TurnComplete{usage}`, `Error`, `SessionIdAssigned`.
+
+### 5.2 Claude implementation
+
+One long-lived process per *active* thread, killed after N minutes idle and resumed on the next message:
+
+```
+claude -p \
+  --input-format stream-json --output-format stream-json --verbose \
+  --include-partial-messages \
+  --permission-mode <inherited, default: user's default> \
+  [--resume <session-id>] [--fork-session --resume-session-at <uuid>] \
+  [--permission-prompt-tool stdio]       # only if not in auto/bypass mode
+```
+
+- Run with the thread's `cwd` as working directory, the user's normal environment and `~/.claude` (do **not** pass `--strict-mcp-config`, `--tools ""`, `--safe-mode` etc. — the point is the full setup; contrast rabbithole's bridge, which isolates on purpose).
+- Set `CLAUDE_CODE_ENTRYPOINT` (value: check what makes `claude --resume` and the desktop app list the session; slopus/happy `sdk/query.ts` sets it) so Burrow sessions show up in Claude Code's own session list.
+- Parse `stream_event` deltas for streaming; `assistant`/`user` records for completed messages with uuids; `result` for turn end; permission requests over stdio.
+- Sign-in check: `claude auth status`. Never read, copy or proxy the OAuth token (Anthropic's terms forbid it; running the unmodified binary with the user's own login is the allowed pattern).
+- Pin a minimum `claude` version and verify the flags exist at startup (`claude --help`); fail with a clear message.
+
+### 5.3 Forking — verified quirks (from serban-cercelescu/Agentree `electron/fork.ts`, crmapache/amazing-claude-code)
+
+- `--resume-session-at <uuid>` only works in print (`-p`) mode; interactive mode ignores it. (Undocumented flag — the prototype must confirm it on the installed version.)
+- Anchor the fork on the **last record of the turn** that contains the passage (after any tool results that belong to it), not the first.
+- Fix the cut point at the moment the user presses Branch. If the parent is still streaming, the fork must not include later turns.
+- You cannot fork from before the last `/compact` boundary; disable Branch on text above it (show a tooltip).
+- Mid-turn queued messages are lost on resume; don't queue into a parent being forked.
+- The fork gets a new session id; record it from the first `system`/`init` event.
+
+### 5.4 The fork's first message
+
+The child starts with the parent history (via `--resume-session-at`) and then receives the user's question as a normal user message, prefixed with the anchor:
+
+```
+> [selected passage, verbatim]
+
+<user's question>
+```
+
+"Explain this" sends a fixed question ("Explain this passage in more depth, in the context of the conversation so far.").
+
+### 5.5 Session JSONL reading / import
+
+- Location: `~/.claude/projects/<cwd with non-alphanumerics replaced by '-'>/<session-id>.jsonl` (respect `$CLAUDE_CONFIG_DIR`).
+- Records are linked by `uuid` / `parentUuid`; handle `logicalParentUuid` across compact boundaries, sidechains (subagents — hide), `queue-operation` records, summary records. Port the parser logic from Agentree `electron/transcripts.ts` (MIT).
+- Watch files (notify crate) so sessions continued outside Burrow refresh live.
+- Importing never modifies the original: branching from an imported session is a fork; continuing the root itself just resumes it (same as Claude Code would).
+
+## 6. UI specification
+
+Dark theme first. All text in conversations is rendered Markdown (code with syntax highlighting, tables, math if Rune supports it).
+
+### 6.1 Layout (desktop)
+
+```
+┌───────────┬──────────────────────────────────────┬──────────────┐
+│ Left bar  │ Breadcrumb:  Tree ▸ "quote…" ▸ "…"  ↑│ Right bar    │
+│ (collaps.)│──────────────────────────────────────│ thread cards │
+│ ACTIVE    │                                      │ for this     │
+│  ● …      │   conversation (highlights inline)   │ thread, in   │
+│ TREES     │                                      │ document     │
+│  ▸ tree A │                                      │ order        │
+│  ▸ tree B │──────────────────────────────────────│              │
+│ + New     │ composer (identical in every thread) │              │
+└───────────┴──────────────────────────────────────┴──────────────┘
+```
+
+Opening a child: **split** (parent left, child right of it) or **full screen**, per a setting; the right bar belongs to whichever thread has focus.
+
+### 6.2 Making a fork
+
+1. Select text (any message, assistant or user). A floating **Branch** button appears near the selection (Rune `Cx::selection_rects()`), plus **Explain this**.
+2. If the selection overlaps an existing highlight, no button; the existing highlight flashes.
+3. Branch opens the child view: quote pinned at the top, cursor in the composer. The composer is **the same full composer as any session** (model, attachments, slash commands, everything) — never a reduced "branch box".
+4. On send, the fork starts. Setting **"Return to parent after sending"** (default on) jumps back to the parent at the highlight so the user keeps reading.
+
+### 6.3 Highlight states
+
+| State | Look |
+|---|---|
+| running | muted grey underline/background, slow pulse |
+| needs_input (permission/question) | muted grey + visible border |
+| error | muted grey + red-ish border (only exception to "no colour before done") |
+| done | the thread's identity colour (§6.4) |
+| done & unread | identity colour + small dot at the end of the highlight |
+
+Clicking a highlight opens its thread. Highlights must survive restarts (offsets from §4) and partial re-renders while the parent is still streaming.
+
+### 6.4 Colour identity
+
+- Palette: large set of **distinct hues, no shades of one hue** — base it on Kelly's 22 colours of maximum contrast minus black/white, tuned for legibility on the dark background (and a light-theme variant).
+- On first completion, pick at random among colours **not used by the parent or siblings**; prefer least-used within the tree. Reuse is fine once exhausted.
+- The colour is the thread's identity everywhere: highlight, child header tint, breadcrumb chip, right-bar card, left-bar child dot. Users can re-roll it.
+
+### 6.5 Left sidebar
+
+- **Active** section at the top: one row per thread that is running, needs input, or done & unread — across all trees. Row: state/colour swatch, a few words of the quote, tree title.
+  - **Clicking a row opens the *parent* thread scrolled to the highlight, with a short flash — it does not open the child.** (Deliberate UX experiment: re-reading the context before entering the branch.) The user then clicks the highlight.
+  - A row leaves Active once its thread has been opened.
+- **Trees** section: **one entry per tree** (root session). Collapsed by default; clicking the disclosure reveals the nested children with their colours. Tree entry shows a pulsing dot if anything inside is running, a ring if anything needs input.
+- **New session**: pick a working directory (recent dirs from Claude Code's project list).
+- **Import**: browse existing Claude Code sessions by project; opening one makes it a tree.
+
+### 6.6 Right sidebar (desktop)
+
+- One card per child thread of the **currently focused thread**, in document order of their highlights. Card: colour/state, the user's question, first line of the latest answer. Click = same as clicking the highlight.
+- No collapsing. If the list is taller than the bar, it **scrolls in sync with the main conversation** so cards for the highlights nearest the viewport's middle sit around the middle of the bar.
+
+### 6.7 Navigation and cues
+
+- Breadcrumb from tree root to current thread, each crumb tinted with its colour; **Up** button/shortcut goes to the parent, scrolled to this thread's highlight.
+- Up/breadcrumb shows a count of done & unread descendants.
+- Window/tab title `(n) Burrow` with n = done & unread threads.
+- Optional subtle sound when a thread finishes or needs input and is not the focused one. Never the only cue. Setting to disable.
+- No OS notifications in v1.
+
+### 6.8 Bring back
+
+Button in a child's header: "Bring back". Burrow asks the child (in a throwaway fork of it, so the child's own history isn't touched) for a concise summary of its findings, then inserts it into the **parent's composer** as an editable chip ("From ⟨colour⟩ ⟨quote…⟩: summary"). Nothing is sent automatically.
+
+### 6.9 Agent tree tools (MCP)
+
+`burrowd` exposes a small read-only MCP server (stdio or HTTP) that every Burrow-launched `claude` gets via `--mcp-config` *in addition to* the user's own servers:
+
+- `burrow_tree()` → this thread's tree: ids, parent, quote, title, state, colour.
+- `burrow_read_thread(id, max_chars?)` → that thread's transcript as text (assistant/user messages; tool calls summarised).
+
+Lets the user say "combine what the three branches under this reply found".
+
+### 6.10 Mobile (web build first, APK later)
+
+- No sidebars; **highlights are the primary navigation**. Tapping a highlight pushes the child view; swipe/back returns to the parent at the highlight.
+- Left bar becomes a drawer with the same Active + Trees sections. Right bar is omitted.
+- Selection uses native-feeling long-press + handles; Branch button floats above.
+
+## 7. Settings (v1)
+
+Return to parent after sending (on) · open child as split/full (split on desktop) · sound (on, subtle) · default permission mode (inherit) · idle process timeout (5 min) · listen address/token · theme.
+
+## 8. Protocol sketch (`burrow-protocol`)
+
+Client → daemon: `ListTrees`, `OpenThread{id}`, `NewSession{cwd}`, `SendMessage{thread, text}`, `Interrupt{thread}`, `Fork{parent, message_uuid, start, end, quote, prefix, suffix, text}`, `AnswerPermission{thread, req, allow}`, `MarkRead{thread}`, `RerollColor{thread}`, `BringBack{thread}`, `ListImportable`, `Import{backend, session_id}`, `GetSettings`/`SetSetting`.
+
+Daemon → client: `Snapshot{trees, active}`, `ThreadUpdated{thread}`, `Transcript{thread, messages}`, `Delta{thread, message_uuid, text}`, `MessageComplete{..}`, `ToolEvent{..}`, `PermissionRequest{..}`, `BringBackReady{parent, chip}`, `Error{..}`. Events carry a monotonically increasing `seq`; on reconnect the client sends its last `seq` and gets a fresh `Snapshot` (no replay log needed in v1).
+
+## 9. Testing
+
+- `fake-claude` binary: speaks the stream-json protocol, writes realistic JSONL to a temp `CLAUDE_CONFIG_DIR`, supports `--resume`, `--fork-session`, `--resume-session-at`, scripted replies, delays, permission requests and errors. (Idea from closeup1202/tangent's fake-claude harness.) All daemon tests run against it; `BURROW_CLAUDE_BIN` selects the binary.
+- Fixture JSONL files covering compaction boundaries, sidechains, queued messages, tool turns — the fork-point rules in §5.3 are unit tests.
+- Daemon integration tests over the WebSocket protocol.
+- UI: Rune's test harness / screenshot tests where available. Manual checks listed per milestone.
+- Real-`claude` smoke test behind a feature flag / env var, run only on a machine with a logged-in `claude`.
+
+## 10. Milestones
+
+### M0 — Rune prototype (1 day, decides D9)
+
+Standalone `burrow-ui` spike with canned + `fake-claude` content:
+
+1. Stream a long Markdown reply (paragraphs, lists, code, table) token by token.
+2. Select across blocks while streaming; Branch button at the selection.
+3. Persist highlight as source offsets; reload app; highlight comes back in place.
+4. Highlight states: grey pulse, border, colour.
+5. Builds and runs on Wayland **and** as the web build in Android Chrome (WebGPU) over the LAN.
+6. Separately, on a real machine: `claude -p` stream-json with `--permission-mode auto` works headless, and `--resume-session-at` + `--fork-session` produce a correct fork on the installed `claude` version.
+
+**Pass** → Rune. **Fail** on 1–5 → Tauri 2 + SolidJS (CSS Custom Highlight API / `<mark>`, TreeWalker for offsets), same daemon and protocol.
+
+Note for a cloud worker: items 5 and 6 need the user's hardware/login. Build everything, run what can run headless (unit tests, web build compiles, fake-claude flows), and leave a `M0-CHECKLIST.md` with exact commands for the user to run the rest.
+
+### M1 — Daemon + Claude adapter
+
+Workspace, protocol crate, SQLite store, Claude adapter (start/resume/fork/stream/permissions/interrupt/idle kill), JSONL reader, fake-claude, tests. CLI `burrowd` + a debug client is enough to verify.
+
+### M2 — v1 UI
+
+Everything in §6 except mobile polish: conversation view, highlights + fork flow, split/full child, breadcrumb/up, both sidebars incl. Active, colours, cues, bring back, import browser, settings.
+
+### M3 — Tree MCP + mobile web
+
+§6.9 tools; §6.10 web build served by the daemon; token auth; Tailscale how-to in README.
+
+### v2
+
+Codex adapter (`codex app-server` JSON-RPC, `thread/fork` with `lastTurnId`; protocol crate in openai/codex `codex-rs`), per-branch git worktrees for forks switched to "act" mode, canvas view, NAS hosting, Android APK, more than one thread per passage.
+
+## 11. Repo housekeeping (step 0)
+
+In this repo (github.com/thepycoder/burrow):
+
+1. Tag current `main` as `opencode-plugin-spike`.
+2. Move `plugin/`, `spike/`, `SPIKE.md` and the old `README.md` into `archive/opencode-plugin-spike/`.
+3. New `README.md`: one paragraph + link to this spec.
+4. Start the Cargo workspace at the root.
+
+## 12. References
+
+Borrow ideas/code (check licences):
+
+- **crmapache/amazing-claude-code** (Elastic License 2.0 — *ideas only, no code*): one stream-json process per conversation with `--permission-prompt-tool stdio`; fork via `--resume P --fork-session --resume-session-at`; cut point captured at click time (`ForkOrigin.kt`); persisted fork seam (`ForkBook.kt`); status dots.
+- **serban-cercelescu/Agentree** (MIT): `electron/fork.ts` (CLI fork quirks), `electron/transcripts.ts` (JSONL parser), `electron/providers/codex.ts` (Codex fork-at-turn).
+- **closeup1202/tangent** (MIT): highlight → nested twigs → bring-back UX and prompts; fake-claude test harness. (Its anchoring by text probe is fragile — we use offsets.)
+- **slopus/happy** (MIT): `CLAUDE_CODE_ENTRYPOINT` so SDK-started sessions show in `claude --resume`; relay/push design for later.
+- **anomalyco/opencode** (MIT): `packages/core/src/plugin/provider/claude-agent/` (checkpoint-hash sync, fork verification), `packages/app/src/session/timeline/quote*.ts(x)` (quote anchoring with exact offsets).
+- **anomalyco/rune** (MIT): `crates/rune-kit` Markdown `selectable`, `highlights(..)`, `on_selection_change`, `selection_rects`; `ANDROID.md`. Pre-1.0, pin a git rev, no PRs accepted upstream. **anomalyco/opencode-rune** is a real-world Rune chat app to learn from.
+- **thepycoder/rabbithole** (fork of shlokkhemani/rabbithole, MIT): the original highlight-to-branch canvas; `src/core/hole/node.js` (anchor/origin model), `src/core/hole/context.js` (lineage context).
+- Policy: code.claude.com/docs/en/legal-and-compliance — running the unmodified `claude` binary with one's own subscription is permitted; never handle the OAuth token.
