@@ -222,10 +222,27 @@ dependencies = [
 [[package]]
 name = "burrow-client"
 version = "0.1.0"
+dependencies = [
+ "burrow-protocol",
+ "serde_json",
+]
 
 [[package]]
 name = "burrow-debug"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "burrow-client",
+ "burrow-protocol",
+ "clap",
+ "dirs",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "toml",
+]
 
 [[package]]
 name = "burrow-protocol"

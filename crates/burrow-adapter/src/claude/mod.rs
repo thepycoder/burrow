@@ -110,7 +110,14 @@ pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 }
 
 impl ClaudeAdapter {
-    pub fn new(cfg: ClaudeConfig) -> Self {
+    pub fn new(mut cfg: ClaudeConfig) -> Self {
+        // Children run in the thread's cwd: a relative binary path must be
+        // resolved now. (A bare name like `claude` is looked up on PATH.)
+        if cfg.bin.components().count() > 1
+            && let Ok(abs) = std::fs::canonicalize(&cfg.bin)
+        {
+            cfg.bin = abs;
+        }
         Self {
             cfg,
             summary_cache: Mutex::new(HashMap::new()),

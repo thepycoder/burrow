@@ -1,0 +1,537 @@
+//! Pure derivations for the views (SPEC §6). No toolkit types: colours are
+//! `0xRRGGBB` + alpha, positions are plain `f32`s.
+
+use std::collections::HashMap;
+
+use burrow_protocol::palette::{self, ERROR_DARK, ERROR_LIGHT, PENDING_DARK, PENDING_LIGHT};
+use burrow_protocol::{Thread, ThreadId, ThreadState};
+
+use crate::Model;
+
+// ---------------------------------------------------------------- highlights (§6.3)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighlightKind {
+    /// Muted grey, slow pulse.
+    Running,
+    /// Muted grey + visible border.
+    NeedsInput,
+    /// Muted grey + red-ish border.
+    Error,
+    /// The thread's identity colour.
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightStyle {
+    pub kind: HighlightKind,
+    /// Palette key once done.
+    pub color: Option<String>,
+    /// Done & unread: small dot at the end of the highlight.
+    pub dot: bool,
+}
+
+/// Concrete paint values for a style. The UI maps these onto its
+/// highlight API (Rune: `Highlight::bg/.ring`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighlightPaint {
+    /// 0xRRGGBB
+    pub fill: u32,
+    /// 0..=255
+    pub fill_alpha: u8,
+    /// Border colour, if any.
+    pub ring: Option<u32>,
+    /// Animate the fill alpha (running).
+    pub pulse: bool,
+    /// Underline colour (identity colour at full strength for done).
+    pub underline: Option<u32>,
+}
+
+impl HighlightStyle {
+    pub fn for_thread(t: &Thread) -> Self {
+        let kind = match t.state {
+            ThreadState::Running => HighlightKind::Running,
+            ThreadState::NeedsInput => HighlightKind::NeedsInput,
+            ThreadState::Error => HighlightKind::Error,
+            ThreadState::Idle if t.color.is_some() => HighlightKind::Done,
+            // Idle but never finished (e.g. imported child without colour).
+            ThreadState::Idle => HighlightKind::Running,
+        };
+        Self {
+            kind,
+            color: t.color.clone(),
+            dot: kind == HighlightKind::Done && t.unread,
+        }
+    }
+
+    pub fn paint(&self, dark: bool) -> HighlightPaint {
+        let grey = if dark { PENDING_DARK } else { PENDING_LIGHT };
+        match self.kind {
+            HighlightKind::Running => HighlightPaint {
+                fill: grey,
+                fill_alpha: 0x38,
+                ring: None,
+                pulse: true,
+                underline: Some(grey),
+            },
+            HighlightKind::NeedsInput => HighlightPaint {
+                fill: grey,
+                fill_alpha: 0x38,
+                ring: Some(grey),
+                pulse: false,
+                underline: None,
+            },
+            HighlightKind::Error => HighlightPaint {
+                fill: grey,
+                fill_alpha: 0x38,
+                ring: Some(if dark { ERROR_DARK } else { ERROR_LIGHT }),
+                pulse: false,
+                underline: None,
+            },
+            HighlightKind::Done => {
+                let c = self
+                    .color
+                    .as_deref()
+                    .and_then(palette::swatch)
+                    .map(|s| if dark { s.dark } else { s.light })
+                    .unwrap_or(grey);
+                HighlightPaint {
+                    fill: c,
+                    fill_alpha: if dark { 0x40 } else { 0x33 },
+                    ring: None,
+                    pulse: false,
+                    underline: Some(c),
+                }
+            }
+        }
+    }
+}
+
+/// Identity colour of a thread as `0xRRGGBB`, if it has one.
+pub fn thread_rgb(t: &Thread, dark: bool) -> Option<u32> {
+    t.color
+        .as_deref()
+        .and_then(palette::swatch)
+        .map(|s| if dark { s.dark } else { s.light })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub child_id: ThreadId,
+    /// Byte offsets into the message's markdown.
+    pub start: usize,
+    pub end: usize,
+    pub style: HighlightStyle,
+}
+
+/// Highlights in `thread`'s transcript, keyed by message uuid, sorted by start.
+pub fn highlights(model: &Model, thread: &str) -> HashMap<String, Vec<HighlightSpan>> {
+    let mut out: HashMap<String, Vec<HighlightSpan>> = HashMap::new();
+    for c in model.children(thread) {
+        let Some(a) = &c.anchor else { continue };
+        out.entry(a.message_uuid.clone())
+            .or_default()
+            .push(HighlightSpan {
+                child_id: c.id.clone(),
+                start: a.start,
+                end: a.end,
+                style: HighlightStyle::for_thread(c),
+            });
+    }
+    for v in out.values_mut() {
+        v.sort_by_key(|h| h.start);
+    }
+    out
+}
+
+/// Which child's highlight covers `offset` in a message (click hit-test).
+pub fn highlight_at(
+    model: &Model,
+    thread: &str,
+    message_uuid: &str,
+    offset: usize,
+) -> Option<ThreadId> {
+    model
+        .children(thread)
+        .find(|c| {
+            c.anchor.as_ref().is_some_and(|a| {
+                a.message_uuid == message_uuid && a.start <= offset && offset < a.end
+            })
+        })
+        .map(|c| c.id.clone())
+}
+
+// ---------------------------------------------------------------- left bar (§6.5)
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeNode {
+    pub thread: Thread,
+    pub children: Vec<TreeNode>,
+    /// Something in this subtree (including itself) is running / needs input.
+    pub any_running: bool,
+    pub any_needs_input: bool,
+    pub unread_descendants: usize,
+}
+
+fn build_node(model: &Model, t: &Thread) -> TreeNode {
+    let mut kids: Vec<&Thread> = model.children(&t.id).collect();
+    kids.sort_by_key(|k| (k.created_at, k.id.clone()));
+    let children: Vec<TreeNode> = kids.into_iter().map(|k| build_node(model, k)).collect();
+    let any_running = t.state == ThreadState::Running || children.iter().any(|c| c.any_running);
+    let any_needs_input =
+        t.state == ThreadState::NeedsInput || children.iter().any(|c| c.any_needs_input);
+    let unread_descendants = children
+        .iter()
+        .map(|c| c.unread_descendants + usize::from(c.thread.is_done_unread()))
+        .sum();
+    TreeNode {
+        thread: t.clone(),
+        children,
+        any_running,
+        any_needs_input,
+        unread_descendants,
+    }
+}
+
+/// One entry per tree (root session), most recently active first.
+pub fn trees(model: &Model) -> Vec<TreeNode> {
+    let mut roots: Vec<&Thread> = model.threads.values().filter(|t| t.is_root()).collect();
+    let latest = |root: &Thread| {
+        model
+            .threads
+            .values()
+            .filter(|t| t.tree_id == root.id)
+            .map(|t| t.updated_at)
+            .max()
+            .unwrap_or(0)
+    };
+    roots.sort_by_key(|r| std::cmp::Reverse((latest(r), r.created_at)));
+    roots.into_iter().map(|r| build_node(model, r)).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Swatch {
+    /// State colour (running/needs input/error) before the thread has a colour.
+    State(ThreadState),
+    Color(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveRow {
+    pub thread_id: ThreadId,
+    /// Clicking a row opens this thread scrolled to the highlight (§6.5).
+    pub open_parent: Option<ThreadId>,
+    pub swatch: Swatch,
+    pub state: ThreadState,
+    pub unread: bool,
+    /// A few words of the quote (or the title for roots).
+    pub label: String,
+    pub tree_title: String,
+}
+
+/// Running, needs input, or done & unread — across all trees, newest first.
+pub fn active_rows(model: &Model) -> Vec<ActiveRow> {
+    let mut v: Vec<&Thread> = model.threads.values().filter(|t| t.is_active()).collect();
+    v.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    v.into_iter()
+        .map(|t| {
+            let swatch = match (&t.color, t.state) {
+                (Some(c), ThreadState::Idle) => Swatch::Color(c.clone()),
+                _ => Swatch::State(t.state),
+            };
+            let label = match &t.anchor {
+                Some(a) => words(&a.quote, 6),
+                None => t.title.clone().unwrap_or_default(),
+            };
+            let tree_title = model
+                .thread(&t.tree_id)
+                .and_then(|r| r.title.clone())
+                .unwrap_or_else(|| "Untitled".into());
+            ActiveRow {
+                thread_id: t.id.clone(),
+                open_parent: t.parent_id.clone(),
+                swatch,
+                state: t.state,
+                unread: t.unread,
+                label,
+                tree_title,
+            }
+        })
+        .collect()
+}
+
+/// First `n` words of `s`, with an ellipsis if cut.
+pub fn words(s: &str, n: usize) -> String {
+    let w: Vec<&str> = s.split_whitespace().collect();
+    if w.len() <= n {
+        w.join(" ")
+    } else {
+        format!("{}…", w[..n].join(" "))
+    }
+}
+
+// ---------------------------------------------------------------- navigation cues (§6.7)
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Crumb {
+    pub thread_id: ThreadId,
+    pub label: String,
+    pub color: Option<String>,
+}
+
+/// Root → … → `thread`.
+pub fn breadcrumb(model: &Model, thread: &str) -> Vec<Crumb> {
+    let mut out = Vec::new();
+    let mut cur = model.thread(thread);
+    while let Some(t) = cur {
+        let label = match &t.anchor {
+            Some(a) => format!("\u{201c}{}\u{201d}", words(&a.quote, 4)),
+            None => t
+                .title
+                .clone()
+                .map(|s| words(&s, 5))
+                .unwrap_or_else(|| "Untitled".into()),
+        };
+        out.push(Crumb {
+            thread_id: t.id.clone(),
+            label,
+            color: t.color.clone(),
+        });
+        cur = t.parent_id.as_deref().and_then(|p| model.thread(p));
+        if out.len() > 256 {
+            break; // cycle guard
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Done & unread threads below `thread` (for the Up button badge).
+pub fn unread_descendants(model: &Model, thread: &str) -> usize {
+    model
+        .children(thread)
+        .map(|c| usize::from(c.is_done_unread()) + unread_descendants(model, &c.id))
+        .sum()
+}
+
+/// `(n) Burrow`, n = done & unread threads.
+pub fn window_title(model: &Model) -> String {
+    let n = model
+        .threads
+        .values()
+        .filter(|t| t.is_done_unread())
+        .count();
+    if n == 0 {
+        "Burrow".into()
+    } else {
+        format!("({n}) Burrow")
+    }
+}
+
+// ---------------------------------------------------------------- right bar (§6.6)
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Card {
+    pub child_id: ThreadId,
+    pub message_uuid: String,
+    pub style: HighlightStyle,
+    pub question: String,
+    pub answer_line: Option<String>,
+}
+
+/// Cards for the children of `thread`, in document order of their highlights.
+/// Highlights whose message isn't in the loaded transcript sort last.
+pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
+    let tr = model.transcript(thread);
+    let mut v: Vec<(usize, usize, Card)> = model
+        .children(thread)
+        .filter_map(|c| {
+            let a = c.anchor.as_ref()?;
+            let idx = tr
+                .and_then(|t| t.index_of(&a.message_uuid))
+                .unwrap_or(usize::MAX);
+            Some((
+                idx,
+                a.start,
+                Card {
+                    child_id: c.id.clone(),
+                    message_uuid: a.message_uuid.clone(),
+                    style: HighlightStyle::for_thread(c),
+                    question: c.question.clone().unwrap_or_else(|| words(&a.quote, 12)),
+                    answer_line: c.last_answer_line.clone(),
+                },
+            ))
+        })
+        .collect();
+    v.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    v.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// Scroll offset for the right bar so the cards of the highlights nearest the
+/// conversation viewport's middle sit around the bar's middle (§6.6).
+///
+/// * `conv_scroll`, `conv_viewport`: conversation scroll offset and height.
+/// * `highlight_ys`: y of each card's highlight in conversation content
+///   coordinates, in card order (document order).
+/// * `card_centers`: y of each card's centre in bar content coordinates.
+/// * `bar_viewport`, `bar_content`: bar height and total content height.
+///
+/// Interpolates between neighbouring cards so the bar moves smoothly.
+pub fn right_bar_offset(
+    conv_scroll: f32,
+    conv_viewport: f32,
+    highlight_ys: &[f32],
+    card_centers: &[f32],
+    bar_viewport: f32,
+    bar_content: f32,
+) -> f32 {
+    let max = (bar_content - bar_viewport).max(0.0);
+    if highlight_ys.is_empty() || highlight_ys.len() != card_centers.len() || max == 0.0 {
+        return 0.0;
+    }
+    let mid = conv_scroll + conv_viewport / 2.0;
+    let n = highlight_ys.len();
+    let target = if mid <= highlight_ys[0] {
+        card_centers[0]
+    } else if mid >= highlight_ys[n - 1] {
+        card_centers[n - 1]
+    } else {
+        let i = highlight_ys
+            .windows(2)
+            .position(|w| w[0] <= mid && mid <= w[1])
+            .unwrap_or(0);
+        let (y0, y1) = (highlight_ys[i], highlight_ys[i + 1]);
+        let t = if y1 > y0 { (mid - y0) / (y1 - y0) } else { 0.0 };
+        card_centers[i] + t * (card_centers[i + 1] - card_centers[i])
+    };
+    (target - bar_viewport / 2.0).clamp(0.0, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::*;
+    use burrow_protocol::{Role, ServerEvent};
+
+    fn model() -> Model {
+        let mut m = Model::new();
+        let mut root = thread("root", None);
+        root.updated_at = 10;
+        let mut a = child("a", "root", "m2", 5, 9, "beta gamma");
+        a.color = Some("red".into());
+        a.unread = true;
+        a.question = Some("why beta?".into());
+        let mut b = child("b", "root", "m1", 0, 4, "alpha");
+        b.state = ThreadState::Running;
+        b.updated_at = 20;
+        let mut c = child("c", "a", "x", 0, 1, "deep quote here");
+        c.color = Some("blue".into());
+        c.unread = true;
+        c.updated_at = 5;
+        for t in [root, a, b, c] {
+            m.threads.insert(t.id.clone(), t);
+        }
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "root".into(),
+            messages: vec![
+                text("m1", Role::Assistant, "alpha one"),
+                text("m2", Role::Assistant, "zero beta gamma"),
+            ],
+        });
+        m
+    }
+
+    #[test]
+    fn highlight_styles() {
+        let m = model();
+        let h = highlights(&m, "root");
+        assert_eq!(h["m1"][0].style.kind, HighlightKind::Running);
+        assert!(h["m1"][0].style.paint(true).pulse);
+        let done = &h["m2"][0].style;
+        assert_eq!(done.kind, HighlightKind::Done);
+        assert!(done.dot);
+        assert_eq!(done.paint(true).fill, palette::swatch("red").unwrap().dark);
+        assert_eq!(highlight_at(&m, "root", "m2", 6).as_deref(), Some("a"));
+        assert_eq!(highlight_at(&m, "root", "m2", 9), None, "end is exclusive");
+    }
+
+    #[test]
+    fn trees_and_counts() {
+        let m = model();
+        let t = trees(&m);
+        assert_eq!(t.len(), 1);
+        assert!(t[0].any_running);
+        assert_eq!(t[0].unread_descendants, 2);
+        assert_eq!(unread_descendants(&m, "root"), 2);
+        assert_eq!(unread_descendants(&m, "a"), 1);
+        assert_eq!(window_title(&m), "(2) Burrow");
+    }
+
+    #[test]
+    fn active_rows_open_the_parent() {
+        let m = model();
+        let rows = active_rows(&m);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.thread_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "c", "a"]
+        );
+        assert_eq!(rows[0].open_parent.as_deref(), Some("root"));
+        assert_eq!(rows[0].swatch, Swatch::State(ThreadState::Running));
+        assert_eq!(rows[2].swatch, Swatch::Color("red".into()));
+        assert_eq!(rows[1].label, "deep quote here");
+        assert_eq!(rows[1].tree_title, "title root");
+    }
+
+    #[test]
+    fn breadcrumb_root_to_leaf() {
+        let m = model();
+        let b = breadcrumb(&m, "c");
+        let labels: Vec<&str> = b.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "title root",
+                "\u{201c}beta gamma\u{201d}",
+                "\u{201c}deep quote here\u{201d}"
+            ]
+        );
+        assert_eq!(b[1].color.as_deref(), Some("red"));
+    }
+
+    #[test]
+    fn cards_in_document_order() {
+        let m = model();
+        let cards = right_bar_cards(&m, "root");
+        assert_eq!(
+            cards
+                .iter()
+                .map(|c| c.child_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"]
+        );
+        assert_eq!(cards[1].question, "why beta?");
+        assert_eq!(cards[0].question, "alpha", "falls back to the quote");
+    }
+
+    #[test]
+    fn right_bar_follows_the_middle() {
+        let hl = [100.0, 500.0, 900.0];
+        let cards = [50.0, 150.0, 250.0];
+        // Bar fits everything: no scrolling.
+        assert_eq!(right_bar_offset(0.0, 400.0, &hl, &cards, 400.0, 300.0), 0.0);
+        // Middle exactly at the second highlight → its card centred.
+        let off = right_bar_offset(300.0, 400.0, &hl, &cards, 100.0, 300.0);
+        assert!((off - 100.0).abs() < 1e-3, "{off}");
+        // Halfway between 2 and 3 → halfway between their cards.
+        let off = right_bar_offset(500.0, 400.0, &hl, &cards, 100.0, 300.0);
+        assert!((off - 150.0).abs() < 1e-3, "{off}");
+        // Clamped at the ends.
+        assert_eq!(
+            right_bar_offset(5000.0, 400.0, &hl, &cards, 100.0, 300.0),
+            200.0
+        );
+        assert_eq!(right_bar_offset(0.0, 10.0, &hl, &cards, 100.0, 300.0), 0.0);
+    }
+}
