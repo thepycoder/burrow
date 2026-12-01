@@ -1,0 +1,5 @@
+[toolchain]
+# Same pin as Rune (anomalyco/rune rust-toolchain.toml).
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

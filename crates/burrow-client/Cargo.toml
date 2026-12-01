@@ -8,3 +8,5 @@ license.workspace = true
 [dependencies]
 burrow-protocol.workspace = true
 serde_json.workspace = true
+# Same parser and version as rune-kit's Markdown, for selection → source mapping.
+pulldown-cmark = { version = "0.13", default-features = false }

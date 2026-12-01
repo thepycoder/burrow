@@ -363,7 +363,7 @@ pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
             ))
         })
         .collect();
-    v.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    v.sort_by_key(|x| (x.0, x.1));
     v.into_iter().map(|(_, _, c)| c).collect()
 }
 

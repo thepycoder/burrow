@@ -6,10 +6,12 @@
 //!   highlights per message, right-bar cards, window title, scroll sync.
 //! * [`selection`] — turn a text selection into a `Fork` request, refusing
 //!   overlaps (D11) and unanchorable text.
+//! * [`locate`] — rendered-text selection → Markdown source byte offsets.
 //! * [`nav`] — where Up / Active / highlight clicks go.
 //!
 //! The UI layer (Rune, or a fallback) owns only rendering and input mapping.
 
+pub mod locate;
 pub mod nav;
 pub mod selection;
 pub mod view;

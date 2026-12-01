@@ -1178,4 +1178,5 @@ async fn real_claude_via_mock_api() {
         "burrow MCP tools were not offered to the model"
     );
     let _ = mock.kill();
+    let _ = mock.wait();
 }

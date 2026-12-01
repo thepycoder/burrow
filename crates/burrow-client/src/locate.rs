@@ -1,0 +1,251 @@
+//! Map a rendered-text selection back to byte offsets in the Markdown source.
+//!
+//! Toolkits report selections in *rendered* text (Markdown syntax gone,
+//! inline code padded, blocks joined by newlines); anchors are stored as
+//! byte offsets into the *source* (SPEC §4). This module projects the source
+//! through pulldown-cmark's offset iterator — the parser and options Rune's
+//! Markdown uses (`rune-kit/src/markdown/parser.rs`: strikethrough, tables,
+//! tasklists) — into visible text with a per-byte source map, then finds the
+//! selected text in it.
+//!
+//! Matching ignores whitespace differences and Rune's inline-code padding
+//! characters. When the selected text occurs more than once, `hint` (a source
+//! byte offset the toolkit believes the selection starts near — e.g. the
+//! start of the top-level block the first selected element belongs to, see
+//! [`top_level_blocks`]) picks the nearest occurrence.
+
+use std::ops::Range;
+
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+/// Rune pads inline code with these; they are not in the source.
+const PADDING: &[char] = &['\u{202f}', '\u{2066}', '\u{2069}', '\u{200b}'];
+
+pub fn options() -> Options {
+    Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS
+}
+
+/// Visible characters of a Markdown document, each with the source range it
+/// came from. Whitespace runs are collapsed to one `' '` and blocks are
+/// separated by a single `' '` too (selections that cross blocks arrive joined
+/// with newlines; both normalize to a space).
+#[derive(Debug, Clone, Default)]
+pub struct Projection {
+    pub chars: Vec<char>,
+    pub map: Vec<Range<usize>>,
+}
+
+impl Projection {
+    pub fn new(src: &str) -> Self {
+        let mut p = Projection::default();
+        let push = |p: &mut Projection, c: char, r: Range<usize>| {
+            if c.is_whitespace() || PADDING.contains(&c) {
+                if c.is_whitespace() && p.chars.last().is_some_and(|l| *l != ' ') {
+                    p.chars.push(' ');
+                    p.map.push(r);
+                }
+            } else {
+                p.chars.push(c);
+                p.map.push(r);
+            }
+        };
+        for (ev, range) in Parser::new_ext(src, options()).into_offset_iter() {
+            match ev {
+                Event::Text(t) | Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => {
+                    let raw = &src[range.clone()];
+                    // Verbatim text maps char by char; code spans have their
+                    // backticks around the text; escapes/entities fall back to
+                    // mapping every char to the whole range.
+                    let base = if raw == &*t {
+                        Some(range.start)
+                    } else {
+                        raw.find(&*t).map(|i| range.start + i)
+                    };
+                    match base {
+                        Some(b) => {
+                            for (i, c) in t.char_indices() {
+                                push(&mut p, c, b + i..b + i + c.len_utf8());
+                            }
+                        }
+                        None => {
+                            for c in t.chars() {
+                                push(&mut p, c, range.clone());
+                            }
+                        }
+                    }
+                }
+                Event::SoftBreak | Event::HardBreak => push(&mut p, ' ', range),
+                Event::End(
+                    TagEnd::Paragraph
+                    | TagEnd::Heading(_)
+                    | TagEnd::Item
+                    | TagEnd::CodeBlock
+                    | TagEnd::TableCell
+                    | TagEnd::BlockQuote(_),
+                ) => push(&mut p, ' ', range.end..range.end),
+                _ => {}
+            }
+        }
+        p
+    }
+}
+
+fn normalize(s: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
+    for c in s.chars() {
+        if PADDING.contains(&c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            if out.last().is_some_and(|l| *l != ' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    while out.last() == Some(&' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Source byte range of a selection whose rendered text is `selected`.
+/// Returns `None` if the text can't be found.
+pub fn locate(src: &str, selected: &str, hint: Option<usize>) -> Option<Range<usize>> {
+    let needle = normalize(selected);
+    if needle.is_empty() {
+        return None;
+    }
+    let proj = Projection::new(src);
+    let hay = &proj.chars;
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let hits: Vec<usize> = (0..=hay.len() - needle.len())
+        .filter(|&i| hay[i..i + needle.len()] == needle[..])
+        .collect();
+    let i = match hint {
+        Some(h) => *hits
+            .iter()
+            .min_by_key(|&&i| (proj.map[i].start as i64 - h as i64).abs())?,
+        None => *hits.first()?,
+    };
+    let start = proj.map[i].start;
+    let end = proj.map[i + needle.len() - 1].end;
+    (start < end).then_some(start..end)
+}
+
+/// Source ranges of the top-level blocks (Rune keys them `b0`, `b1`, ...).
+pub fn top_level_blocks(src: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    for (ev, range) in Parser::new_ext(src, options()).into_offset_iter() {
+        match ev {
+            Event::Start(tag) => {
+                if depth == 0
+                    && !matches!(
+                        tag,
+                        Tag::Emphasis
+                            | Tag::Strong
+                            | Tag::Strikethrough
+                            | Tag::Link { .. }
+                            | Tag::Image { .. }
+                    )
+                {
+                    out.push(range);
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Rule if depth == 0 => out.push(range),
+            Event::Html(_) if depth == 0 => out.push(range),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Top-level block index from a Rune element path such as `".../md-<id>/b3/i0/b0"`:
+/// the first `b<n>` segment after `root_key`.
+pub fn block_index_from_path(path: &str, root_key: &str) -> Option<usize> {
+    let after = path.split(root_key).nth(1)?;
+    after
+        .split('/')
+        .find_map(|seg| seg.strip_prefix('b').and_then(|n| n.parse().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOC: &str = "## Overview\n\nThis reply exercises the renderer: **bold**, *italic*, `inline code` and a [link](https://example.com).\n\n- First point\n- Second point\n\n```rust\nfn main() {}\n```\n\n| Col | Meaning |\n|---|---|\n| fork | a new session |\n";
+
+    fn q(src: &str, r: Range<usize>) -> &str {
+        &src[r]
+    }
+
+    #[test]
+    fn plain_text() {
+        let r = locate(DOC, "exercises the renderer", None).unwrap();
+        assert_eq!(q(DOC, r), "exercises the renderer");
+    }
+
+    #[test]
+    fn across_inline_markup() {
+        // Rendered: "bold, italic" — source has the markers inside.
+        let r = locate(DOC, "bold, italic", None).unwrap();
+        assert_eq!(q(DOC, r), "bold**, *italic");
+        // Inline code with Rune's padding characters.
+        let sel = "\u{202f}\u{202f}\u{2066}inline code\u{2069}\u{202f}\u{202f} and a link";
+        let r = locate(DOC, sel, None).unwrap();
+        assert_eq!(q(DOC, r), "inline code` and a [link");
+    }
+
+    #[test]
+    fn across_blocks() {
+        let r = locate(DOC, "First point\nSecond", None).unwrap();
+        assert_eq!(q(DOC, r), "First point\n- Second");
+        let r = locate(DOC, "example.com).\n\nFirst", None);
+        assert!(r.is_none(), "link URL is not visible text");
+        let r = locate(DOC, "link.\nFirst point", None).unwrap();
+        assert_eq!(q(DOC, r), "link](https://example.com).\n\n- First point");
+    }
+
+    #[test]
+    fn code_and_tables() {
+        let r = locate(DOC, "fn main()", None).unwrap();
+        assert_eq!(q(DOC, r), "fn main()");
+        let r = locate(DOC, "a new session", None).unwrap();
+        assert_eq!(q(DOC, r), "a new session");
+    }
+
+    #[test]
+    fn hint_picks_the_nearest_occurrence() {
+        let src = "alpha beta\n\nalpha gamma\n\nalpha delta";
+        let blocks = top_level_blocks(src);
+        assert_eq!(blocks.len(), 3);
+        let r = locate(src, "alpha", Some(blocks[1].start)).unwrap();
+        assert_eq!(r.start, src.find("alpha gamma").unwrap());
+        let r = locate(src, "alpha", None).unwrap();
+        assert_eq!(r.start, 0);
+    }
+
+    #[test]
+    fn utf8_and_whitespace() {
+        let src = "Über   schön\nnext *line*";
+        let r = locate(src, "schön next line", None).unwrap();
+        assert_eq!(q(src, r), "schön\nnext *line");
+        assert!(locate(src, "   ", None).is_none());
+        assert!(locate(src, "absent", None).is_none());
+    }
+
+    #[test]
+    fn path_block_index() {
+        assert_eq!(
+            block_index_from_path("root/col/md-abc/b3/i0/b0", "md-abc"),
+            Some(3)
+        );
+        assert_eq!(block_index_from_path("root/md-abc/x", "md-abc"), None);
+    }
+}

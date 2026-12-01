@@ -1,0 +1,53 @@
+# burrow-ui is its own workspace: Rune pins a newer toolchain (see
+# rust-toolchain.toml) and needs [patch.crates-io] entries that would
+# otherwise apply to the whole backend workspace. Build from this directory:
+#   cargo run            # desktop (Wayland/X11)
+#   cargo test           # headless runtime tests, no GPU needed
+# The root workspace excludes this crate.
+[workspace]
+
+[package]
+name = "burrow-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Burrow desktop/web client on Rune."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "burrow-ui"
+path = "src/main.rs"
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+burrow-protocol = { path = "../burrow-protocol" }
+burrow-client = { path = "../burrow-client" }
+serde_json = "1"
+# Pinned Rune dev revision. Bump rune, rune-kit and EVERY [patch.crates-io]
+# entry together (docs/RUNE-NOTES.md §1, §7).
+rune = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c", features = ["markdown"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tungstenite = "0.26"
+dirs = "5"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
+# Cargo does not inherit [patch.crates-io] from dependencies; keep these on
+# the same URL and rev as rune (mirrors Rune's root Cargo.toml).
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
