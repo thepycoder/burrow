@@ -10,7 +10,7 @@ SPEC §10 M0 asks for six checks. A cloud session (no screen, no GPU, no Claude 
 | 2. Select → Branch button at the selection | Headless Rune runtime test that does a real pointer drag. It goes through `on_selection_change`, the source locator, the overlap check, the floating toolbar and "Explain this", and ends in a `Fork` request (`crates/burrow-ui/tests/headless.rs`). |
 | 3. Highlight persisted as source offsets survives a restart | Daemon test `persistence_across_restart_and_idle_resume`. The UI paints straight from the stored offsets. |
 | 4. Highlight states | Screenshot shows all of them: grey (running), grey + border (needs input), grey + red ring (error), identity colour (done). There is no pulse animation and no unread dot yet (see HANDOFF.md). |
-| SPEC §11 housekeeping | Done. The tag `opencode-plugin-spike` (the old `main`, `0778f4c`) is pushed, and the spike is moved to `archive/opencode-plugin-spike/`. |
+| SPEC §11 housekeeping | Spike moved to `archive/opencode-plugin-spike/`, new README, Cargo workspace at the root. The tag still needs pushing (step 0 below). |
 | 6. `claude -p` stream-json with `--permission-mode auto` runs headless. `--resume P --fork-session --resume-session-at U --session-id NEW` produces a correct fork. | Run against the **real `claude` 2.1.333 binary**, pointed at a local mock of the Messages API (`tools/mock-anthropic/server.mjs`, dummy key, no network). Results below. |
 
 Findings from the real binary (2.1.333):
@@ -25,6 +25,18 @@ Findings from the real binary (2.1.333):
 - **Entrypoint.** Without `CLAUDE_CODE_ENTRYPOINT`, records carry `"entrypoint": "sdk-cli"`.
 
 ## To run on your laptop
+
+### 0. Push the spike tag (SPEC §11 step 1)
+
+The cloud session's git proxy refuses tag pushes (HTTP 403), so the tag `opencode-plugin-spike` is not on GitHub yet. It must point at the old `main`, `0778f4c`:
+
+```bash
+git fetch origin && git tag opencode-plugin-spike 0778f4c
+```
+
+```bash
+git push origin opencode-plugin-spike
+```
 
 ### 6a. Real model, your login (a few cents, uses haiku)
 
