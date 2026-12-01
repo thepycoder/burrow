@@ -1,0 +1,348 @@
+//! SQLite store (SPEC §4). Holds only the tree: threads, anchors, colours,
+//! read state, settings. Transcript content stays in the backend's own store.
+
+use std::path::Path;
+
+use anyhow::Result;
+use burrow_protocol::{Anchor, Thread, ThreadState};
+use rusqlite::{Connection, OptionalExtension, params};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS thread (
+  id            TEXT PRIMARY KEY,
+  backend       TEXT NOT NULL,
+  session_id    TEXT NOT NULL,
+  cwd           TEXT NOT NULL,
+  tree_id       TEXT NOT NULL,
+  parent_id     TEXT REFERENCES thread(id),
+  title         TEXT,
+  color         TEXT,
+  state         TEXT NOT NULL,
+  unread        INTEGER NOT NULL DEFAULT 0,
+  model         TEXT, effort TEXT, permission_mode TEXT,
+  imported      INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS thread_session ON thread(backend, session_id);
+CREATE INDEX IF NOT EXISTS thread_tree ON thread(tree_id);
+
+-- fork_at_uuid is NULL while a fork waits for its parent's turn to finish
+-- (deviation from SPEC §4, which has it NOT NULL).
+CREATE TABLE IF NOT EXISTS anchor (
+  child_id          TEXT PRIMARY KEY REFERENCES thread(id),
+  parent_id         TEXT NOT NULL REFERENCES thread(id),
+  message_uuid      TEXT NOT NULL,
+  fork_at_uuid      TEXT,
+  start_offset      INTEGER NOT NULL,
+  end_offset        INTEGER NOT NULL,
+  quote             TEXT NOT NULL,
+  prefix            TEXT NOT NULL,
+  suffix            TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_thread_per_passage
+  ON anchor(parent_id, message_uuid, start_offset, end_offset);
+
+CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"#;
+
+pub struct Store {
+    conn: Connection,
+}
+
+fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
+    let state: String = r.get("state")?;
+    Ok(Thread {
+        id: r.get("id")?,
+        backend: r.get("backend")?,
+        session_id: r.get("session_id")?,
+        cwd: r.get("cwd")?,
+        tree_id: r.get("tree_id")?,
+        parent_id: r.get("parent_id")?,
+        title: r.get("title")?,
+        color: r.get("color")?,
+        state: ThreadState::parse(&state).unwrap_or(ThreadState::Idle),
+        unread: r.get::<_, i64>("unread")? != 0,
+        model: r.get("model")?,
+        effort: r.get("effort")?,
+        permission_mode: r.get("permission_mode")?,
+        imported: r.get::<_, i64>("imported")? != 0,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+        anchor: None,
+        question: None,
+        last_answer_line: None,
+        pending: None,
+        error: None,
+    })
+}
+
+fn row_to_anchor(r: &rusqlite::Row) -> rusqlite::Result<(String, Anchor)> {
+    Ok((
+        r.get("child_id")?,
+        Anchor {
+            parent_id: r.get("parent_id")?,
+            message_uuid: r.get("message_uuid")?,
+            fork_at_uuid: r.get("fork_at_uuid")?,
+            start: r.get::<_, i64>("start_offset")? as usize,
+            end: r.get::<_, i64>("end_offset")? as usize,
+            quote: r.get("quote")?,
+            prefix: r.get("prefix")?,
+            suffix: r.get("suffix")?,
+        },
+    ))
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    /// Read-only handle (for the MCP server, which runs while burrowd writes).
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    pub fn insert_thread(&self, t: &Thread) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
+                                 model, effort, permission_mode, imported, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                t.id,
+                t.backend,
+                t.session_id,
+                t.cwd,
+                t.tree_id,
+                t.parent_id,
+                t.title,
+                t.color,
+                t.state.as_str(),
+                t.unread as i64,
+                t.model,
+                t.effort,
+                t.permission_mode,
+                t.imported as i64,
+                t.created_at,
+                t.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persists the mutable columns of a thread.
+    pub fn update_thread(&self, t: &Thread) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
+                               model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10
+             WHERE id = ?1",
+            params![
+                t.id,
+                t.session_id,
+                t.title,
+                t.color,
+                t.state.as_str(),
+                t.unread as i64,
+                t.model,
+                t.effort,
+                t.permission_mode,
+                t.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_anchor(&self, child_id: &str, a: &Anchor) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO anchor (child_id, parent_id, message_uuid, fork_at_uuid, start_offset, end_offset, quote, prefix, suffix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                child_id,
+                a.parent_id,
+                a.message_uuid,
+                a.fork_at_uuid,
+                a.start as i64,
+                a.end as i64,
+                a.quote,
+                a.prefix,
+                a.suffix
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_fork_at(&self, child_id: &str, fork_at: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE anchor SET fork_at_uuid = ?2 WHERE child_id = ?1",
+            params![child_id, fork_at],
+        )?;
+        Ok(())
+    }
+
+    /// All threads with their anchors attached.
+    pub fn load_threads(&self) -> Result<Vec<Thread>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM thread ORDER BY created_at, id")?;
+        let mut threads: Vec<Thread> = stmt
+            .query_map([], row_to_thread)?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut stmt = self.conn.prepare("SELECT * FROM anchor")?;
+        let anchors: Vec<(String, Anchor)> = stmt
+            .query_map([], row_to_anchor)?
+            .collect::<rusqlite::Result<_>>()?;
+        for (child, a) in anchors {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == child) {
+                t.anchor = Some(a);
+            }
+        }
+        Ok(threads)
+    }
+
+    pub fn find_by_session(&self, backend: &str, session_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM thread WHERE backend = ?1 AND session_id = ?2 ORDER BY created_at LIMIT 1",
+                params![backend, session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO setting (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Defaults overlaid with stored values, in default order then extras.
+    pub fn settings(&self) -> Result<Vec<(String, String)>> {
+        let mut out: Vec<(String, String)> = burrow_protocol::settings::defaults()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM setting ORDER BY key")?;
+        let stored: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (k, v) in stored {
+            match out.iter_mut().find(|(ok, _)| *ok == k) {
+                Some(slot) => slot.1 = v,
+                None => out.push((k, v)),
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: &str, parent: Option<&str>) -> Thread {
+        Thread {
+            id: id.into(),
+            backend: "claude".into(),
+            session_id: format!("s-{id}"),
+            cwd: "/w".into(),
+            tree_id: parent.map(|_| "root").unwrap_or(id).into(),
+            parent_id: parent.map(Into::into),
+            title: Some("t".into()),
+            color: None,
+            state: ThreadState::Running,
+            unread: false,
+            model: None,
+            effort: None,
+            permission_mode: Some("auto".into()),
+            imported: false,
+            created_at: 1,
+            updated_at: 1,
+            anchor: None,
+            question: None,
+            last_answer_line: None,
+            pending: None,
+            error: None,
+        }
+    }
+
+    fn anchor(start: usize, end: usize) -> Anchor {
+        Anchor {
+            parent_id: "root".into(),
+            message_uuid: "m1".into(),
+            fork_at_uuid: None,
+            start,
+            end,
+            quote: "q".into(),
+            prefix: String::new(),
+            suffix: String::new(),
+        }
+    }
+
+    #[test]
+    fn roundtrip() {
+        let s = Store::open_in_memory().unwrap();
+        s.insert_thread(&thread("root", None)).unwrap();
+        s.insert_thread(&thread("c1", Some("root"))).unwrap();
+        s.insert_anchor("c1", &anchor(0, 5)).unwrap();
+        s.set_fork_at("c1", "f1").unwrap();
+        let mut root = thread("root", None);
+        root.color = Some("red".into());
+        root.state = ThreadState::Idle;
+        root.unread = true;
+        s.update_thread(&root).unwrap();
+        let all = s.load_threads().unwrap();
+        assert_eq!(all.len(), 2);
+        let get = |id: &str| all.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(get("root").color.as_deref(), Some("red"));
+        assert!(get("root").unread);
+        assert_eq!(
+            get("c1").anchor.as_ref().unwrap().fork_at_uuid.as_deref(),
+            Some("f1")
+        );
+        assert_eq!(
+            s.find_by_session("claude", "s-c1").unwrap().as_deref(),
+            Some("c1")
+        );
+        // one thread per passage
+        s.insert_thread(&thread("c2", Some("root"))).unwrap();
+        assert!(s.insert_anchor("c2", &anchor(0, 5)).is_err());
+    }
+
+    #[test]
+    fn settings_overlay_defaults() {
+        let s = Store::open_in_memory().unwrap();
+        s.set_setting("sound", "false").unwrap();
+        s.set_setting("custom", "1").unwrap();
+        let all = s.settings().unwrap();
+        assert!(all.contains(&("sound".into(), "false".into())));
+        assert!(all.contains(&("return_to_parent".into(), "true".into())));
+        assert_eq!(all.last().unwrap().0, "custom");
+    }
+}

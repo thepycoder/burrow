@@ -395,7 +395,7 @@ impl Session {
         self.msg_counter += 1;
         let api_id = format!(
             "msg_fake{}_{}",
-            &self.id.chars().take(8).collect::<String>(),
+            self.id.chars().take(8).collect::<String>(),
             self.msg_counter
         );
         if self.args.partial {

@@ -1,1 +1,197 @@
-fn main() {}
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::Context;
+use burrow_adapter::AgentAdapter;
+use burrowd::config;
+use burrowd::{Daemon, DaemonConfig};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "burrowd",
+    version,
+    about = "Burrow daemon: Claude Code, but branching"
+)]
+struct Cli {
+    /// Data directory (burrow.db, config.toml). Default: $BURROW_DATA_DIR or ~/.local/share/burrow
+    #[arg(long, global = true, env = "BURROW_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the daemon (default).
+    Serve {
+        /// Listen address. Default from config.toml (127.0.0.1:7878). Use your
+        /// Tailscale IP to reach it from a phone.
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        /// Serve the web build of the UI from this directory.
+        #[arg(long)]
+        web_root: Option<PathBuf>,
+        /// `claude` binary (or fake-claude for testing).
+        #[arg(long, env = "BURROW_CLAUDE_BIN")]
+        claude_bin: Option<PathBuf>,
+        /// Don't give sessions the burrow_tree MCP tools.
+        #[arg(long)]
+        no_mcp: bool,
+    },
+    /// Print the access token and connection URL (with --qr, as a QR code).
+    Token {
+        #[arg(long)]
+        qr: bool,
+        /// Generate a new token (invalidates connected clients).
+        #[arg(long)]
+        rotate: bool,
+        /// Host to put in the URL (e.g. your Tailscale name).
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Check the `claude` installation (version, flags, sign-in).
+    Doctor {
+        #[arg(long, env = "BURROW_CLAUDE_BIN")]
+        claude_bin: Option<PathBuf>,
+    },
+    /// MCP server for one thread (spawned by claude via --mcp-config).
+    Mcp {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        claude_config_dir: Option<PathBuf>,
+    },
+}
+
+fn url(host_port: &str, token: &str) -> String {
+    format!("http://{host_port}/?token={token}")
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.unwrap_or_else(config::default_data_dir);
+    let cmd = cli.cmd.unwrap_or(Cmd::Serve {
+        listen: None,
+        web_root: None,
+        claude_bin: None,
+        no_mcp: false,
+    });
+
+    if let Cmd::Mcp {
+        thread,
+        claude_config_dir,
+    } = cmd
+    {
+        // stdout is the MCP channel: no logging there.
+        let server = burrowd::mcp::McpServer::new(thread, &data_dir, claude_config_dir);
+        return server.run_stdio().await;
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "burrowd=info,burrow_adapter=info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    match cmd {
+        Cmd::Serve {
+            listen,
+            web_root,
+            claude_bin,
+            no_mcp,
+        } => {
+            let (file, created) = config::load_or_create(&data_dir)?;
+            let listen: SocketAddr = match listen {
+                Some(l) => l,
+                None => file.listen.parse().with_context(|| {
+                    format!("bad listen address {:?} in config.toml", file.listen)
+                })?,
+            };
+            let mut cfg = DaemonConfig::new(data_dir.clone());
+            if let Some(b) = claude_bin {
+                cfg.claude.bin = b;
+            }
+            if !no_mcp {
+                cfg.mcp_command = std::env::current_exe().ok();
+            }
+            let daemon = Daemon::start(cfg).await?;
+            let status = daemon.adapter().check().await;
+            for p in &status.problems {
+                tracing::warn!("{p}");
+            }
+            if let Some(v) = &status.version {
+                tracing::info!("claude {v}");
+            }
+            let token = file.token.clone();
+            burrowd::server::serve(daemon, file.token, listen, web_root, |addr| {
+                tracing::info!("listening on http://{addr}  (data: {})", data_dir.display());
+                if created {
+                    eprintln!(
+                        "\nFirst run. Open the UI with:\n  {}\n",
+                        url(&addr.to_string(), &token)
+                    );
+                }
+            })
+            .await
+        }
+        Cmd::Token { qr, rotate, host } => {
+            let (mut file, _) = config::load_or_create(&data_dir)?;
+            if rotate {
+                file.token = config::new_token();
+                config::save(&data_dir, &file)?;
+            }
+            let hp = match host {
+                Some(h) => format!("{h}:{}", file.listen.rsplit(':').next().unwrap_or("7878")),
+                None => file.listen.clone(),
+            };
+            let u = url(&hp, &file.token);
+            println!("token: {}\nurl:   {u}", file.token);
+            if qr {
+                println!("{}", config::qr(&u));
+            }
+            Ok(())
+        }
+        Cmd::Doctor { claude_bin } => {
+            let mut cc = burrow_adapter::claude::ClaudeConfig::default();
+            if let Some(b) = claude_bin {
+                cc.bin = b;
+            }
+            let a = burrow_adapter::claude::ClaudeAdapter::new(cc);
+            let st = a.check().await;
+            println!(
+                "claude version : {}",
+                st.version.as_deref().unwrap_or("not found")
+            );
+            println!("version ok     : {}", st.version_ok);
+            println!(
+                "missing flags  : {}",
+                if st.missing_flags.is_empty() {
+                    "none".into()
+                } else {
+                    st.missing_flags.join(", ")
+                }
+            );
+            println!(
+                "signed in      : {}",
+                st.logged_in
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            println!("sessions dir   : {}", a.projects_dir().display());
+            if st.is_ok() {
+                println!("\nOK");
+                Ok(())
+            } else {
+                for p in &st.problems {
+                    println!("problem: {p}");
+                }
+                std::process::exit(1)
+            }
+        }
+        Cmd::Mcp { .. } => unreachable!(),
+    }
+}

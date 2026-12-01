@@ -4,8 +4,10 @@
 //! * Client → daemon: [`ClientMsg`], optionally tagged with a `req` id that the
 //!   daemon echoes in [`ServerEvent::Ack`] / [`ServerEvent::Error`].
 //! * Daemon → client: [`ServerMsg`] = `{ "seq": n, ...ServerEvent }`. `seq` is
-//!   monotonically increasing per daemon process. On (re)connect the daemon
-//!   always starts with a fresh [`ServerEvent::Snapshot`]; there is no replay log.
+//!   strictly increasing per connection, starting at 1 with the Snapshot. On
+//!   (re)connect the daemon always starts with a fresh [`ServerEvent::Snapshot`];
+//!   there is no replay log. Events a request causes are delivered before its
+//!   `Ack`.
 //!
 //! This crate is dependency-light (serde only) so it compiles for wasm.
 
@@ -444,6 +446,7 @@ pub struct ServerMsg {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // wire type; boxing would leak into every match
 pub enum ServerEvent {
     /// Full state. `threads` holds every thread of every tree, flat; build
     /// trees from `tree_id`/`parent_id`. `active` is ids in display order.
