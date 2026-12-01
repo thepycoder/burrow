@@ -172,6 +172,8 @@ pub fn highlight_at(
 pub struct TreeNode {
     pub thread: Thread,
     pub children: Vec<TreeNode>,
+    /// Newest `updated_at` in this subtree.
+    pub latest: i64,
     /// Something in this subtree (including itself) is running / needs input.
     pub any_running: bool,
     pub any_needs_input: bool,
@@ -189,9 +191,14 @@ fn build_node(model: &Model, t: &Thread) -> TreeNode {
         .iter()
         .map(|c| c.unread_descendants + usize::from(c.thread.is_done_unread()))
         .sum();
+    let latest = children
+        .iter()
+        .map(|c| c.latest)
+        .fold(t.updated_at, i64::max);
     TreeNode {
         thread: t.clone(),
         children,
+        latest,
         any_running,
         any_needs_input,
         unread_descendants,
@@ -200,18 +207,142 @@ fn build_node(model: &Model, t: &Thread) -> TreeNode {
 
 /// One entry per tree (root session), most recently active first.
 pub fn trees(model: &Model) -> Vec<TreeNode> {
-    let mut roots: Vec<&Thread> = model.threads.values().filter(|t| t.is_root()).collect();
-    let latest = |root: &Thread| {
-        model
-            .threads
-            .values()
-            .filter(|t| t.tree_id == root.id)
-            .map(|t| t.updated_at)
-            .max()
-            .unwrap_or(0)
-    };
-    roots.sort_by_key(|r| std::cmp::Reverse((latest(r), r.created_at)));
-    roots.into_iter().map(|r| build_node(model, r)).collect()
+    let mut nodes: Vec<TreeNode> = model
+        .threads
+        .values()
+        .filter(|t| t.is_root())
+        .map(|r| build_node(model, r))
+        .collect();
+    nodes.sort_by(|a, b| {
+        (b.latest, b.thread.created_at, &b.thread.id).cmp(&(
+            a.latest,
+            a.thread.created_at,
+            &a.thread.id,
+        ))
+    });
+    nodes
+}
+
+/// Trees grouped by working directory, like Claude Code's own session list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Project {
+    pub cwd: String,
+    /// Last path component (the folder name).
+    pub name: String,
+    /// Most recently active first.
+    pub trees: Vec<TreeNode>,
+    pub latest: i64,
+    pub any_running: bool,
+    pub any_needs_input: bool,
+    /// Done & unread threads anywhere in the project.
+    pub unread: usize,
+}
+
+pub fn folder_name(cwd: &str) -> String {
+    cwd.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(cwd)
+        .to_string()
+}
+
+/// Marker in the working directory of the Claude desktop app's folder-less
+/// chats (`~/.config/Claude/.../scratch-workspaces/<chat>`).
+const SCRATCH_MARKER: &str = "/scratch-workspaces/";
+
+/// Group key used for all desktop scratch chats.
+pub const SCRATCH_GROUP: &str = "scratch-chats";
+
+/// The project a working directory is listed under.
+pub fn project_key(cwd: &str) -> String {
+    if cwd.contains(SCRATCH_MARKER) {
+        SCRATCH_GROUP.to_string()
+    } else {
+        cwd.to_string()
+    }
+}
+
+/// Projects, most recently active first. The desktop app's folder-less
+/// chats are gathered in one "Scratch chats" group, and folders sharing a
+/// name are told apart by their parent folder.
+pub fn projects(model: &Model) -> Vec<Project> {
+    let mut out: Vec<Project> = Vec::new();
+    for tree in trees(model) {
+        let unread = tree.unread_descendants + usize::from(tree.thread.is_done_unread());
+        let key = project_key(&tree.thread.cwd);
+        match out.iter_mut().find(|p| p.cwd == key) {
+            Some(p) => {
+                p.any_running |= tree.any_running;
+                p.any_needs_input |= tree.any_needs_input;
+                p.unread += unread;
+                p.trees.push(tree);
+            }
+            None => out.push(Project {
+                name: if key == SCRATCH_GROUP {
+                    "Scratch chats".to_string()
+                } else {
+                    folder_name(&key)
+                },
+                cwd: key,
+                latest: tree.latest,
+                any_running: tree.any_running,
+                any_needs_input: tree.any_needs_input,
+                unread,
+                trees: vec![tree],
+            }),
+        }
+    }
+    // "work · real" and "work · dev" rather than two "work"s.
+    let names: Vec<String> = out.iter().map(|p| p.name.clone()).collect();
+    for p in out.iter_mut() {
+        if p.cwd != SCRATCH_GROUP && names.iter().filter(|n| **n == p.name).count() > 1 {
+            let parent = p
+                .cwd
+                .trim_end_matches('/')
+                .rsplit('/')
+                .nth(1)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/");
+            p.name = format!("{} \u{00b7} {parent}", p.name);
+        }
+    }
+    out
+}
+
+/// Trees whose title, any branch's quote or question, or folder contains
+/// every word of `query` (case-insensitive), most recent first.
+pub fn search_trees(model: &Model, query: &str) -> Vec<TreeNode> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return trees(model);
+    }
+    fn hay(n: &TreeNode, out: &mut String) {
+        let t = &n.thread;
+        for s in [
+            t.title.as_deref(),
+            t.question.as_deref(),
+            t.anchor.as_ref().map(|a| a.quote.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push_str(&s.to_lowercase());
+            out.push('\n');
+        }
+        for c in &n.children {
+            hay(c, out);
+        }
+    }
+    trees(model)
+        .into_iter()
+        .filter(|n| {
+            let mut h = n.thread.cwd.to_lowercase();
+            h.push('\n');
+            hay(n, &mut h);
+            words.iter().all(|w| h.contains(w.as_str()))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +636,81 @@ mod tests {
             ],
         });
         m
+    }
+
+    #[test]
+    fn projects_group_trees_by_folder() {
+        let mut m = model();
+        let mut other = thread("other", None);
+        other.tree_id = "other".into();
+        other.cwd = "/home/me/elsewhere/".into();
+        other.title = Some("Plan the garden".into());
+        other.updated_at = 100;
+        m.threads.insert("other".into(), other);
+        let ps = projects(&m);
+        assert_eq!(ps.len(), 2);
+        assert_eq!(ps[0].name, "elsewhere", "most recent project first");
+        assert_eq!(ps[1].cwd, "/w");
+        assert_eq!(ps[1].trees[0].thread.id, "root");
+        assert!(ps[1].any_running, "b runs in root's tree");
+        assert_eq!(ps[1].unread, 2);
+        assert_eq!(ps[1].trees[0].latest, 20);
+        // Search looks at titles, branch quotes/questions and folders.
+        let ids = |q: &str| -> Vec<String> {
+            search_trees(&m, q)
+                .into_iter()
+                .map(|n| n.thread.id)
+                .collect()
+        };
+        assert_eq!(ids("garden"), ["other"]);
+        assert_eq!(ids("GARDEN plan"), ["other"]);
+        assert_eq!(
+            ids("why beta"),
+            ["root"],
+            "a branch's question finds its tree"
+        );
+        assert_eq!(ids("elsewhere"), ["other"]);
+        assert!(ids("nothing like this").is_empty());
+        assert_eq!(ids("  ").len(), 2);
+
+        // Desktop scratch chats share a group; equal folder names get their parent.
+        for (id, cwd, at) in [
+            (
+                "s1",
+                "/home/me/.config/Claude/scratch-workspaces/a/scratch-1",
+                50,
+            ),
+            (
+                "s2",
+                "/home/me/.config/Claude/scratch-workspaces/b/scratch-2",
+                40,
+            ),
+            ("w1", "/tmp/one/work", 30),
+            ("w2", "/tmp/two/work", 25),
+        ] {
+            let mut t = thread(id, None);
+            t.tree_id = id.into();
+            t.cwd = cwd.into();
+            t.updated_at = at;
+            m.threads.insert(id.into(), t);
+        }
+        let ps = projects(&m);
+        let names: Vec<&str> = ps.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "elsewhere",
+                "Scratch chats",
+                "work \u{00b7} one",
+                "work \u{00b7} two",
+                "w"
+            ]
+        );
+        assert_eq!(ps[1].trees.len(), 2);
+        assert_eq!(
+            ps[1].trees[0].thread.cwd, "/home/me/.config/Claude/scratch-workspaces/a/scratch-1",
+            "trees keep their own cwd"
+        );
     }
 
     #[test]

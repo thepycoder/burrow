@@ -254,6 +254,35 @@ impl ClaudeAdapter {
         Some((out.status.success(), text))
     }
 
+    /// Every session in the projects dir, newest first (blocking: it reads
+    /// and parses files whose size or mtime changed since the last scan).
+    /// Subagent transcripts (`<session>/subagents/*.jsonl`) are not sessions.
+    pub fn scan_sessions(&self) -> Vec<SessionSummary> {
+        let projects = self.projects_dir();
+        let mut files = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&projects) {
+            for dir in rd.flatten() {
+                if !dir.path().is_dir() {
+                    continue;
+                }
+                if let Ok(rd2) = std::fs::read_dir(dir.path()) {
+                    for f in rd2.flatten() {
+                        let p = f.path();
+                        let valid = p
+                            .file_stem()
+                            .is_some_and(|s| Self::is_valid_session_id(&s.to_string_lossy()));
+                        if valid && p.extension().is_some_and(|e| e == "jsonl") && p.is_file() {
+                            files.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<SessionSummary> = files.iter().filter_map(|p| self.summarize(p)).collect();
+        out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+        out
+    }
+
     fn summarize(&self, path: &Path) -> Option<SessionSummary> {
         let meta = std::fs::metadata(path).ok()?;
         let mtime = meta.modified().ok()?;
@@ -347,26 +376,7 @@ impl AgentAdapter for ClaudeAdapter {
     }
 
     async fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
-        let projects = self.projects_dir();
-        let mut files = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&projects) {
-            for dir in rd.flatten() {
-                if !dir.path().is_dir() {
-                    continue;
-                }
-                if let Ok(rd2) = std::fs::read_dir(dir.path()) {
-                    for f in rd2.flatten() {
-                        let p = f.path();
-                        if p.extension().is_some_and(|e| e == "jsonl") && p.is_file() {
-                            files.push(p);
-                        }
-                    }
-                }
-            }
-        }
-        let mut out: Vec<SessionSummary> = files.iter().filter_map(|p| self.summarize(p)).collect();
-        out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-        Ok(out)
+        Ok(self.scan_sessions())
     }
 
     fn locate(&self, session_id: &str, cwd_hint: Option<&Path>) -> Option<PathBuf> {

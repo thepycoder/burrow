@@ -110,6 +110,14 @@ pub struct State {
     pub pulse: f32,
     /// Phone layout: the left drawer is open.
     pub drawer: bool,
+    /// Left bar search over sessions.
+    pub tree_filter: TextEdit,
+    /// Projects opened / closed with their disclosure (the focused thread's
+    /// project is open unless closed).
+    pub open_projects: HashSet<String>,
+    pub closed_projects: HashSet<String>,
+    /// Projects showing all their trees, not just the most recent.
+    pub all_projects: HashSet<String>,
     /// Scroll to do once a thread's transcript has arrived: to a child's
     /// highlight, or (None) to the latest message.
     pub pending_scroll: Option<(ThreadId, Option<ThreadId>)>,
@@ -160,6 +168,10 @@ impl Default for State {
             bar_offset: Live::new([0.0, 0.0]),
             pulse: 0.0,
             drawer: false,
+            tree_filter: TextEdit::new(""),
+            open_projects: HashSet::new(),
+            closed_projects: HashSet::new(),
+            all_projects: HashSet::new(),
             pending_scroll: None,
             narrow: Cell::new(false),
             #[cfg(not(target_arch = "wasm32"))]

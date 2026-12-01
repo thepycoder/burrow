@@ -33,6 +33,8 @@ fn daemon_config(data_dir: PathBuf, claude_dir: PathBuf) -> DaemonConfig {
     cfg.claude.extra_env = vec![("FAKE_CLAUDE_DELAY_MS".into(), "1".into())];
     cfg.mcp_command = Some(PathBuf::from(env!("CARGO_BIN_EXE_burrowd")));
     cfg.reap_interval = Duration::from_millis(100);
+    // Most tests count threads; `mirrors_claude_code_sessions` turns it on.
+    cfg.mirror_sessions = false;
     cfg
 }
 
@@ -87,13 +89,14 @@ impl Harness {
 
     /// Simulates a daemon restart on the same data dir.
     async fn restart(&mut self) {
+        self.restart_with(|_| {}).await
+    }
+
+    async fn restart_with(&mut self, tweak: impl FnOnce(&mut DaemonConfig)) {
         self.server.abort();
-        let daemon = Daemon::start(daemon_config(
-            self.data_dir.clone(),
-            self.claude_dir.clone(),
-        ))
-        .await
-        .unwrap();
+        let mut cfg = daemon_config(self.data_dir.clone(), self.claude_dir.clone());
+        tweak(&mut cfg);
+        let daemon = Daemon::start(cfg).await.unwrap();
         let (addr, server) = start_server(daemon.clone(), self.token.clone()).await;
         self.addr = addr;
         self.server = server;
@@ -1181,6 +1184,155 @@ async fn sessions_continued_outside_burrow_refresh() {
     }
     let n = c.transcripts[&root].len();
     assert!(n > before);
+}
+
+/// Runs one turn of `claude` outside Burrow: a new session `sid` (or a
+/// resumed one with `resume`) in the harness cwd.
+async fn outside_turn(h: &Harness, sid: &str, resume: bool, text: &str) {
+    use burrow_adapter::{AgentAdapter, AgentEvent, RunOpts};
+    let adapter = h.daemon.adapter();
+    let opts = RunOpts {
+        permission_mode: Some("auto".into()),
+        session_id: (!resume).then(|| sid.to_string()),
+        ..Default::default()
+    };
+    let mut live = if resume {
+        adapter.resume(&h.cwd, sid, opts).await.unwrap()
+    } else {
+        adapter.start(&h.cwd, opts).await.unwrap()
+    };
+    live.control.send_user(text).unwrap();
+    while let Some(ev) = live.events.recv().await {
+        if matches!(ev, AgentEvent::TurnComplete { .. }) {
+            break;
+        }
+    }
+    live.control.shutdown();
+}
+
+fn session_file(h: &Harness, sid: &str) -> PathBuf {
+    std::fs::read_dir(h.claude_dir.join("projects"))
+        .unwrap()
+        .flatten()
+        .map(|d| d.path().join(format!("{sid}.jsonl")))
+        .find(|p| p.is_file())
+        .expect("session file")
+}
+
+/// Waits for a ThreadUpdated about session `sid` that satisfies `pred`.
+async fn wait_session(c: &mut Client, sid: &str, pred: impl Fn(&Thread) -> bool) -> Thread {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no matching update for session {sid}"
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(10), c.recv())
+            .await
+            .expect("timed out");
+        if let ServerEvent::ThreadUpdated { thread } = ev
+            && thread.session_id == sid
+            && pred(&thread)
+        {
+            return thread;
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirrors_claude_code_sessions() {
+    let mut h = Harness::with_config(|c| c.mirror_sessions = true).await;
+    let mut c = h.client().await;
+
+    // A session started in Claude Code shows up as a tree, read and idle.
+    let a = uuid::Uuid::new_v4().to_string();
+    outside_turn(&h, &a, false, "first outside [[reply:Answer A.]]").await;
+    let t = wait_session(&mut c, &a, |_| true).await;
+    assert!(t.imported && t.parent_id.is_none());
+    assert!(!t.unread && t.state == ThreadState::Idle);
+    assert!(t.title.as_deref().unwrap().starts_with("first outside"));
+    let id = t.id.clone();
+    let first_seen = t.updated_at;
+
+    // Continuing it there moves it up (recency) without marking it unread.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    outside_turn(&h, &a, true, "second outside [[reply:Answer B.]]").await;
+    let t = wait_session(&mut c, &a, |t| t.updated_at > first_seen).await;
+    assert_eq!(t.id, id, "same thread, not a new one");
+    assert!(!t.unread);
+
+    // A rename in Claude Code is followed...
+    let file = session_file(&h, &a);
+    let rename = |title: &str| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"custom-title","customTitle":"{title}","sessionId":"{a}"}}"#
+        )
+        .unwrap();
+    };
+    rename("Renamed in Claude Code");
+    wait_session(&mut c, &a, |t| {
+        t.title.as_deref() == Some("Renamed in Claude Code")
+    })
+    .await;
+    // ...and one made in Burrow survives later activity there.
+    c.request(ClientMsg::SetTitle {
+        thread: id.clone(),
+        title: "Renamed in Burrow".into(),
+    })
+    .await;
+    outside_turn(&h, &a, true, "third outside").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        h.daemon.thread(&id).unwrap().title.as_deref(),
+        Some("Renamed in Burrow")
+    );
+
+    // Sessions Burrow starts are not mirrored a second time.
+    let root = new_root(&mut c, &h, "native", "auto").await;
+    c.wait_turn(&root).await;
+    let native_sid = h.daemon.thread(&root).unwrap().session_id;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let count = |h: &Harness, sid: &str| {
+        h.daemon
+            .snapshot_threads()
+            .into_iter()
+            .filter(|t| t.session_id == sid)
+            .count()
+    };
+    assert_eq!(count(&h, &native_sid), 1);
+
+    // Sessions made while burrowd was down are imported at startup.
+    let b = uuid::Uuid::new_v4().to_string();
+    outside_turn(&h, &b, false, "made while burrowd was down").await;
+    h.restart_with(|c| c.mirror_sessions = true).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while count(&h, &b) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not imported at startup"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(count(&h, &a), 1, "no duplicate after a restart");
+    assert_eq!(count(&h, &native_sid), 1);
+
+    // Mirroring can be switched off.
+    let mut c = h.client().await;
+    c.request(ClientMsg::SetSetting {
+        key: "mirror_sessions".into(),
+        value: "false".into(),
+    })
+    .await;
+    let d = uuid::Uuid::new_v4().to_string();
+    outside_turn(&h, &d, false, "not mirrored").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(count(&h, &d), 0);
 }
 
 /// `BURROW_REAL_CLAUDE=mock`: the daemon drives the real `claude` binary

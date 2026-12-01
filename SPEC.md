@@ -39,6 +39,7 @@ Why: one answer usually raises several follow-up questions that go in different 
 | D10 | Permissions: forks inherit the parent's mode (user runs auto mode almost always). | User's call to loosen/tighten. |
 | D11 | Any text (assistant's or user's own) can be highlighted. **One thread per passage**; overlapping selections are refused. | Keep UX simple; revisit if needed. |
 | D12 | No OS notifications. In-app cues + an optional subtle sound (never the only cue). | |
+| D14 | **Mirror Claude Code**: every Claude Code session shows in Burrow, grouped by project, and stays in sync (setting, on by default). (Added 2026-12-01.) | Switching between Claude Code and Burrow should be instant, with no import step. |
 | D13 | **Checkpoint branches**: a fork with no highlight, taken at the end of a turn (normally the latest). The parent stays as it is; any number of checkpoints may share one turn. (Added 2026-12-01.) | A reply often reaches a good overview state. Branching off in several directions from there keeps that reply as an index of the work so far. |
 
 ## 3. Architecture
@@ -185,6 +186,13 @@ The child starts with the parent history (via `--resume-session-at`) and then re
 - Records are linked by `uuid` / `parentUuid`; handle `logicalParentUuid` across compact boundaries, sidechains (subagents — hide), `queue-operation` records, summary records. Port the parser logic from Agentree `electron/transcripts.ts` (MIT).
 - Watch files (notify crate) so sessions continued outside Burrow refresh live.
 - Importing never modifies the original: branching from an imported session is a fork; continuing the root itself just resumes it (same as Claude Code would).
+- **Mirroring (D14, on by default).** Every Claude Code session with at least one prompt is a tree in Burrow, so you can switch between Claude Code and Burrow at any moment.
+  - burrowd imports them at startup and whenever a new session file appears (debounced ~0.75 s after writes).
+  - Mirrored roots follow Claude Code's title (`custom-title`: `/rename` and the desktop app's titles) and recency.
+  - A rename made in Burrow is kept until the title changes in Claude Code.
+  - Mirrored sessions are never unread: only Burrow's own turns count.
+  - Full transcript refreshes happen only for threads a client has open; the rest get metadata from cached per-file summaries, so ~700 MB of sessions sync in ~3 s once and cheaply after that.
+  - Subagent transcripts (`<session>/subagents/*.jsonl`) are not sessions.
 
 ## 6. UI specification
 
@@ -245,7 +253,9 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 - **Active** section at the top: one row per thread that is running, needs input, or done & unread — across all trees. Row: state/colour swatch, a few words of the quote, tree title.
   - **Clicking a row opens the *parent* thread scrolled to the highlight, with a short flash — it does not open the child.** (Deliberate UX experiment: re-reading the context before entering the branch.) The user then clicks the highlight.
   - A row leaves Active once its thread has been opened.
-- **Trees** section: **one entry per tree** (root session). Collapsed by default; clicking the disclosure reveals the nested children with their colours. Tree entry shows a pulsing dot if anything inside is running, a ring if anything needs input.
+- **Filter** box at the top: searches titles, branch questions and quotes, and folders across all trees.
+- **Projects** section (D14): trees grouped by working directory, most recently active first. Only the focused thread's project is open by default, and it shows its 8 most recent trees ("Show all n" for the rest). The desktop app's folder-less scratch chats share one "Scratch chats" group, and folders with the same name show their parent folder.
+- **Trees**: **one entry per tree** (root session). Collapsed by default; clicking the disclosure reveals the nested children with their colours. A tree entry shows a pulsing dot if anything inside is running, a ring if anything needs input.
 - **New session**: pick a working directory (recent dirs from Claude Code's project list).
 - **Import**: browse existing Claude Code sessions by project; opening one makes it a tree.
 
@@ -283,7 +293,7 @@ Lets the user say "combine what the three branches under this reply found".
 
 ## 7. Settings (v1)
 
-Return to parent after sending (on) · open child as split/full (split on desktop) · sound (on, subtle) · default permission mode (inherit) · idle process timeout (5 min) · listen address/token · theme.
+Show all Claude Code sessions (on, D14) · return to parent after sending (on) · open child as split/full (split on desktop) · sound (on, subtle) · default permission mode (inherit) · idle process timeout (5 min) · listen address/token · theme.
 
 ## 8. Protocol sketch (`burrow-protocol`)
 

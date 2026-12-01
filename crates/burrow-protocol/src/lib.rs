@@ -302,6 +302,8 @@ pub mod settings {
     pub const IDLE_TIMEOUT_SECS: &str = "idle_timeout_secs"; // integer
     pub const THEME: &str = "theme"; // "dark" | "light" | "system"
     pub const DEFAULT_MODEL: &str = "default_model"; // "" = claude's default
+    /// Show every Claude Code session as a tree and keep them in sync.
+    pub const MIRROR_SESSIONS: &str = "mirror_sessions"; // "true" | "false"
 
     pub fn defaults() -> Vec<(&'static str, &'static str)> {
         vec![
@@ -312,6 +314,7 @@ pub mod settings {
             (IDLE_TIMEOUT_SECS, "300"),
             (THEME, "dark"),
             (DEFAULT_MODEL, ""),
+            (MIRROR_SESSIONS, "true"),
         ]
     }
 }

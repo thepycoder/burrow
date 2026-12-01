@@ -407,6 +407,14 @@ fn settings_page(s: &State, dark: bool) -> El {
         .w_full()
         .gap(8.0)
         .child(setting_row(
+            "Show all Claude Code sessions",
+            "Every Claude Code session appears here, grouped by project, and stays in sync as you use it elsewhere.",
+            &on_off,
+            settings::MIRROR_SESSIONS,
+            m.setting(settings::MIRROR_SESSIONS),
+            dark,
+        ))
+        .child(setting_row(
             "Return to parent after sending",
             "After a branch's first message, jump back to the highlight and keep reading.",
             &on_off,

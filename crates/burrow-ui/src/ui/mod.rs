@@ -367,6 +367,21 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             },
         ));
     }
+    // Jump to the same session in a terminal: `claude --resume` (SPEC §5.5).
+    if let Some(t) = th.filter(|t| !t.session_id.is_empty())
+        && !narrow
+    {
+        let cmd = format!(
+            "cd {} && claude --resume {}",
+            shell_quote(&t.cwd),
+            t.session_id
+        );
+        r = r.child(
+            link("Copy resume command", "copy-resume", dark)
+                .label("Copy the claude --resume command for this session")
+                .on_press_tx(move |_s: &mut State, tx: &mut Tx| tx.copy(cmd.clone())),
+        );
+    }
     if th.is_some_and(|t| t.color.is_some()) && !narrow {
         let id = focus.to_string();
         r = r.child(
@@ -399,6 +414,18 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
         );
     }
     r
+}
+
+/// `s` as one POSIX shell word.
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 fn error_banner(msg: &str, dark: bool) -> El {

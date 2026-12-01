@@ -319,3 +319,26 @@ fn right_bar_follows_the_conversation_scroll() {
         "the bar followed: later cards came into view ({c_top} -> {c_bottom})"
     );
 }
+
+#[test]
+fn projects_and_filter_in_the_left_bar() {
+    let mut rt = runtime();
+    // The focused tree's project is open.
+    assert!(rt.find("project-/home/me/project").is_some());
+    assert!(rt.find("tree-root").is_some());
+    // Closing it hides its trees; opening shows them again.
+    click(&mut rt, "project-/home/me/project");
+    assert!(rt.find("tree-root").is_none());
+    click(&mut rt, "project-/home/me/project");
+    assert!(rt.find("tree-root").is_some());
+    // The filter searches titles and branch questions across projects.
+    rt.update(|s, _| s.tree_filter = rune::TextEdit::new("torn write"));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("tree-root").is_some(),
+        "a branch question matches its tree"
+    );
+    rt.update(|s, _| s.tree_filter = rune::TextEdit::new("no such session"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-root").is_none());
+}

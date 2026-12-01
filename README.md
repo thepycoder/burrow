@@ -1,6 +1,6 @@
 # Burrow
 
-Claude Code, but branching: read an agent's reply, select any passage, and fork a full new Claude Code session from that point, anchored to the highlight. Forks nest, run in the background, and stay reachable from the text that spawned them. You can also branch from the end of a reply without highlighting anything (a *checkpoint*), to try several directions from a good overview while keeping it as it is. Burrow drives the unmodified `claude` binary with your own login and setup; every thread is a real Claude Code session.
+Claude Code, but branching: read an agent's reply, select any passage, and fork a full new Claude Code session from that point, anchored to the highlight. Forks nest, run in the background, and stay reachable from the text that spawned them. Burrow mirrors Claude Code: every Claude Code session (CLI or desktop app) shows up in Burrow, grouped by project, and stays in sync, so you can switch between the two at any moment. You can also branch from the end of a reply without highlighting anything (a *checkpoint*), to try several directions from a good overview while keeping it as it is. Burrow drives the unmodified `claude` binary with your own login and setup; every thread is a real Claude Code session.
 
 - Design: [SPEC.md](SPEC.md)
 - Where the build stands and what's next: [HANDOFF.md](HANDOFF.md)

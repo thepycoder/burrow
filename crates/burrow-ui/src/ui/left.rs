@@ -4,7 +4,7 @@
 use burrow_client::view::{self, Swatch};
 use burrow_protocol::ThreadState;
 use rune::tok::{self, type_};
-use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use super::{dot, link, marker, state_color};
 use crate::{Overlay, State};
@@ -20,6 +20,17 @@ fn section(label: &str, dark: bool) -> El {
 pub fn bar(s: &State, dark: bool) -> El {
     let t = tok::theme(dark);
     let mut list = col().w_full().gap(4.0);
+
+    let filter = text_input(&s.tree_filter, type_::BODY)
+        .key("tree-filter")
+        .label("Filter sessions")
+        .placeholder("Filter sessions", t.text_secondary)
+        .w_full()
+        .padding(6.0)
+        .radius(6.0)
+        .border(1.0, t.card_border)
+        .on_edit(|s: &mut State| &mut s.tree_filter)
+        .on_escape(|s: &mut State, _tx: &mut Tx| s.tree_filter.clear());
 
     let active = view::active_rows(&s.model);
     if !active.is_empty() {
@@ -73,18 +84,74 @@ pub fn bar(s: &State, dark: bool) -> El {
         );
     }
 
-    list = list.child(el().h(8.0)).child(section("TREES", dark));
-    let trees = view::trees(&s.model);
-    if trees.is_empty() {
-        list = list.child(
-            text("No sessions yet.")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .padding(4.0),
-        );
-    }
-    for tree in trees {
-        list = list.child(tree_row(s, &tree, 0, dark));
+    let query = s.tree_filter.text.trim().to_string();
+    if !query.is_empty() {
+        let found = view::search_trees(&s.model, &query);
+        list = list
+            .child(el().h(8.0))
+            .child(section(&format!("MATCHES ({})", found.len()), dark));
+        if found.is_empty() {
+            list = list.child(
+                text("No session matches.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .padding(4.0),
+            );
+        }
+        for tree in found.iter().take(60) {
+            list = list.child(tree_row(s, tree, 0, dark)).child(
+                text(view::folder_name(&tree.thread.cwd))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .px(26.0),
+            );
+        }
+    } else {
+        list = list.child(el().h(8.0)).child(section("PROJECTS", dark));
+        let projects = view::projects(&s.model);
+        if projects.is_empty() {
+            list = list.child(
+                text("No sessions yet.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .padding(4.0),
+            );
+        }
+        let focus_cwd = s
+            .focused()
+            .and_then(|f| s.model.thread(f))
+            .map(|t| view::project_key(&t.cwd));
+        for p in &projects {
+            let open = s.open_projects.contains(&p.cwd)
+                || (focus_cwd.as_deref() == Some(p.cwd.as_str())
+                    && !s.closed_projects.contains(&p.cwd));
+            list = list.child(project_row(p, open, dark));
+            if !open {
+                continue;
+            }
+            let all = s.all_projects.contains(&p.cwd);
+            let cap = if all { usize::MAX } else { PROJECT_TREES };
+            for tree in p.trees.iter().take(cap) {
+                list = list.child(tree_row(s, tree, 1, dark));
+            }
+            if p.trees.len() > PROJECT_TREES {
+                let cwd = p.cwd.clone();
+                let label = if all {
+                    "Show fewer".to_string()
+                } else {
+                    format!("Show all {}", p.trees.len())
+                };
+                list = list.child(
+                    link(label, format!("more-{}", p.cwd), dark)
+                        .px(30.0)
+                        .on_press(move |s: &mut State| {
+                            if !s.all_projects.remove(&cwd) {
+                                s.all_projects.insert(cwd.clone());
+                            }
+                        }),
+                );
+            }
+        }
     }
 
     let footer = col()
@@ -123,6 +190,7 @@ pub fn bar(s: &State, dark: bool) -> El {
         .padding(10.0)
         .gap(6.0)
         .fill(t.card)
+        .child(filter)
         .child(
             col()
                 .grow(1.0)
@@ -133,6 +201,77 @@ pub fn bar(s: &State, dark: bool) -> El {
                 .child(list),
         )
         .child(footer)
+}
+
+/// Trees shown per open project before "Show all".
+const PROJECT_TREES: usize = 8;
+
+fn project_row(p: &view::Project, open: bool, dark: bool) -> El {
+    let t = tok::theme(dark);
+    let cwd = p.cwd.clone();
+    let mut r = row()
+        .key(format!("project-{}", p.cwd))
+        .w_full()
+        .gap(6.0)
+        .padding(3.0)
+        .radius(6.0)
+        .center_y()
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(format!("{} ({} sessions)", p.cwd, p.trees.len()))
+        .child(
+            text(if open { "\u{25be}" } else { "\u{25b8}" })
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .w(14.0),
+        )
+        .child(
+            text(p.name.clone())
+                .font(type_::TITLE)
+                .color(t.text)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if !open && p.any_needs_input {
+        r = r.child(el().size(8.0, 8.0).radius(4.0).border(1.5, t.text));
+    } else if !open && p.any_running {
+        r = r.child(
+            dot(state_color(ThreadState::Running, dark), 8.0)
+                .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.25, 1.0)),
+        );
+    }
+    if p.unread > 0 && !open {
+        r = r.child(
+            text(p.unread.to_string())
+                .font(type_::MONO_CAPTION)
+                .color(t.bg)
+                .padding(2.0)
+                .radius(6.0)
+                .fill(t.text_secondary),
+        );
+    }
+    r.child(
+        text(p.trees.len().to_string())
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary),
+    )
+    .on_press(move |s: &mut State| {
+        let focus_cwd = s
+            .focused()
+            .and_then(|f| s.model.thread(f))
+            .map(|t| view::project_key(&t.cwd));
+        let open = s.open_projects.contains(&cwd)
+            || (focus_cwd.as_deref() == Some(cwd.as_str()) && !s.closed_projects.contains(&cwd));
+        if open {
+            s.open_projects.remove(&cwd);
+            s.closed_projects.insert(cwd.clone());
+        } else {
+            s.open_projects.insert(cwd.clone());
+            s.closed_projects.remove(&cwd);
+        }
+    })
 }
 
 fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {

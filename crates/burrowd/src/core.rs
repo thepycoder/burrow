@@ -41,6 +41,9 @@ pub struct DaemonConfig {
     pub mcp_command: Option<PathBuf>,
     /// Watch the Claude projects dir for sessions continued outside Burrow.
     pub watch_sessions: bool,
+    /// Mirror Claude Code's sessions: import every session as a tree and keep
+    /// titles and recency in sync (also needs the `mirror_sessions` setting).
+    pub mirror_sessions: bool,
     /// How often the idle reaper runs.
     pub reap_interval: Duration,
 }
@@ -52,6 +55,7 @@ impl DaemonConfig {
             claude: ClaudeConfig::default(),
             mcp_command: None,
             watch_sessions: true,
+            mirror_sessions: true,
             reap_interval: Duration::from_secs(15),
         }
     }
@@ -105,6 +109,11 @@ struct State {
     transcripts: HashMap<ThreadId, Vec<Message>>,
     interrupting: HashSet<ThreadId>,
     refresh_pending: HashSet<ThreadId>,
+    /// A mirror sync is scheduled.
+    sync_pending: bool,
+    /// Claude Code's title for each mirrored session at the last sync, so a
+    /// rename there is followed but a rename in Burrow isn't undone.
+    synced_titles: HashMap<String, String>,
 }
 
 struct Inner {
@@ -115,11 +124,20 @@ struct Inner {
     bus: broadcast::Sender<ServerMsg>,
     seq: AtomicU64,
     refresh_lock: tokio::sync::Mutex<()>,
+    sync_lock: tokio::sync::Mutex<()>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
 
 #[derive(Clone)]
 pub struct Daemon(Arc<Inner>);
+
+/// Quiet period before a mirror sync runs after Claude Code writes a session.
+const MIRROR_DEBOUNCE: Duration = Duration::from_millis(750);
+
+/// A root that mirrors a Claude Code session Burrow didn't start.
+fn is_mirrored(t: &Thread) -> bool {
+    t.imported && t.parent_id.is_none()
+}
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -200,10 +218,21 @@ impl Daemon {
             bus,
             seq: AtomicU64::new(1),
             refresh_lock: tokio::sync::Mutex::new(()),
+            sync_lock: tokio::sync::Mutex::new(()),
             watcher: Mutex::new(None),
         }));
         // Fill in derived fields (question, last answer) from the transcripts.
-        let ids: Vec<ThreadId> = d.0.st.lock().unwrap().threads.keys().cloned().collect();
+        // Mirrored roots need neither, and parsing hundreds of them would
+        // make startup slow: the mirror sync keeps their metadata.
+        let ids: Vec<ThreadId> =
+            d.0.st
+                .lock()
+                .unwrap()
+                .threads
+                .values()
+                .filter(|t| !is_mirrored(t))
+                .map(|t| t.id.clone())
+                .collect();
         for id in ids {
             if let Err(e) = d.refresh(&id).await {
                 tracing::debug!(thread = %id, "initial refresh: {e:#}");
@@ -214,6 +243,15 @@ impl Daemon {
             && let Err(e) = d.start_watcher()
         {
             tracing::warn!("not watching Claude sessions: {e:#}");
+        }
+        if d.mirroring() {
+            let d2 = d.clone();
+            tokio::spawn(async move {
+                match d2.sync_sessions().await {
+                    Ok(n) => tracing::info!("mirrored {n} new Claude Code sessions"),
+                    Err(e) => tracing::warn!("mirroring Claude Code sessions: {e:#}"),
+                }
+            });
         }
         Ok(d)
     }
@@ -250,6 +288,18 @@ impl Daemon {
 
     pub fn thread(&self, id: &str) -> Option<Thread> {
         self.0.st.lock().unwrap().threads.get(id).cloned()
+    }
+
+    /// Every thread, in no particular order.
+    pub fn snapshot_threads(&self) -> Vec<Thread> {
+        self.0
+            .st
+            .lock()
+            .unwrap()
+            .threads
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn snapshot(&self) -> ServerEvent {
@@ -383,6 +433,9 @@ impl Daemon {
                 let r = self.0.store.lock().unwrap().set_setting(&key, &value);
                 match r {
                     Ok(()) => {
+                        if key == settings::MIRROR_SESSIONS {
+                            self.schedule_sync();
+                        }
                         self.emit(ServerEvent::Settings {
                             settings: self.0.store.lock().unwrap().settings().unwrap_or_default(),
                         });
@@ -1449,20 +1502,155 @@ impl Daemon {
                 let Some(sid) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
                     continue;
                 };
+                // Full transcript refreshes only for threads a client has
+                // open or that Burrow runs; mirrored roots get their title
+                // and recency from the (debounced) mirror sync.
                 let ids: Vec<ThreadId> = {
                     let st = d.0.st.lock().unwrap();
                     st.threads
                         .values()
                         .filter(|t| t.session_id == sid)
+                        .filter(|t| !is_mirrored(t) || st.transcripts.contains_key(&t.id))
                         .map(|t| t.id.clone())
                         .collect()
                 };
                 for id in ids {
                     d.schedule_refresh(&id);
                 }
+                d.schedule_sync();
             }
         });
         Ok(())
+    }
+
+    // ------------------------------------------------------------ mirror
+
+    fn mirroring(&self) -> bool {
+        self.0.cfg.mirror_sessions && self.setting(settings::MIRROR_SESSIONS) != "false"
+    }
+
+    /// Runs [`Self::sync_sessions`] soon, once per burst of file changes.
+    fn schedule_sync(&self) {
+        if !self.mirroring() {
+            return;
+        }
+        {
+            let mut st = self.0.st.lock().unwrap();
+            if st.sync_pending {
+                return;
+            }
+            st.sync_pending = true;
+        }
+        let d = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(MIRROR_DEBOUNCE).await;
+            d.0.st.lock().unwrap().sync_pending = false;
+            if let Err(e) = d.sync_sessions().await {
+                tracing::warn!("mirror sync: {e:#}");
+            }
+        });
+    }
+
+    /// Mirrors Claude Code's session list: every session with at least one
+    /// prompt becomes a tree, and mirrored roots follow Claude Code's title
+    /// (`/rename`, the desktop app's titles) and recency. Sessions Burrow
+    /// started are already threads and are left alone. Returns how many
+    /// sessions were imported.
+    pub async fn sync_sessions(&self) -> anyhow::Result<usize> {
+        if !self.mirroring() {
+            return Ok(0);
+        }
+        let _g = self.0.sync_lock.lock().await;
+        let adapter = self.0.adapter.clone();
+        let sessions = tokio::task::spawn_blocking(move || adapter.scan_sessions()).await?;
+        let mut new_threads = Vec::new();
+        let mut changed = Vec::new();
+        {
+            let mut st = self.0.st.lock().unwrap();
+            let by_session: HashMap<String, ThreadId> = st
+                .threads
+                .values()
+                .map(|t| (t.session_id.clone(), t.id.clone()))
+                .collect();
+            for s in sessions {
+                if s.message_count == 0 || s.cwd.is_empty() {
+                    continue;
+                }
+                let last_title = st
+                    .synced_titles
+                    .insert(s.session_id.clone(), s.title.clone());
+                match by_session.get(&s.session_id) {
+                    None => {
+                        let id = ulid::Ulid::new().to_string();
+                        new_threads.push(Thread {
+                            id: id.clone(),
+                            backend: "claude".into(),
+                            session_id: s.session_id,
+                            cwd: s.cwd,
+                            tree_id: id,
+                            parent_id: None,
+                            title: Some(s.title),
+                            color: None,
+                            state: ThreadState::Idle,
+                            unread: false,
+                            model: None,
+                            effort: None,
+                            permission_mode: None,
+                            imported: true,
+                            created_at: s.updated_at,
+                            updated_at: s.updated_at,
+                            anchor: None,
+                            question: None,
+                            last_answer_line: None,
+                            pending: None,
+                            error: None,
+                        });
+                    }
+                    Some(id) => {
+                        let Some(t) = st.threads.get_mut(id) else {
+                            continue;
+                        };
+                        if !is_mirrored(t) || t.state.is_busy() {
+                            continue;
+                        }
+                        let mut dirty = false;
+                        // Follow a rename in Claude Code; keep one made in Burrow.
+                        let renamed_there = last_title.as_ref().is_some_and(|l| *l != s.title);
+                        let untitled = t
+                            .title
+                            .as_deref()
+                            .is_none_or(|x| x.is_empty() || x == "Untitled");
+                        if (renamed_there || untitled)
+                            && t.title.as_deref() != Some(s.title.as_str())
+                        {
+                            t.title = Some(s.title.clone());
+                            dirty = true;
+                        }
+                        if s.updated_at > t.updated_at {
+                            t.updated_at = s.updated_at;
+                            dirty = true;
+                        }
+                        if dirty {
+                            changed.push(t.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let imported = new_threads.len();
+        for t in new_threads {
+            // insert_thread persists and announces it.
+            if let Err(e) = self.insert_thread(t) {
+                tracing::warn!("mirror import: {}", e.message);
+            }
+        }
+        for t in changed {
+            if let Err(e) = self.0.store.lock().unwrap().update_thread(&t) {
+                tracing::warn!("mirror update: {e:#}");
+            }
+            self.emit(ServerEvent::ThreadUpdated { thread: t });
+        }
+        Ok(imported)
     }
 
     // ------------------------------------------------------------ import
