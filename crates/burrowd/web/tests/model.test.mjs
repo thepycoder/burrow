@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, editCutsBranches, editTarget, transcript } from "../model.js";
+import { S, apply, canContinue, editCutsBranches, editTarget, transcript } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -176,4 +176,13 @@ test("a new thread's seeded prompt stays until Claude has written it", () => {
   assert.equal(tr.sent, "hello");
   apply({ type: "transcript", thread: "n", messages: [msg("u", { role: "user", markdown: "hello there" })] });
   assert.equal(tr.sent, null);
+});
+
+test("Continue is offered for a failed thread with a session, not a branch that never started", () => {
+  const t = { state: "error", session_id: "s" };
+  assert.equal(canContinue(t), true);
+  assert.equal(canContinue({ ...t, state: "idle" }), false);
+  assert.equal(canContinue({ ...t, session_id: "" }), false);
+  assert.equal(canContinue({ ...t, anchor: { fork_at_uuid: "u" } }), true);
+  assert.equal(canContinue({ ...t, anchor: {} }), false);
 });

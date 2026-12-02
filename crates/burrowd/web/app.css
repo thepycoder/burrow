@@ -439,6 +439,8 @@ mark.hl.unread.end::after {
   background: color-mix(in srgb, var(--danger) 10%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
 }
 .turn-err .i { color: var(--danger); }
+.turn-err > span { flex: 1; min-width: 0; }
+.turn-err .btn { flex: none; align-self: center; }
 
 /* -- composer */
 

@@ -10,8 +10,10 @@ import { imageStrip, pendingPrompt, toolImages } from "./images.js";
 import { paint } from "./marks.js";
 import {
   A,
+  CONTINUE_PROMPT,
   S,
   activitySummary,
+  canContinue,
   checkpoints,
   colorVar,
   editCutsBranches,
@@ -536,8 +538,23 @@ function tail(p, id, t, tr, endCps) {
   }
   const typing = h("div.typing", { "aria-label": "Claude is working", hidden: t?.state !== "running" || !!liveOf(id).length }, h("i"), h("i"), h("i"));
   p.tail.replaceChildren(
-    ...[endCps && cpRow(endCps), p.card, err && h("div.turn-err", { role: "alert" }, icon("warning"), h("span", { text: err })), typing].filter(Boolean),
+    ...[endCps && cpRow(endCps), p.card, err && errBlock(id, t, err), typing].filter(Boolean),
   );
+}
+
+/** The failed turn, with Continue when its session can go on: it sends a
+ * message, which resumes the session where it stopped. */
+function errBlock(id, t, err) {
+  const go = canContinue(t) && h("button.btn", { type: "button" }, "Continue");
+  if (go)
+    go.onclick = () => {
+      go.disabled = true;
+      request({ type: "send_message", thread: id, text: CONTINUE_PROMPT }).catch((e) => {
+        go.disabled = false;
+        A.showError(e.message);
+      });
+    };
+  return h("div.turn-err", { role: "alert" }, icon("warning"), h("span", { text: err }), go);
 }
 
 /** Sends the answer; the card waits, disabled, for the daemon to take it.

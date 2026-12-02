@@ -3580,3 +3580,35 @@ async fn archived_threads_stay_archived_until_used() {
         .await;
     assert!(matches!(err, ServerEvent::Error { .. }), "{err:?}");
 }
+
+/// A turn cut off by a daemon restart fails with a notice, and Continue
+/// (a message to it) resumes its session where it stopped.
+#[tokio::test]
+async fn a_turn_cut_off_by_a_restart_can_continue() {
+    let mut h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "go [[slow]]", "auto").await;
+    c.wait_for(|e| matches!(e, ServerEvent::Delta { thread, .. } if *thread == root))
+        .await;
+    h.restart().await;
+    let mut c = h.client().await;
+    let t = h.daemon.thread(&root).unwrap();
+    assert_eq!(t.state, ThreadState::Error);
+    assert!(t.error.as_deref().unwrap().starts_with("Interrupted"));
+    assert!(t.can_continue());
+    c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
+        thread: root.clone(),
+        text: burrow_protocol::CONTINUE_PROMPT.into(),
+    })
+    .await;
+    c.wait_turn(&root).await;
+    let t = h.daemon.thread(&root).unwrap();
+    assert_eq!(t.state, ThreadState::Idle);
+    assert_eq!(t.error, None);
+    let msgs = c.open(&root).await;
+    assert!(
+        msgs.iter()
+            .any(|m| m.role == Role::User && m.markdown == burrow_protocol::CONTINUE_PROMPT)
+    );
+}

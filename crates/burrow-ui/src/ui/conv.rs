@@ -316,7 +316,8 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             });
         }
         if let Some(e) = &error_text {
-            conv = conv.child(error_block(e, &t));
+            let resume = th.can_continue().then(|| thread.to_string());
+            conv = conv.child(error_block(e, resume, &t));
         }
         if th.state == ThreadState::Running && tr.is_some_and(|t| t.live.is_empty()) {
             conv = conv.child(row().gap(5.0).padding(4.0).children(
@@ -935,13 +936,16 @@ fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
     block
 }
 
-/// A failed turn: what happened and, when known, what to do.
-fn error_block(message: &str, t: &th::Theme) -> El {
-    row()
+/// A failed turn: what happened and, when known, what to do. With
+/// `resume` (the thread, when its session can go on), a Continue button
+/// sends it a message so the agent picks up where it stopped.
+fn error_block(message: &str, resume: Option<String>, t: &th::Theme) -> El {
+    let mut block = row()
         .key("turn-error")
         .gap(10.0)
         .padding(12.0)
         .radius(12.0)
+        .center_y()
         .fill(t.danger.alpha(0.10))
         .border(1.0, t.danger.alpha(0.35))
         .child(icon(&icons::WARNING, 17.0).color(t.danger))
@@ -951,7 +955,19 @@ fn error_block(message: &str, t: &th::Theme) -> El {
                 .render(&th::markdown(t, false))
                 .grow(1.0)
                 .min_w(0.0),
-        )
+        );
+    if let Some(thread) = resume {
+        block = block.child(
+            th::secondary("Continue", None, "turn-continue", t).on_press(move |s: &mut State| {
+                s.send(ClientMsg::SendMessage {
+                    thread: thread.clone(),
+                    text: burrow_protocol::CONTINUE_PROMPT.into(),
+                    attachments: Vec::new(),
+                });
+            }),
+        );
+    }
+    block
 }
 
 /// Click on a message: if it lands on a highlight, open that thread

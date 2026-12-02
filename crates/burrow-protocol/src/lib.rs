@@ -217,7 +217,21 @@ impl Thread {
     pub fn is_done_unread(&self) -> bool {
         self.unread && self.state == ThreadState::Idle
     }
+    /// A failed thread whose session exists, so a new message resumes it
+    /// (a turn cut off by a crash or a daemon restart picks up from where
+    /// it stopped). A branch that failed before it started has none.
+    pub fn can_continue(&self) -> bool {
+        self.state == ThreadState::Error
+            && !self.session_id.is_empty()
+            && self
+                .anchor
+                .as_ref()
+                .is_none_or(|a| a.fork_at_uuid.is_some())
+    }
 }
+
+/// What the Continue button of a failed thread sends.
+pub const CONTINUE_PROMPT: &str = "Continue.";
 
 // ---------------------------------------------------------------- transcript
 

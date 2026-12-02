@@ -299,6 +299,12 @@ export function isArchived(t) {
 }
 
 export const isBusy = (t) => t?.state === "running" || t?.state === "needs_input";
+/** A failed thread whose session exists, so a message resumes it
+ * (Thread::can_continue). A branch that failed before it started has none. */
+export const canContinue = (t) =>
+  t?.state === "error" && !!t.session_id && (!t.anchor || !!t.anchor.fork_at_uuid);
+/** What Continue sends (CONTINUE_PROMPT). */
+export const CONTINUE_PROMPT = "Continue.";
 export const doneUnread = (t) => t.unread && t.state === "idle";
 
 /** Highlight state (SPEC §6.3): running, needs, error or done. An idle
