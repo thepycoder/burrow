@@ -76,6 +76,8 @@ pub struct ChainRecord {
     pub off_path: bool,
     /// Line number in the file (0-based), for ordering.
     pub line: usize,
+    /// Media types of the record's images ([`record_images`]).
+    pub images: Vec<String>,
 }
 
 impl ChainRecord {
@@ -140,6 +142,68 @@ fn parse_ts(v: &Value) -> Option<i64> {
 
 fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
+}
+
+/// The base64 images of a `user` record, in order: its prompt's image
+/// blocks, and those inside its tool results. `(media type, base64 data)`.
+/// [`burrow_protocol::Message::images`] index into this.
+pub fn record_images(v: &Value) -> Vec<(&str, &str)> {
+    fn push<'a>(blocks: &'a [Value], out: &mut Vec<(&'a str, &'a str)>) {
+        for b in blocks {
+            match str_field(b, "type") {
+                Some("image") => {
+                    let src = b.get("source").unwrap_or(&Value::Null);
+                    if str_field(src, "type") == Some("base64")
+                        && let (Some(t), Some(d)) =
+                            (str_field(src, "media_type"), str_field(src, "data"))
+                    {
+                        out.push((t, d));
+                    }
+                }
+                Some("tool_result") => {
+                    if let Some(Value::Array(inner)) = b.get("content") {
+                        push(inner, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if str_field(v, "type") == Some("user")
+        && let Some(Value::Array(blocks)) = v.pointer("/message/content")
+    {
+        push(blocks, &mut out);
+    }
+    out
+}
+
+/// The images of record `uuid` in session file `path` ([`record_images`],
+/// owned), or `None` when no record has that uuid.
+pub fn find_record_images(
+    path: &std::path::Path,
+    uuid: &str,
+) -> anyhow::Result<Option<Vec<(String, String)>>> {
+    use std::io::BufRead;
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    for line in file.lines() {
+        let line = line?;
+        // Cheap test first: only that record's line is parsed.
+        if !line.contains(uuid) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if str_field(&v, "uuid") == Some(uuid) {
+            let images = record_images(&v)
+                .into_iter()
+                .map(|(t, d)| (t.to_string(), d.to_string()))
+                .collect();
+            return Ok(Some(images));
+        }
+    }
+    Ok(None)
 }
 
 /// Text of a tool_result `content` (string or array of blocks).
@@ -448,6 +512,13 @@ impl LineState {
             let parent_node = parent.map_or(NONE, |p| self.node(p));
             self.parent_of[node as usize] = parent_node;
             let (kind, text) = classify(&v);
+            let images = match kind {
+                RecKind::UserPrompt | RecKind::ToolResult { .. } => record_images(&v)
+                    .into_iter()
+                    .map(|(t, _)| t.to_string())
+                    .collect(),
+                _ => Vec::new(),
+            };
             if kind == RecKind::CompactBoundary {
                 self.last_compact_line = Some(line_no);
             }
@@ -494,6 +565,7 @@ impl LineState {
                 pre_compact: false,
                 off_path: false,
                 line: line_no,
+                images,
             });
         }
     }
@@ -743,18 +815,28 @@ impl ParsedSession {
                     Some(Unanchorable::NotText),
                 ),
             };
-            if matches!(kind, MessageKind::Text) && r.text.trim().is_empty() {
+            if matches!(kind, MessageKind::Text) && r.text.trim().is_empty() && r.images.is_empty()
+            {
                 continue;
             }
             let unanchorable = match unanchorable {
                 None if r.pre_compact => Some(Unanchorable::PreCompact),
                 other => other,
             };
+            // A prompt of only images: they show as themselves, not as
+            // the "[image]" its text (and title) has.
+            let only_images = r.kind == RecKind::UserPrompt
+                && !r.images.is_empty()
+                && r.text == classify_user_text("", r.images.len() as u32).1;
             out.push(Message {
                 uuid: r.uuid.clone(),
                 role,
                 kind,
-                markdown: r.text.clone(),
+                markdown: if only_images {
+                    String::new()
+                } else {
+                    r.text.clone()
+                },
                 turn: t,
                 api_id: r.api_id.clone(),
                 block_index: r.block_index,
@@ -762,6 +844,13 @@ impl ParsedSession {
                 timestamp: r.timestamp,
                 is_fork_prompt: false,
                 html: None,
+                images: r
+                    .images
+                    .iter()
+                    .map(|t| burrow_protocol::ImageRef {
+                        media_type: t.clone(),
+                    })
+                    .collect(),
             });
         }
         out

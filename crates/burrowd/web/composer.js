@@ -42,6 +42,13 @@ export function init() {
     }
   });
   input.addEventListener("input", sendState);
+  // A pasted image (a screenshot) is attached, not pasted as text.
+  input.addEventListener("paste", (e) => {
+    const pasted = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/"));
+    if (!pasted.length) return;
+    e.preventDefault();
+    addFiles(pasted.map((f, i) => (f.name && f.name !== "image.png" ? f : renamed(f, i))));
+  });
   $("send").onclick = submit;
   $("stop").onclick = stop;
   $("cpbtn").onclick = () => {
@@ -171,7 +178,8 @@ function renderQueue(t) {
         "div.qchip",
         null,
         h("small", { text: "Queued" }),
-        h("span", { text: words(q.text, 40), title: q.text }),
+        h("span", { text: words(q.text, 40) || filesNote(q.attachments), title: q.text }),
+        q.text && q.attachments?.length && h("small", { text: filesNote(q.attachments) }),
         h("button.ib.sm", { type: "button", "aria-label": "Edit", onclick: () => takeBack(t.id, q, true) }, icon("pencil")),
         h("button.ib.sm", { type: "button", "aria-label": "Don't send", onclick: () => takeBack(t.id, q, false) }, icon("close")),
       ),
@@ -182,7 +190,7 @@ function renderQueue(t) {
 function takeBack(thread, q, edit) {
   request({ type: "remove_queued", thread, id: q.id }).then(
     () => {
-      if (edit && S.focus === thread) restore([q.text]);
+      if (edit && S.focus === thread) restore([q.text], q.attachments);
     },
     (err) => toast(err.code === "not_found" ? "Already sent." : err.message),
   );
@@ -191,19 +199,36 @@ function takeBack(thread, q, edit) {
 /** Stop: the daemon drops the replies queued behind the turn, so they come
  * back into the composer, as in Claude Code, to be sent again or not. */
 function stop() {
-  const queued = (S.threads.get(S.focus)?.queued || []).map((q) => q.text);
+  const queued = S.threads.get(S.focus)?.queued || [];
   send({ type: "interrupt", thread: S.focus });
-  restore(queued);
+  restore(
+    queued.map((q) => q.text),
+    queued.flatMap((q) => q.attachments || []),
+  );
 }
 
 /** Puts replies that weren't sent back in the composer, before what is
- * being written there (they were written first). */
-function restore(texts) {
-  if (!texts.length) return;
+ * being written there (they were written first), with their files (paths
+ * on the daemon's machine, so they needn't be uploaded again). */
+function restore(texts, paths = []) {
+  texts = texts.filter(Boolean);
+  if (!texts.length && !paths.length) return;
   const draft = input.value.trim();
   input.value = [...texts, ...(draft ? [draft] : [])].join("\n\n");
+  const have = new Set(S.attachments.map((a) => a.path));
+  for (const path of paths) {
+    const url = previews.get(path) || null;
+    if (!have.has(path)) S.attachments.push({ name: path.split("/").pop(), state: "done", progress: 1, path, error: "", url });
+  }
   render();
 }
+
+/** Local previews of uploaded images, by their path on the daemon's
+ * machine: a reply taken back from the queue shows them again. */
+const previews = new Map();
+
+/** "1 file", "3 files". */
+const filesNote = (paths) => (paths?.length ? `${paths.length} ${paths.length === 1 ? "file" : "files"}` : "");
 
 /** Bring-back summaries (SPEC §6.8) in this thread's composer: those
  * being written, then those waiting to be inserted, one card per branch;
@@ -276,7 +301,7 @@ function renderFiles() {
       return h(
         `div.file.${a.state}`,
         { title: a.path || a.name },
-        icon(a.state === "err" ? "warning" : "file"),
+        a.url && a.state !== "err" ? h("img.fthumb", { src: a.url, alt: "" }) : icon(a.state === "err" ? "warning" : "file"),
         h("span", { text: a.name }),
         state && h("small", { text: state }),
         h("button.ib.sm", { type: "button", "aria-label": `Remove ${a.name}`, onclick: () => removeFile(a) }, icon("close")),
@@ -290,9 +315,20 @@ function removeFile(a) {
   render();
 }
 
+/** A pasted image under a name of its own ("pasted-1.png"). */
+function renamed(f, i) {
+  const ext = (f.type.split("/")[1] || "png").replace("jpeg", "jpg");
+  return new File([f], `pasted-${Date.now() % 100000}${i ? `-${i}` : ""}.${ext}`, { type: f.type });
+}
+
+/** Image types the daemon sends to the model as images (others go as
+ * files): those get a thumbnail. */
+const IMAGE_TYPE = /^image\/(png|jpeg|gif|webp|bmp|tiff)$/;
+
 function addFiles(list) {
   for (const f of list) {
-    const a = { name: f.name, state: "up", progress: 0, path: null, error: "" };
+    const url = IMAGE_TYPE.test(f.type) ? URL.createObjectURL(f) : null;
+    const a = { name: f.name, state: "up", progress: 0, path: null, error: "", url };
     if (f.size > MAX_UPLOAD_BYTES) Object.assign(a, { state: "err", error: "over 32 MB" });
     else uploads = uploads.then(() => upload(a, f));
     S.attachments.push(a);
@@ -314,6 +350,7 @@ async function upload(a, f) {
     }, 200);
     a.path = (await answer).path;
     a.state = "done";
+    if (a.url) previews.set(a.path, a.url);
   } catch (e) {
     Object.assign(a, { state: "err", error: e.message || "failed" });
   }
@@ -333,17 +370,16 @@ export function forkMsg(b, text) {
 }
 
 /** Send: a new session, a branch's first message, or a reply. Uploaded
- * files are listed as the desktop lists attached paths. */
+ * files go as attachments: the daemon sends images to the model as images
+ * and lists the other files after the text. */
 export function submit() {
-  let text = input.value.trim();
+  const text = input.value.trim();
   if (S.attachments.some((a) => a.state === "up")) return toast("Waiting for the uploads to finish…");
-  const paths = S.attachments.filter((a) => a.path).map((a) => a.path);
+  const sent = S.attachments.filter((a) => a.path);
+  const paths = sent.map((a) => a.path);
+  const urls = sent.filter((a) => a.url).map((a) => a.url);
   if (!text && !paths.length) return;
   if (!isOpen()) return toast("Not connected — your message is kept.");
-  if (paths.length) {
-    text ||= "Please look at the attached files.";
-    text += `\n\nAttached files (read them with your tools):${paths.map((p) => `\n- ${p}`).join("")}`;
-  }
   let msg;
   let kind = null;
   if (S.newRoot) {
@@ -363,6 +399,7 @@ export function submit() {
     msg = S.branch.checkpoint ? { type: "checkpoint", parent: S.branch.parent, text } : forkMsg(S.branch, text);
     kind = "fork";
   } else msg = { type: "send_message", thread: S.focus, text };
+  if (paths.length) msg.attachments = paths;
   // Put back if the daemon doesn't take it, so a retry sends the same.
   const kept = { text: input.value, attachments: S.attachments, branch: S.branch };
   // Shown at the end until its record arrives; one sent mid-turn shows
@@ -370,7 +407,7 @@ export function submit() {
   const tr = !kind && S.transcripts.get(S.focus);
   const queued = tr && isBusy(S.threads.get(S.focus));
   if (tr) {
-    if (!queued) tr.sent = text;
+    if (!queued) Object.assign(tr, { sent: text, sentFiles: urls });
     A.toLatest();
   }
   // A new session, or a branch that opens on its own, shows at once.
@@ -385,7 +422,7 @@ export function submit() {
   input.value = "";
   S.attachments = [];
   S.branch = null;
-  if (opening) opening = A.opening({ ...opening, prompt: text });
+  if (opening) opening = A.opening({ ...opening, prompt: text, files: urls });
   A.afterSend(kind, request(msg), () => {
     if (tr) tr.sent = null;
     if (!input.value) {

@@ -440,6 +440,19 @@ impl AgentAdapter for ClaudeAdapter {
         Ok(parsed)
     }
 
+    async fn record_images(
+        &self,
+        session_id: &str,
+        cwd_hint: Option<&Path>,
+        uuid: &str,
+    ) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        let path = self
+            .locate(session_id, cwd_hint)
+            .ok_or_else(|| anyhow::anyhow!("session {session_id} not found"))?;
+        let uuid = uuid.to_string();
+        tokio::task::spawn_blocking(move || transcript::find_record_images(&path, &uuid)).await?
+    }
+
     async fn launch(
         &self,
         cwd: &Path,

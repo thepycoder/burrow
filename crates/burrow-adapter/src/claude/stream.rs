@@ -220,6 +220,33 @@ pub fn user_message(text: &str, session_id: &str) -> Value {
     })
 }
 
+/// A user message with images: content blocks, images first (as the API
+/// docs advise), then the text. Without images, as [`user_message`].
+pub fn prompt_message(prompt: &crate::Prompt, session_id: &str) -> Value {
+    if prompt.images.is_empty() {
+        return user_message(&prompt.text, session_id);
+    }
+    let mut content: Vec<Value> = prompt
+        .images
+        .iter()
+        .map(|i| {
+            json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": i.media_type, "data": i.data},
+            })
+        })
+        .collect();
+    if !prompt.text.is_empty() {
+        content.push(json!({"type": "text", "text": prompt.text}));
+    }
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": content },
+        "parent_tool_use_id": null,
+        "session_id": session_id,
+    })
+}
+
 pub fn interrupt_request(request_id: &str) -> Value {
     json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "interrupt" } })
 }
@@ -414,6 +441,25 @@ mod tests {
             "allow"
         );
         assert_eq!(user_message("hi", "")["message"]["content"], "hi");
+        let plain = crate::Prompt::text("hi");
+        assert_eq!(prompt_message(&plain, "s"), user_message("hi", "s"));
+        let with_image = crate::Prompt {
+            text: "what is this?".into(),
+            images: vec![crate::PromptImage {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+                path: "/tmp/a.png".into(),
+            }],
+        };
+        let m = prompt_message(&with_image, "s");
+        assert_eq!(
+            m["message"]["content"],
+            json!([
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                {"type": "text", "text": "what is this?"},
+            ])
+        );
+        assert_eq!(m["session_id"], "s");
         assert_eq!(interrupt_request("x")["request"]["subtype"], "interrupt");
         let m = set_model_request("burrow-opt-1", "claude-sonnet-5-5");
         assert_eq!(m["request"]["subtype"], "set_model");

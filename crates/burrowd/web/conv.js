@@ -6,6 +6,7 @@
 // painted onto the daemon's HTML without re-rendering it.
 
 import { request, send } from "./conn.js";
+import { imageStrip, pendingPrompt } from "./images.js";
 import { paint } from "./marks.js";
 import {
   A,
@@ -209,14 +210,14 @@ export function render(id) {
     } else {
       const editable = m.role === "user" && (prev || !t?.anchor || !!t.anchor.checkpoint);
       const ed = editing === m.uuid;
-      want.push(["m" + m.uuid, m, `${editable}/${ed}`, () => (ed ? editor(id, m) : message(m, editable))]);
+      want.push(["m" + m.uuid, m, `${editable}/${ed}`, () => (ed ? editor(id, m) : message(id, m, editable))]);
       if (m.unanchorable == null) prev = true;
     }
     const c = cps.get(m.uuid);
     if (c) want.push(["c" + m.uuid, cpSig(c), "", () => cpRow(c)]);
   });
   // A new thread's prompt shows (as sent) until Claude has written it.
-  if (!want.length && !tr.sent) {
+  if (!want.length && tr.sent == null) {
     const note = !tr.loaded ? "Loading…" : running ? "Starting…" : "Nothing here yet.";
     want.push(["note", note, "", () => h("p.note", { text: note })]);
   }
@@ -299,8 +300,7 @@ export function renderLive(id) {
   if (p.sent !== tr.sent) {
     p.sentNode?.remove();
     p.sent = tr.sent;
-    p.sentNode =
-      tr.sent && h("div.msg.user.pending", null, h("div.bubble", null, h("div.md", null, h("p.plain", { text: tr.sent }))));
+    p.sentNode = tr.sent != null && pendingPrompt(tr.sent, tr.sentFiles);
     if (p.sentNode) p.live.append(p.sentNode);
   }
   for (const l of live) {
@@ -355,8 +355,9 @@ function liveNode(kind) {
   return n;
 }
 
-/** A prompt (in a bubble, with Edit) or a reply, as the daemon's HTML. */
-function message(m, editable) {
+/** A prompt (in a bubble, with its images and Edit) or a reply, as the
+ * daemon's HTML. */
+function message(thread, m, editable) {
   const md = h("div.md", { dataset: { uuid: m.uuid } });
   if (m.html != null) md.innerHTML = m.html;
   // Without HTML the text is its own source: one span from offset 0.
@@ -366,7 +367,7 @@ function message(m, editable) {
       ? h(
           "div.msg.user",
           null,
-          h("div.bubble", null, md),
+          h("div.bubble", null, imageStrip(thread, m), m.markdown && md),
           editable &&
             h("button.edit", { type: "button", dataset: { edit: m.uuid }, "aria-label": "Edit this message" }, icon("pencil"), "Edit"),
         )

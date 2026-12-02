@@ -399,6 +399,7 @@ async fn main() -> Result<()> {
             let cwd = std::fs::canonicalize(&cwd)?;
             let id = c
                 .request(ClientMsg::NewSession {
+                    attachments: Vec::new(),
                     cwd: cwd.display().to_string(),
                     text,
                     model,
@@ -416,6 +417,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Send { thread, text } => {
             c.request(ClientMsg::SendMessage {
+                attachments: Vec::new(),
                 thread: thread.clone(),
                 text,
             })
@@ -474,6 +476,7 @@ async fn main() -> Result<()> {
             };
             let child = c
                 .request(ClientMsg::Checkpoint {
+                    attachments: Vec::new(),
                     parent: thread,
                     at,
                     text: question,

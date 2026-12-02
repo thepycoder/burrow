@@ -181,8 +181,8 @@ impl Client {
         req
     }
 
-    /// Sends and waits for the matching Ack/Uploaded/Error (other events
-    /// are kept).
+    /// Sends and waits for the matching Ack/Uploaded/Image/Error (other
+    /// events are kept).
     async fn request(&mut self, msg: ClientMsg) -> ServerEvent {
         let req = self.send(msg).await;
         let mut skipped = VecDeque::new();
@@ -191,6 +191,7 @@ impl Client {
             match &ev {
                 ServerEvent::Ack { req: Some(r), .. }
                 | ServerEvent::Uploaded { req: Some(r), .. }
+                | ServerEvent::Image { req: Some(r), .. }
                 | ServerEvent::Error { req: Some(r), .. }
                     if *r == req =>
                 {
@@ -343,6 +344,7 @@ fn fork_msg(parent: &str, m: &Message, needle: &str, question: &str) -> ClientMs
         .find(needle)
         .unwrap_or_else(|| panic!("{needle:?} not in {:?}", m.markdown));
     ClientMsg::Fork {
+        attachments: Vec::new(),
         parent: parent.into(),
         message_uuid: m.uuid.clone(),
         start,
@@ -356,6 +358,7 @@ fn fork_msg(parent: &str, m: &Message, needle: &str, question: &str) -> ClientMs
 
 async fn new_root(c: &mut Client, h: &Harness, text: &str, mode: &str) -> String {
     c.ack_thread(ClientMsg::NewSession {
+        attachments: Vec::new(),
         cwd: h.cwd(),
         text: text.into(),
         model: None,
@@ -375,6 +378,7 @@ async fn backends_are_checked() {
     let h = Harness::new().await;
     let mut c = h.client().await;
     let new = |backend: &str| ClientMsg::NewSession {
+        attachments: Vec::new(),
         cwd: h.cwd(),
         text: "hi".into(),
         model: None,
@@ -538,6 +542,7 @@ async fn new_session_fork_and_views() {
 
     // A second parent turn, so we can check the fork doesn't see it.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "later question".into(),
     })
@@ -681,6 +686,7 @@ async fn deferred_fork_waits_for_parent_turn() {
 
     // Messages sent to the parent while busy are held, not queued mid-turn.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "held message".into(),
     })
@@ -731,6 +737,7 @@ async fn checkpoint_branches_keep_the_parent() {
     let root = new_root(&mut c, &h, "first [[reply:Overview one.]]", "auto").await;
     assert!(!c.wait_turn(&root).await);
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "second [[reply:Overview two.]]".into(),
     })
@@ -744,6 +751,7 @@ async fn checkpoint_branches_keep_the_parent() {
     for q in ["direction one", "direction two"] {
         kids.push(
             c.ack_thread(ClientMsg::Checkpoint {
+                attachments: Vec::new(),
                 parent: root.clone(),
                 at: None,
                 text: q.into(),
@@ -784,6 +792,7 @@ async fn checkpoint_branches_keep_the_parent() {
         .clone();
     let early = c
         .ack_thread(ClientMsg::Checkpoint {
+            attachments: Vec::new(),
             parent: root.clone(),
             at: Some(first_reply),
             text: "back to one".into(),
@@ -804,6 +813,7 @@ async fn checkpoint_branches_keep_the_parent() {
 
     // While the parent runs, the checkpoint waits for the turn to end.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "third [[slow]]".into(),
     })
@@ -820,6 +830,7 @@ async fn checkpoint_branches_keep_the_parent() {
     }
     let late = c
         .ack_thread(ClientMsg::Checkpoint {
+            attachments: Vec::new(),
             parent: root.clone(),
             at: None,
             text: "after three".into(),
@@ -856,6 +867,7 @@ async fn edits_rewrite_the_thread_in_place() {
     assert!(!c.wait_turn(&root).await);
     for text in ["second [[reply:Two.]]", "third [[reply:Three.]]"] {
         c.request(ClientMsg::SendMessage {
+            attachments: Vec::new(),
             thread: root.clone(),
             text: text.into(),
         })
@@ -950,6 +962,7 @@ async fn edits_that_cannot_be_made_in_place() {
     let root = new_root(&mut c, &h, "first [[reply:One.]]", "auto").await;
     assert!(!c.wait_turn(&root).await);
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "second [[reply:Two words.]]".into(),
     })
@@ -977,6 +990,7 @@ async fn edits_that_cannot_be_made_in_place() {
 
     // A running turn.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "third [[slow]]".into(),
     })
@@ -1038,12 +1052,14 @@ async fn a_checkpoint_right_after_a_message_follows_its_turn() {
     };
     signal("-STOP");
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "third [[reply:Three.]]".into(),
     })
     .await;
     let late = c
         .ack_thread(ClientMsg::Checkpoint {
+            attachments: Vec::new(),
             parent: root.clone(),
             at: None,
             text: "after three".into(),
@@ -1117,6 +1133,7 @@ async fn permission_deny_and_api_error() {
 
     // API error → error state, then recovers on the next turn.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "[[error]]".into(),
     })
@@ -1127,6 +1144,7 @@ async fn permission_deny_and_api_error() {
         .await;
     assert!(t.error.unwrap().contains("API Error"));
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "fine now".into(),
     })
@@ -1138,6 +1156,7 @@ async fn permission_deny_and_api_error() {
     // Crash → error with stderr, and the turn ends (clients drop what it
     // streamed).
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "[[crash]]".into(),
     })
@@ -1149,6 +1168,7 @@ async fn permission_deny_and_api_error() {
     assert!(t.error.unwrap().contains("simulated crash"));
     // ...and resumes on the next message.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "after crash".into(),
     })
@@ -1178,6 +1198,7 @@ async fn interrupt_is_not_an_error() {
     );
     // The same process takes the next turn.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "continue".into(),
     })
@@ -1197,6 +1218,7 @@ async fn queued_messages_are_listed_and_can_be_removed() {
         .await;
     for text in ["one", "two", "three"] {
         c.request(ClientMsg::SendMessage {
+            attachments: Vec::new(),
             thread: root.clone(),
             text: text.into(),
         })
@@ -1252,6 +1274,7 @@ async fn interrupt_drops_the_queue() {
     c.wait_for(|e| matches!(e, ServerEvent::Delta { thread, .. } if *thread == root))
         .await;
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "later".into(),
     })
@@ -1458,6 +1481,7 @@ async fn import_existing_session_and_branch() {
     assert!(!c.wait_turn(&child).await);
     // Continuing the imported root resumes the original session id.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: id.clone(),
         text: "continue it".into(),
     })
@@ -1530,6 +1554,7 @@ async fn persistence_across_restart_and_idle_resume() {
 
     // Resume after restart (process was gone).
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "again".into(),
     })
@@ -1705,6 +1730,7 @@ async fn reported_settings(
 /// Asks `thread`'s process for the options it runs with now.
 async fn live_settings(c: &mut Client, thread: &str) -> std::collections::HashMap<String, String> {
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: thread.into(),
         text: "[[settings]]".into(),
     })
@@ -1821,6 +1847,7 @@ async fn model_and_effort_change_the_live_process() {
     // Changed mid-turn: the running turn keeps its model; the process gets
     // the new one when the turn ends, before a message held meanwhile.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "long [[slow]]".into(),
     })
@@ -1833,6 +1860,7 @@ async fn model_and_effort_change_the_live_process() {
     })
     .await;
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "[[settings]]".into(),
     })
@@ -1878,6 +1906,7 @@ async fn new_sessions_fall_back_to_the_settings() {
         .await;
     }
     let new = |model: Option<&str>, effort: Option<&str>| ClientMsg::NewSession {
+        attachments: Vec::new(),
         cwd: h.cwd(),
         text: "hi [[settings]]".into(),
         model: model.map(Into::into),
@@ -1939,6 +1968,7 @@ async fn refused_live_change_restarts_the_process() {
     // Refused when a turn ends: a message held during the turn still gets
     // the new model.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "long [[slow]]".into(),
     })
@@ -1952,6 +1982,7 @@ async fn refused_live_change_restarts_the_process() {
     .await;
     for text in ["held [[settings]]", "held too [[settings]]"] {
         c.request(ClientMsg::SendMessage {
+            attachments: Vec::new(),
             thread: root.clone(),
             text: text.into(),
         })
@@ -1988,6 +2019,7 @@ async fn ultracode_per_thread() {
     // A new session can start in ultracode (a launch flag).
     let on = c
         .ack_thread(ClientMsg::NewSession {
+            attachments: Vec::new(),
             cwd: h.cwd(),
             text: "go [[settings]]".into(),
             model: None,
@@ -2031,6 +2063,7 @@ async fn ultracode_per_thread() {
         .await;
     let checkpoint = c
         .ack_thread(ClientMsg::Checkpoint {
+            attachments: Vec::new(),
             parent: root.clone(),
             at: None,
             text: "next [[settings]]".into(),
@@ -2044,6 +2077,7 @@ async fn ultracode_per_thread() {
 
     // Turned off mid-turn: applied when the turn ends, before the held message.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "long [[slow]]".into(),
     })
@@ -2056,6 +2090,7 @@ async fn ultracode_per_thread() {
     })
     .await;
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "[[settings]]".into(),
     })
@@ -2152,6 +2187,135 @@ async fn uploads_are_stored_for_sessions() {
         reported_settings(&mut c, &root).await["add_dirs"],
         uploads.display().to_string()
     );
+}
+
+/// Attached images go to the model as image blocks (not paths), other
+/// files as paths after the text; the transcript lists the images, and
+/// clients fetch them (or thumbnails) by message and index. Attachments
+/// stay with a queued reply, and a message may be only images.
+#[tokio::test]
+async fn images_go_to_the_model_and_come_back() {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        64,
+        32,
+        image::Rgb([200, 30, 30]),
+    ))
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .unwrap();
+    let mut paths = Vec::new();
+    for (name, data) in [("red.png", b64(&png)), ("notes.txt", b64(b"hello"))] {
+        let req = ClientMsg::Upload {
+            name: name.into(),
+            data,
+        };
+        match c.request(req).await {
+            ServerEvent::Uploaded { path, .. } => paths.push(path),
+            other => panic!("expected Uploaded, got {other:?}"),
+        }
+    }
+    let [image, notes] = <[String; 2]>::try_from(paths).unwrap();
+
+    // Refused before anything starts: not a file on the daemon's machine.
+    let bad = ClientMsg::NewSession {
+        attachments: vec!["red.png".into()],
+        cwd: h.cwd(),
+        text: "what is this?".into(),
+        model: None,
+        effort: None,
+        permission_mode: Some("auto".into()),
+        ultracode: false,
+        backend: None,
+    };
+    match c.request(bad).await {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+        other => panic!("expected BadRequest, got {other:?}"),
+    }
+
+    let root = c
+        .ack_thread(ClientMsg::NewSession {
+            attachments: vec![image.clone(), notes.clone()],
+            cwd: h.cwd(),
+            text: "what is this? [[slow]]".into(),
+            model: None,
+            effort: None,
+            permission_mode: Some("auto".into()),
+            ultracode: false,
+            backend: None,
+        })
+        .await;
+    // While it runs: an image-only reply waits in the queue, with its file.
+    c.wait_for(|e| matches!(e, ServerEvent::Delta { thread, .. } if *thread == root))
+        .await;
+    c.request(ClientMsg::SendMessage {
+        attachments: vec![image.clone()],
+        thread: root.clone(),
+        text: String::new(),
+    })
+    .await;
+    let t = c.wait_thread(&root, |t| t.queued.len() == 1).await;
+    assert_eq!(t.queued[0].attachments, std::slice::from_ref(&image));
+    assert!(!c.wait_turn(&root).await);
+    assert!(!c.wait_turn(&root).await);
+
+    let msgs = c.open(&root).await;
+    let prompts: Vec<&Message> = msgs
+        .iter()
+        .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let first = prompts[0];
+    assert_eq!(first.images.len(), 1);
+    assert_eq!(first.images[0].media_type, "image/png");
+    assert!(first.markdown.starts_with("what is this?"));
+    assert!(
+        first.markdown.contains(&format!("- {notes}")),
+        "{}",
+        first.markdown
+    );
+    assert!(!first.markdown.contains("red.png"), "images go as images");
+    // Only an image: no "[image]" text.
+    assert_eq!(prompts[1].markdown, "");
+    assert_eq!(prompts[1].images.len(), 1);
+    // The session file has the image block itself.
+    let sid = c.wait_thread(&root, |_| true).await.session_id;
+    let raw = std::fs::read_to_string(session_file(&h, &sid)).unwrap();
+    assert!(raw.contains(&b64(&png)));
+
+    let get = |index: u32, max_px: Option<u32>| ClientMsg::GetImage {
+        thread: root.clone(),
+        message: first.uuid.clone(),
+        index,
+        max_px,
+    };
+    match c.request(get(0, None)).await {
+        ServerEvent::Image {
+            media_type, data, ..
+        } => {
+            assert_eq!(media_type, "image/png");
+            assert_eq!(data, b64(&png));
+        }
+        other => panic!("expected Image, got {other:?}"),
+    }
+    match c.request(get(0, Some(16))).await {
+        ServerEvent::Image { data, max_px, .. } => {
+            assert_eq!(max_px, Some(16));
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            let thumb = image::load_from_memory(&bytes).unwrap();
+            assert_eq!((thumb.width(), thumb.height()), (16, 8));
+        }
+        other => panic!("expected Image, got {other:?}"),
+    }
+    match c.request(get(1, None)).await {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::NotFound),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
 }
 
 /// Runs one turn of `claude` outside Burrow: a new session `sid` (or a
@@ -2632,6 +2796,7 @@ async fn transcript_updates_reach_only_connections_with_the_thread_open() {
     assert_eq!(h.daemon.open_transcripts(), 1);
 
     a.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "second [[reply:Two.]]".into(),
     })
@@ -2658,6 +2823,7 @@ async fn transcript_updates_reach_only_connections_with_the_thread_open() {
     assert_eq!(h.daemon.open_transcripts(), 1);
     let closed_at = a.seen.len();
     b.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "third [[reply:Three.]]".into(),
     })
@@ -2691,6 +2857,7 @@ async fn a_rewritten_end_sends_only_the_new_tail() {
     let root = new_root(&mut c, &h, "first [[reply:One.]]", "auto").await;
     c.wait_turn(&root).await;
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "second [[reply:Two.]]".into(),
     })
@@ -3023,6 +3190,7 @@ async fn a_thread_opened_mid_reply_gets_the_block_so_far() {
     let root = new_root(&mut c, &h, "go [[reply:Ready.]]", "auto").await;
     c.wait_turn(&root).await;
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "[[slow]]".into(),
     })
@@ -3119,6 +3287,7 @@ async fn a_lagging_connection_is_resynced_once_while_events_flow() {
     }
     // ...and y streams a reply meanwhile, and on after it reads again.
     let send = ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: y.clone(),
         text: "[[thinking]] [[slow]]".into(),
     };
@@ -3233,6 +3402,7 @@ async fn real_claude_via_mock_api() {
         reply.markdown
     );
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "second question".into(),
     })
@@ -3257,6 +3427,7 @@ async fn real_claude_via_mock_api() {
 
     // Tool call in auto mode: runs without a prompt.
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: root.clone(),
         text: "now TOOL:touch made.txt".into(),
     })
@@ -3313,6 +3484,7 @@ async fn archived_threads_stay_archived_until_used() {
     c.request(archive(true)).await;
     c.wait_thread(&id, |t| t.archived).await;
     c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: id.clone(),
         text: "back in burrow".into(),
     })

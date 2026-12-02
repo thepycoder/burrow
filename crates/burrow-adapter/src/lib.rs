@@ -144,6 +144,48 @@ pub enum BlockKind {
     Other,
 }
 
+/// A user message: text, plus images the model sees as images.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    pub images: Vec<PromptImage>,
+}
+
+/// An image of a [`Prompt`], ready to send: one of
+/// [`burrow_protocol::IMAGE_TYPES`], within the model's size limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptImage {
+    pub media_type: String,
+    /// The bytes in standard base64.
+    pub data: String,
+    /// The file it came from, for backends that can't take images.
+    pub path: String,
+}
+
+impl Prompt {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    /// The text with the images' paths listed after it, for a backend
+    /// that can't take images: the agent reads them with its tools.
+    pub fn text_with_image_paths(&self) -> String {
+        if self.images.is_empty() {
+            return self.text.clone();
+        }
+        let mut t = self.text.clone();
+        t.push_str("\n\nAttached images (read them with your tools):");
+        for i in &self.images {
+            t.push_str("\n- ");
+            t.push_str(&i.path);
+        }
+        t
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PermissionAnswer {
     Allow { updated_input: serde_json::Value },
@@ -153,6 +195,11 @@ pub enum PermissionAnswer {
 /// Commands to a running session. Implementations write them to the process.
 pub trait SessionControl: Send + Sync {
     fn send_user(&self, text: &str) -> anyhow::Result<()>;
+    /// Sends a message with images. A backend that can't send images
+    /// sends their paths instead ([`Prompt::text_with_image_paths`]).
+    fn send_prompt(&self, prompt: &Prompt) -> anyhow::Result<()> {
+        self.send_user(&prompt.text_with_image_paths())
+    }
     fn interrupt(&self) -> anyhow::Result<()>;
     fn answer_permission(&self, request_id: &str, answer: PermissionAnswer) -> anyhow::Result<()>;
     /// Switches the running process to `model` without restarting it.
@@ -228,6 +275,18 @@ pub trait AgentAdapter: Send + Sync {
         session_id: &str,
         cwd_hint: Option<&Path>,
     ) -> anyhow::Result<ParsedSession>;
+    /// The images of record `uuid` in the session, in order (see
+    /// [`burrow_protocol::Message::images`]): media type and base64 data.
+    /// `None` when the session has no such record.
+    async fn record_images(
+        &self,
+        session_id: &str,
+        cwd_hint: Option<&Path>,
+        uuid: &str,
+    ) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        let _ = (session_id, cwd_hint, uuid);
+        anyhow::bail!("this agent's sessions keep no images")
+    }
     async fn launch(
         &self,
         cwd: &Path,

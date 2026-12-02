@@ -193,6 +193,9 @@ pub struct QueuedMessage {
     /// Unique for the daemon's lifetime.
     pub id: String,
     pub text: String,
+    /// The message's files, as sent in [`ClientMsg::SendMessage`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 impl Thread {
@@ -285,6 +288,37 @@ pub struct Message {
     /// selection maps back to `markdown` offsets exactly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<String>,
+    /// Images in this message, in order: a prompt's attached or pasted
+    /// images, or a tool result's. The bytes stay in the backend's
+    /// transcript; fetch image `i` with [`ClientMsg::GetImage`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
+}
+
+/// One image of a [`Message`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: String,
+}
+
+/// Image types a prompt sends to the model as images (Claude's API takes
+/// these four). Other image files are converted to PNG or JPEG first.
+pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// The image media type of a file name, by extension, for the types the
+/// daemon can read (`None` for anything else, which is sent as a path).
+pub fn image_type_of(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        _ => return None,
+    })
 }
 
 impl Message {
@@ -658,6 +692,12 @@ pub enum ClientMsg {
         /// `default_backend` setting.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backend: Option<String>,
+        /// Files to send with the message: absolute paths on the daemon's
+        /// machine (local files, or [`ClientMsg::Upload`]ed ones). Images
+        /// (see [`image_type_of`]) go to the model as images; other files are
+        /// listed after the text for the agent to read with its tools.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     /// Sent at once when the thread is idle; while a turn is running (or a
     /// fork or option change holds it), added to [`Thread::queued`] instead
@@ -665,6 +705,12 @@ pub enum ClientMsg {
     SendMessage {
         thread: ThreadId,
         text: String,
+        /// Files to send with the message: absolute paths on the daemon's
+        /// machine (local files, or [`ClientMsg::Upload`]ed ones). Images
+        /// (see [`image_type_of`]) go to the model as images; other files are
+        /// listed after the text for the agent to read with its tools.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     /// Stops the running turn. Messages queued behind it are dropped (the
     /// client that asked may put them back in its composer).
@@ -693,6 +739,12 @@ pub enum ClientMsg {
         suffix: String,
         /// The question. Use [`EXPLAIN_THIS`] for "Explain this".
         text: String,
+        /// Files to send with the message: absolute paths on the daemon's
+        /// machine (local files, or [`ClientMsg::Upload`]ed ones). Images
+        /// (see [`image_type_of`]) go to the model as images; other files are
+        /// listed after the text for the agent to read with its tools.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     /// Checkpoint branch: fork `parent` at the end of a turn without
     /// highlighting anything, leaving the parent as it is. `at` is any text
@@ -705,6 +757,12 @@ pub enum ClientMsg {
         #[serde(default)]
         at: Option<RecordUuid>,
         text: String,
+        /// Files to send with the message: absolute paths on the daemon's
+        /// machine (local files, or [`ClientMsg::Upload`]ed ones). Images
+        /// (see [`image_type_of`]) go to the model as images; other files are
+        /// listed after the text for the agent to read with its tools.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     /// Edit a sent prompt in place (SPEC §6.2c): `thread` is rewound to
     /// just before user message `message` and `text` is sent in its place,
@@ -800,6 +858,17 @@ pub enum ClientMsg {
     Upload {
         name: String,
         data: String,
+    },
+    /// Image `index` of message `message` in `thread`'s transcript (see
+    /// [`Message::images`]). `max_px`: scale it down to fit that many pixels
+    /// square (a thumbnail); missing: the image as sent. Answered with
+    /// [`ServerEvent::Image`] (requester only).
+    GetImage {
+        thread: ThreadId,
+        message: RecordUuid,
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_px: Option<u32>,
     },
 }
 
@@ -922,6 +991,18 @@ pub enum ServerEvent {
         name: String,
         path: String,
     },
+    /// Answer to [`ClientMsg::GetImage`]: the image's bytes in standard
+    /// base64, of type `media_type`.
+    Image {
+        req: Option<u64>,
+        thread: ThreadId,
+        message: RecordUuid,
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_px: Option<u32>,
+        media_type: String,
+        data: String,
+    },
     /// Answer to a request that carried `req`. `thread` is set for requests
     /// that create one (NewSession, Fork, Import).
     Ack {
@@ -1013,6 +1094,7 @@ mod tests {
         let env = ClientEnvelope {
             req: Some(7),
             msg: ClientMsg::SendMessage {
+                attachments: Vec::new(),
                 thread: "t1".into(),
                 text: "hi".into(),
             },
@@ -1052,6 +1134,7 @@ mod tests {
     #[test]
     fn message_kind_flattens() {
         let m = Message {
+            images: Vec::new(),
             uuid: "u".into(),
             role: Role::Assistant,
             kind: MessageKind::ToolUse {
@@ -1151,6 +1234,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Thread>(old).unwrap(), t);
 
         let m = Message {
+            images: Vec::new(),
             uuid: "u".into(),
             role: Role::User,
             kind: MessageKind::Text,
@@ -1196,6 +1280,7 @@ mod tests {
         assert_eq!(
             m,
             ClientMsg::Checkpoint {
+                attachments: Vec::new(),
                 parent: "p".into(),
                 at: None,
                 text: "next?".into()

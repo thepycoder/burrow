@@ -7,6 +7,7 @@ import * as composer from "./composer.js";
 import { connect, request, send, useToken } from "./conn.js";
 import * as conv from "./conv.js";
 import * as drawer from "./drawer.js";
+import { pendingPrompt } from "./images.js";
 import { rangeToPassage } from "./marks.js";
 import {
   A,
@@ -383,7 +384,7 @@ A.afterSend = (kind, answer, failed, opening = null) => {
         S.opening = null;
         // It opens on the prompt, not on "Loading…".
         const tr = transcript(id);
-        if (!tr.loaded && !tr.messages.length) Object.assign(tr, { sent: opening.prompt, seeded: true });
+        if (!tr.loaded && !tr.messages.length) Object.assign(tr, { sent: opening.prompt, sentFiles: opening.files, seeded: true });
       }
       if (kind === "root") return show(id, { mode: "replace" });
       const parent = S.threads.get(id)?.parent_id;
@@ -423,7 +424,7 @@ A.opening = (o) => {
   const q =
     o.quote &&
     h("div.pin", { style: "--hc: var(--accent)" }, h("small", null, icon("branch"), "Branched from"), h("span.q", { text: o.quote }));
-  const prompt = h("div.msg.user.pending", null, h("div.bubble", null, h("div.md", null, h("p.plain", { text: o.prompt }))));
+  const prompt = pendingPrompt(o.prompt, o.files);
   const dots = h("div.typing", { "aria-label": "Starting" }, h("i"), h("i"), h("i"));
   conv.clear(h("div.pane.opening", null, q, h("div.list", null, prompt), h("div.list", null, dots)));
   invalidate(...ALL);

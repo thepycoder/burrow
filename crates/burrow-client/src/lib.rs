@@ -552,6 +552,7 @@ impl Model {
             ServerEvent::PermissionRequest { .. }
             | ServerEvent::ToolEvent { .. }
             | ServerEvent::Uploaded { .. }
+            | ServerEvent::Image { .. }
             | ServerEvent::Transcription { .. } => {}
             ServerEvent::BringBackReady { parent, chip } => {
                 let asked = self
@@ -683,6 +684,7 @@ impl Model {
                 timestamp: None,
                 is_fork_prompt: false,
                 html: None,
+                images: Vec::new(),
             }],
         );
     }
@@ -779,6 +781,7 @@ pub(crate) mod fixtures {
 
     pub fn text(uuid: &str, role: Role, md: &str) -> Message {
         Message {
+            images: Vec::new(),
             uuid: uuid.into(),
             role,
             kind: MessageKind::Text,

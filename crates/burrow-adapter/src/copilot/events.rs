@@ -179,6 +179,7 @@ impl EventLines {
             pre_compact: false,
             off_path: false,
             line,
+            images: Vec::new(),
         };
         match str_field(v, "type").unwrap_or("") {
             "session.start" | "session.resume" => {

@@ -176,6 +176,7 @@ pub fn messages() -> Vec<Message> {
         timestamp: None,
         is_fork_prompt: false,
         html: None,
+        images: Vec::new(),
     };
     vec![
         msg(

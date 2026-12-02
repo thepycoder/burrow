@@ -409,6 +409,9 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(o) = s.overlay {
         root = root.child(overlays::modal(s, o, dark));
     }
+    if let Some(v) = conv::image_viewer(s) {
+        root = root.child(v);
+    }
     root
 }
 
@@ -508,7 +511,7 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
                             .truncate(),
                     ),
             )
-            .child(conv::opening(o, dark));
+            .child(conv::opening(s, o, dark));
     }
     let Some(focus) = s.focused().map(str::to_string) else {
         let note = if s.status.is_empty() {

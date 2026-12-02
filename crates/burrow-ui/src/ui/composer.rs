@@ -15,7 +15,7 @@ use crate::{PendingBranch, State};
 
 /// A queued reply above the input: "Queued", its text, Edit and cancel.
 fn queued_card(thread: &str, q: &QueuedMessage, narrow: bool, t: &th::Theme) -> El {
-    let (edit_thread, edit_id, edit_text) = (thread.to_string(), q.id.clone(), q.text.clone());
+    let (edit_thread, edit_q) = (thread.to_string(), q.clone());
     let (cancel_thread, cancel_id) = (thread.to_string(), q.id.clone());
     let edit_key = format!("queued-edit-{}", q.id);
     let edit = if narrow {
@@ -34,16 +34,22 @@ fn queued_card(thread: &str, q: &QueuedMessage, narrow: bool, t: &th::Theme) -> 
         .center_y()
         .child(text("Queued").font(ty::SMALL).color(t.text3))
         .child(
-            text(view::words(&q.text, 40))
-                .font(ty::UI)
-                .color(t.text)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
+            text(match view::words(&q.text, 40) {
+                w if w.is_empty() => files_note(q.attachments.len()),
+                w => w,
+            })
+            .font(ty::UI)
+            .color(t.text)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
         )
-        .child(edit.on_press(move |s: &mut State| {
-            s.edit_queued(&edit_thread, &edit_id, edit_text.clone())
+        .children((!q.text.is_empty() && !q.attachments.is_empty()).then(|| {
+            text(files_note(q.attachments.len()))
+                .font(ty::SMALL)
+                .color(t.text3)
         }))
+        .child(edit.on_press(move |s: &mut State| s.edit_queued(&edit_thread, edit_q.clone())))
         .child(
             th::icon_button(
                 &icons::CLOSE,
@@ -58,6 +64,11 @@ fn queued_card(thread: &str, q: &QueuedMessage, narrow: bool, t: &th::Theme) -> 
                 });
             }),
         )
+}
+
+/// "1 file", "3 files".
+fn files_note(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "file" } else { "files" })
 }
 
 /// `narrow`: the phone layout, where the controls show as icons.
@@ -208,11 +219,21 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         }
     }
 
-    // Attached files, as removable chips.
+    // Attached files, as removable chips; images with a thumbnail.
     if !s.attachments.is_empty() {
         let mut files = row().gap(6.0).flex_wrap();
         for (i, path) in s.attachments.iter().enumerate() {
             let name = view::folder_name(path);
+            let thumb = match s.images.local(path) {
+                Some(img) => el()
+                    .key(format!("attachment-thumb-{i}"))
+                    .size(crate::images::CHIP_PT, crate::images::CHIP_PT)
+                    .ml(-4.0)
+                    .radius(5.0)
+                    .fill(t.card)
+                    .pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
+                None => icon(&icons::FILE, 13.0).color(t.text_secondary),
+            };
             files = files.child(
                 row()
                     .key(format!("attachment-{i}"))
@@ -222,7 +243,7 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
                     .radius(8.0)
                     .center_y()
                     .fill(t.raised)
-                    .child(icon(&icons::FILE, 13.0).color(t.text_secondary))
+                    .child(thumb)
                     .child(text(name).font(ty::SMALL).color(t.text))
                     .child(
                         el().size(18.0, 18.0)
@@ -437,11 +458,15 @@ fn attach_button(t: &th::Theme) -> Option<El> {
                 title: "Attach files".into(),
                 ..Default::default()
             };
-            tx.open_files(options, |s: &mut State, result, _tx: &mut Tx| {
-                if let Ok(Some(paths)) = result {
-                    s.attach_files(paths);
-                }
-            });
+            tx.open_files(
+                options,
+                |s: &mut State, result, _tx: &mut Tx| match result {
+                    Ok(Some(paths)) => s.attach_files(paths),
+                    Ok(None) => {}
+                    // No portal, say: shown, so the button doesn't seem dead.
+                    Err(e) => s.error = Some(format!("Couldn't open the file picker: {e}")),
+                },
+            );
         });
     Some(b)
 }

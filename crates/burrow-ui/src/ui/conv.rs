@@ -234,6 +234,8 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                                 .then_some(s.pulse.to_bits()),
                             user && s.hover_msg.as_deref() == Some(m.uuid.as_str()),
                             user && view::edit_target(&s.model, thread, &m.uuid).is_some(),
+                            // Its thumbnails, as they arrive.
+                            (!m.images.is_empty()).then_some(s.images.generation),
                             dark,
                             serif,
                         );
@@ -380,7 +382,7 @@ fn right_bar_sync(s: &State, cx: &mut Cx<State>, thread: &str) -> impl Fn(Scroll
 
 /// A thread being started (see [`crate::Opening`]): its prompt, as the
 /// thread will show it, and the waiting dots.
-pub fn opening(o: &crate::Opening, dark: bool) -> El {
+pub fn opening(s: &State, o: &crate::Opening, dark: bool) -> El {
     let t = th::theme(dark);
     let mut conv = col()
         .key("opening")
@@ -419,7 +421,18 @@ pub fn opening(o: &crate::Opening, dark: bool) -> El {
                     .max_w(620.0)
                     .shrink()
                     .min_w(0.0)
-                    .child(text(o.prompt.clone()).font(ty::UI).color(t.text).wrap()),
+                    .gap(8.0)
+                    .children(thumbs(
+                        o.attachments
+                            .iter()
+                            .filter_map(|p| s.images.local(p))
+                            .enumerate()
+                            .map(|(i, img)| thumb(format!("opening-img-{i}"), Some(img), &t)),
+                    ))
+                    .children(
+                        (!o.prompt.is_empty())
+                            .then(|| text(o.prompt.clone()).font(ty::UI).color(t.text).wrap()),
+                    ),
             ),
         )
         .child(row().key("opening-wait").gap(5.0).padding(4.0).children(
@@ -432,6 +445,74 @@ pub fn opening(o: &crate::Opening, dark: bool) -> El {
         .items_center()
         .fill(t.bg)
         .child(conv)
+}
+
+/// A row of thumbnails, right-aligned like the prompt they belong to;
+/// None without any.
+fn thumbs(cells: impl Iterator<Item = El>) -> Option<El> {
+    let mut cells = cells.peekable();
+    cells.peek()?;
+    Some(row().gap(6.0).flex_wrap().justify_end().children(cells))
+}
+
+/// One thumbnail: the image cropped to a square, or a placeholder while it
+/// comes.
+fn thumb(key: String, img: Option<&rune::Image>, t: &th::Theme) -> El {
+    let cell = el()
+        .key(key)
+        .size(crate::images::THUMB_PT, crate::images::THUMB_PT)
+        .radius(10.0)
+        .fill(t.card);
+    match img {
+        Some(img) => cell.pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
+        None => cell,
+    }
+}
+
+/// A prompt's images (see [`crate::images`]): thumbnails; a click shows
+/// one whole.
+fn prompt_images(s: &State, thread: &str, m: &Message, t: &th::Theme) -> Option<El> {
+    thumbs((0..m.images.len() as u32).map(|i| {
+        let key = (thread.to_string(), m.uuid.clone(), i, false);
+        let mut cell = thumb(format!("img-{}-{i}", m.uuid), s.images.get(&key), t)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label("Show the image");
+        if s.images.failed(&key) {
+            cell = cell.border(1.0, t.danger);
+        }
+        let (thr, uuid) = (thread.to_string(), m.uuid.clone());
+        cell.on_press(move |s: &mut State| s.show_image(&thr, &uuid, i))
+    }))
+}
+
+/// The image shown whole (see [`State::show_image`]), over everything,
+/// fitted to the window; a click anywhere closes it.
+pub fn image_viewer(s: &State) -> Option<El> {
+    let key = s.images.shown.as_ref()?;
+    let close = |s: &mut State| s.images.shown = None;
+    let mut img = el().key("image-viewer-img").w_full().h_full();
+    if let Some(i) = s.images.get(key) {
+        img = img.pixels_fit(i.pixels(), rune::SurfaceFit::Fit);
+    }
+    Some(
+        col()
+            .key("image-viewer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(24.0)
+            .fill(rune::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.85,
+            })
+            .role("button")
+            .label("Close the image")
+            .on_press(close)
+            .child(img),
+    )
 }
 
 fn message(
@@ -500,7 +581,9 @@ fn message(
                             .max_w(620.0)
                             .shrink()
                             .min_w(0.0)
-                            .child(md),
+                            .gap(8.0)
+                            .children(prompt_images(s, thread, m, t))
+                            .children((!m.markdown.is_empty()).then_some(md)),
                     ),
                 );
                 // Edit shows under the pointer; the row keeps its height so

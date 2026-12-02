@@ -15,6 +15,7 @@ pub mod chime;
 pub mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dictation;
+pub mod images;
 mod ui;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -27,7 +28,9 @@ use std::time::Duration;
 use burrow_client::nav::{Nav, Target};
 use burrow_client::selection::{self, Selection};
 use burrow_client::{Cue, Model, Requests, Transcript, view::Item};
-use burrow_protocol::{ClientMsg, ErrorCode, ServerEvent, ServerMsg, ThreadId, ThreadState};
+use burrow_protocol::{
+    ClientMsg, ErrorCode, QueuedMessage, ServerEvent, ServerMsg, ThreadId, ThreadState,
+};
 use rune::{AppSpec, Cx, El, Live, TextEdit, Tx};
 
 pub use ui::highlight_key;
@@ -85,7 +88,7 @@ pub struct State {
     pub pending_nav: Vec<(u64, AfterAck)>,
     /// Queued messages taken back for editing, by request: they go into the
     /// composer once the daemon confirms they weren't sent yet.
-    pub queued_edits: Vec<(u64, String)>,
+    pub queued_edits: Vec<(u64, QueuedMessage)>,
     /// A thread being started, shown at once until the daemon names it.
     pub opening: Option<Opening>,
     pub left_open: bool,
@@ -130,6 +133,8 @@ pub struct State {
     pub open_activity: HashSet<String>,
     /// Files to attach to the next message (absolute paths).
     pub attachments: Vec<String>,
+    /// Prompts' images, and the attachments' thumbnails.
+    pub images: images::Images,
     /// Model picker menu is open.
     pub model_menu: bool,
     /// Model and effort for a new root session: None for the Settings
@@ -187,6 +192,9 @@ pub struct Opening {
     /// The header: the new session's folder, or "New branch".
     pub title: String,
     pub prompt: String,
+    /// The prompt's files, shown with it (images as thumbnails) and given
+    /// back with it if the daemon refuses.
+    pub attachments: Vec<String>,
     /// A passage branch's quote, pinned above the prompt.
     pub quote: Option<String>,
     /// What was being composed, given back with the prompt if the daemon
@@ -235,6 +243,7 @@ impl Default for State {
             flash: None,
             pending_nav: Vec::new(),
             queued_edits: Vec::new(),
+            images: images::Images::default(),
             opening: None,
             left_open: true,
             status: "connecting…".into(),
@@ -520,8 +529,8 @@ impl State {
                 thread,
             } => {
                 if let Some(pos) = self.queued_edits.iter().position(|(q, _)| q == r) {
-                    let (_, text) = self.queued_edits.remove(pos);
-                    self.restore_to_composer(&[text]);
+                    let (_, q) = self.queued_edits.remove(pos);
+                    self.restore_to_composer(&[q]);
                 }
                 if let Some(pos) = self.pending_nav.iter().position(|(q, _)| q == r) {
                     let (_, what) = self.pending_nav.remove(pos);
@@ -616,7 +625,47 @@ impl State {
             tx.set_title(title.clone());
             self.title = title;
         }
-        !self.unseen(&msg.event)
+        let mut image = self.images.on_event(&msg.event);
+        // Thumbnails of the images in what arrived, for what is on screen.
+        if let ServerEvent::Transcript { thread, .. }
+        | ServerEvent::MessagesAppended { thread, .. }
+        | ServerEvent::TranscriptTail { thread, .. } = &msg.event
+            && self.visible().any(|v| v == thread)
+        {
+            self.want_images(&thread.clone());
+        }
+        if image && self.images.shown.is_some() {
+            image = true;
+        }
+        image || !self.unseen(&msg.event)
+    }
+
+    /// Asks the daemon for the thumbnails of `thread`'s images it hasn't
+    /// sent yet.
+    fn want_images(&mut self, thread: &str) {
+        let Some(tr) = self.model.transcript(thread) else {
+            return;
+        };
+        let wanted: Vec<_> = self.images.missing(thread, tr.messages()).collect();
+        for (key, msg) in wanted {
+            let r = self.send(msg);
+            self.images.asked(key, r);
+        }
+    }
+
+    /// Shows image `index` of message `uuid` whole (asking for it first).
+    pub fn show_image(&mut self, thread: &str, uuid: &str, index: u32) {
+        let key = (thread.to_string(), uuid.to_string(), index, true);
+        if !self.images.has(&key) {
+            let r = self.send(ClientMsg::GetImage {
+                thread: thread.to_string(),
+                message: uuid.to_string(),
+                index,
+                max_px: None,
+            });
+            self.images.asked(key.clone(), r);
+        }
+        self.images.shown = Some(key);
     }
 
     /// Events that change nothing the view draws: tool notices and
@@ -657,22 +706,13 @@ impl State {
     /// Composer submit: a new root, a branch's first question, or a message
     /// to the focused thread.
     pub fn submit(&mut self, tx: &mut Tx) {
-        let mut text = self.composer.text.trim().to_string();
+        let text = self.composer.text.trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
-        // Attachments are paths on this machine: Claude reads them with its
-        // own tools (the daemon runs here too).
-        if !self.attachments.is_empty() {
-            if text.is_empty() {
-                text = "Please look at the attached files.".into();
-            }
-            text.push_str("\n\nAttached files (read them with your tools):");
-            for p in self.attachments.drain(..) {
-                text.push_str("\n- ");
-                text.push_str(&p);
-            }
-        }
+        // Paths on this machine (the daemon runs here too): it sends images
+        // to the model as images and lists the other files after the text.
+        let attachments = std::mem::take(&mut self.attachments);
         self.model_menu = false;
         if let Some(cwd) = self.new_root.take() {
             // None: the Settings defaults; "": Claude Code's, as picked.
@@ -684,6 +724,7 @@ impl State {
                 .clone()
                 .unwrap_or_else(|| burrow_client::view::default_backend(&self.model).to_string());
             let r = self.send(ClientMsg::NewSession {
+                attachments: attachments.clone(),
                 cwd: cwd.clone(),
                 text: text.clone(),
                 model: model.clone(),
@@ -697,6 +738,7 @@ impl State {
                 req: r,
                 title: burrow_client::view::folder_name(&cwd).to_string(),
                 prompt: text,
+                attachments,
                 quote: None,
                 retry: Retry::NewRoot {
                     cwd,
@@ -707,24 +749,34 @@ impl State {
                 },
             });
         } else if let Some(b) = self.branch.take() {
-            let req = match &b {
+            let mut req = match &b {
                 PendingBranch::Passage(sel) => {
                     selection::fork_request(&self.model, sel, Some(&text))
                 }
                 PendingBranch::Checkpoint { parent } => ClientMsg::Checkpoint {
+                    attachments: Vec::new(),
                     parent: parent.clone(),
                     at: None,
                     text: text.clone(),
                 },
             };
+            if let ClientMsg::Fork { attachments: a, .. }
+            | ClientMsg::Checkpoint { attachments: a, .. } = &mut req
+            {
+                *a = attachments.clone();
+            }
             let r = self.send(req);
             self.pending_nav.push((r, AfterAck::ForkSent));
-            self.open_branch(r, b, text);
+            self.open_branch(r, b, text, attachments);
         } else if let Some(f) = self.focused().map(str::to_string) {
             // The prompt and its reply come at the end: the view goes there,
             // wherever it was (a highlight "Up" centred, say).
             tx.scroll_to_bottom(ui::scroll_key(&f));
-            self.send(ClientMsg::SendMessage { thread: f, text });
+            self.send(ClientMsg::SendMessage {
+                thread: f,
+                text,
+                attachments,
+            });
         }
         self.composer.clear();
     }
@@ -733,10 +785,10 @@ impl State {
     /// queued behind it, so they come back into the composer, as in Claude
     /// Code, to be sent again or not.
     pub fn stop(&mut self, thread: &str) {
-        let queued: Vec<String> = self
+        let queued: Vec<QueuedMessage> = self
             .model
             .thread(thread)
-            .map(|t| t.queued.iter().map(|q| q.text.clone()).collect())
+            .map(|t| t.queued.clone())
             .unwrap_or_default();
         self.send(ClientMsg::Interrupt {
             thread: thread.to_string(),
@@ -748,27 +800,42 @@ impl State {
 
     /// Takes a queued message back into the composer, once the daemon has
     /// confirmed it wasn't sent yet.
-    pub fn edit_queued(&mut self, thread: &str, id: &str, text: String) {
+    pub fn edit_queued(&mut self, thread: &str, q: QueuedMessage) {
         let r = self.send(ClientMsg::RemoveQueued {
             thread: thread.to_string(),
-            id: id.to_string(),
+            id: q.id.clone(),
         });
-        self.queued_edits.push((r, text));
+        self.queued_edits.push((r, q));
     }
 
     /// Puts messages that weren't sent back in the composer, before what is
-    /// being written there (they were written first).
-    fn restore_to_composer(&mut self, texts: &[String]) {
-        if texts.is_empty() {
-            return;
+    /// being written there (they were written first), with their files.
+    fn restore_to_composer(&mut self, queued: &[QueuedMessage]) {
+        let texts: Vec<&str> = queued
+            .iter()
+            .map(|q| q.text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !texts.is_empty() {
+            let mut all = texts.join("\n\n");
+            let draft = self.composer.text.trim();
+            if !draft.is_empty() {
+                all.push_str("\n\n");
+                all.push_str(draft);
+            }
+            self.composer = TextEdit::new(all);
         }
-        let mut all = texts.join("\n\n");
-        let draft = self.composer.text.trim();
-        if !draft.is_empty() {
-            all.push_str("\n\n");
-            all.push_str(draft);
+        self.add_attachments(queued.iter().flat_map(|q| q.attachments.iter().cloned()));
+    }
+
+    /// Adds files to the next message (each once), with their thumbnails.
+    pub fn add_attachments(&mut self, paths: impl IntoIterator<Item = String>) {
+        for p in paths {
+            if !self.attachments.contains(&p) {
+                self.images.attach(&p);
+                self.attachments.push(p);
+            }
         }
-        self.composer = TextEdit::new(all);
     }
 
     /// Branch button: open the pending branch (quote pinned, composer focused).
@@ -796,7 +863,7 @@ impl State {
             let r = self.send(req);
             self.pending_nav.push((r, AfterAck::ForkSent));
             let prompt = burrow_protocol::EXPLAIN_THIS.to_string();
-            self.open_branch(r, PendingBranch::Passage(sel), prompt);
+            self.open_branch(r, PendingBranch::Passage(sel), prompt, Vec::new());
             tx.clear_text_selection();
         }
     }
@@ -844,6 +911,7 @@ impl State {
             }
             Some(burrow_client::view::EditTarget::Checkpoint { parent, at }) => {
                 ClientMsg::Checkpoint {
+                    attachments: Vec::new(),
                     parent,
                     at: Some(at),
                     text: text.clone(),
@@ -854,6 +922,7 @@ impl State {
                 // The original's options ("": it had Claude Code's default,
                 // whatever the Settings say now).
                 ClientMsg::NewSession {
+                    attachments: Vec::new(),
                     cwd,
                     text: text.clone(),
                     model: Some(t.and_then(|t| t.model.clone()).unwrap_or_default()),
@@ -871,6 +940,7 @@ impl State {
             req: r,
             title,
             prompt: text,
+            attachments: Vec::new(),
             quote: None,
             retry: Retry::Edit(thread, uuid),
         });
@@ -880,7 +950,13 @@ impl State {
 
     /// A branch's first question was sent: unless "Return to parent after
     /// sending" keeps the parent on screen, the branch shows at once.
-    fn open_branch(&mut self, req: u64, b: PendingBranch, prompt: String) {
+    fn open_branch(
+        &mut self,
+        req: u64,
+        b: PendingBranch,
+        prompt: String,
+        attachments: Vec<String>,
+    ) {
         if self.model.return_to_parent() {
             return;
         }
@@ -892,6 +968,7 @@ impl State {
             req,
             title: "New branch".into(),
             prompt,
+            attachments,
             quote,
             retry: Retry::Branch(b),
         });
@@ -913,6 +990,7 @@ impl State {
         };
         self.pending_nav.retain(|(q, _)| *q != o.req);
         self.error = Some(error);
+        self.add_attachments(o.attachments);
         match o.retry {
             Retry::NewRoot {
                 cwd,
@@ -1060,12 +1138,11 @@ impl State {
     /// absolute paths: Claude reads them with its own tools on this machine.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn attach_files(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
-        for p in paths {
-            let p = std::path::absolute(&p).unwrap_or(p).display().to_string();
-            if !self.attachments.contains(&p) {
-                self.attachments.push(p);
-            }
-        }
+        self.add_attachments(
+            paths
+                .into_iter()
+                .map(|p| std::path::absolute(&p).unwrap_or(p).display().to_string()),
+        );
     }
 
     /// Threads whose conversation is on screen.
@@ -1156,6 +1233,7 @@ fn demo_opening_scene(s: &mut State) {
         req: 1,
         title: "New branch".into(),
         prompt: "Why does the parser keep the old buffer around?".into(),
+        attachments: Vec::new(),
         quote: Some("the parser keeps its buffer between calls".into()),
         retry: Retry::Branch(PendingBranch::Checkpoint {
             parent: "root".into(),
@@ -1189,6 +1267,35 @@ fn demo_settings_scene(s: &mut State) {
     s.overlay = Some(Overlay::Settings);
 }
 
+/// A prompt with an image, and an image attached in the composer (the
+/// repository's screenshot, as on disk).
+fn demo_images_scene(s: &mut State) {
+    demo::load(s);
+    let shot = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/screenshots/v1-demo-dark.png"
+    );
+    let Ok(bytes) = std::fs::read(shot) else {
+        return;
+    };
+    let mut m = demo::messages()[0].clone();
+    m.uuid = "m-pic".into();
+    m.markdown = "Why does the right bar overlap here?".into();
+    m.images = vec![burrow_protocol::ImageRef {
+        media_type: "image/png".into(),
+    }];
+    s.model.apply_event(&ServerEvent::MessagesAppended {
+        thread: "root".into(),
+        messages: vec![m],
+    });
+    s.images
+        .insert(("root".into(), "m-pic".into(), 0, false), bytes);
+    s.add_attachments([std::path::absolute(shot)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| shot.into())]);
+    s.pending_scroll = Some(("root".into(), None));
+}
+
 /// The composer while dictating (native; elsewhere the plain demo).
 fn demo_dictation_scene(s: &mut State) {
     demo::load(s);
@@ -1198,13 +1305,12 @@ fn demo_dictation_scene(s: &mut State) {
 
 /// Startup work kept out of `State::default`, so headless tests start
 /// without it: finding a recorder for dictation (unless a scene set one).
-fn setup(s: &mut State, _wake: rune::Waker) {
+fn setup(s: &mut State, wake: rune::Waker) {
+    s.images.set_waker(wake);
     #[cfg(not(target_arch = "wasm32"))]
     if s.recorder.is_none() {
         s.recorder = dictation::Recorder::detect();
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = s;
 }
 
 pub fn spec() -> AppSpec<State> {
@@ -1216,6 +1322,7 @@ pub fn spec() -> AppSpec<State> {
             ("demo-opening", demo_opening_scene),
             ("demo-bringing", demo_bringing_scene),
             ("demo-settings", demo_settings_scene),
+            ("demo-images", demo_images_scene),
         ],
         setup: Some(setup),
         poll: Some(poll),

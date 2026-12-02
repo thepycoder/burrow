@@ -399,6 +399,7 @@ fn checkpoint_branch_from_the_composer() {
     assert_eq!(
         sent(&rt).last(),
         Some(&ClientMsg::Checkpoint {
+            attachments: Vec::new(),
             parent: "root".into(),
             at: None,
             text: "Now the migration plan".into()
@@ -537,6 +538,7 @@ fn sending_a_message_shows_the_end_of_the_conversation() {
     assert_eq!(
         sent(&rt).last(),
         Some(&ClientMsg::SendMessage {
+            attachments: Vec::new(),
             thread: "root".into(),
             text: "And the tests?".into()
         })
@@ -1110,10 +1112,15 @@ fn dropped_files_become_attachments() {
     assert!(rt.find("attachment-1").is_some(), "shown as chips");
     click(&mut rt, "send");
     match sent(&rt).last() {
-        Some(ClientMsg::SendMessage { thread, text }) => {
+        Some(ClientMsg::SendMessage {
+            thread,
+            text,
+            attachments,
+        }) => {
             assert_eq!(thread, "root");
-            assert!(text.contains("\n- /tmp/notes.md"), "{text}");
-            assert!(text.contains(&relative), "{text}");
+            // The daemon lists them (and sends images as images).
+            assert_eq!(text, "");
+            assert_eq!(*attachments, ["/tmp/notes.md", relative.as_str()]);
         }
         other => panic!("expected a message, got {other:?}"),
     }
@@ -2557,6 +2564,7 @@ fn queue(rt: &mut Runtime<State>, entries: &[(&str, &str)]) {
         .map(|(id, text)| burrow_protocol::QueuedMessage {
             id: id.to_string(),
             text: text.to_string(),
+            attachments: Vec::new(),
         })
         .collect();
     rt.update(|s, _| {
@@ -2640,4 +2648,117 @@ fn stop_puts_the_queued_replies_back_in_the_composer() {
         })
     );
     assert_eq!(rt.state.composer.text, "One\n\nTwo\n\ndraft");
+}
+
+/// A queued reply's files come back with its text: by Edit, and by Stop.
+#[test]
+fn queued_replies_keep_their_files() {
+    let mut rt = runtime();
+    let q = |id: &str, text: &str, files: &[&str]| burrow_protocol::QueuedMessage {
+        id: id.into(),
+        text: text.into(),
+        attachments: files.iter().map(|f| f.to_string()).collect(),
+    };
+    let queued = vec![
+        q("q1", "", &["/tmp/shot.png"]),
+        q("q2", "And this", &["/tmp/a.txt", "/tmp/shot.png"]),
+    ];
+    rt.update(|s, _| {
+        edit_thread(s, "root", |t| {
+            t.state = burrow_protocol::ThreadState::Running;
+            t.queued = queued;
+        })
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    // An image-only reply is named by its files.
+    let _ = text_rect(&rt, "1 file");
+    click(&mut rt, "queued-edit-q1");
+    let req = rt.state.queued_edits[0].0;
+    server(
+        &mut rt,
+        ServerEvent::Ack {
+            req: Some(req),
+            thread: None,
+        },
+    );
+    assert_eq!(rt.state.attachments, ["/tmp/shot.png"]);
+    assert_eq!(rt.state.composer.text, "");
+
+    click(&mut rt, "interrupt");
+    assert_eq!(rt.state.composer.text, "And this");
+    assert_eq!(rt.state.attachments, ["/tmp/shot.png", "/tmp/a.txt"]);
+}
+
+/// A 1×1 PNG.
+const PNG_1PX: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+/// A prompt's images: thumbnails asked for as its messages arrive, drawn
+/// once they come, and one shown whole on a click.
+#[test]
+fn prompt_images_show_as_thumbnails() {
+    let mut rt = runtime();
+    let mut m = demo::messages()[0].clone();
+    m.uuid = "m-pic".into();
+    m.markdown = "What is in this picture?".into();
+    m.images = vec![burrow_protocol::ImageRef {
+        media_type: "image/png".into(),
+    }];
+    server(
+        &mut rt,
+        ServerEvent::MessagesAppended {
+            thread: "root".into(),
+            messages: vec![m],
+        },
+    );
+    let asked = sent(&rt)
+        .into_iter()
+        .rev()
+        .find(|m| matches!(m, ClientMsg::GetImage { .. }));
+    assert_eq!(
+        asked,
+        Some(ClientMsg::GetImage {
+            thread: "root".into(),
+            message: "m-pic".into(),
+            index: 0,
+            max_px: Some(192),
+        })
+    );
+    let n = sent(&rt).len();
+    // Asked once: another update doesn't ask again.
+    server(
+        &mut rt,
+        ServerEvent::MessagesAppended {
+            thread: "root".into(),
+            messages: vec![],
+        },
+    );
+    assert_eq!(sent(&rt).len(), n);
+
+    let req = last_req(&rt);
+    let image = |req, max_px| ServerEvent::Image {
+        req: Some(req),
+        thread: "root".into(),
+        message: "m-pic".into(),
+        index: 0,
+        max_px,
+        media_type: "image/png".into(),
+        data: PNG_1PX.into(),
+    };
+    assert!(server(&mut rt, image(req, Some(192))));
+    let key = ("root".to_string(), "m-pic".to_string(), 0, false);
+    assert!(rt.state.images.get(&key).is_some());
+    assert!(rt.find("img-m-pic-0").is_some());
+
+    click(&mut rt, "img-m-pic-0");
+    assert!(matches!(
+        sent(&rt).last(),
+        Some(ClientMsg::GetImage { max_px: None, .. })
+    ));
+    assert!(rt.find("image-viewer").is_some());
+    let req = last_req(&rt);
+    assert!(server(&mut rt, image(req, None)));
+    click(&mut rt, "image-viewer");
+    assert!(rt.find("image-viewer").is_none());
 }

@@ -685,6 +685,7 @@ mod tests {
     #[test]
     fn annotates_text_only() {
         let msg = |kind: MessageKind, md: &str| Message {
+            images: Vec::new(),
             uuid: "u".into(),
             role: Role::Assistant,
             kind,

@@ -27,7 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::events::{TEXT_BLOCK, THINKING_BLOCK, task_complete_summary};
-use crate::{AgentEvent, BlockKind, LiveSession, PermissionAnswer, SessionControl};
+use crate::{AgentEvent, BlockKind, LiveSession, PermissionAnswer, Prompt, SessionControl};
 
 const STDERR_TAIL_LINES: usize = 30;
 /// Ids of live option changes (models, effort), as for the Claude adapter.
@@ -128,6 +128,9 @@ struct Shared {
     replaying: Mutex<Option<String>>,
     stream: Mutex<Stream>,
     accept_edits: AtomicBool,
+    /// The agent takes image content blocks in a prompt
+    /// (`agentCapabilities.promptCapabilities.image`).
+    images: AtomicBool,
 }
 
 /// The map key of a JSON-RPC id.
@@ -614,15 +617,32 @@ impl AcpControl {
     }
 }
 
-impl SessionControl for AcpControl {
-    fn send_user(&self, text: &str) -> anyhow::Result<()> {
+impl AcpControl {
+    fn prompt(&self, blocks: Vec<Value>) -> anyhow::Result<()> {
         let id = self.shared.alloc_id();
-        let params = json!({
-            "sessionId": self.shared.sid(),
-            "prompt": [{"type": "text", "text": text}],
-        });
+        let params = json!({"sessionId": self.shared.sid(), "prompt": blocks});
         self.shared
             .request(id, "session/prompt", params, Pending::Prompt)
+    }
+}
+
+impl SessionControl for AcpControl {
+    fn send_user(&self, text: &str) -> anyhow::Result<()> {
+        self.prompt(vec![json!({"type": "text", "text": text})])
+    }
+
+    /// ACP image blocks when the agent said it takes them, else the paths.
+    fn send_prompt(&self, prompt: &Prompt) -> anyhow::Result<()> {
+        if prompt.images.is_empty() || !self.shared.images.load(Ordering::Relaxed) {
+            return self.send_user(&prompt.text_with_image_paths());
+        }
+        let mut blocks: Vec<Value> = prompt
+            .images
+            .iter()
+            .map(|i| json!({"type": "image", "mimeType": i.media_type, "data": i.data}))
+            .collect();
+        blocks.push(json!({"type": "text", "text": prompt.text}));
+        self.prompt(blocks)
     }
 
     fn interrupt(&self) -> anyhow::Result<()> {
@@ -747,6 +767,7 @@ pub async fn launch(plan: LaunchPlan) -> anyhow::Result<LiveSession> {
         replaying: Mutex::new(None),
         stream: Mutex::new(Stream::default()),
         accept_edits: AtomicBool::new(options.accept_edits),
+        images: AtomicBool::new(false),
     });
 
     let reader_shared = shared.clone();
@@ -824,6 +845,11 @@ async fn handshake(
         )
         .await
         .map_err(|e| anyhow::anyhow!("copilot --acp did not start: {e}"))?;
+    let images = init
+        .pointer("/agentCapabilities/promptCapabilities/image")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    shared.images.store(images, Ordering::Relaxed);
     let can_load = init
         .pointer("/agentCapabilities/loadSession")
         .and_then(Value::as_bool)
@@ -927,6 +953,7 @@ mod tests {
             replaying: Mutex::new(None),
             stream: Mutex::new(Stream::default()),
             accept_edits: AtomicBool::new(false),
+            images: AtomicBool::new(false),
         });
         (s, ev_rx, in_rx)
     }
@@ -941,6 +968,36 @@ mod tests {
 
     fn update(u: Value) -> String {
         json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S", "update": u}}).to_string()
+    }
+
+    #[test]
+    fn images_go_as_blocks_only_when_the_agent_takes_them() {
+        let (s, _ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        let p = Prompt {
+            text: "what is it?".into(),
+            images: vec![crate::PromptImage {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+                path: "/up/a.png".into(),
+            }],
+        };
+        c.send_prompt(&p).unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(
+            sent["params"]["prompt"],
+            json!([{"type": "text", "text": "what is it?\n\nAttached images (read them with your tools):\n- /up/a.png"}])
+        );
+        s.images.store(true, Ordering::Relaxed);
+        c.send_prompt(&p).unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(
+            sent["params"]["prompt"],
+            json!([
+                {"type": "image", "mimeType": "image/png", "data": "AAAA"},
+                {"type": "text", "text": "what is it?"},
+            ])
+        );
     }
 
     #[test]

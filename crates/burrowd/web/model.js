@@ -178,7 +178,7 @@ export function apply(ev) {
       S.ver++;
       // Sent as the turn began: the daemon queued it, and the queue shows it.
       const sent = S.transcripts.get(ev.thread.id);
-      if (sent?.sent && ev.thread.queued?.some((q) => q.text === sent.sent)) sent.sent = null;
+      if (sent?.sent != null && ev.thread.queued?.some((q) => q.text === sent.sent)) sent.sent = null;
       if (prev?.state !== "needs_input" && ev.thread.state === "needs_input")
         cues.push(["needs_input", ev.thread.id]);
       break;

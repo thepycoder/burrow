@@ -15,8 +15,8 @@ use anyhow::Context;
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig, SUMMARY_FORMAT};
 use burrow_adapter::copilot::{CopilotAdapter, CopilotConfig};
 use burrow_adapter::{
-    AgentAdapter, AgentEvent, ForkError, ForkPoint, Launch, PermissionAnswer, RunOpts,
-    SessionControl, SessionSummary,
+    AgentAdapter, AgentEvent, ForkError, ForkPoint, Launch, PermissionAnswer, Prompt, PromptImage,
+    RunOpts, SessionControl, SessionSummary,
 };
 use burrow_protocol::{
     self as proto, Anchor, BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode,
@@ -27,6 +27,7 @@ use burrow_protocol::{
 use tokio::sync::{broadcast, mpsc};
 
 use crate::dictation::{self, Dictation};
+use crate::images::{self, ImageCache};
 use crate::store::Store;
 use crate::uploads::{self, UploadError};
 
@@ -248,6 +249,8 @@ struct State {
 struct Deferred {
     /// Its first message.
     prompt: String,
+    /// The first message's files ([`ClientMsg::Checkpoint::attachments`]).
+    attachments: Vec<String>,
     /// A checkpoint at the end of the latest turn (`at: None`), asked for
     /// while that turn was running or about to: it is anchored in the
     /// latest text once the turn has ended. Until then its anchor's message
@@ -509,6 +512,8 @@ struct Inner {
     /// Backend problems clients should see (e.g. `claude` not signed in).
     problems: Mutex<Vec<String>>,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
+    /// Transcript images recently sent to clients.
+    images: Mutex<ImageCache>,
 }
 
 #[derive(Clone)]
@@ -556,6 +561,97 @@ pub fn now_ms() -> i64 {
 fn excerpt(s: &str, max: usize) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     burrow_adapter::tool_summary::truncate_chars(&one, max)
+}
+
+/// A thread title from its first message: the text, else the name of its
+/// first attachment (a message may be only images).
+fn prompt_title(text: &str, attachments: &[String], max: usize) -> String {
+    let t = excerpt(text, max);
+    if !t.is_empty() {
+        return t;
+    }
+    attachments
+        .first()
+        .map(|a| excerpt(a.rsplit(['/', '\\']).next().unwrap_or(a), max))
+        .unwrap_or_default()
+}
+
+/// Refuses an empty message, and attachments that can't be sent.
+fn check_message(text: &str, attachments: &[String]) -> ApiResult<()> {
+    if text.trim().is_empty() && attachments.is_empty() {
+        return Err(ApiError::new(ErrorCode::BadRequest, "empty message"));
+    }
+    check_attachments(attachments)
+}
+
+/// Attachments must be absolute paths of files on this machine, with at
+/// most [`images::MAX_IMAGES`] images among them.
+fn check_attachments(attachments: &[String]) -> ApiResult<()> {
+    for a in attachments {
+        let p = Path::new(a);
+        if !p.is_absolute() || !p.is_file() {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!("attachment {a} is not a file on the daemon's machine"),
+            ));
+        }
+    }
+    let n = attachments
+        .iter()
+        .filter(|a| proto::image_type_of(a).is_some())
+        .count();
+    if n > images::MAX_IMAGES {
+        return Err(ApiError::new(
+            ErrorCode::BadRequest,
+            format!("at most {} images per message", images::MAX_IMAGES),
+        ));
+    }
+    Ok(())
+}
+
+/// The prompt for `text` with `attachments`: images go to the model as
+/// images (shrunk if need be); other files are listed after the text, for
+/// the agent to read with its tools. Reading runs off the async executor.
+async fn build_prompt(text: &str, attachments: &[String]) -> ApiResult<Prompt> {
+    check_attachments(attachments)?;
+    let mut prompt = Prompt::text(text);
+    if attachments.is_empty() {
+        return Ok(prompt);
+    }
+    let paths = attachments.to_vec();
+    let (found, files) = tokio::task::spawn_blocking(move || {
+        let mut found = Vec::new();
+        let mut files = Vec::new();
+        for path in paths {
+            if proto::image_type_of(&path).is_none() {
+                files.push(path);
+                continue;
+            }
+            match images::prepare(Path::new(&path)) {
+                Ok(image) => found.push(PromptImage {
+                    media_type: image.media_type,
+                    data: image.data,
+                    path,
+                }),
+                Err(e) => return Err(format!("{path}: {e}")),
+            }
+        }
+        Ok((found, files))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::Internal, format!("reading attachments: {e}")))?
+    .map_err(|e| ApiError::new(ErrorCode::BadRequest, e))?;
+    prompt.images = found;
+    if !files.is_empty() {
+        prompt
+            .text
+            .push_str("\n\nAttached files (read them with your tools):");
+        for f in files {
+            prompt.text.push_str("\n- ");
+            prompt.text.push_str(&f);
+        }
+    }
+    Ok(prompt)
 }
 
 /// `CONTEXT_CHARS` chars before `start` and after `end` (char-boundary safe).
@@ -666,6 +762,7 @@ impl Daemon {
             sync_lock: tokio::sync::Mutex::new(()),
             problems: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
+            images: Mutex::new(ImageCache::default()),
         }));
         // Fill in derived fields (question, last answer) from the transcripts.
         // Mirrored roots need neither, and parsing hundreds of them would
@@ -947,10 +1044,12 @@ impl Daemon {
                 permission_mode,
                 ultracode,
                 backend,
+                attachments,
             } => self
                 .new_session(
                     &cwd,
                     &text,
+                    &attachments,
                     NewOptions {
                         backend,
                         model,
@@ -961,8 +1060,12 @@ impl Daemon {
                 )
                 .await
                 .map(|id| vec![ack(Some(id))]),
-            ClientMsg::SendMessage { thread, text } => self
-                .send_message(&thread, &text)
+            ClientMsg::SendMessage {
+                thread,
+                text,
+                attachments,
+            } => self
+                .send_message(&thread, &text, &attachments)
                 .await
                 .inspect(|_| self.unarchive(&thread))
                 .map(|_| vec![ack(None)]),
@@ -985,14 +1088,26 @@ impl Daemon {
                 end,
                 quote,
                 text,
+                attachments,
                 ..
             } => self
-                .fork(&parent, &message_uuid, start, end, &quote, &text)
+                .fork(
+                    &parent,
+                    &message_uuid,
+                    (start, end, &quote),
+                    &text,
+                    &attachments,
+                )
                 .await
                 .inspect(|_| self.unarchive(&parent))
                 .map(|id| vec![ack(Some(id))]),
-            ClientMsg::Checkpoint { parent, at, text } => self
-                .checkpoint(&parent, at.as_deref(), &text)
+            ClientMsg::Checkpoint {
+                parent,
+                at,
+                text,
+                attachments,
+            } => self
+                .checkpoint(&parent, at.as_deref(), &text, &attachments)
                 .await
                 .inspect(|_| self.unarchive(&parent))
                 .map(|id| vec![ack(Some(id))]),
@@ -1034,6 +1149,25 @@ impl Daemon {
                 .transcribe(audio, mime)
                 .await
                 .map(|text| vec![ServerEvent::Transcription { req, text }]),
+            ClientMsg::GetImage {
+                thread,
+                message,
+                index,
+                max_px,
+            } => self
+                .get_image(&thread, &message, index, max_px)
+                .await
+                .map(|image| {
+                    vec![ServerEvent::Image {
+                        req,
+                        thread,
+                        message,
+                        index,
+                        max_px,
+                        media_type: image.media_type,
+                        data: image.data,
+                    }]
+                }),
             ClientMsg::Upload { name, data } => self.upload(&name, data).await.map(|path| {
                 vec![ServerEvent::Uploaded {
                     req,
@@ -1212,6 +1346,7 @@ impl Daemon {
         &self,
         cwd: &str,
         text: &str,
+        attachments: &[String],
         opts: NewOptions,
     ) -> ApiResult<ThreadId> {
         let NewOptions {
@@ -1245,9 +1380,9 @@ impl Daemon {
                 format!("{cwd} is not a directory"),
             ));
         }
-        if text.trim().is_empty() {
-            return Err(ApiError::new(ErrorCode::BadRequest, "empty message"));
-        }
+        check_message(text, attachments)?;
+        // Before anything starts: an image that can't be read is refused.
+        let prompt = build_prompt(text, attachments).await?;
         let id = ulid::Ulid::new().to_string();
         let now = now_ms();
         let model = self.option_or_setting(
@@ -1270,7 +1405,7 @@ impl Daemon {
             cwd: cwd.to_string(),
             tree_id: id.clone(),
             parent_id: None,
-            title: Some(excerpt(text, 80)),
+            title: Some(prompt_title(text, attachments, 80)),
             color: None,
             state: ThreadState::Running,
             unread: false,
@@ -1296,17 +1431,22 @@ impl Daemon {
             self.fail(&id, format!("{e:#}"));
             return Err(ApiError::new(ErrorCode::Backend, format!("{e:#}")));
         }
-        self.start_turn(&id, text)?;
+        self.start_turn(&id, &prompt)?;
         Ok(id)
     }
 
-    pub async fn send_message(&self, id: &str, text: &str) -> ApiResult<()> {
+    /// Sends `text` with `attachments` (absolute paths) to thread `id`, or
+    /// queues it behind the turn that is running.
+    pub async fn send_message(
+        &self,
+        id: &str,
+        text: &str,
+        attachments: &[String],
+    ) -> ApiResult<()> {
         let t = self
             .thread(id)
             .ok_or_else(|| ApiError::not_found("thread"))?;
-        if text.trim().is_empty() {
-            return Err(ApiError::new(ErrorCode::BadRequest, "empty message"));
-        }
+        check_message(text, attachments)?;
         let (has_live, held) = {
             let st = self.0.st.lock().unwrap();
             let live = st.live.get(id);
@@ -1318,9 +1458,10 @@ impl Daemon {
         // are lost on resume and would blur fork points). Hold it instead,
         // also while a live option change may still be refused.
         if t.state.is_busy() || held {
-            self.queue_message(id, text);
+            self.queue_message(id, text, attachments);
             return Ok(());
         }
+        let prompt = build_prompt(text, attachments).await?;
         if !has_live {
             if t.session_id.is_empty() {
                 return Err(ApiError::new(ErrorCode::Busy, "thread has no session yet"));
@@ -1343,7 +1484,7 @@ impl Daemon {
                 return Err(ApiError::new(ErrorCode::Backend, format!("{e:#}")));
             }
         }
-        self.start_turn(id, text)
+        self.start_turn(id, &prompt)
     }
 
     /// Edits sent prompt `uuid` of thread `id` in place (SPEC §6.2c): the
@@ -1501,7 +1642,7 @@ impl Daemon {
         let Some(text) = text else { return };
         match error {
             None => {
-                if let Err(e) = self.start_turn(id, &text) {
+                if let Err(e) = self.start_turn(id, &Prompt::text(text)) {
                     self.fail(id, e.message);
                 }
             }
@@ -1544,14 +1685,15 @@ impl Daemon {
         self.deliver_held(id).await;
     }
 
+    /// Branches from passage `start..end` (`quote`) of message
+    /// `message_uuid` with `question` and its `attachments`.
     pub async fn fork(
         &self,
         parent_id: &str,
         message_uuid: &str,
-        start: usize,
-        end: usize,
-        quote: &str,
+        (start, end, quote): (usize, usize, &str),
         question: &str,
+        attachments: &[String],
     ) -> ApiResult<ThreadId> {
         let parent = self
             .thread(parent_id)
@@ -1562,6 +1704,7 @@ impl Daemon {
         if question.trim().is_empty() {
             return Err(ApiError::new(ErrorCode::BadRequest, "empty question"));
         }
+        check_attachments(attachments)?;
         let parsed = self
             .read_parsed(&parent)
             .await
@@ -1670,12 +1813,19 @@ impl Daemon {
         match fork_at {
             Some(at) => {
                 self.insert_thread(child)?;
-                self.launch_fork(&id, &parent.session_id, &at, &child_session, &prompt)
-                    .await
+                self.launch_fork(
+                    &id,
+                    &parent.session_id,
+                    &at,
+                    &child_session,
+                    (&prompt, attachments),
+                )
+                .await
             }
             None => {
                 let wait = Deferred {
                     prompt,
+                    attachments: attachments.to_vec(),
                     latest: false,
                 };
                 self.insert_deferred(child, wait).await?;
@@ -1698,6 +1848,7 @@ impl Daemon {
         parent_id: &str,
         at: Option<&str>,
         question: &str,
+        attachments: &[String],
     ) -> ApiResult<ThreadId> {
         let parent = self
             .thread(parent_id)
@@ -1705,9 +1856,7 @@ impl Daemon {
         if parent.session_id.is_empty() {
             return Err(ApiError::new(ErrorCode::Busy, "parent has no session yet"));
         }
-        if question.trim().is_empty() {
-            return Err(ApiError::new(ErrorCode::BadRequest, "empty question"));
-        }
+        check_message(question, attachments)?;
         let latest = at.is_none() && turn_pending(&self.0.st.lock().unwrap(), parent_id);
         let (message_uuid, fork_at) = if latest {
             (String::new(), None)
@@ -1752,7 +1901,7 @@ impl Daemon {
             cwd: parent.cwd.clone(),
             tree_id: parent.tree_id.clone(),
             parent_id: Some(parent_id.to_string()),
-            title: Some(excerpt(question, 60)),
+            title: Some(prompt_title(question, attachments, 60)),
             color: None,
             state: ThreadState::Running,
             unread: false,
@@ -1785,12 +1934,19 @@ impl Daemon {
         match fork_at {
             Some(at) => {
                 self.insert_thread(child)?;
-                self.launch_fork(&id, &parent.session_id, &at, &child_session, question)
-                    .await
+                self.launch_fork(
+                    &id,
+                    &parent.session_id,
+                    &at,
+                    &child_session,
+                    (question, attachments),
+                )
+                .await
             }
             None => {
                 let wait = Deferred {
                     prompt: question.to_string(),
+                    attachments: attachments.to_vec(),
                     latest,
                 };
                 self.insert_deferred(child, wait).await?;
@@ -1805,8 +1961,9 @@ impl Daemon {
         &'a self,
         id: &'a str,
         text: &'a str,
+        attachments: &'a [String],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiResult<()>> + Send + 'a>> {
-        Box::pin(async move { self.send_message(id, text).await })
+        Box::pin(async move { self.send_message(id, text, attachments).await })
     }
 
     /// Boxed (with an explicit `Send`) to break the async recursion
@@ -1817,9 +1974,13 @@ impl Daemon {
         parent_session: &'a str,
         at: &'a str,
         child_session: &'a str,
-        prompt: &'a str,
+        (text, attachments): (&'a str, &'a [String]),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            let prompt = match build_prompt(text, attachments).await {
+                Ok(p) => p,
+                Err(e) => return self.fail(child, e.message),
+            };
             let launch = Launch::Fork {
                 parent_session_id: parent_session.to_string(),
                 at_uuid: at.to_string(),
@@ -1829,7 +1990,7 @@ impl Daemon {
                 .await
             {
                 Ok(()) => {
-                    if let Err(e) = self.start_turn(child, prompt) {
+                    if let Err(e) = self.start_turn(child, &prompt) {
                         self.fail(child, e.message);
                     }
                 }
@@ -1917,7 +2078,7 @@ impl Daemon {
                         &parent.session_id,
                         &at,
                         &child.session_id,
-                        &wait.prompt,
+                        (&wait.prompt, &wait.attachments),
                     )
                     .await;
                 }
@@ -1930,12 +2091,13 @@ impl Daemon {
     }
 
     /// Adds `text` to the thread's queue, to go out when its turn ends.
-    fn queue_message(&self, id: &str, text: &str) {
+    fn queue_message(&self, id: &str, text: &str, attachments: &[String]) {
         let mut st = self.0.st.lock().unwrap();
         st.next_queued += 1;
         let entry = QueuedMessage {
             id: format!("q{}", st.next_queued),
             text: text.to_string(),
+            attachments: attachments.to_vec(),
         };
         if let Some(t) = st.threads.get_mut(id) {
             t.queued.push(entry);
@@ -2169,7 +2331,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn start_turn(&self, id: &str, text: &str) -> ApiResult<()> {
+    fn start_turn(&self, id: &str, prompt: &Prompt) -> ApiResult<()> {
         let control = {
             let mut st = self.0.st.lock().unwrap();
             let live = st
@@ -2181,7 +2343,7 @@ impl Daemon {
             live.control.clone()
         };
         control
-            .send_user(text)
+            .send_prompt(prompt)
             .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
         self.update(id, |t| {
             t.state = ThreadState::Running;
@@ -2727,16 +2889,20 @@ impl Daemon {
             t.map(|t| {
                 let next = t.queued.remove(0);
                 self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
-                next.text
+                next
             })
         };
-        let Some(text) = next else { return };
+        let Some(next) = next else { return };
         let live = self.0.st.lock().unwrap().live.contains_key(id);
         let res = if live {
-            self.start_turn(id, &text)
+            match build_prompt(&next.text, &next.attachments).await {
+                Ok(prompt) => self.start_turn(id, &prompt),
+                Err(e) => Err(e),
+            }
         } else {
             // Stopped for new options: resume with them as flags.
-            self.resume_and_send(id, &text).await
+            self.resume_and_send(id, &next.text, &next.attachments)
+                .await
         };
         if let Err(e) = res {
             self.fail(id, e.message);
@@ -2792,6 +2958,49 @@ impl Daemon {
     /// keeps a copy (for tests and diagnostics).
     pub fn open_transcripts(&self) -> usize {
         self.0.st.lock().unwrap().views.len()
+    }
+
+    // ------------------------------------------------------------ images
+
+    /// Image `index` of message `uuid` in thread `id`'s transcript, scaled
+    /// to fit `max_px` square if given.
+    pub async fn get_image(
+        &self,
+        id: &str,
+        uuid: &str,
+        index: u32,
+        max_px: Option<u32>,
+    ) -> ApiResult<images::Encoded> {
+        let key = (id.to_string(), uuid.to_string(), index, max_px);
+        if let Some(hit) = self.0.images.lock().unwrap().get(&key) {
+            return Ok(hit);
+        }
+        let t = self
+            .thread(id)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        let backend = |e: anyhow::Error| ApiError::new(ErrorCode::Backend, format!("{e:#}"));
+        let found = self
+            .agent(&t.backend)
+            .map_err(backend)?
+            .record_images(&t.session_id, Some(Path::new(&t.cwd)), uuid)
+            .await
+            .map_err(backend)?
+            .ok_or_else(|| ApiError::not_found("message"))?;
+        let (media_type, data) = found
+            .into_iter()
+            .nth(index as usize)
+            .ok_or_else(|| ApiError::not_found("image"))?;
+        let image = match max_px {
+            None => images::Encoded { media_type, data },
+            Some(px) => {
+                tokio::task::spawn_blocking(move || images::thumbnail(&media_type, &data, px))
+                    .await
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, format!("thumbnail: {e}")))?
+                    .map_err(|e| ApiError::new(ErrorCode::BadRequest, e))?
+            }
+        };
+        self.0.images.lock().unwrap().put(key, image.clone());
+        Ok(image)
     }
 
     // ------------------------------------------------------------ uploads
@@ -3612,6 +3821,7 @@ mod tests {
 
     fn msg(uuid: &str, text: &str) -> Message {
         Message {
+            images: Vec::new(),
             uuid: uuid.into(),
             role: Role::Assistant,
             kind: MessageKind::Text,
@@ -4050,7 +4260,7 @@ mod tests {
         parent.state = ThreadState::Running;
         d.insert_thread(parent).unwrap();
         let mut bus = d.subscribe();
-        let child = d.checkpoint("p", None, "next?").await.unwrap();
+        let child = d.checkpoint("p", None, "next?", &[]).await.unwrap();
         let waiting = d.thread(&child).unwrap().anchor.unwrap();
         assert_eq!(waiting.fork_at_uuid, None, "it waits");
         assert_eq!(waiting.message_uuid, "", "anchored once the turn ends");
@@ -4112,6 +4322,7 @@ mod tests {
         };
         let wait = Deferred {
             prompt: "next?".into(),
+            attachments: Vec::new(),
             latest: true,
         };
         d.insert_deferred(child, wait).await.unwrap();

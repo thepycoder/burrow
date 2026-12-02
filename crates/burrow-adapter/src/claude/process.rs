@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::stream::{self, StreamParser};
-use crate::{AgentEvent, LiveSession, PermissionAnswer, SessionControl};
+use crate::{AgentEvent, LiveSession, PermissionAnswer, Prompt, SessionControl};
 
 const STDERR_TAIL_LINES: usize = 30;
 
@@ -46,6 +46,11 @@ impl SessionControl for ProcessControl {
     fn send_user(&self, text: &str) -> anyhow::Result<()> {
         let sid = self.session_id.lock().unwrap().clone();
         self.write(stream::user_message(text, &sid))
+    }
+
+    fn send_prompt(&self, prompt: &Prompt) -> anyhow::Result<()> {
+        let sid = self.session_id.lock().unwrap().clone();
+        self.write(stream::prompt_message(prompt, &sid))
     }
 
     fn interrupt(&self) -> anyhow::Result<()> {

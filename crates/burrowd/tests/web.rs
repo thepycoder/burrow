@@ -339,6 +339,7 @@ async fn html_only_for_connections_that_ask() {
 
     let req = web
         .send(ClientMsg::NewSession {
+            attachments: Vec::new(),
             cwd: h.cwd.display().to_string(),
             text: "Show me *everything* [[thinking]] [[long]]".into(),
             model: None,
@@ -392,6 +393,7 @@ async fn html_only_for_connections_that_ask() {
 
     // Messages appended while the thread is open.
     web.send(ClientMsg::SendMessage {
+        attachments: Vec::new(),
         thread: thread.clone(),
         text: "Again [[reply:Second *reply* & more]]".into(),
     })
@@ -433,6 +435,7 @@ async fn query_parameters_turn_on_html_and_compression() {
     assert!(filler.len() > burrow_protocol::COMPRESS_MIN_BYTES);
     let req = plain
         .send(ClientMsg::NewSession {
+            attachments: Vec::new(),
             cwd: h.cwd.display().to_string(),
             text: format!("{filler}[[reply:A *short* answer.]]"),
             backend: None,

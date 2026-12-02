@@ -130,6 +130,7 @@ pub fn fork_request(model: &Model, sel: &Selection, question: Option<&str>) -> C
         .take(CONTEXT_CHARS)
         .collect();
     ClientMsg::Fork {
+        attachments: Vec::new(),
         parent: sel.thread.clone(),
         message_uuid: sel.message_uuid.clone(),
         start: sel.start,
