@@ -67,6 +67,184 @@ fn demo_renders_every_highlight_and_card() {
     assert!(rt.find("up").is_none(), "root has no Up button");
 }
 
+/// A prompt's bubble holds all of it: a code block whose long lines wrap
+/// once the bubble reaches its width stays inside, and a short prompt
+/// still gets a small bubble.
+#[test]
+fn prompt_bubbles_fit_their_text() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    let long = "Nested ones don't:\n\n```\nSuggested reading order:\n\n1. control_server.py (the largest change)\n   - One owner: a single manager thread now builds pipelines, processes chunks and cleans up. The gRPC handlers only send it commands and wait for the result.\n   - Pipeline identity: each pipeline gets a numbered ID. Stale chunks, cleanups and aborts that belong to an older pipeline are rejected or ignored.\n```";
+    // The bubble (the Markdown's parent) and the bottom of its lowest text.
+    let measure = |rt: &mut Runtime<State>, prompt: &str| {
+        let mut uuid = String::new();
+        rt.update(|s, _| {
+            let mut messages = s.model.transcript("root").unwrap().messages().to_vec();
+            let message = messages
+                .iter_mut()
+                .find(|m| m.role == burrow_protocol::Role::User)
+                .unwrap();
+            message.markdown = prompt.into();
+            uuid.clone_from(&message.uuid);
+            s.model
+                .apply_event(&burrow_protocol::ServerEvent::Transcript {
+                    thread: "root".into(),
+                    messages,
+                });
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let key = format!("md-{uuid}");
+        let els = rt.elements();
+        let md = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap();
+        let parent = md.path.rsplit_once('/').unwrap().0;
+        let bubble = els.iter().find(|e| e.path == parent).unwrap().rect;
+        let text_bottom = els
+            .iter()
+            .filter(|e| e.path.starts_with(&md.path) && e.text.is_some())
+            .map(|e| e.rect[1] + e.rect[3])
+            .fold(0.0f32, f32::max);
+        (bubble, text_bottom)
+    };
+    let (bubble, text_bottom) = measure(&mut rt, long);
+    assert!(
+        text_bottom <= bubble[1] + bubble[3],
+        "text ends at {text_bottom}, the bubble at {}",
+        bubble[1] + bubble[3]
+    );
+    let (bubble, _) = measure(&mut rt, "Short question?");
+    assert!(
+        bubble[2] < 250.0,
+        "a short prompt's bubble is {} wide",
+        bubble[2]
+    );
+}
+
+fn put_list_reply(s: &mut State, doc: &str) {
+    let mut messages = s.model.transcript("root").unwrap().messages().to_vec();
+    messages
+        .iter_mut()
+        .find(|m| m.uuid == "m-reply")
+        .unwrap()
+        .markdown = doc.into();
+    s.model
+        .apply_event(&burrow_protocol::ServerEvent::Transcript {
+            thread: "root".into(),
+            messages,
+        });
+    // The demo's existing branches anchor in the replaced text.
+    let ids: Vec<_> = s
+        .model
+        .threads()
+        .filter(|t| {
+            t.anchor
+                .as_ref()
+                .is_some_and(|a| a.message_uuid == "m-reply")
+        })
+        .map(|t| t.id.clone())
+        .collect();
+    for id in ids {
+        edit_thread(s, &id, |t| {
+            t.anchor.as_mut().unwrap().message_uuid = "elsewhere".into()
+        });
+    }
+}
+
+/// A tight numbered list with nested bullets and inline code, as replies
+/// often are: whole items, and an item with its sublist, offer Branch.
+#[test]
+fn selections_over_tight_nested_lists_offer_branch() {
+    let mut rt = runtime();
+    let doc = "Suggested reading order:\n\n1. `control_server.py` (the largest change)\n   - **One owner**: a single manager thread now builds pipelines.\n   - Normal stop vs. fault: (`discard_pending=False`). A *processing* error cancels.\n   - Timeout: see [the docs](https://example.com) and `--cleanup-timeout`.\n2. Next file\n\nEnd.";
+    rt.update(|s, _| {
+        put_list_reply(s, doc);
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    for (a, b, starts) in [
+        (
+            "the largest change",
+            "One owner",
+            "control_server.py` (the largest change)",
+        ),
+        ("One owner", "Normal stop", "One owner**"),
+        ("Normal stop", "Timeout", "Normal stop"),
+        ("Timeout", "Next file", "Timeout"),
+    ] {
+        let ra = text_rect(&rt, a);
+        let rb = text_rect(&rt, b);
+        drag(
+            &mut rt,
+            (ra[0] + 1.0, ra[1] + ra[3] / 2.0),
+            (rb[0] + rb[2] - 2.0, rb[1] + rb[3] / 2.0),
+        );
+        let sel = rt
+            .state
+            .selection
+            .clone()
+            .unwrap_or_else(|| panic!("no selection for {a}..{b}"));
+        assert!(sel.quote.starts_with(starts), "{a}..{b}: {:?}", sel.quote);
+        assert!(rt.find("branch-btn").is_some(), "Branch for {a}..{b}");
+        rt.pointer_down(5.0, 5.0);
+        rt.pointer_up(5.0, 5.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+}
+
+/// Rune writes the list items a selection covers as Markdown (`- `, `1. `,
+/// `- [x] `); those selections must still map to the source and offer
+/// Branch / Explain this.
+#[test]
+fn selections_over_whole_list_items_offer_branch() {
+    let mut rt = runtime();
+    let doc = "Intro para.\n\n- Bullet one\n- Bullet two\n\n1. First numbered\n2. Second numbered\n\n- Outer item\n  - Inner item\n\n- [ ] Task open\n- [x] Task done\n\nEnd para.";
+    rt.update(|s, _| {
+        put_list_reply(s, doc);
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    for (a, b, quote) in [
+        ("Bullet one", "Bullet one", "Bullet one"),
+        ("Bullet one", "Bullet two", "Bullet one\n- Bullet two"),
+        (
+            "First numbered",
+            "Second numbered",
+            "First numbered\n2. Second numbered",
+        ),
+        ("Outer item", "Inner item", "Outer item\n  - Inner item"),
+        ("Task open", "Task done", "Task open\n- [x] Task done"),
+    ] {
+        let ra = text_rect(&rt, a);
+        let rb = text_rect(&rt, b);
+        // From the start of one item's text to the end of another's: the
+        // whole items, markers and all.
+        drag(
+            &mut rt,
+            (ra[0] + 1.0, ra[1] + ra[3] / 2.0),
+            (rb[0] + rb[2] - 2.0, rb[1] + rb[3] / 2.0),
+        );
+        let sel = rt
+            .state
+            .selection
+            .clone()
+            .unwrap_or_else(|| panic!("no selection for {a}..{b}"));
+        assert_eq!(sel.quote, quote);
+        assert!(rt.find("branch-btn").is_some(), "Branch for {a}..{b}");
+        rt.pointer_down(5.0, 5.0);
+        rt.pointer_up(5.0, 5.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+}
+
 #[test]
 fn drag_selection_maps_to_source_and_offers_branch() {
     let mut rt = runtime();
@@ -831,6 +1009,102 @@ fn a_new_session_can_pick_claude_codes_default_over_the_settings() {
         }
         other => panic!("expected a new session, got {other:?}"),
     }
+}
+
+#[test]
+fn a_new_session_can_run_on_copilot() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("backend").is_none(),
+        "no choice when the daemon has no Copilot"
+    );
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::COPILOT.into())
+    });
+    set_setting(&mut rt, "copilot_default_model", "gpt-6.1-terra");
+    // The pill fades in and the row makes room: let it settle.
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("ultracode").is_some(), "Claude Code by default");
+    click(&mut rt, "backend");
+    assert_eq!(rt.state.new_backend.as_deref(), Some("copilot"));
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("ultracode").is_none(), "ultracode is Claude Code's");
+    click(&mut rt, "model");
+    assert!(
+        chosen(&rt, "model-gpt-6.1-terra"),
+        "Copilot's default model from Settings"
+    );
+    assert!(
+        rt.find("model-claude-opus-5-5").is_none(),
+        "no Claude Code ids"
+    );
+    click(&mut rt, "model-claude-haiku-5.5");
+    rt.update(|s, _| s.composer = rune::TextEdit::new("hi"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    match sent(&rt).last() {
+        Some(ClientMsg::NewSession {
+            backend,
+            model,
+            ultracode,
+            ..
+        }) => {
+            assert_eq!(backend.as_deref(), Some("copilot"));
+            assert_eq!(model.as_deref(), Some("claude-haiku-5.5"));
+            assert!(!ultracode);
+        }
+        other => panic!("expected a new session, got {other:?}"),
+    }
+}
+
+#[test]
+fn settings_offer_each_agents_permission_modes() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    click(&mut rt, "settings");
+    assert!(rt.find("set-default_permission_mode-auto").is_some());
+    assert!(
+        rt.find("set-copilot_permission_mode-allow-all").is_none(),
+        "no Copilot rows without the Copilot backend"
+    );
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::COPILOT.into())
+    });
+    set_setting(&mut rt, "copilot_permission_mode", "inherit");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    // Claude's modes and Copilot's, each on its own row.
+    assert!(rt.find("set-default_permission_mode-acceptEdits").is_some());
+    assert!(rt.find("set-default_permission_mode-autopilot").is_none());
+    assert!(chosen(&rt, "set-copilot_permission_mode-inherit"));
+    // Scroll the page inside the modal until the row is in view.
+    let modal = rt.presented("modal").unwrap().0;
+    let key = "set-copilot_permission_mode-autopilot";
+    for _ in 0..40 {
+        let r = rt.presented(key).map(|(r, _)| r);
+        if r.is_some_and(|r| r[1] >= modal[1] && r[1] + r[3] <= modal[1] + modal[3]) {
+            break;
+        }
+        rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -150.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    click(&mut rt, key);
+    assert!(sent(&rt).contains(&ClientMsg::SetSetting {
+        key: "copilot_permission_mode".into(),
+        value: "autopilot".into(),
+    }));
 }
 
 #[test]

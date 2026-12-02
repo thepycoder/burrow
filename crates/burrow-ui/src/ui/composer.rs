@@ -6,7 +6,7 @@
 //! here, Stop and Send.
 
 use burrow_client::view;
-use burrow_protocol::{ClientMsg, settings};
+use burrow_protocol::{ClientMsg, backends, features, settings};
 use rune::{Cursor, El, Tx, col, el, icon, row, text, text_input};
 
 use super::theme::{self as th, ty};
@@ -165,6 +165,9 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
     let placeholder = match (&s.branch, &s.new_root, busy) {
         _ if s.drop_hover => "Drop to attach the files",
         (Some(_), _, _) => "Ask about this\u{2026}",
+        (None, Some(_), _) if view::is_copilot(&s.new_session_backend()) => {
+            "What should Copilot work on?"
+        }
         (None, Some(_), _) => "What should Claude work on?",
         (None, None, true) => "Reply\u{2026} (sent when the current turn ends)",
         (None, None, false) => "Reply\u{2026}",
@@ -197,11 +200,21 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
     // session the defaults.
     let options = focus.and(s.options_thread());
     let options_thread = options.and_then(|f| s.model.thread(f));
+    let backend = match options_thread {
+        Some(th_) => th_.backend.clone(),
+        None => s.new_session_backend(),
+    };
+    let copilot = view::is_copilot(&backend);
     let (model, effort) = match options_thread {
         Some(th_) => (th_.model.clone(), th_.effort.clone()),
         None => (
             s.new_model.clone().or_else(|| {
-                let m = s.model.setting(settings::DEFAULT_MODEL);
+                let key = if copilot {
+                    settings::COPILOT_DEFAULT_MODEL
+                } else {
+                    settings::DEFAULT_MODEL
+                };
+                let m = s.model.setting(key);
                 (!m.is_empty()).then(|| m.to_string())
             }),
             s.new_effort.clone().or_else(|| {
@@ -215,11 +228,24 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
             options,
             model.as_deref(),
             effort.as_deref(),
+            copilot,
             dark,
         ));
     }
 
     let mut controls = row().w_full().gap(4.0).center_y();
+    // A new session picks its agent when the daemon offers more than one.
+    if options_thread.is_none() && s.model.has_feature(features::COPILOT) {
+        let label = if copilot { "Copilot" } else { "Claude" };
+        controls = controls.child(
+            th::pill(label, Some(&icons::AGENTS), "backend", &t)
+                .help(format!(
+                    "Runs on {}; click to switch agents",
+                    backends::label(&backend)
+                ))
+                .on_press(|s: &mut State| s.toggle_new_backend()),
+        );
+    }
     let mut pill_label = view::model_label(model.as_deref());
     if let Some(e) = view::effort_label(effort.as_deref()) {
         pill_label.push_str(" \u{00b7} ");
@@ -256,7 +282,10 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
             "Ultracode: Claude orchestrates multi-agent workflows for this thread's next turns",
         ),
     };
-    controls = controls.child(ultracode_pill(ultracode, help, narrow, &t));
+    // Ultracode is a Claude Code mode.
+    if !copilot {
+        controls = controls.child(ultracode_pill(ultracode, help, narrow, &t));
+    }
     controls = controls.child(el().grow(1.0));
     if let Some(f) = focus {
         let has_messages = s
@@ -460,7 +489,13 @@ fn ultracode_pill(on: bool, help: &str, narrow: bool, t: &th::Theme) -> El {
 /// The model and effort panel: one row per family with its versions, then
 /// the effort levels. Applies to `focus`'s next turns (branches started
 /// from it inherit it), or to the new session being written.
-fn model_menu(focus: Option<&str>, model: Option<&str>, effort: Option<&str>, dark: bool) -> El {
+fn model_menu(
+    focus: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    copilot: bool,
+    dark: bool,
+) -> El {
     let t = th::theme(dark);
     let set_model = |value: Option<&'static str>| {
         let id = focus.map(str::to_string);
@@ -509,7 +544,7 @@ fn model_menu(focus: Option<&str>, model: Option<&str>, effort: Option<&str>, da
                         .on_press(|s: &mut State| s.model_menu = false),
                 ),
         )
-        .children(model_rows(model, "model-", dark, set_model));
+        .children(model_rows(model, "model-", dark, copilot, set_model));
     let efforts = effort_row("Effort", effort, "effort-", dark, set_effort);
     panel
         .child(el().h(1.0).w_full().fill(t.separator))

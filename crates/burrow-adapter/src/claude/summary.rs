@@ -562,7 +562,9 @@ mod tests {
     /// What `scan_sessions` returned for a file before it had its own
     /// summarizer: a full parse.
     fn full_summary(path: &Path) -> SessionSummary {
-        let parsed = IncrementalReader::default().parse(path).unwrap();
+        let parsed = IncrementalReader::<super::super::transcript::LineState>::default()
+            .parse(path)
+            .unwrap();
         let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
         SessionSummary {
             session_id: path.file_stem().unwrap().to_string_lossy().into_owned(),

@@ -133,6 +133,9 @@ pub struct State {
     pub new_effort: Option<String>,
     /// Ultracode for the new root session being composed.
     pub new_ultracode: bool,
+    /// The agent for the new root session being composed; None: the
+    /// `default_backend` setting.
+    pub new_backend: Option<String>,
     /// A file drag from another app is over the conversation (drop highlight).
     pub drop_hover: bool,
     /// User message under the pointer (shows its Edit button).
@@ -219,6 +222,7 @@ impl Default for State {
             new_model: None,
             new_effort: None,
             new_ultracode: false,
+            new_backend: None,
             drop_hover: false,
             hover_msg: None,
             editing: None,
@@ -601,13 +605,16 @@ impl State {
             let model = self.new_model.take();
             let effort = self.new_effort.take();
             let ultracode = std::mem::take(&mut self.new_ultracode);
+            let backend = self.new_session_backend();
+            self.new_backend = None;
             let r = self.send(ClientMsg::NewSession {
                 cwd,
                 text,
                 model,
                 effort,
                 permission_mode: None,
-                ultracode,
+                ultracode: ultracode && !burrow_client::view::is_copilot(&backend),
+                backend: Some(backend),
             });
             self.pending_nav.push((r, AfterAck::NewRoot));
         } else if let Some(b) = self.branch.take() {
@@ -702,6 +709,7 @@ impl State {
                     effort: Some(t.and_then(|t| t.effort.clone()).unwrap_or_default()),
                     permission_mode: t.and_then(|t| t.permission_mode.clone()),
                     ultracode: t.is_some_and(|t| t.ultracode),
+                    backend: t.map(|t| t.backend.clone()),
                 }
             }
             None => return,
@@ -737,7 +745,29 @@ impl State {
         self.new_model = None;
         self.new_effort = None;
         self.new_ultracode = false;
+        self.new_backend = None;
         tx.focus("composer-input", false);
+    }
+
+    /// The agent the new root session being composed runs on.
+    pub fn new_session_backend(&self) -> String {
+        self.new_backend
+            .clone()
+            .unwrap_or_else(|| burrow_client::view::default_backend(&self.model).to_string())
+    }
+
+    /// Backend pill of a new session: Claude Code ↔ GitHub Copilot. Their
+    /// models differ, so a model picked for one is dropped.
+    pub fn toggle_new_backend(&mut self) {
+        use burrow_protocol::backends;
+        let next = if burrow_client::view::is_copilot(&self.new_session_backend()) {
+            backends::CLAUDE
+        } else {
+            backends::COPILOT
+        };
+        self.new_backend = Some(next.to_string());
+        self.new_model = None;
+        self.new_ultracode = false;
     }
 
     /// The thread whose model, effort and ultracode the composer shows and

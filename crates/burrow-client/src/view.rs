@@ -220,6 +220,73 @@ pub const EFFORTS: &[(&str, &str)] = &[
     ("max", "Max"),
 ];
 
+/// Models GitHub Copilot offers, as (id, label): the ids its
+/// `session/set_config_option` takes, in the order Copilot CLI 1.0.109
+/// listed them. Which ones an account may use depends on its plan.
+pub const COPILOT_MODELS: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("claude-sonnet-5.5", "Claude Sonnet 5.5"),
+    ("claude-fable-5.2", "Claude Fable 5.2"),
+    ("claude-opus-5.5", "Claude Opus 5.5"),
+    ("claude-haiku-5.5", "Claude Haiku 5.5"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
+    ("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+    ("gpt-5.3-codex", "GPT-5.3-Codex"),
+    ("gemini-4-argon", "Gemini 4 Argon"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ("mai-code-2", "MAI Code 2"),
+    ("mai-code-2-flash", "MAI Code 2 Flash"),
+];
+
+/// Whether `backend` (a thread's, or the `default_backend` setting) is
+/// GitHub Copilot.
+pub fn is_copilot(backend: &str) -> bool {
+    backend == burrow_protocol::backends::COPILOT
+}
+
+/// One row of [`copilot_model_groups`]: its caption, and (id, short name,
+/// full name) per model.
+pub type ModelGroup = (&'static str, Vec<(&'static str, String, &'static str)>);
+
+/// [`COPILOT_MODELS`] grouped for a picker: (caption, [(id, short name,
+/// full name)]), "Auto" first in a row of its own.
+pub fn copilot_model_groups() -> Vec<ModelGroup> {
+    const GROUPS: &[(&str, &str, &str)] = &[
+        ("", "auto", ""),
+        ("Claude", "claude-", "Claude "),
+        ("GPT", "gpt-", "GPT-"),
+        ("Gemini", "gemini-", "Gemini "),
+        ("MAI", "mai-", "MAI "),
+    ];
+    let mut out: Vec<ModelGroup> = Vec::new();
+    for (id, label) in COPILOT_MODELS {
+        let (caption, short) = GROUPS
+            .iter()
+            .find(|(_, prefix, _)| id.starts_with(prefix))
+            .map(|(c, _, lp)| (*c, label.strip_prefix(lp).unwrap_or(label)))
+            .unwrap_or(("Other", label));
+        let item = (*id, short.to_string(), *label);
+        match out.iter_mut().find(|(c, _)| *c == caption) {
+            Some((_, items)) => items.push(item),
+            None => out.push((caption, vec![item])),
+        }
+    }
+    out
+}
+
+/// The backend a new session gets: the `default_backend` setting, when the
+/// daemon offers it.
+pub fn default_backend(m: &Model) -> &'static str {
+    use burrow_protocol::{backends, features, settings};
+    if m.has_feature(features::COPILOT) && is_copilot(m.setting(settings::DEFAULT_BACKEND)) {
+        backends::COPILOT
+    } else {
+        backends::CLAUDE
+    }
+}
+
 /// "Opus 5.5", "Opus (latest)" for the bare alias, "Default model" for none.
 pub fn model_label(id: Option<&str>) -> String {
     let id = id.unwrap_or("").trim();
@@ -228,6 +295,9 @@ pub fn model_label(id: Option<&str>) -> String {
     }
     if let Some(c) = MODELS.iter().find(|c| c.id == id) {
         return format!("{} {}", c.family, c.version);
+    }
+    if let Some((_, label)) = COPILOT_MODELS.iter().find(|(m, _)| *m == id) {
+        return label.to_string();
     }
     if let Some((f, _)) = MODEL_FAMILIES
         .iter()
@@ -1103,6 +1173,33 @@ mod tests {
         assert_eq!(model_label(Some("claude-fable-5-2")), "Fable 5.2");
         assert_eq!(model_label(Some("opus")), "Opus (latest)");
         assert_eq!(model_label(Some("some-new-model")), "some-new-model");
+        assert_eq!(model_label(Some("gpt-6.1-terra")), "GPT-6.1 Terra");
+        let groups = copilot_model_groups();
+        let captions: Vec<_> = groups.iter().map(|(c, _)| *c).collect();
+        assert_eq!(captions, ["", "Claude", "GPT", "Gemini", "MAI"]);
+        assert_eq!(
+            groups[1].1[0],
+            (
+                "claude-sonnet-5.5",
+                "Sonnet 5.5".into(),
+                "Claude Sonnet 5.5"
+            )
+        );
+        assert_eq!(groups[2].1[0].1, "6.2 Sol");
+        assert_eq!(
+            groups.iter().map(|(_, v)| v.len()).sum::<usize>(),
+            COPILOT_MODELS.len()
+        );
+        // The default backend follows the setting only when the daemon has
+        // Copilot.
+        let mut m = crate::Model::default();
+        m.settings.push((
+            burrow_protocol::settings::DEFAULT_BACKEND.into(),
+            "copilot".into(),
+        ));
+        assert_eq!(default_backend(&m), "claude");
+        m.features.push(burrow_protocol::features::COPILOT.into());
+        assert_eq!(default_backend(&m), "copilot");
         assert_eq!(effort_label(Some("xhigh")), Some("Extra high"));
         assert_eq!(effort_label(None), None);
         for (f, alias) in MODEL_FAMILIES {

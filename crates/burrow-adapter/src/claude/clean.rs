@@ -60,6 +60,9 @@ pub fn clean_text(s: &str) -> Cleaned {
     let mut out = ANSI.replace_all(s, "").into_owned();
     out = DROP_BLOCKS.replace_all(&out, "").into_owned();
     out = SYSTEM_NOTIF.replace_all(&out, "").into_owned();
+    // A turn Claude Code started for a background task's result, not the
+    // user: a notice, like slash command plumbing.
+    let task_only = TASK_NOTIF.is_match(&out) && TASK_NOTIF.replace_all(&out, "").trim().is_empty();
     out = TASK_NOTIF
         .replace_all(&out, |c: &regex::Captures| {
             let inner = &c[1];
@@ -101,7 +104,7 @@ pub fn clean_text(s: &str) -> Cleaned {
     out = MANY_NL.replace_all(&out, "\n\n").into_owned();
     Cleaned {
         text: out.trim().to_string(),
-        synthetic,
+        synthetic: synthetic || task_only,
     }
 }
 
@@ -137,6 +140,14 @@ mod tests {
             "<task-notification><task-id>1</task-id><summary>Build done</summary></task-notification>",
         );
         assert_eq!(c.text, "Build done");
+        // Nothing else in the record: Claude Code's own turn, not a prompt.
+        assert!(c.synthetic);
+        // Quoted inside a real prompt, it stays part of the prompt.
+        let c = clean_text(
+            "Why did this fail?\n<task-notification><summary>Build failed</summary></task-notification>",
+        );
+        assert_eq!(c.text, "Why did this fail?\nBuild failed");
+        assert!(!c.synthetic);
     }
 
     #[test]

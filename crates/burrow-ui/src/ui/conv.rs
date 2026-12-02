@@ -436,7 +436,8 @@ fn message(
                 // of the bubble.
                 let mut c = col().w_full().gap(4.0).items_end().child(
                     row().w_full().justify_end().child(
-                        el().padding(11.0)
+                        col()
+                            .padding(11.0)
                             .px(15.0)
                             .radius(16.0)
                             .fill(t.raised)

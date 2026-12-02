@@ -1,6 +1,7 @@
 //! Read-only MCP server over stdio (SPEC §6.9): `burrowd mcp --thread <id>`.
 //!
-//! Every Burrow-launched `claude` gets it via `--mcp-config`, in addition to
+//! Every Burrow-launched agent (`claude` via `--mcp-config`, `copilot` as an
+//! ACP `mcpServers` entry) gets it, in addition to
 //! the user's own servers. Tools:
 //! * `burrow_tree()` — this thread's tree: ids, parent, quote, title, state, colour.
 //! * `burrow_read_thread(id, max_chars?)` — a thread's transcript as text.
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use burrow_adapter::AgentAdapter;
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig};
+use burrow_adapter::copilot::{CopilotAdapter, CopilotConfig};
 use burrow_protocol::{MessageKind, Role, Thread};
 use serde_json::{Value, json};
 
@@ -24,12 +26,18 @@ pub struct McpServer {
     thread_id: String,
     db_path: PathBuf,
     adapter: ClaudeAdapter,
+    copilot: CopilotAdapter,
 }
 
 const DEFAULT_MAX_CHARS: usize = 20_000;
 
 impl McpServer {
-    pub fn new(thread_id: String, data_dir: &Path, claude_config_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        thread_id: String,
+        data_dir: &Path,
+        claude_config_dir: Option<PathBuf>,
+        copilot_home: Option<PathBuf>,
+    ) -> Self {
         let cfg = ClaudeConfig {
             config_dir: claude_config_dir,
             ..ClaudeConfig::default()
@@ -38,6 +46,10 @@ impl McpServer {
             thread_id,
             db_path: data_dir.join("burrow.db"),
             adapter: ClaudeAdapter::new(cfg),
+            copilot: CopilotAdapter::new(CopilotConfig {
+                home: copilot_home,
+                ..CopilotConfig::default()
+            }),
         }
     }
 
@@ -113,8 +125,11 @@ impl McpServer {
         if t.session_id.is_empty() {
             return Ok("(this thread has not started yet)".into());
         }
-        let parsed = self
-            .adapter
+        let agent: &dyn AgentAdapter = match t.backend.as_str() {
+            burrow_protocol::backends::COPILOT => &self.copilot,
+            _ => &self.adapter,
+        };
+        let parsed = agent
             .read_session(&t.session_id, Some(Path::new(&t.cwd)))
             .await?;
         let mut out = String::new();

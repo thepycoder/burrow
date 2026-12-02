@@ -945,6 +945,34 @@ mod tests {
         assert!(p.messages_after(Some("missing")).is_none());
     }
 
+    /// A background task's result that Claude Code delivers as its own turn
+    /// (`origin.kind: task-notification`) is a notice, not the user's prompt:
+    /// no bubble, no Edit, no branching from it, and not the title.
+    #[test]
+    fn task_notification_turns_are_notices() {
+        let p = ParsedSession::parse_str(concat!(
+            r#"{"type":"user","uuid":"u1","parentUuid":null,"message":{"content":"Build it"}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"id":"m1","content":[{"type":"text","text":"Building."}]}}"#,
+            "\n",
+            r#"{"type":"user","uuid":"n1","parentUuid":"a1","origin":{"kind":"task-notification"},"promptSource":"system","message":{"content":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command \"Build\" completed (exit code 0)</summary>\n</task-notification>"}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"a2","parentUuid":"n1","message":{"id":"m2","content":[{"type":"text","text":"Installed."}]}}"#,
+            "\n",
+        ));
+        let msgs = p.messages_after(None).unwrap();
+        let n = msgs.iter().find(|m| m.uuid == "n1").unwrap();
+        assert_eq!((n.role, n.kind.clone()), (Role::User, MessageKind::Notice));
+        assert_eq!(
+            n.markdown,
+            "Background command \"Build\" completed (exit code 0)"
+        );
+        assert_eq!(p.fork_point("n1", false), Err(ForkError::NotText));
+        assert_eq!(p.title.as_deref(), Some("Build it"));
+        // Still a turn boundary: the reply after it is its own turn.
+        assert_eq!(p.fork_point("a1", false), Ok(ForkPoint::At("a1".into())));
+    }
+
     #[test]
     fn parallel_tool_calls_only_ever_extend_the_view() {
         use serde_json::json;

@@ -18,6 +18,7 @@ import {
   editTarget,
   kids,
   label,
+  resumeCommand,
   setting,
   transcript,
   unreadBelow,
@@ -305,7 +306,7 @@ A.up = () => {
 A.newRoot = (cwd, mode = "push") => {
   go({ t: S.focus, nr: cwd }, mode);
   S.newRoot = cwd;
-  S.newOpts = { model: null, effort: null, ultracode: false };
+  S.newOpts = { model: null, effort: null, ultracode: false, backend: null };
   S.branch = null;
   setSelection(null);
   conv.clear(
@@ -315,7 +316,7 @@ A.newRoot = (cwd, mode = "push") => {
       h("img", { src: "icon.svg", alt: "", width: 56, height: 56 }),
       h("h2", { text: `New session in ${folderName(cwd)}` }),
       h("p", { text: cwd }),
-      h("p.note", { text: "Claude Code runs in this folder with your usual settings, CLAUDE.md, skills and MCP servers." }),
+      h("p.note", { text: "The agent runs in this folder with your usual settings, instructions, skills and MCP servers." }),
     ),
   );
   invalidate(...ALL);
@@ -386,6 +387,7 @@ A.editSend = (text) => {
         effort: t.effort || "",
         permission_mode: t.permission_mode,
         ultracode: !!t.ultracode,
+        backend: t.backend,
       }
     : { type: "checkpoint", parent: tgt.parent, at: tgt.at, text };
   S.editing = null;
@@ -548,8 +550,8 @@ function threadMenu(body) {
     t.session_id &&
       item(
         "terminal",
-        "Copy the claude --resume command",
-        close(() => copy(`cd ${shellQuote(t.cwd)} && claude --resume ${t.session_id}`)),
+        "Copy the command that resumes it in a terminal",
+        close(() => copy(`cd ${shellQuote(t.cwd)} && ${resumeCommand(t)}`)),
       ),
   );
 }

@@ -181,21 +181,45 @@ pub(crate) fn partial_line(buf: &[u8]) -> Option<&str> {
     std::str::from_utf8(buf).ok().filter(|s| !s.is_empty())
 }
 
-struct Entry {
+/// A parse of a session file's lines that can be fed lines as they are
+/// appended and finished into a [`ParsedSession`] at any point: Claude
+/// Code's JSONL ([`LineState`]) or Copilot's `events.jsonl`.
+pub trait LineFeed: Default + Clone {
+    fn feed(&mut self, chunk: &str);
+    fn finish(&self) -> ParsedSession;
+}
+
+impl LineFeed for LineState {
+    fn feed(&mut self, chunk: &str) {
+        LineState::feed(self, chunk)
+    }
+    fn finish(&self) -> ParsedSession {
+        LineState::finish(self)
+    }
+}
+
+struct Entry<S> {
     /// The file as it was when read.
     stamp: FileStamp,
     /// Bytes consumed (always just after a newline).
     offset: u64,
-    state: LineState,
+    state: S,
     used: Instant,
 }
 
-#[derive(Default)]
-pub struct IncrementalReader {
-    entries: Mutex<HashMap<PathBuf, Entry>>,
+pub struct IncrementalReader<S = LineState> {
+    entries: Mutex<HashMap<PathBuf, Entry<S>>>,
 }
 
-impl IncrementalReader {
+impl<S> Default for IncrementalReader<S> {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<S: LineFeed> IncrementalReader<S> {
     pub fn parse(&self, path: &Path) -> std::io::Result<ParsedSession> {
         let mut file = File::open(path)?;
         let stamp = FileStamp::of(&file.metadata()?);
@@ -206,7 +230,7 @@ impl IncrementalReader {
             _ => Entry {
                 stamp,
                 offset: 0,
-                state: LineState::default(),
+                state: S::default(),
                 used: Instant::now(),
             },
         };
@@ -275,7 +299,7 @@ mod tests {
         let path = dir.path().join("s.jsonl");
         let mut f = std::fs::File::create(&path).unwrap();
         writeln!(f, "{}", rec("a", None, "first prompt")).unwrap();
-        let r = IncrementalReader::default();
+        let r = IncrementalReader::<LineState>::default();
         assert_eq!(r.parse(&path).unwrap().chain.len(), 1);
         // A half-written line is seen once complete, and not before.
         write!(f, "{}", &rec("b", Some("a"), "second")[..20]).unwrap();
@@ -313,7 +337,7 @@ mod tests {
             format!("{}\n{}", rec("a", None, "one"), rec("b", Some("a"), "two")),
         )
         .unwrap();
-        let r = IncrementalReader::default();
+        let r = IncrementalReader::<LineState>::default();
         assert_eq!(uuids(&r.parse(&path).unwrap()), ["a", "b"]);
         // Completing the line doesn't feed it twice.
         let mut f = std::fs::OpenOptions::new()
@@ -343,7 +367,9 @@ mod tests {
         bytes.extend_from_slice(rec("c", Some("b"), "ok \u{20ac}").as_bytes());
         bytes.push(b'\n');
         std::fs::write(&path, &bytes).unwrap();
-        let inc = IncrementalReader::default().parse(&path).unwrap();
+        let inc = IncrementalReader::<LineState>::default()
+            .parse(&path)
+            .unwrap();
         let full = ParsedSession::parse_str(&String::from_utf8_lossy(&bytes));
         assert_eq!(
             texts(&inc),
@@ -359,7 +385,11 @@ mod tests {
             .unwrap();
         f.write_all(&[0xff]).unwrap();
         assert_eq!(
-            uuids(&IncrementalReader::default().parse(&path).unwrap()),
+            uuids(
+                &IncrementalReader::<LineState>::default()
+                    .parse(&path)
+                    .unwrap()
+            ),
             ["a", "b", "c"]
         );
     }
@@ -385,11 +415,13 @@ mod tests {
         assert_eq!(uuids(&full), ["a", "b", "c", "d"]);
         // Whole file at once.
         std::fs::write(&path, &all).unwrap();
-        let once = IncrementalReader::default().parse(&path).unwrap();
+        let once = IncrementalReader::<LineState>::default()
+            .parse(&path)
+            .unwrap();
         assert_eq!(texts(&once), texts(&full));
         // Appended in pieces cut mid-line, including inside multi-byte
         // characters; every answer matches a full parse of what is there.
-        let r = IncrementalReader::default();
+        let r = IncrementalReader::<LineState>::default();
         let mut f = std::fs::File::create(&path).unwrap();
         let bytes = all.as_bytes();
         let euro = all.find('\u{20ac}').unwrap();
@@ -421,7 +453,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");
         std::fs::write(&path, format!("{}\n", rec("a", None, "one"))).unwrap();
-        let r = IncrementalReader::default();
+        let r = IncrementalReader::<LineState>::default();
         assert_eq!(texts(&r.parse(&path).unwrap()), ["one"]);
         // Same inode and size, new content and mtime.
         let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();

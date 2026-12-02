@@ -32,6 +32,44 @@ export const FAMILIES = [
   ["Sonnet", "sonnet"],
   ["Haiku", "haiku"],
 ];
+/** [id, label]: the models GitHub Copilot offers (view::COPILOT_MODELS). */
+export const COPILOT_MODELS = [
+  ["auto", "Auto"],
+  ["claude-sonnet-5.5", "Claude Sonnet 5.5"],
+  ["claude-fable-5.2", "Claude Fable 5.2"],
+  ["claude-opus-5.5", "Claude Opus 5.5"],
+  ["claude-haiku-5.5", "Claude Haiku 5.5"],
+  ["gpt-6.2-sol", "GPT-6.2 Sol"],
+  ["gpt-6.2-astra", "GPT-6.2 Astra"],
+  ["gpt-6.1-terra", "GPT-6.1 Terra"],
+  ["gpt-6-luna", "GPT-6 Luna"],
+  ["gpt-5.3-codex", "GPT-5.3-Codex"],
+  ["gemini-4-argon", "Gemini 4 Argon"],
+  ["gemini-3.8-flash", "Gemini 3.8 Flash"],
+  ["mai-code-2", "MAI Code 2"],
+  ["mai-code-2-flash", "MAI Code 2 Flash"],
+];
+/** [caption, id prefix, label prefix] (view::copilot_model_groups). */
+const COPILOT_GROUPS = [
+  ["", "auto", ""],
+  ["Claude", "claude-", "Claude "],
+  ["GPT", "gpt-", "GPT-"],
+  ["Gemini", "gemini-", "Gemini "],
+  ["MAI", "mai-", "MAI "],
+];
+/** [[caption, [[id, short, label]]]], "Auto" first on its own. */
+export function copilotGroups() {
+  const out = [];
+  for (const [id, label] of COPILOT_MODELS) {
+    const g = COPILOT_GROUPS.find(([, p]) => id.startsWith(p));
+    const caption = g ? g[0] : "Other";
+    const short = g && label.startsWith(g[2]) ? label.slice(g[2].length) : label;
+    let row = out.find((r) => r[0] === caption);
+    if (!row) out.push((row = [caption, []]));
+    row[1].push([id, short, label]);
+  }
+  return out;
+}
 export const EFFORTS = [
   ["low", "Low"],
   ["medium", "Medium"],
@@ -483,8 +521,35 @@ export function modelLabel(id) {
   if (!id) return "Default model";
   const m = MODELS.find((x) => x[0] === id);
   if (m) return `${m[1]} ${m[2]}`;
+  const c = COPILOT_MODELS.find((x) => x[0] === id);
+  if (c) return c[1];
   const f = FAMILIES.find((x) => x[1] === id.toLowerCase());
   return f ? `${f[0]} (latest)` : id;
 }
+
+/** The agent new sessions run on (view::default_backend). */
+export const defaultBackend = () =>
+  hasFeature("copilot") && setting("default_backend") === "copilot" ? "copilot" : "claude";
+export const backendLabel = (b) => (b === "copilot" ? "GitHub Copilot" : "Claude Code");
+/** Each agent's permission modes, [value, label] (backends::permission_modes). */
+export const PERMISSION_MODES = {
+  claude: [
+    ["inherit", "Claude's default"],
+    ["default", "Ask"],
+    ["acceptEdits", "Accept edits"],
+    ["auto", "Auto"],
+    ["plan", "Plan"],
+  ],
+  copilot: [
+    ["inherit", "Copilot's default"],
+    ["manual", "Ask"],
+    ["accept-edits", "Accept edits"],
+    ["allow-all", "Allow all"],
+    ["plan", "Plan"],
+    ["autopilot", "Autopilot"],
+  ],
+};
+/** The command that continues a session in a terminal. */
+export const resumeCommand = (t) => `${t.backend === "copilot" ? "copilot" : "claude"} --resume ${t.session_id}`;
 
 export const effortLabel = (e) => EFFORTS.find((x) => x[0] === e)?.[1] ?? null;

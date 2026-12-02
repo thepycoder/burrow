@@ -345,6 +345,7 @@ async fn html_only_for_connections_that_ask() {
             effort: None,
             permission_mode: Some("auto".into()),
             ultracode: false,
+            backend: None,
         })
         .await;
     let thread = web
@@ -434,6 +435,7 @@ async fn query_parameters_turn_on_html_and_compression() {
         .send(ClientMsg::NewSession {
             cwd: h.cwd.display().to_string(),
             text: format!("{filler}[[reply:A *short* answer.]]"),
+            backend: None,
             model: None,
             effort: None,
             permission_mode: Some("auto".into()),

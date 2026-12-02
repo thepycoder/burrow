@@ -50,6 +50,15 @@ same machine.
   data fell from 6.5 MB to 0.7 MB. Whole-process RSS in this replay stayed
   close to 120 MiB on both builds.
 
+## GitHub Copilot backend (2026-12-02)
+
+Threads can run on the GitHub Copilot CLI instead of Claude Code (SPEC D15). Everything is in [docs/COPILOT.md](docs/COPILOT.md): setup, how each Burrow feature maps onto ACP, the limits, and the tests (`BURROW_REAL_COPILOT=1` runs the adapter against the real CLI).
+
+- Adapter: `burrow-adapter/src/copilot/` (`acp.rs` driver, `events.rs` parser, `fork.rs` fork writer, `mod.rs` store and launch). `claude::incremental::IncrementalReader` is generic over a `LineFeed` now, so both parsers read session files incrementally.
+- Daemon: `Daemon::agent(backend)` picks the adapter per thread. `DaemonConfig::copilot` is `None` except in `burrowd serve` (`--copilot-bin`, `--no-copilot`, `[copilot]` in config.toml), so tests never read `~/.copilot`. Copilot sessions are mirrored and watched like Claude's.
+- Protocol: `NewSession.backend`, `features::COPILOT`, settings `default_backend` and `copilot_default_model`, `backends::{label, resume_command}`.
+- UIs: a Claude/Copilot pill on a new session's composer, Copilot's models in the pickers (`view::COPILOT_MODELS`, mirrored in `web/model.js`), Settings rows, no Ultracode for Copilot threads, `copilot --resume` in "copy resume command".
+
 ## Layout
 
 | Crate | What | Tests |
