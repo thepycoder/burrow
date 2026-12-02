@@ -22,6 +22,13 @@ pub fn summarize_tool_input(name: &str, input: &Value) -> String {
         "WebSearch" => "query",
         "Task" | "Agent" => "description",
         "TodoWrite" => "",
+        // GitHub Copilot CLI's own tools.
+        "bash" | "powershell" | "write_bash" => "command",
+        "view" | "edit" | "create" | "str_replace_editor" | "str_replace" | "insert" => "path",
+        "grep" | "glob" | "rg" => "pattern",
+        "web_fetch" | "fetch" => "url",
+        "web_search" => "query",
+        "task" => "description",
         _ => "",
     };
     let detail = input

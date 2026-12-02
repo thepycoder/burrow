@@ -40,6 +40,7 @@ Why: one answer usually raises several follow-up questions that go in different 
 | D11 | Any text (assistant's or user's own) can be highlighted. **One thread per passage**; overlapping selections are refused. | Keep UX simple; revisit if needed. |
 | D12 | No OS notifications. In-app cues + an optional subtle sound (never the only cue). | |
 | D14 | **Mirror Claude Code**: every Claude Code session shows in Burrow, grouped by project, and stays in sync (setting, on by default). (Added 2026-12-01.) | Switching between Claude Code and Burrow should be instant, with no import step. |
+| D15 | **GitHub Copilot backend**: a thread runs on Claude Code or the Copilot CLI (`Thread.backend`), chosen per new session (setting `default_backend`); branches keep their parent's. Copilot is driven over ACP (`copilot --acp`), and forks are written as Copilot's own `/fork` writes them. (Added 2026-12-02, see `docs/COPILOT.md`.) | The user wanted Copilot's models and quota for branching; the adapter trait (§5) made it a second implementation. |
 | D13 | **Checkpoint branches**: a fork with no highlight, taken at the end of a turn (normally the latest). The parent stays as it is; any number of checkpoints may share one turn. (Added 2026-12-01.) | A reply often reaches a good overview state. Branching off in several directions from there keeps that reply as an index of the work so far. |
 
 ## 3. Architecture

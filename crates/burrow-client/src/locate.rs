@@ -75,6 +75,12 @@ impl Projection {
                     }
                 }
                 Event::SoftBreak | Event::HardBreak => push(&mut p, ' ', range),
+                // A nested list starts right after its parent item's text,
+                // with no paragraph end between them in a tight list; Rune
+                // shows (and selects) them on separate lines.
+                Event::Start(Tag::List(_) | Tag::Item) => {
+                    push(&mut p, ' ', range.start..range.start)
+                }
                 Event::End(
                     TagEnd::Paragraph
                     | TagEnd::Heading(_)
@@ -112,7 +118,67 @@ fn normalize(s: &str) -> Vec<char> {
 
 /// Source byte range of a selection whose rendered text is `selected`.
 /// Returns `None` if the text can't be found.
+///
+/// Rune writes the list items a selection covers as Markdown, each line
+/// that starts an item beginning with its marker (`- `, `1. `, `  - `,
+/// `- [x] `). Markers aren't visible text, so such a selection is matched
+/// again without them; the text as given is tried first, so a code line
+/// that really starts with `- ` still matches as it is.
 pub fn locate(src: &str, selected: &str, hint: Option<usize>) -> Option<Range<usize>> {
+    locate_text(src, selected, hint).or_else(|| {
+        let bare = strip_list_markers(selected)?;
+        locate_text(src, &bare, hint)
+    })
+}
+
+/// `selected` without the list (and quote) markers at the start of its
+/// lines; `None` when it has none.
+fn strip_list_markers(selected: &str) -> Option<String> {
+    let mut changed = false;
+    let lines: Vec<&str> = selected
+        .split('\n')
+        .map(|line| match strip_marker(line) {
+            Some(rest) => {
+                changed = true;
+                rest
+            }
+            None => line,
+        })
+        .collect();
+    changed.then(|| lines.join("\n"))
+}
+
+/// What follows a line's quote and list markers (`> `, `- `, `* `, `+ `,
+/// `12. `, `3) `, then an optional task box `[ ] ` / `[x] `).
+fn strip_marker(line: &str) -> Option<&str> {
+    let mut t = line.trim_start();
+    let mut quoted = false;
+    while let Some(rest) = t.strip_prefix("> ") {
+        t = rest.trim_start();
+        quoted = true;
+    }
+    let item = if let Some(rest) = t.strip_prefix(['-', '*', '+']) {
+        rest.strip_prefix(' ')
+    } else {
+        let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+        (1..=9)
+            .contains(&digits)
+            .then(|| t[digits..].strip_prefix(['.', ')']))
+            .flatten()
+            .and_then(|rest| rest.strip_prefix(' '))
+    };
+    match item {
+        Some(rest) => Some(
+            ["[ ] ", "[x] ", "[X] "]
+                .iter()
+                .find_map(|b| rest.strip_prefix(b))
+                .unwrap_or(rest),
+        ),
+        None => quoted.then_some(t),
+    }
+}
+
+fn locate_text(src: &str, selected: &str, hint: Option<usize>) -> Option<Range<usize>> {
     let needle = normalize(selected);
     if needle.is_empty() {
         return None;
@@ -248,6 +314,57 @@ mod tests {
         assert!(r.is_none(), "link URL is not visible text");
         let r = locate(DOC, "link.\nFirst point", None).unwrap();
         assert_eq!(q(DOC, r), "link](https://example.com).\n\n- First point");
+    }
+
+    /// A tight list (no blank lines) nests without a paragraph between an
+    /// item's text and its sublist; the selection (as Rune reported it)
+    /// has a line break there.
+    #[test]
+    fn tight_nested_lists() {
+        let src = "Suggested reading order:\n\n1. `control_server.py` (the largest change)\n   - **One owner**: a single manager thread.\n   - Timeout: see `--cleanup-timeout`.\n2. Next file\n";
+        let sel =
+            "1. control_server.py (the largest change)\n   - One owner: a single manager thread.";
+        let r = locate(src, sel, None).unwrap();
+        assert_eq!(
+            q(src, r),
+            "control_server.py` (the largest change)\n   - **One owner**: a single manager thread."
+        );
+        let sel = "   - Timeout: see --cleanup-timeout.\n2. Next file";
+        let r = locate(src, sel, None).unwrap();
+        assert_eq!(q(src, r), "Timeout: see `--cleanup-timeout`.\n2. Next file");
+        let r = locate("- Outer\n  - Inner\n", "- Outer\n  - Inner", None).unwrap();
+        assert_eq!(q("- Outer\n  - Inner\n", r), "Outer\n  - Inner");
+    }
+
+    /// Rune's selection text for whole list items carries their Markdown
+    /// markers (strings as Rune reported them).
+    #[test]
+    fn list_markers_in_the_selection() {
+        let r = locate(DOC, "- First point", None).unwrap();
+        assert_eq!(q(DOC, r), "First point");
+        let r = locate(DOC, "First point\n- Second po", None).unwrap();
+        assert_eq!(q(DOC, r), "First point\n- Second po");
+        let src = "Intro.\n\n1. First numbered\n2. Second numbered\n\n- Outer item\n  - Inner item\n\n- [ ] Task open\n- [x] Task done\n\n> Quoted line\n> and more\n";
+        for (sel, want) in [
+            (
+                "1. First numbered\n2. Second numbered",
+                "First numbered\n2. Second numbered",
+            ),
+            ("- Outer item\n  - Inner item", "Outer item\n  - Inner item"),
+            (
+                "- [ ] Task open\n- [x] Task done",
+                "Task open\n- [x] Task done",
+            ),
+            ("> Quoted line\n> and more", "Quoted line\n> and more"),
+        ] {
+            let r = locate(src, sel, None).unwrap_or_else(|| panic!("{sel:?}"));
+            assert_eq!(q(src, r), want, "{sel:?}");
+        }
+        // Text that really has a marker matches as it is.
+        let code = "```\n- not a list\n```\n\n- a list";
+        let r = locate(code, "- not a list", None).unwrap();
+        assert_eq!(q(code, r), "- not a list");
+        assert!(locate(DOC, "- Nowhere", None).is_none());
     }
 
     #[test]

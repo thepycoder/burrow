@@ -1,0 +1,660 @@
+//! GitHub Copilot CLI adapter: drives the unmodified `copilot` binary as an
+//! Agent Client Protocol server (`copilot --acp`, [`acp`]) and reads its
+//! session store `<COPILOT_HOME>/session-state/<id>/events.jsonl`
+//! ([`events`]).
+//!
+//! What maps how (see also `docs/COPILOT.md`):
+//! * New session: `session/new`; the id comes back from the CLI and reaches
+//!   the daemon as [`crate::AgentEvent::SessionIdAssigned`].
+//! * Resume: `session/load` (its replay of the history is skipped).
+//! * Fork at a record: ACP has none, so the adapter writes the fork's folder
+//!   itself, as Copilot's own `/fork` does ([`fork`]), then loads it.
+//! * Model and effort: `session/set_config_option` (`model`,
+//!   `reasoning_effort`), at launch and live.
+//! * Permission modes are Copilot's own
+//!   (`burrow_protocol::backends::permission_modes("copilot")`): `inherit`
+//!   leaves Copilot's settings alone; `manual` asks through Burrow (Copilot
+//!   itself lets read-only commands through); `accept-edits` also asks, but
+//!   Burrow approves edit requests; `allow-all` turns on Copilot's
+//!   `allow_all`; `plan` and `autopilot` are Copilot's session modes. See
+//!   [`permissions`]. Copilot's "assisted approval" isn't available over
+//!   ACP.
+//!
+//! Like the Claude adapter, this never reads or proxies the user's GitHub
+//! token: it only runs the binary with the user's own sign-in.
+
+pub mod acp;
+pub mod events;
+pub mod fork;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use crate::claude::incremental::IncrementalReader;
+use crate::claude::transcript::ParsedSession;
+use crate::{AgentAdapter, BackendStatus, Launch, LiveSession, RunOpts, SessionSummary};
+use events::{EventLines, Workspace, parse_workspace, prompt_title};
+
+/// A file as it was when summarized (inode, size, mtime): a cached summary
+/// is valid while this is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let ino = std::os::unix::fs::MetadataExt::ino(meta);
+        #[cfg(not(unix))]
+        let ino = 0;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i128);
+        Self {
+            ino,
+            size: meta.len(),
+            mtime_ns,
+        }
+    }
+}
+
+/// The backend name in Burrow's threads and protocol.
+pub const BACKEND: &str = "copilot";
+
+/// Oldest `copilot` this was checked against (ACP with `session/load` and
+/// `session/set_config_option`).
+pub const MIN_VERSION: (u32, u32, u32) = (1, 0, 100);
+
+/// Shown when `copilot` isn't signed in.
+pub const SIGN_IN_PROBLEM: &str = "The GitHub Copilot CLI isn't signed in, so Burrow can't run Copilot turns. Run `copilot login` in a terminal (or start `copilot` and type /login), then send your message again.";
+
+#[derive(Debug, Clone)]
+pub struct CopilotConfig {
+    /// `copilot` binary (`BURROW_COPILOT_BIN`, else `copilot` on PATH, else
+    /// the copy `gh copilot` downloads).
+    pub bin: PathBuf,
+    /// Overrides `$COPILOT_HOME` / `~/.copilot` for the store, and is passed
+    /// to the child as `COPILOT_HOME`.
+    pub home: Option<PathBuf>,
+    /// Extra environment for the child.
+    pub extra_env: Vec<(String, String)>,
+}
+
+impl Default for CopilotConfig {
+    fn default() -> Self {
+        Self {
+            bin: std::env::var_os("BURROW_COPILOT_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_bin),
+            home: None,
+            extra_env: Vec::new(),
+        }
+    }
+}
+
+/// `copilot` on PATH, else the copy `gh copilot` downloads
+/// (`~/.local/share/gh/copilot/copilot`), else the bare name.
+fn default_bin() -> PathBuf {
+    if let Some(p) = which("copilot") {
+        return p;
+    }
+    if let Some(d) = dirs::data_dir() {
+        let gh = d.join("gh").join("copilot").join("copilot");
+        if gh.is_file() {
+            return gh;
+        }
+    }
+    PathBuf::from("copilot")
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// "GitHub Copilot CLI 1.0.109." → (1, 0, 109).
+pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+    crate::claude::parse_version(s)
+}
+
+/// A session's list entry, cached with the state of its files.
+struct CachedEntry {
+    events: FileStamp,
+    workspace: Option<FileStamp>,
+    summary: SessionSummary,
+}
+
+pub struct CopilotAdapter {
+    pub cfg: CopilotConfig,
+    reader: std::sync::Arc<IncrementalReader<EventLines>>,
+    summaries: Mutex<HashMap<PathBuf, CachedEntry>>,
+}
+
+impl CopilotAdapter {
+    pub fn new(mut cfg: CopilotConfig) -> Self {
+        if cfg.bin.components().count() > 1
+            && let Ok(abs) = std::fs::canonicalize(&cfg.bin)
+        {
+            cfg.bin = abs;
+        }
+        Self {
+            cfg,
+            reader: Default::default(),
+            summaries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn home(&self) -> PathBuf {
+        if let Some(d) = &self.cfg.home {
+            return d.clone();
+        }
+        if let Some(d) = std::env::var_os("COPILOT_HOME").filter(|d| !d.is_empty()) {
+            return PathBuf::from(d);
+        }
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".copilot")
+    }
+
+    /// `<home>/session-state`: one folder per session.
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.home().join("session-state")
+    }
+
+    fn is_valid_session_id(id: &str) -> bool {
+        (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }
+
+    fn base_command(&self) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&self.cfg.bin);
+        if let Some(h) = &self.cfg.home {
+            cmd.env("COPILOT_HOME", h);
+        }
+        for (k, v) in &self.cfg.extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    /// Arguments of `copilot --acp` for a launch. MCP servers go in as
+    /// `--additional-mcp-config @file`: Copilot reads Claude Code's
+    /// `{"mcpServers": …}` files as they are, while 1.0.109 ignores the
+    /// servers ACP's `session/new` passes (checked: it never starts them).
+    pub fn args(&self, opts: &RunOpts) -> Vec<String> {
+        let mut a: Vec<String> = ["--acp", "--no-auto-update", "--no-ask-user"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for d in &opts.add_dirs {
+            a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
+        }
+        for c in &opts.mcp_configs {
+            a.extend([
+                "--additional-mcp-config".into(),
+                format!("@{}", c.to_string_lossy()),
+            ]);
+        }
+        a
+    }
+
+    async fn run_capture(&self, args: &[&str]) -> Option<(bool, String)> {
+        let mut cmd = self.base_command();
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        Some((out.status.success(), text))
+    }
+
+    /// Whether the CLI has a sign-in to use: a token in the environment, a
+    /// model provider of the user's own, or a signed-in user in its
+    /// `config.json`. `None` when that can't be told.
+    pub fn signed_in(&self) -> Option<bool> {
+        let env = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        if [
+            "COPILOT_GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "COPILOT_PROVIDER_BASE_URL",
+        ]
+        .iter()
+        .any(|k| env(k))
+        {
+            return Some(true);
+        }
+        let raw = std::fs::read_to_string(self.home().join("config.json")).ok()?;
+        // JSON with `//` comment lines.
+        let json: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let v: Value = serde_json::from_str(&json).ok()?;
+        Some(
+            v.get("lastLoggedInUser")
+                .is_some_and(|u| u.is_object() || u.is_string()),
+        )
+    }
+
+    fn workspace(dir: &Path) -> Workspace {
+        std::fs::read_to_string(dir.join("workspace.yaml"))
+            .map(|r| parse_workspace(&r))
+            .unwrap_or_default()
+    }
+
+    /// Every session with its title, folder, last activity and prompt count,
+    /// newest first (blocking: it reads the event files that changed since
+    /// the last scan, only their new lines when they grew).
+    pub fn scan_sessions(&self) -> Vec<SessionSummary> {
+        let dir = self.sessions_dir();
+        let mut found: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let events = e.path().join("events.jsonl");
+                if Self::is_valid_session_id(&name) && events.is_file() {
+                    found.push(events);
+                }
+            }
+        }
+        let mut cache = self.summaries.lock().unwrap();
+        cache.retain(|p, _| found.contains(p));
+        let mut out = Vec::new();
+        for events in found {
+            let Ok(meta) = std::fs::metadata(&events) else {
+                continue;
+            };
+            let stamp = FileStamp::of(&meta);
+            let session_dir = events.parent().unwrap().to_path_buf();
+            let ws_stamp = std::fs::metadata(session_dir.join("workspace.yaml"))
+                .ok()
+                .map(|m| FileStamp::of(&m));
+            if let Some(c) = cache.get(&events)
+                && c.events == stamp
+                && c.workspace == ws_stamp
+            {
+                out.push(c.summary.clone());
+                continue;
+            }
+            let ws = Self::workspace(&session_dir);
+            if ws.client_name.as_deref() == Some(fork::THROWAWAY_CLIENT) {
+                continue;
+            }
+            let Ok(parsed) = self.reader.parse(&events) else {
+                continue;
+            };
+            let summary = summarize(&session_dir, &events, &parsed, &ws);
+            cache.insert(
+                events,
+                CachedEntry {
+                    events: stamp,
+                    workspace: ws_stamp,
+                    summary: summary.clone(),
+                },
+            );
+            out.push(summary);
+        }
+        out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+        out
+    }
+
+    /// The session a path under [`Self::sessions_dir`] belongs to, when a
+    /// change there can change its transcript or title
+    /// (`<id>/events.jsonl`, `<id>/workspace.yaml`).
+    pub fn session_of_path(&self, path: &Path) -> Option<String> {
+        let rel = path.strip_prefix(self.sessions_dir()).ok()?;
+        let mut parts = rel.components();
+        let id = parts.next()?.as_os_str().to_string_lossy().into_owned();
+        let file = parts.next()?.as_os_str().to_string_lossy().into_owned();
+        (parts.next().is_none()
+            && Self::is_valid_session_id(&id)
+            && (file == "events.jsonl" || file == "workspace.yaml"))
+            .then_some(id)
+    }
+}
+
+/// The list entry of one session.
+fn summarize(dir: &Path, events: &Path, parsed: &ParsedSession, ws: &Workspace) -> SessionSummary {
+    let session_id = ws
+        .id
+        .clone()
+        .or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    SessionSummary {
+        session_id,
+        cwd: ws
+            .cwd
+            .clone()
+            .or_else(|| parsed.cwd.clone())
+            .unwrap_or_default(),
+        title: title_of(parsed, ws).unwrap_or_else(|| "Untitled".into()),
+        updated_at: parsed.updated_at.max(ws.updated_at.unwrap_or(0)),
+        message_count: parsed.prompt_count() as u32,
+        path: events.to_path_buf(),
+    }
+}
+
+/// A session's title: its name when the user gave one, else its first
+/// prompt (Copilot names sessions after it too, untrimmed).
+fn title_of(parsed: &ParsedSession, ws: &Workspace) -> Option<String> {
+    let named = ws.name.as_deref().map(prompt_title);
+    if ws.user_named {
+        named.or_else(|| parsed.title.clone())
+    } else {
+        parsed.title.clone().or(named)
+    }
+}
+
+/// What a thread's permission mode asks of Copilot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Permissions {
+    /// `allow_all` on or off; `None`: as the session or settings have it.
+    pub allow_all: Option<bool>,
+    /// The session mode to set; `None`: as it is.
+    pub mode: Option<&'static str>,
+    /// Burrow approves edit requests itself.
+    pub accept_edits: bool,
+}
+
+/// A thread's permission mode, one of
+/// `burrow_protocol::backends::permission_modes("copilot")`. Claude Code's
+/// names, which a thread may carry from older versions or a client that
+/// sends them, mean their nearest Copilot mode; anything unknown asks.
+pub fn permissions(mode: Option<&str>) -> Permissions {
+    let p = |allow_all, mode, accept_edits| Permissions {
+        allow_all,
+        mode: Some(mode),
+        accept_edits,
+    };
+    match mode {
+        None | Some("" | "inherit") => Permissions::default(),
+        Some("allow-all" | "bypassPermissions" | "dontAsk") => {
+            p(Some(true), acp::MODE_AGENT, false)
+        }
+        Some("plan") => p(Some(false), acp::MODE_PLAN, false),
+        // Autopilot turns allow-all on itself.
+        Some("autopilot") => p(None, acp::MODE_AUTOPILOT, false),
+        Some("accept-edits" | "acceptEdits") => p(Some(false), acp::MODE_AGENT, true),
+        // "manual"; Claude Code's "default" and "auto".
+        Some(_) => p(Some(false), acp::MODE_AGENT, false),
+    }
+}
+
+#[async_trait]
+impl AgentAdapter for CopilotAdapter {
+    fn backend(&self) -> &'static str {
+        BACKEND
+    }
+
+    async fn check(&self) -> BackendStatus {
+        let mut st = BackendStatus {
+            version: None,
+            version_ok: false,
+            missing_flags: vec![],
+            logged_in: None,
+            problems: vec![],
+        };
+        match self.run_capture(&["--version"]).await {
+            Some((true, out)) => {
+                let first = out.lines().next().unwrap_or("").trim().to_string();
+                let v = parse_version(&first);
+                st.version = Some(first.clone());
+                st.version_ok = v.is_some_and(|v| v >= MIN_VERSION);
+                if !st.version_ok {
+                    st.problems.push(format!(
+                        "copilot {first} is too old; Burrow needs >= {}.{}.{} (run `copilot update`)",
+                        MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
+                    ));
+                }
+            }
+            _ => st.problems.push(format!(
+                "could not run `{} --version`; install the GitHub Copilot CLI (`npm install -g @github/copilot`, or `gh copilot`) or set BURROW_COPILOT_BIN",
+                self.cfg.bin.display()
+            )),
+        }
+        if st.version.is_some()
+            && let Some((_, help)) = self.run_capture(&["--help"]).await
+            && !help.contains("--acp")
+        {
+            st.missing_flags.push("--acp".into());
+            st.problems
+                .push("this copilot has no --acp (Agent Client Protocol) mode".into());
+        }
+        st.logged_in = self.signed_in();
+        if st.logged_in == Some(false) {
+            st.problems.push(SIGN_IN_PROBLEM.into());
+        }
+        st
+    }
+
+    async fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
+        Ok(self.scan_sessions())
+    }
+
+    fn locate(&self, session_id: &str, _cwd_hint: Option<&Path>) -> Option<PathBuf> {
+        if !Self::is_valid_session_id(session_id) {
+            return None;
+        }
+        let p = self.sessions_dir().join(session_id).join("events.jsonl");
+        p.is_file().then_some(p)
+    }
+
+    async fn read_session(
+        &self,
+        session_id: &str,
+        cwd_hint: Option<&Path>,
+    ) -> anyhow::Result<ParsedSession> {
+        let path = self.locate(session_id, cwd_hint).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Copilot session {session_id} not found in {}",
+                self.sessions_dir().display()
+            )
+        })?;
+        let dir = path.parent().unwrap().to_path_buf();
+        let reader = self.reader.clone();
+        let (mut parsed, ws) = tokio::task::spawn_blocking(move || {
+            reader.parse(&path).map(|p| (p, Self::workspace(&dir)))
+        })
+        .await??;
+        parsed.title = title_of(&parsed, &ws);
+        if parsed.cwd.is_none() {
+            parsed.cwd = ws.cwd;
+        }
+        Ok(parsed)
+    }
+
+    async fn launch(
+        &self,
+        cwd: &Path,
+        launch: Launch,
+        opts: RunOpts,
+    ) -> anyhow::Result<LiveSession> {
+        let (open, delete_on_exit) = match &launch {
+            Launch::New => (acp::Open::New, None),
+            Launch::Resume { session_id } => (acp::Open::Load(session_id.clone()), None),
+            Launch::Fork {
+                parent_session_id,
+                at_uuid,
+            } => {
+                let new_id = opts
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let state = self.sessions_dir();
+                let (p, a, n) = (parent_session_id.clone(), at_uuid.clone(), new_id.clone());
+                let client = if opts.no_persist {
+                    fork::THROWAWAY_CLIENT
+                } else {
+                    fork::CLIENT
+                };
+                let dir = tokio::task::spawn_blocking(move || {
+                    fork::write_fork(&state, &p, &a, &n, client)
+                })
+                .await??;
+                (acp::Open::Load(new_id), opts.no_persist.then_some(dir))
+            }
+        };
+        let perms = permissions(opts.permission_mode.as_deref());
+        let mut cmd = self.base_command();
+        let args = self.args(&opts);
+        tracing::debug!(bin = %self.cfg.bin.display(), ?args, cwd = %cwd.display(), ?launch, "launching copilot");
+        cmd.args(&args);
+        let plan_ = acp::LaunchPlan {
+            cmd,
+            cwd: cwd.to_path_buf(),
+            open,
+            mcp_servers: Vec::new(),
+            options: acp::SessionOptions {
+                model: opts.model.clone(),
+                effort: opts.effort.clone(),
+                allow_all: perms.allow_all,
+                mode: perms.mode.map(str::to_string),
+                accept_edits: perms.accept_edits,
+            },
+            delete_on_exit: delete_on_exit.clone(),
+        };
+        let r = acp::launch(plan_).await;
+        if r.is_err()
+            && let Some(dir) = delete_on_exit
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_and_permission_modes() {
+        assert_eq!(
+            parse_version("GitHub Copilot CLI 1.0.109."),
+            Some((1, 0, 109))
+        );
+        assert!(parse_version("GitHub Copilot CLI 1.0.109.").unwrap() >= MIN_VERSION);
+        use burrow_protocol::backends;
+        let p = |m| permissions(Some(m));
+        // Copilot's own modes, as the UIs offer them.
+        for (m, _) in backends::permission_modes(backends::COPILOT) {
+            let want = match *m {
+                "inherit" => Permissions::default(),
+                "manual" => Permissions {
+                    allow_all: Some(false),
+                    mode: Some(acp::MODE_AGENT),
+                    accept_edits: false,
+                },
+                "accept-edits" => Permissions {
+                    allow_all: Some(false),
+                    mode: Some(acp::MODE_AGENT),
+                    accept_edits: true,
+                },
+                "allow-all" => Permissions {
+                    allow_all: Some(true),
+                    mode: Some(acp::MODE_AGENT),
+                    accept_edits: false,
+                },
+                "plan" => Permissions {
+                    allow_all: Some(false),
+                    mode: Some(acp::MODE_PLAN),
+                    accept_edits: false,
+                },
+                "autopilot" => Permissions {
+                    allow_all: None,
+                    mode: Some(acp::MODE_AUTOPILOT),
+                    accept_edits: false,
+                },
+                other => panic!("no test for Copilot mode {other}"),
+            };
+            assert_eq!(p(m), want, "{m}");
+        }
+        assert_eq!(permissions(None), Permissions::default());
+        // Claude Code's names map to their nearest Copilot mode.
+        assert_eq!(p("bypassPermissions"), p("allow-all"));
+        assert_eq!(p("acceptEdits"), p("accept-edits"));
+        assert_eq!(p("auto"), p("manual"));
+        assert_eq!(p("default"), p("manual"));
+    }
+
+    #[test]
+    fn args() {
+        let a = CopilotAdapter::new(CopilotConfig {
+            bin: "copilot".into(),
+            ..Default::default()
+        });
+        let args = a.args(&RunOpts {
+            add_dirs: vec!["/data/uploads".into()],
+            mcp_configs: vec!["/data/mcp/T.json".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            args.join(" "),
+            "--acp --no-auto-update --no-ask-user --add-dir /data/uploads --additional-mcp-config @/data/mcp/T.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn store_listing_and_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = CopilotAdapter::new(CopilotConfig {
+            bin: "copilot".into(),
+            home: Some(tmp.path().to_path_buf()),
+            extra_env: vec![],
+        });
+        let id = "0d212036-3690-49d0-9bff-0be9a147847b";
+        let dir = a.sessions_dir().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("events.jsonl"), events::tests::sample()).unwrap();
+        std::fs::write(
+            dir.join("workspace.yaml"),
+            format!("id: {id}\ncwd: /w/p/\nname: My chat\nuser_named: true\n"),
+        )
+        .unwrap();
+        // Not sessions: a stray file, a folder without events.
+        std::fs::create_dir_all(a.sessions_dir().join("not-a-session-dir!")).unwrap();
+        std::fs::create_dir_all(a.sessions_dir().join("11111111-2222")).unwrap();
+        let list = a.scan_sessions();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, id);
+        assert_eq!(list[0].cwd, "/w/p");
+        assert_eq!(list[0].title, "My chat");
+        assert_eq!(list[0].message_count, 2);
+        // Cached until a file changes.
+        assert_eq!(a.scan_sessions(), list);
+        std::fs::write(
+            dir.join("workspace.yaml"),
+            format!("id: {id}\ncwd: /w/p/\nname: Renamed chat\nuser_named: true\n"),
+        )
+        .unwrap();
+        assert_eq!(a.scan_sessions()[0].title, "Renamed chat");
+
+        let p = a.read_session(id, None).await.unwrap();
+        assert_eq!(p.title.as_deref(), Some("Renamed chat"));
+        assert_eq!(p.chain.len(), 7);
+        assert!(a.locate("nope", None).is_none());
+        assert_eq!(
+            a.session_of_path(&dir.join("events.jsonl")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(a.session_of_path(&dir.join("session.db")), None);
+        assert_eq!(a.session_of_path(&dir.join("files/x/events.jsonl")), None);
+    }
+}

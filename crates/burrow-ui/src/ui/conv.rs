@@ -378,8 +378,12 @@ fn message(
                 .key(md_key(&m.uuid));
             let bubble = if m.role == Role::User {
                 // Prompts sit in a soft bubble on the right, like Claude's apps.
+                // A column, so the prompt's height is measured at the
+                // bubble's final width: in a row it was measured unwrapped
+                // and long code lines spilled out once the bubble shrank.
                 let mut c = col().w_full().gap(4.0).items_end().child(
-                    el().padding(11.0)
+                    col()
+                        .padding(11.0)
                         .px(15.0)
                         .radius(16.0)
                         .fill(t.raised)

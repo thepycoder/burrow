@@ -61,6 +61,9 @@ enum Cmd {
         /// Run the session in ultracode (multi-agent workflow) mode.
         #[arg(long)]
         ultracode: bool,
+        /// `claude` or `copilot`; default: the daemon's `default_backend`.
+        #[arg(long)]
+        backend: Option<String>,
     },
     Send {
         thread: String,
@@ -128,6 +131,9 @@ enum Cmd {
     Importable,
     Import {
         session_id: String,
+        /// `claude` or `copilot`.
+        #[arg(long, default_value = "claude")]
+        backend: String,
     },
     Settings,
     Set {
@@ -375,6 +381,7 @@ async fn main() -> Result<()> {
             mode,
             model,
             ultracode,
+            backend,
         } => {
             let cwd = std::fs::canonicalize(&cwd)?;
             let id = c
@@ -385,6 +392,7 @@ async fn main() -> Result<()> {
                     effort: None,
                     permission_mode: mode,
                     ultracode,
+                    backend,
                 })
                 .await?
                 .context("no thread id")?;
@@ -601,16 +609,19 @@ async fn main() -> Result<()> {
                         ""
                     };
                     println!(
-                        "  {}  {} msgs  {}{mark}",
-                        s.session_id, s.message_count, s.title
+                        "  {}  [{}]  {} msgs  {}{mark}",
+                        s.session_id, s.backend, s.message_count, s.title
                     );
                 }
             }
         }
-        Cmd::Import { session_id } => {
+        Cmd::Import {
+            session_id,
+            backend,
+        } => {
             let id = c
                 .request(ClientMsg::Import {
-                    backend: "claude".into(),
+                    backend,
                     session_id,
                 })
                 .await?;

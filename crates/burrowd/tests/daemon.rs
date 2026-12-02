@@ -339,8 +339,46 @@ async fn new_root(c: &mut Client, h: &Harness, text: &str, mode: &str) -> String
         effort: None,
         permission_mode: Some(mode.into()),
         ultracode: false,
+        backend: None,
     })
     .await
+}
+
+/// Sessions name their agent: an unknown one is refused, and Copilot only
+/// runs when the daemon has that backend (test daemons don't). The
+/// snapshot then offers no Copilot.
+#[tokio::test]
+async fn backends_are_checked() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let new = |backend: &str| ClientMsg::NewSession {
+        cwd: h.cwd(),
+        text: "hi".into(),
+        model: None,
+        effort: None,
+        permission_mode: None,
+        ultracode: false,
+        backend: Some(backend.into()),
+    };
+    match c.request(new("codex")).await {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    match c.request(new("copilot")).await {
+        ServerEvent::Error { code, message, .. } => {
+            assert_eq!(code, ErrorCode::Backend);
+            assert!(message.contains("Copilot"), "{message}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+    let id = c.ack_thread(new("claude")).await;
+    let t = h.daemon.thread(&id).unwrap();
+    assert_eq!(t.backend, "claude");
+    assert!(!t.session_id.is_empty(), "Claude's id is assigned up front");
+    let ServerEvent::Snapshot { features, .. } = h.daemon.snapshot() else {
+        panic!()
+    };
+    assert!(!features.iter().any(|f| f == "copilot"));
 }
 
 #[tokio::test]
@@ -1391,6 +1429,7 @@ async fn new_sessions_fall_back_to_the_settings() {
         effort: effort.map(Into::into),
         permission_mode: Some("auto".into()),
         ultracode: false,
+        backend: None,
     };
     // Not given: the settings.
     let given_none = c.ack_thread(new(None, None)).await;
@@ -1500,6 +1539,7 @@ async fn ultracode_per_thread() {
             effort: None,
             permission_mode: Some("auto".into()),
             ultracode: true,
+            backend: None,
         })
         .await;
     assert!(!c.wait_turn(&on).await);
