@@ -6,7 +6,7 @@
 #   burrow --status   say whether burrowd is running
 #
 # burrowd keeps running after the window closes, so branches you started keep
-# working; open the window again to see them. It uses your own `claude` login
+# working; open the window again (or click its tray icon) to see them. It uses your own `claude` login
 # and ~/.claude, and logs to ${XDG_STATE_HOME:-~/.local/state}/burrow/burrowd.log.
 set -euo pipefail
 
@@ -69,7 +69,7 @@ if ! daemon_up; then
     echo "burrow: \`claude\` is not on PATH; burrowd will fail to start sessions" >>"$LOG_DIR/burrowd.log"
   fi
   # Detached from this process, so it outlives the window.
-  setsid -f "$BIN_DIR/burrowd" serve >>"$LOG_DIR/burrowd.log" 2>&1 </dev/null
+  setsid -f "$BIN_DIR/burrowd" serve --tray >>"$LOG_DIR/burrowd.log" 2>&1 </dev/null
   for _ in $(seq 1 50); do
     daemon_up && break
     sleep 0.1

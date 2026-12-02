@@ -7,6 +7,9 @@ use burrowd::{Daemon, DaemonConfig};
 use burrowd::{config, dictation};
 use clap::{Parser, Subcommand};
 
+#[cfg(target_os = "linux")]
+mod tray;
+
 #[derive(Parser)]
 #[command(
     name = "burrowd",
@@ -46,6 +49,11 @@ enum Cmd {
         /// Don't give sessions the burrow_tree MCP tools.
         #[arg(long)]
         no_mcp: bool,
+        /// Show a system tray icon (StatusNotifierItem, e.g. KDE Plasma) while
+        /// the daemon runs, to open a window or stop the daemon.
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        tray: bool,
     },
     /// Print the access token and connection URL (with --qr, as a QR code).
     Token {
@@ -162,6 +170,8 @@ async fn run() -> anyhow::Result<()> {
         copilot_bin: None,
         no_copilot: false,
         no_mcp: false,
+        #[cfg(target_os = "linux")]
+        tray: false,
     });
 
     if let Cmd::Mcp {
@@ -192,6 +202,8 @@ async fn run() -> anyhow::Result<()> {
             copilot_bin,
             no_copilot,
             no_mcp,
+            #[cfg(target_os = "linux")]
+            tray,
         } => {
             let (file, created) = config::load_or_create(&data_dir)?;
             let listen: SocketAddr = match listen {
@@ -228,7 +240,15 @@ async fn run() -> anyhow::Result<()> {
                 tracing::info!("agent: {v}");
             }
             let token = file.token.clone();
+            // Fired by the tray's "Stop" item.
+            let stop_requested = std::sync::Arc::new(tokio::sync::Notify::new());
+            #[cfg(target_os = "linux")]
+            let tray_stop = tray.then(|| stop_requested.clone());
             let on_bound = |addr| {
+                #[cfg(target_os = "linux")]
+                if let Some(stop) = tray_stop {
+                    tokio::spawn(tray::spawn(addr, stop));
+                }
                 tracing::info!("listening on http://{addr}  (data: {})", data_dir.display());
                 if created {
                     eprintln!(
@@ -237,7 +257,12 @@ async fn run() -> anyhow::Result<()> {
                     );
                 }
             };
-            let stop = shutdown_signal();
+            let stop = async move {
+                tokio::select! {
+                    _ = shutdown_signal() => {}
+                    _ = stop_requested.notified() => tracing::info!("stop requested from the tray; shutting down"),
+                }
+            };
             burrowd::server::serve_until(daemon, file.token, listen, web_root, on_bound, stop).await
         }
         Cmd::Token { qr, rotate, host } => {

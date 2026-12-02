@@ -19,7 +19,7 @@ Builds release binaries and installs `burrow`, `burrowd` and `burrow-ui` into `~
 scripts/install-desktop.sh
 ```
 
-The **Burrow** launcher starts `burrowd` in the background when it isn't running, using your `claude` login and `~/.claude`, then opens the window. The daemon keeps running after you close the window, so branches keep working. Stop it with the launcher's "Stop the Burrow daemon" action or:
+The **Burrow** launcher starts `burrowd` in the background when it isn't running, using your `claude` login and `~/.claude`, then opens the window. The daemon keeps running after you close the window, so branches keep working, and shows a Burrow icon in the system tray (KDE Plasma, or GNOME with the AppIndicator extension) while it runs: click it to open the window again. Stop the daemon from the tray icon's menu, the launcher's "Stop the Burrow daemon" action, or:
 
 ```bash
 burrow --stop
