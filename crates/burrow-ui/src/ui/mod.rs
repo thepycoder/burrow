@@ -488,6 +488,20 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
             )
             .child(composer::composer(s, None, dark, narrow));
     }
+    if let Some(o) = &s.opening {
+        return c
+            .child(
+                header_bar(dark)
+                    .child(menu_button(narrow, s.left_open, dark))
+                    .child(
+                        text(o.title.clone())
+                            .font(ty::TITLE)
+                            .color(t.text)
+                            .truncate(),
+                    ),
+            )
+            .child(conv::opening(o, dark));
+    }
     let Some(focus) = s.focused().map(str::to_string) else {
         let note = if s.status.is_empty() {
             "Start a session, or pick one on the left.".to_string()
@@ -703,13 +717,8 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
     if th.is_some_and(|t| t.parent_id.is_some()) {
         let child = focus.to_string();
         r = r.child(el().w(4.0)).child(
-            theme::secondary("Bring back", Some(&icons::BRING_BACK), "bring-back", &t).on_press(
-                move |s: &mut State| {
-                    s.send(ClientMsg::BringBack {
-                        thread: child.clone(),
-                    });
-                },
-            ),
+            theme::secondary("Bring back", Some(&icons::BRING_BACK), "bring-back", &t)
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.bring_back(&child, tx)),
         );
         let n = view::unread_descendants(&s.model, focus);
         let label = if n > 0 {

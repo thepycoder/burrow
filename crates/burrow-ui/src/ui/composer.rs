@@ -121,22 +121,56 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         None => {}
     }
 
-    // Bring-back summaries waiting to be inserted (SPEC §6.8).
+    // Bring-back summaries (SPEC §6.8): those being written, then those
+    // waiting to be inserted. One card per branch, each can be closed.
     if let Some(f) = focus {
-        for (i, chip) in s.model.chips.get(f).into_iter().flatten().enumerate() {
-            let body = chip.to_text();
-            let color = swatch_rgb(chip.color.as_deref(), dark).unwrap_or(t.separator);
-            let parent = f.to_string();
+        let card_row = |key: String, color: Option<&str>| {
+            row()
+                .key(key)
+                .gap(8.0)
+                .padding(7.0)
+                .px(10.0)
+                .radius(10.0)
+                .fill(t.raised)
+                .center_y()
+                .child(
+                    el().w(3.0)
+                        .h(18.0)
+                        .radius(1.5)
+                        .fill(swatch_rgb(color, dark).unwrap_or(t.separator)),
+                )
+        };
+        let close = |key: String| th::icon_button(&icons::CLOSE, "Dismiss", key, &t);
+        for b in s.model.bringing_to(f) {
+            let child = s.model.thread(&b.child);
+            let label = child.map(|c| view::label(c, 8)).unwrap_or_default();
+            let id = b.child.clone();
             card = card.child(
-                row()
-                    .key(format!("chip-{i}"))
-                    .gap(8.0)
-                    .padding(7.0)
-                    .px(10.0)
-                    .radius(10.0)
-                    .fill(t.raised)
-                    .center_y()
-                    .child(el().w(3.0).h(18.0).radius(1.5).fill(color))
+                card_row(
+                    format!("bringing-{}", b.child),
+                    child.and_then(|c| c.color.as_deref()),
+                )
+                .child(
+                    text(format!("Summarizing {label}\u{2026}"))
+                        .font(ty::UI)
+                        .color(t.text_secondary)
+                        .looping(super::THINKING.spec())
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    close(format!("bringing-close-{}", b.child))
+                        .on_press(move |s: &mut State| s.model.dismiss_bringing(&id)),
+                ),
+            );
+        }
+        for chip in s.model.chips.get(f).into_iter().flatten() {
+            let body = chip.to_text();
+            let (parent, child) = (f.to_string(), chip.child_id.clone());
+            let (parent2, child2) = (parent.clone(), child.clone());
+            card = card.child(
+                card_row(format!("chip-{}", chip.child_id), chip.color.as_deref())
                     .child(
                         text(view::words(&body, 24))
                             .font(ty::UI)
@@ -146,23 +180,19 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
                             .min_w(0.0),
                     )
                     .child(
-                        th::ghost("Insert", None, format!("chip-insert-{i}"), &t).on_press(
-                            move |s: &mut State| {
-                                // The summary goes into the composer, editable; nothing is sent.
-                                let mut txt = s.composer.text.clone();
-                                if !txt.is_empty() {
-                                    txt.push_str("\n\n");
+                        th::ghost("Insert", None, format!("chip-insert-{}", chip.child_id), &t)
+                            .on_press(move |s: &mut State| {
+                                // Into the composer, editable; nothing is sent.
+                                if let Some(c) = s.model.take_chip(&parent, &child) {
+                                    s.insert_summary(&c.to_text());
                                 }
-                                txt.push_str(&body);
-                                s.composer = rune::TextEdit::new(txt);
-                                if let Some(v) = s.model.chips.get_mut(&parent)
-                                    && i < v.len()
-                                {
-                                    v.remove(i);
-                                }
-                            },
-                        ),
-                    ),
+                            }),
+                    )
+                    .child(close(format!("chip-close-{}", chip.child_id)).on_press(
+                        move |s: &mut State| {
+                            s.model.take_chip(&parent2, &child2);
+                        },
+                    )),
             );
         }
     }

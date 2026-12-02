@@ -348,6 +348,10 @@ pub enum EditTarget {
 /// ([`edit_would_cut_branches`]).
 pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget> {
     use burrow_protocol::{MessageKind, Role, backends, features};
+    // A prompt shown before its record arrived: nothing to edit yet.
+    if uuid.starts_with(crate::SEED) {
+        return None;
+    }
     let t = model.thread(thread)?;
     let tr = model.transcript(thread)?;
     let i = tr.index_of(uuid)?;

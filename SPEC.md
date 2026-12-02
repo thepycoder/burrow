@@ -231,6 +231,7 @@ Opening a child: **split** (parent left, child right of it) or **full screen**, 
 2. If the selection overlaps an existing highlight, no button; the existing highlight flashes.
 3. Branch opens the child view: quote pinned at the top, cursor in the composer. The composer is **the same full composer as any session** (model, attachments, slash commands, everything) — never a reduced "branch box".
 4. On send, the fork starts. Setting **"Return to parent after sending"** (default on) jumps back to the parent at the highlight so the user keeps reading.
+5. A thread being started opens at once. On send, a new session (or a branch, with "Return to parent after sending" off, or an edited message) shows its prompt and the working dots before the daemon answers; the thread replaces that view when the daemon's Ack names it, still showing the prompt until Claude has written it. If the daemon refuses, what was being written comes back (the new-session composer, the pending branch or the editor) with the prompt and the error. Going elsewhere first drops the view; the thread still appears in the left bar.
 
 ### 6.2b Checkpoint branches (D13)
 
@@ -294,7 +295,7 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 
 ### 6.8 Bring back
 
-Button in a child's header: "Bring back". Burrow asks the child (in a throwaway fork of it, so the child's own history isn't touched) for a concise summary of its findings, then inserts it into the **parent's composer** as an editable chip ("From ⟨colour⟩ ⟨quote…⟩: summary"). Nothing is sent automatically.
+Button in a child's header: "Bring back". Burrow asks the child (in a throwaway fork of it, so the child's own history isn't touched) for a concise summary of its findings. The parent opens at once (at the child's highlight), with a dismissible "Summarizing…" card above its composer. When the summary is ready it goes into the **parent's composer** as editable text ("From ⟨quote…⟩: summary") if the parent is still open; otherwise it waits there as a card (Insert, or dismiss). Nothing is sent automatically. Each branch has at most one card: asking again while a summary is being written waits for that one (the daemon runs one summary per branch at a time), and a newer summary replaces an older card. A dismissed card's summary is dropped when it arrives.
 
 ### 6.9 Agent tree tools (MCP)
 

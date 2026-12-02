@@ -215,7 +215,8 @@ export function render(id) {
     const c = cps.get(m.uuid);
     if (c) want.push(["c" + m.uuid, cpSig(c), "", () => cpRow(c)]);
   });
-  if (!want.length) {
+  // A new thread's prompt shows (as sent) until Claude has written it.
+  if (!want.length && !tr.sent) {
     const note = !tr.loaded ? "Loading…" : running ? "Starting…" : "Nothing here yet.";
     want.push(["note", note, "", () => h("p.note", { text: note })]);
   }
@@ -386,7 +387,7 @@ function editor(id, m) {
     : tgt?.cwd
       ? [`${why ? why + "starts" : "Starts"} a new session in the same folder; this one stays as it is.`, "Send as new session", "branch"]
       : [`${why ? why + "branches" : "Branches"} from the reply before this message; this thread stays as it is.`, "Send as new branch", "branch"];
-  const ta = h("textarea.grow", { "aria-label": "Edit message", rows: 2, value: m.markdown });
+  const ta = h("textarea.grow", { "aria-label": "Edit message", rows: 2, value: S.editing?.[2] ?? m.markdown });
   const send = () => A.editSend(ta.value);
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Escape") A.editCancel();

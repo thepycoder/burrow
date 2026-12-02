@@ -1298,10 +1298,16 @@ async fn bring_back_reroll_and_settings() {
         .map(|d| std::fs::read_dir(d.path()).unwrap().count())
         .sum::<usize>();
 
-    c.request(ClientMsg::BringBack {
-        thread: child.clone(),
-    })
-    .await;
+    // Asked twice (two clicks, or the phone and the desktop): one summary.
+    for _ in 0..2 {
+        assert!(matches!(
+            c.request(ClientMsg::BringBack {
+                thread: child.clone(),
+            })
+            .await,
+            ServerEvent::Ack { .. }
+        ));
+    }
     let chip = match c
         .wait_for(|e| matches!(e, ServerEvent::BringBackReady { .. }))
         .await
@@ -1314,6 +1320,15 @@ async fn bring_back_reroll_and_settings() {
     };
     assert_eq!(chip.child_id, child);
     assert_eq!(chip.quote_excerpt, "beta");
+    let second = tokio::time::timeout(
+        Duration::from_secs(2),
+        c.wait_for(|e| matches!(e, ServerEvent::BringBackReady { .. })),
+    )
+    .await;
+    assert!(
+        second.is_err(),
+        "the second ask waited for the first summary"
+    );
     // The summary fork saw the child's history plus the summary prompt.
     assert!(
         chip.summary.contains("I see 3 user texts"),

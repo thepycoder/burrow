@@ -2,7 +2,7 @@
 //! and a real drag-selection travels through Rune's selection events, the
 //! source locator and the overlap check into a Fork request.
 
-use burrow_protocol::ClientMsg;
+use burrow_protocol::{ClientMsg, ServerEvent};
 use burrow_ui::{State, demo, view};
 use rune::{Env, Runtime};
 
@@ -618,7 +618,262 @@ fn editing_a_prompt_sends_a_branch_and_keeps_the_original() {
         other => panic!("expected a new session, got {other:?}"),
     }
     assert!(rt.state.editing.is_none());
-    assert!(rt.find("md-m-prompt").is_some(), "the original stays");
+    // The new session shows at once; if the daemon refuses, the edit
+    // comes back, and the original was never touched.
+    assert!(rt.find("opening-prompt").is_some());
+    let r = last_req(&rt);
+    reply(
+        &mut rt,
+        ServerEvent::Error {
+            req: Some(r),
+            code: burrow_protocol::ErrorCode::Backend,
+            message: "no claude".into(),
+            thread: None,
+        },
+    );
+    assert!(rt.find("editor").is_some(), "the edit comes back");
+    assert!(
+        rt.state
+            .model
+            .transcript("root")
+            .and_then(|t| t.message("m-prompt"))
+            .is_some(),
+        "the original stays"
+    );
+    assert_eq!(rt.state.edit_text.text, "Review it, but only the parser");
+    assert_eq!(rt.state.error.as_deref(), Some("no claude"));
+}
+
+/// Request id of the last message sent.
+fn last_req(rt: &Runtime<State>) -> u64 {
+    let j = rt.state.outbox.last().expect("something sent");
+    serde_json::from_str::<burrow_protocol::ClientEnvelope>(j)
+        .unwrap()
+        .req
+        .unwrap()
+}
+
+/// The daemon sends `event`.
+fn reply(rt: &mut Runtime<State>, event: ServerEvent) {
+    rt.update(|s, tx| {
+        s.apply(&burrow_protocol::ServerMsg { seq: 1, event }, tx);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn a_new_session_opens_at_once_on_its_prompt() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Fix the parser"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    // Before any answer: the prompt and the waiting dots, not the old thread.
+    assert!(rt.state.new_root.is_none());
+    assert!(rt.find("opening-prompt").is_some());
+    assert!(rt.find("opening-wait").is_some());
+    assert!(rt.find("md-m-prompt").is_none());
+    let r = last_req(&rt);
+    // The daemon stores the thread, then answers once claude runs.
+    let mut t = rt.state.model.thread("root").unwrap().clone();
+    t.id = "new".into();
+    t.tree_id = "new".into();
+    t.cwd = "/home/me/b".into();
+    t.state = burrow_protocol::ThreadState::Running;
+    reply(&mut rt, ServerEvent::ThreadUpdated { thread: t });
+    assert!(
+        rt.find("opening-prompt").is_some(),
+        "still waiting for the Ack"
+    );
+    reply(
+        &mut rt,
+        ServerEvent::Ack {
+            req: Some(r),
+            thread: Some("new".into()),
+        },
+    );
+    assert_eq!(rt.state.focused(), Some("new"));
+    assert!(rt.state.opening.is_none());
+    // Its transcript isn't in yet: the prompt shows, not "Loading…".
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Fix the parser")),
+        "the prompt shows in the new thread"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Loading"))),
+    );
+    assert!(sent(&rt).contains(&ClientMsg::OpenThread {
+        thread: "new".into()
+    }));
+}
+
+#[test]
+fn a_refused_new_session_gives_the_prompt_back() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+    click(&mut rt, "ultracode");
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Fix the parser"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    let r = last_req(&rt);
+    reply(
+        &mut rt,
+        ServerEvent::Error {
+            req: Some(r),
+            code: burrow_protocol::ErrorCode::BadRequest,
+            message: "/home/me/b is not a directory".into(),
+            thread: None,
+        },
+    );
+    assert!(rt.state.opening.is_none());
+    assert_eq!(rt.state.new_root.as_deref(), Some("/home/me/b"));
+    assert!(rt.state.new_ultracode, "with the options picked");
+    assert_eq!(rt.state.composer.text, "Fix the parser");
+    assert!(rt.find("new-root-cancel").is_some());
+}
+
+#[test]
+fn leaving_a_new_session_before_its_ack_stays_put() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Fix the parser"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    let r = last_req(&rt);
+    rt.update(|s, tx| s.open("c-done", tx));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.opening.is_none());
+    reply(
+        &mut rt,
+        ServerEvent::Ack {
+            req: Some(r),
+            thread: Some("new".into()),
+        },
+    );
+    assert_eq!(rt.state.focused(), Some("c-done"), "no jump");
+}
+
+#[test]
+fn a_branch_opens_at_once_without_return_to_parent() {
+    let mut rt = runtime();
+    set_setting(&mut rt, "return_to_parent", "false");
+    rt.update(|s, tx| s.start_checkpoint(tx));
+    rt.update(|s, _| s.composer = rune::TextEdit::new("And then?"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    assert!(rt.find("opening-prompt").is_some());
+    let r = last_req(&rt);
+    reply(
+        &mut rt,
+        ServerEvent::Error {
+            req: Some(r),
+            code: burrow_protocol::ErrorCode::Busy,
+            message: "busy".into(),
+            thread: None,
+        },
+    );
+    assert!(
+        matches!(
+            rt.state.branch,
+            Some(burrow_ui::PendingBranch::Checkpoint { .. })
+        ),
+        "the branch composer comes back"
+    );
+    assert_eq!(rt.state.composer.text, "And then?");
+
+    // With the setting on (the default) the parent stays on screen.
+    set_setting(&mut rt, "return_to_parent", "true");
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    assert!(rt.state.opening.is_none());
+    assert_eq!(rt.state.focused(), Some("root"));
+}
+
+#[test]
+fn bring_back_opens_the_parent_and_fills_its_composer() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.open("c-done", tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "bring-back");
+    assert_eq!(rt.state.focused(), Some("root"), "the parent opens at once");
+    assert!(
+        rt.find("bringing-c-done").is_some(),
+        "a card says it's coming"
+    );
+    let asked = sent(&rt)
+        .iter()
+        .filter(|m| matches!(m, ClientMsg::BringBack { .. }))
+        .count();
+    assert_eq!(asked, 1);
+    // Again, from the branch: the same request, the same card.
+    rt.update(|s, tx| s.open("c-done", tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "bring-back");
+    let again = sent(&rt)
+        .iter()
+        .filter(|m| matches!(m, ClientMsg::BringBack { .. }))
+        .count();
+    assert_eq!(again, 1, "no second request");
+    assert_eq!(rt.state.model.bringing_to("root").count(), 1);
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Thanks."));
+    reply(
+        &mut rt,
+        ServerEvent::BringBackReady {
+            parent: "root".into(),
+            chip: burrow_protocol::BringBackChip {
+                child_id: "c-done".into(),
+                color: None,
+                quote_excerpt: "parser".into(),
+                summary: "It is fine.".into(),
+            },
+        },
+    );
+    assert_eq!(
+        rt.state.composer.text,
+        "Thanks.\n\nFrom \u{201c}parser\u{201d}: It is fine."
+    );
+    assert!(rt.find("bringing-c-done").is_none());
+    assert!(rt.find("chip-c-done").is_none(), "inserted, so no card");
+}
+
+#[test]
+fn a_summary_card_can_be_dismissed() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.open("c-done", tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "bring-back");
+    click(&mut rt, "bringing-close-c-done");
+    assert!(rt.find("bringing-c-done").is_none());
+    let chip = |summary: &str| ServerEvent::BringBackReady {
+        parent: "root".into(),
+        chip: burrow_protocol::BringBackChip {
+            child_id: "c-done".into(),
+            color: None,
+            quote_excerpt: "parser".into(),
+            summary: summary.into(),
+        },
+    };
+    reply(&mut rt, chip("dropped"));
+    assert!(rt.find("chip-c-done").is_none());
+    assert_eq!(rt.state.composer.text, "");
+    // Arriving while another thread is open, it waits as a card.
+    rt.update(|s, tx| s.open("c-done", tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "bring-back");
+    rt.update(|s, tx| s.open("c-read", tx));
+    reply(&mut rt, chip("kept"));
+    rt.update(|s, tx| s.open("root", tx));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("chip-c-done").is_some());
+    click(&mut rt, "chip-close-c-done");
+    assert!(rt.find("chip-c-done").is_none());
+    assert_eq!(rt.state.composer.text, "");
 }
 
 #[test]

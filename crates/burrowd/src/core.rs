@@ -231,6 +231,9 @@ struct State {
     streaming: HashMap<ThreadId, Vec<StreamingBlock>>,
     interrupting: HashSet<ThreadId>,
     refresh_pending: HashSet<ThreadId>,
+    /// Branches whose bring-back summary is being written: asking again
+    /// waits for the same one (one card per branch in the parent).
+    bringing_back: HashSet<ThreadId>,
     /// A mirror sync is scheduled.
     sync_pending: bool,
     /// Claude Code's title for each mirrored session at the last sync, so a
@@ -3404,9 +3407,21 @@ impl Daemon {
                 "wait for this branch to finish",
             ));
         }
+        // Already summarizing: its BringBackReady answers this click too.
+        if !self
+            .0
+            .st
+            .lock()
+            .unwrap()
+            .bringing_back
+            .insert(child.id.clone())
+        {
+            return Ok(());
+        }
         let d = self.clone();
         tokio::spawn(async move {
             let res = d.summarize(&child).await;
+            d.0.st.lock().unwrap().bringing_back.remove(&child.id);
             match res {
                 Ok(summary) => {
                     let chip = BringBackChip {

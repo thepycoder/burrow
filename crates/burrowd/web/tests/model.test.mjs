@@ -136,3 +136,44 @@ test("a prompt the daemon queued leaves the end of the transcript for the queue"
   apply({ type: "thread_updated", thread: { ...thread, queued: [{ id: "q1", text: "later" }] } });
   assert.equal(tr.sent, null);
 });
+
+// Bring back (SPEC §6.8): one card per branch, and a summary asked for
+// here is cued so it can go into the composer.
+const ready = (child, summary) => ({
+  type: "bring_back_ready",
+  parent: "root",
+  chip: { child_id: child, color: null, quote_excerpt: "q", summary },
+});
+
+test("a summary asked for here is cued, and replaces the branch's older one", () => {
+  S.chips.clear();
+  S.bringing.clear();
+  assert.deepEqual(apply(ready("a", "one")), [], "not asked from here: just a card");
+  S.bringing.set("a", { parent: "root", dismissed: false });
+  assert.deepEqual(apply(ready("a", "two")), [["summary", "root", "a"]]);
+  assert.deepEqual(
+    S.chips.get("root").map((c) => c.summary),
+    ["two"],
+  );
+  assert.equal(S.bringing.size, 0);
+});
+
+test("a dismissed or failed summary leaves nothing", () => {
+  S.chips.clear();
+  S.bringing.clear();
+  S.bringing.set("a", { parent: "root", dismissed: true });
+  assert.deepEqual(apply(ready("a", "late")), []);
+  assert.equal(S.chips.get("root"), undefined);
+  S.bringing.set("b", { parent: "root", dismissed: false });
+  apply({ type: "error", code: "backend", message: "Bring back failed", thread: "b" });
+  assert.equal(S.bringing.size, 0);
+});
+
+test("a new thread's seeded prompt stays until Claude has written it", () => {
+  const tr = transcript("n");
+  Object.assign(tr, { sent: "hello", seeded: true });
+  apply({ type: "transcript", thread: "n", messages: [] });
+  assert.equal(tr.sent, "hello");
+  apply({ type: "transcript", thread: "n", messages: [msg("u", { role: "user", markdown: "hello there" })] });
+  assert.equal(tr.sent, null);
+});
