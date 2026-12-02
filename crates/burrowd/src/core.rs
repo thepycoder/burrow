@@ -1,4 +1,5 @@
-//! The daemon core: owns threads, live `claude` processes, the event bus.
+//! The daemon core: owns threads, live agent processes (`claude`, or
+//! `copilot` for Copilot threads), the event bus.
 //!
 //! Locking: `Inner::st` and `Inner::store` are std mutexes and are never held
 //! across an `.await`. Transcript refreshes are serialized by an async mutex
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig};
+use burrow_adapter::copilot::{CopilotAdapter, CopilotConfig};
 use burrow_adapter::{
     AgentAdapter, AgentEvent, ForkError, ForkPoint, Launch, PermissionAnswer, RunOpts,
     SessionControl,
@@ -19,7 +21,7 @@ use burrow_adapter::{
 use burrow_protocol::{
     self as proto, Anchor, BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode,
     ImportableProject, ImportableSession, Message, MessageKind, PermissionRequest, Role,
-    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, palette, settings,
+    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, backends, palette, settings,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -38,6 +40,9 @@ const CONTEXT_CHARS: usize = 32;
 pub struct DaemonConfig {
     pub data_dir: PathBuf,
     pub claude: ClaudeConfig,
+    /// The GitHub Copilot backend; `None` turns it off. `burrowd serve`
+    /// turns it on; nothing else does, so tests never touch ~/.copilot.
+    pub copilot: Option<CopilotConfig>,
     /// Executable for the tree MCP server (`<exe> mcp --thread <id> ...`).
     /// `None` disables `--mcp-config`.
     pub mcp_command: Option<PathBuf>,
@@ -60,6 +65,7 @@ impl DaemonConfig {
         Self {
             data_dir,
             claude: ClaudeConfig::default(),
+            copilot: None,
             mcp_command: None,
             watch_sessions: true,
             mirror_sessions: true,
@@ -101,6 +107,8 @@ type ApiResult<T> = Result<T, ApiError>;
 /// settings; an empty one is Claude Code's own default.
 #[derive(Debug, Clone, Default)]
 pub struct NewOptions {
+    /// Missing: the `default_backend` setting.
+    pub backend: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
@@ -218,6 +226,7 @@ struct State {
 struct Inner {
     cfg: DaemonConfig,
     adapter: Arc<ClaudeAdapter>,
+    copilot: Option<Arc<CopilotAdapter>>,
     /// Absolute `<data dir>/uploads`, readable by every session (`--add-dir`).
     uploads: PathBuf,
     /// One client for every dictation, so its connection is reused.
@@ -230,7 +239,7 @@ struct Inner {
     sync_lock: tokio::sync::Mutex<()>,
     /// Backend problems clients should see (e.g. `claude` not signed in).
     problems: Mutex<Vec<String>>,
-    watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    watchers: Mutex<Vec<notify::RecommendedWatcher>>,
 }
 
 #[derive(Clone)]
@@ -244,7 +253,7 @@ const MIRROR_DEBOUNCE: Duration = Duration::from_millis(750);
 /// spend confirming the model with the server.
 const OPTION_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `claude` failed because it isn't signed in (or its login expired).
+/// The agent failed because it isn't signed in (or its login expired).
 fn is_auth_failure(message: &str) -> bool {
     let m = message.to_lowercase();
     [
@@ -254,6 +263,9 @@ fn is_auth_failure(message: &str) -> bool {
         "invalid api key",
         "please run /login",
         "authentication_failed",
+        "authentication required",
+        "not authenticated",
+        "copilot login",
     ]
     .iter()
     .any(|k| m.contains(k))
@@ -336,10 +348,15 @@ impl Daemon {
         }
         let (bus, _) = broadcast::channel(4096);
         let adapter = Arc::new(ClaudeAdapter::new(cfg.claude.clone()));
+        let copilot = cfg
+            .copilot
+            .clone()
+            .map(|c| Arc::new(CopilotAdapter::new(c)));
         let dictation = cfg.dictation.clone().map(|p| Arc::new(Dictation::new(p)));
         let d = Daemon(Arc::new(Inner {
             cfg,
             adapter,
+            copilot,
             uploads,
             dictation,
             store: Mutex::new(store),
@@ -352,7 +369,7 @@ impl Daemon {
             refresh_lock: tokio::sync::Mutex::new(()),
             sync_lock: tokio::sync::Mutex::new(()),
             problems: Mutex::new(Vec::new()),
-            watcher: Mutex::new(None),
+            watchers: Mutex::new(Vec::new()),
         }));
         // Fill in derived fields (question, last answer) from the transcripts.
         // Mirrored roots need neither, and parsing hundreds of them would
@@ -378,20 +395,63 @@ impl Daemon {
         {
             tracing::warn!("not watching Claude sessions: {e:#}");
         }
+        if d.0.cfg.watch_sessions
+            && let Some(c) = d.0.copilot.clone()
+            && let Err(e) = d.start_copilot_watcher(&c)
+        {
+            tracing::info!("not watching Copilot sessions: {e:#}");
+        }
         if d.mirroring() {
             let d2 = d.clone();
             tokio::spawn(async move {
                 match d2.sync_sessions().await {
-                    Ok(n) => tracing::info!("mirrored {n} new Claude Code sessions"),
-                    Err(e) => tracing::warn!("mirroring Claude Code sessions: {e:#}"),
+                    Ok(n) => tracing::info!("mirrored {n} new sessions"),
+                    Err(e) => tracing::warn!("mirroring sessions: {e:#}"),
                 }
             });
         }
         Ok(d)
     }
 
+    /// The Claude Code adapter.
     pub fn adapter(&self) -> Arc<ClaudeAdapter> {
         self.0.adapter.clone()
+    }
+
+    /// The Copilot adapter, when that backend is on.
+    pub fn copilot(&self) -> Option<Arc<CopilotAdapter>> {
+        self.0.copilot.clone()
+    }
+
+    /// The adapter that runs threads of `backend`.
+    fn agent(&self, backend: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
+        match backend {
+            backends::CLAUDE => Ok(self.0.adapter.clone()),
+            backends::COPILOT => match &self.0.copilot {
+                Some(c) => Ok(c.clone()),
+                None => anyhow::bail!("the GitHub Copilot backend is off in this burrowd"),
+            },
+            other => anyhow::bail!("unknown backend {other}"),
+        }
+    }
+
+    /// The backend new sessions get unless they ask for one.
+    fn default_backend(&self) -> String {
+        match self.setting(settings::DEFAULT_BACKEND).as_str() {
+            backends::COPILOT if self.0.copilot.is_some() => backends::COPILOT.into(),
+            _ => backends::CLAUDE.into(),
+        }
+    }
+
+    /// Checks the default backend's installation (version, sign-in) and
+    /// keeps its problems for clients that connect (see [`Self::problems`]).
+    pub async fn check_backends(&self) -> burrow_adapter::BackendStatus {
+        let st = match self.agent(&self.default_backend()) {
+            Ok(a) => a.check().await,
+            Err(_) => self.0.adapter.check().await,
+        };
+        self.set_problems(st.problems.clone());
+        st
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServerMsg> {
@@ -458,6 +518,9 @@ impl Daemon {
         let mut features = vec![proto::features::UPLOAD.to_string()];
         if self.0.dictation.is_some() {
             features.push(proto::features::DICTATION.to_string());
+        }
+        if self.0.copilot.is_some() {
+            features.push(proto::features::COPILOT.to_string());
         }
         features
     }
@@ -535,11 +598,13 @@ impl Daemon {
                 effort,
                 permission_mode,
                 ultracode,
+                backend,
             } => self
                 .new_session(
                     &cwd,
                     &text,
                     NewOptions {
+                        backend,
                         model,
                         effort,
                         permission_mode,
@@ -634,6 +699,13 @@ impl Daemon {
                         if key == settings::MIRROR_SESSIONS {
                             self.schedule_sync();
                         }
+                        if key == settings::DEFAULT_BACKEND {
+                            // The banner follows the backend in use.
+                            let d = self.clone();
+                            tokio::spawn(async move {
+                                d.check_backends().await;
+                            });
+                        }
                         self.emit(ServerEvent::Settings {
                             settings: self.0.store.lock().unwrap().settings().unwrap_or_default(),
                         });
@@ -698,11 +770,29 @@ impl Daemon {
         opts: NewOptions,
     ) -> ApiResult<ThreadId> {
         let NewOptions {
+            backend,
             model,
             effort,
             permission_mode,
             ultracode,
         } = opts;
+        let backend = match backend.filter(|b| !b.is_empty()) {
+            Some(b) if backends::ALL.contains(&b.as_str()) => b,
+            Some(b) => {
+                return Err(ApiError::new(
+                    ErrorCode::BadRequest,
+                    format!("unknown backend {b}"),
+                ));
+            }
+            None => self.default_backend(),
+        };
+        let copilot = backend == backends::COPILOT;
+        if copilot && self.0.copilot.is_none() {
+            return Err(ApiError::new(
+                ErrorCode::Backend,
+                "the GitHub Copilot backend is off in this burrowd",
+            ));
+        }
         let cwd_path = Path::new(cwd);
         if !cwd_path.is_absolute() || !cwd_path.is_dir() {
             return Err(ApiError::new(
@@ -715,11 +805,23 @@ impl Daemon {
         }
         let id = ulid::Ulid::new().to_string();
         let now = now_ms();
-        let model = self.option_or_setting(model, settings::DEFAULT_MODEL);
+        let model = self.option_or_setting(
+            model,
+            if copilot {
+                settings::COPILOT_DEFAULT_MODEL
+            } else {
+                settings::DEFAULT_MODEL
+            },
+        );
         let t = Thread {
             id: id.clone(),
-            backend: "claude".into(),
-            session_id: uuid::Uuid::new_v4().to_string(),
+            backend: backend.clone(),
+            // Copilot assigns the id of a new session itself.
+            session_id: if copilot {
+                String::new()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            },
             cwd: cwd.to_string(),
             tree_id: id.clone(),
             parent_id: None,
@@ -738,11 +840,12 @@ impl Daemon {
             last_answer_line: None,
             pending: None,
             error: None,
-            ultracode,
+            // A Claude Code mode.
+            ultracode: ultracode && !copilot,
         };
-        let session_id = t.session_id.clone();
+        let session_id = Some(t.session_id.clone()).filter(|s| !s.is_empty());
         self.insert_thread(t)?;
-        if let Err(e) = self.spawn(&id, Launch::New, Some(session_id)).await {
+        if let Err(e) = self.spawn(&id, Launch::New, session_id).await {
             self.fail(&id, format!("{e:#}"));
             return Err(ApiError::new(ErrorCode::Backend, format!("{e:#}")));
         }
@@ -1283,6 +1386,9 @@ impl Daemon {
         if let Some(cd) = &self.0.cfg.claude.config_dir {
             args.extend(["--claude-config-dir".into(), cd.display().to_string()]);
         }
+        if let Some(h) = self.0.cfg.copilot.as_ref().and_then(|c| c.home.as_ref()) {
+            args.extend(["--copilot-home".into(), h.display().to_string()]);
+        }
         let cfg = serde_json::json!({
             "mcpServers": { "burrow": { "type": "stdio", "command": cmd, "args": args } }
         });
@@ -1309,10 +1415,14 @@ impl Daemon {
             add_dirs: vec![self.0.uploads.clone()],
         };
         let live = self
-            .0
-            .adapter
+            .agent(&t.backend)?
             .launch(Path::new(&t.cwd), launch, opts)
             .await?;
+        // An id the agent picked (a new Copilot session): known now, before
+        // anything reads the thread's transcript or mirrors its session.
+        if !live.session_id.is_empty() && live.session_id != t.session_id {
+            self.update(id, |t| t.session_id = live.session_id.clone());
+        }
         let generation = {
             let mut st = self.0.st.lock().unwrap();
             st.next_generation += 1;
@@ -1399,6 +1509,16 @@ impl Daemon {
     /// Turns ultracode on or off for a thread's next turns, like
     /// [`Self::set_model`]. Branches started from it later inherit it.
     pub fn set_ultracode(&self, id: &str, on: bool) -> ApiResult<()> {
+        if on
+            && self
+                .thread(id)
+                .is_some_and(|t| t.backend != backends::CLAUDE)
+        {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "ultracode is a Claude Code mode; this thread runs on another agent",
+            ));
+        }
         self.update(id, |t| t.ultracode = on)
             .ok_or_else(|| ApiError::not_found("thread"))?;
         self.sync_options(id);
@@ -1468,10 +1588,11 @@ impl Daemon {
             (change, live.unanswered.is_empty())
         };
         if let Some(error) = error {
-            tracing::warn!(thread = %id, "claude refused a live option change ({request_id}): {error}");
+            tracing::warn!(thread = %id, "agent refused a live option change ({request_id}): {error}");
+            let agent = backends::label(&self.thread(id).map(|t| t.backend).unwrap_or_default());
             let restarts = |what: &str| {
                 format!(
-                    "Claude Code could not switch the {what} live ({error}); \
+                    "{agent} could not switch the {what} live ({error}); \
                      it restarts with the new one for the next message."
                 )
             };
@@ -1479,7 +1600,7 @@ impl Daemon {
                 OptionChange::Ultracode(on) => {
                     self.update(id, |t| t.ultracode = !on);
                     let what = if on { "on" } else { "off" };
-                    format!("Claude Code could not turn ultracode {what}: {error}")
+                    format!("{agent} could not turn ultracode {what}: {error}")
                 }
                 OptionChange::Model => restarts("model"),
                 OptionChange::Effort => restarts("effort"),
@@ -1507,12 +1628,14 @@ impl Daemon {
             live.restart = true;
             live.unanswered.is_empty()
         };
-        tracing::warn!(thread = %id, "claude did not answer a live option change; restarting it");
+        tracing::warn!(thread = %id, "agent did not answer a live option change; restarting it");
+        let agent = backends::label(&self.thread(id).map(|t| t.backend).unwrap_or_default());
         self.tell(
             id,
-            "Claude Code did not answer a model, effort or ultracode change in time; \
-             it restarts with them for the next message."
-                .into(),
+            format!(
+                "{agent} did not answer a model, effort or ultracode change in time; \
+                 it restarts with them for the next message."
+            ),
         );
         if settled {
             self.options_settled(id).await;
@@ -1551,7 +1674,7 @@ impl Daemon {
         self.deliver_held(id).await;
     }
 
-    /// Records backend problems found by `ClaudeAdapter::check` at startup.
+    /// Records backend problems found by the adapter's `check` at startup.
     pub fn set_problems(&self, problems: Vec<String>) {
         *self.0.problems.lock().unwrap() = problems;
     }
@@ -1562,17 +1685,23 @@ impl Daemon {
         if self.0.problems.lock().unwrap().is_empty() {
             return Vec::new();
         }
-        let st = self.0.adapter.check().await;
-        *self.0.problems.lock().unwrap() = st.problems.clone();
-        st.problems
+        self.check_backends().await.problems
     }
 
     /// A failed turn's message, with what to do about it when we know.
-    fn explain_failure(&self, message: &str) -> String {
+    fn explain_failure(&self, id: &str, message: &str) -> String {
         if !is_auth_failure(message) {
             return message.to_string();
         }
-        let hint = burrow_adapter::claude::SIGN_IN_PROBLEM.to_string();
+        let copilot = self
+            .thread(id)
+            .is_some_and(|t| t.backend == backends::COPILOT);
+        let hint = if copilot {
+            burrow_adapter::copilot::SIGN_IN_PROBLEM
+        } else {
+            burrow_adapter::claude::SIGN_IN_PROBLEM
+        }
+        .to_string();
         {
             let mut p = self.0.problems.lock().unwrap();
             if !p.contains(&hint) {
@@ -1583,7 +1712,7 @@ impl Daemon {
     }
 
     fn fail(&self, id: &str, message: String) {
-        let message = self.explain_failure(&message);
+        let message = self.explain_failure(id, &message);
         tracing::warn!(thread = %id, "{message}");
         self.0.st.lock().unwrap().queued.remove(id);
         self.update(id, |t| {
@@ -1698,7 +1827,7 @@ impl Daemon {
                 self.option_answered(id, &request_id, error).await;
             }
             AgentEvent::OptionAnswered { .. } => {}
-            AgentEvent::Error { message } => tracing::warn!(thread = %id, "claude: {message}"),
+            AgentEvent::Error { message } => tracing::warn!(thread = %id, "agent: {message}"),
             AgentEvent::Exited { code, stderr_tail } => {
                 let was_current = {
                     let mut st = self.0.st.lock().unwrap();
@@ -1710,7 +1839,11 @@ impl Daemon {
                     }
                 };
                 if was_current && self.thread(id).is_some_and(|t| t.state.is_busy()) {
-                    let mut msg = format!("claude exited unexpectedly (code {code:?})");
+                    let agent = match self.thread(id).map(|t| t.backend) {
+                        Some(b) if b == backends::COPILOT => "copilot",
+                        _ => "claude",
+                    };
+                    let mut msg = format!("{agent} exited unexpectedly (code {code:?})");
                     if !stderr_tail.trim().is_empty() {
                         msg.push_str(":\n");
                         msg.push_str(stderr_tail.trim());
@@ -1742,7 +1875,13 @@ impl Daemon {
         let failed = is_error && !interrupted;
         // Options changed during the turn, before a held message is sent.
         self.sync_options(id);
-        let result = result.map(|r| if failed { self.explain_failure(&r) } else { r });
+        let result = result.map(|r| {
+            if failed {
+                self.explain_failure(id, &r)
+            } else {
+                r
+            }
+        });
         let needs_color = !failed && self.thread(id).is_some_and(|t| t.color.is_none());
         let color = needs_color.then(|| self.pick_color(id, None));
         self.update(id, |t| {
@@ -1876,8 +2015,7 @@ impl Daemon {
     // ------------------------------------------------------------ transcripts
 
     async fn read_parsed(&self, t: &Thread) -> anyhow::Result<burrow_adapter::ParsedSession> {
-        self.0
-            .adapter
+        self.agent(&t.backend)?
             .read_session(&t.session_id, Some(Path::new(&t.cwd)))
             .await
     }
@@ -1922,13 +2060,11 @@ impl Daemon {
         let Some(t) = self.thread(id) else {
             return Ok(());
         };
-        if t.session_id.is_empty()
-            || self
-                .0
-                .adapter
-                .locate(&t.session_id, Some(Path::new(&t.cwd)))
-                .is_none()
-        {
+        let located = self
+            .agent(&t.backend)
+            .ok()
+            .and_then(|a| a.locate(&t.session_id, Some(Path::new(&t.cwd))));
+        if t.session_id.is_empty() || located.is_none() {
             return Ok(());
         }
         let msgs = self.read_view(&t).await?;
@@ -2001,7 +2137,7 @@ impl Daemon {
                 }
             })?;
         watcher.watch(&dir, RecursiveMode::Recursive)?;
-        *self.0.watcher.lock().unwrap() = Some(watcher);
+        self.0.watchers.lock().unwrap().push(watcher);
         let weak = Arc::downgrade(&self.0);
         tokio::spawn(async move {
             while let Some(path) = rx.recv().await {
@@ -2024,6 +2160,70 @@ impl Daemon {
                 };
                 for id in ids {
                     d.schedule_refresh(&id);
+                }
+                d.schedule_sync();
+            }
+        });
+        Ok(())
+    }
+
+    /// Watches Copilot's session folders, as [`Self::start_watcher`] does
+    /// Claude Code's projects: a session's `events.jsonl` or
+    /// `workspace.yaml` changing refreshes the threads that show it, and a
+    /// new session folder schedules a mirror sync.
+    fn start_copilot_watcher(&self, c: &Arc<CopilotAdapter>) -> anyhow::Result<()> {
+        use notify::event::{AccessKind, AccessMode, EventKind};
+        use notify::{RecursiveMode, Watcher};
+        let dir = c.sessions_dir();
+        if !dir.is_dir() {
+            anyhow::bail!("{} does not exist", dir.display());
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<PathBuf>();
+        let root = dir.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                let Ok(ev) = res else { return };
+                match ev.kind {
+                    EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
+                    EventKind::Access(_) => return,
+                    _ => {}
+                }
+                let created = matches!(ev.kind, EventKind::Create(_));
+                for p in ev.paths {
+                    let depth = p.strip_prefix(&root).map(|r| r.components().count());
+                    let wanted = match depth {
+                        Ok(1) => created,
+                        Ok(2) => p
+                            .file_name()
+                            .is_some_and(|n| n == "events.jsonl" || n == "workspace.yaml"),
+                        _ => false,
+                    };
+                    if wanted {
+                        let _ = tx.send(p);
+                    }
+                }
+            })?;
+        watcher.watch(&dir, RecursiveMode::Recursive)?;
+        self.0.watchers.lock().unwrap().push(watcher);
+        let weak = Arc::downgrade(&self.0);
+        let c = c.clone();
+        tokio::spawn(async move {
+            while let Some(path) = rx.recv().await {
+                let Some(inner) = weak.upgrade() else { return };
+                let d = Daemon(inner);
+                if let Some(sid) = c.session_of_path(&path) {
+                    let ids: Vec<ThreadId> = {
+                        let st = d.0.st.lock().unwrap();
+                        st.threads
+                            .values()
+                            .filter(|t| t.backend == backends::COPILOT && t.session_id == sid)
+                            .filter(|t| !is_mirrored(t) || st.transcripts.contains_key(&t.id))
+                            .map(|t| t.id.clone())
+                            .collect()
+                    };
+                    for id in ids {
+                        d.schedule_refresh(&id);
+                    }
                 }
                 d.schedule_sync();
             }
@@ -2059,18 +2259,34 @@ impl Daemon {
         });
     }
 
-    /// Mirrors Claude Code's session list: every session with at least one
-    /// prompt becomes a tree, and mirrored roots follow Claude Code's title
-    /// (`/rename`, the desktop app's titles) and recency. Sessions Burrow
-    /// started are already threads and are left alone. Returns how many
-    /// sessions were imported.
+    /// Mirrors Claude Code's (and, with that backend on, Copilot's) session
+    /// lists: every session with at least one prompt becomes a tree, and
+    /// mirrored roots follow the agent's title (`/rename`, the desktop
+    /// app's titles) and recency. Sessions Burrow started are already
+    /// threads and are left alone. Returns how many sessions were imported.
     pub async fn sync_sessions(&self) -> anyhow::Result<usize> {
         if !self.mirroring() {
             return Ok(0);
         }
         let _g = self.0.sync_lock.lock().await;
         let adapter = self.0.adapter.clone();
-        let sessions = tokio::task::spawn_blocking(move || adapter.scan_sessions()).await?;
+        let copilot = self.0.copilot.clone();
+        let sessions = tokio::task::spawn_blocking(move || {
+            let mut all: Vec<(&'static str, _)> = adapter
+                .scan_sessions()
+                .into_iter()
+                .map(|s| (backends::CLAUDE, s))
+                .collect();
+            if let Some(c) = copilot {
+                all.extend(
+                    c.scan_sessions()
+                        .into_iter()
+                        .map(|s| (backends::COPILOT, s)),
+                );
+            }
+            all
+        })
+        .await?;
         let mut new_threads = Vec::new();
         let mut changed = Vec::new();
         {
@@ -2080,7 +2296,7 @@ impl Daemon {
                 .values()
                 .map(|t| (t.session_id.clone(), t.id.clone()))
                 .collect();
-            for s in sessions {
+            for (backend, s) in sessions {
                 if s.message_count == 0 || s.cwd.is_empty() {
                     continue;
                 }
@@ -2092,7 +2308,7 @@ impl Daemon {
                         let id = ulid::Ulid::new().to_string();
                         new_threads.push(Thread {
                             id: id.clone(),
-                            backend: "claude".into(),
+                            backend: backend.into(),
                             session_id: s.session_id,
                             cwd: s.cwd,
                             tree_id: id,
@@ -2165,7 +2381,23 @@ impl Daemon {
     // ------------------------------------------------------------ import
 
     pub async fn list_importable(&self) -> ApiResult<Vec<ImportableProject>> {
-        let sessions = self.0.adapter.list_sessions().await?;
+        let mut sessions: Vec<(&'static str, _)> = self
+            .0
+            .adapter
+            .list_sessions()
+            .await?
+            .into_iter()
+            .map(|s| (backends::CLAUDE, s))
+            .collect();
+        if let Some(c) = &self.0.copilot {
+            sessions.extend(
+                c.list_sessions()
+                    .await?
+                    .into_iter()
+                    .map(|s| (backends::COPILOT, s)),
+            );
+        }
+        sessions.sort_by_key(|(_, s)| std::cmp::Reverse(s.updated_at));
         let known: HashMap<String, ThreadId> = {
             let st = self.0.st.lock().unwrap();
             st.threads
@@ -2174,9 +2406,9 @@ impl Daemon {
                 .collect()
         };
         let mut projects: Vec<ImportableProject> = Vec::new();
-        for s in sessions {
+        for (backend, s) in sessions {
             let entry = ImportableSession {
-                backend: "claude".into(),
+                backend: backend.into(),
                 thread_id: known.get(&s.session_id).cloned(),
                 session_id: s.session_id,
                 cwd: s.cwd.clone(),
@@ -2201,12 +2433,9 @@ impl Daemon {
     }
 
     pub async fn import(&self, backend: &str, session_id: &str) -> ApiResult<ThreadId> {
-        if backend != "claude" {
-            return Err(ApiError::new(
-                ErrorCode::BadRequest,
-                format!("unknown backend {backend}"),
-            ));
-        }
+        let agent = self
+            .agent(backend)
+            .map_err(|e| ApiError::new(ErrorCode::BadRequest, format!("{e:#}")))?;
         if let Some(id) = self
             .0
             .store
@@ -2216,9 +2445,7 @@ impl Daemon {
         {
             return Ok(id);
         }
-        let parsed = self
-            .0
-            .adapter
+        let parsed = agent
             .read_session(session_id, None)
             .await
             .map_err(|e| ApiError::new(ErrorCode::NotFound, format!("{e:#}")))?;
@@ -2329,8 +2556,7 @@ impl Daemon {
             at_uuid: at,
         };
         let mut live = self
-            .0
-            .adapter
+            .agent(&child.backend)?
             .launch(Path::new(&child.cwd), launch, opts)
             .await?;
         live.control.send_user(BRING_BACK_PROMPT)?;
@@ -2360,7 +2586,7 @@ impl Daemon {
                         return Ok(result.filter(|r| !r.trim().is_empty()).unwrap_or(text));
                     }
                     AgentEvent::Exited { code, stderr_tail } => {
-                        anyhow::bail!("claude exited ({code:?}): {stderr_tail}")
+                        anyhow::bail!("the agent exited ({code:?}): {stderr_tail}")
                     }
                     _ => {}
                 }

@@ -19,17 +19,41 @@ use super::transcript::{LineState, ParsedSession};
 /// Files whose parse state is kept.
 const KEEP: usize = 12;
 
-struct Entry {
+/// A parse of a session file's lines that can be fed lines as they are
+/// appended and finished into a [`ParsedSession`] at any point: Claude
+/// Code's JSONL ([`LineState`]) or Copilot's `events.jsonl`.
+pub trait LineFeed: Default + Clone {
+    fn feed(&mut self, chunk: &str);
+    fn finish(&self) -> ParsedSession;
+}
+
+impl LineFeed for LineState {
+    fn feed(&mut self, chunk: &str) {
+        LineState::feed(self, chunk)
+    }
+    fn finish(&self) -> ParsedSession {
+        LineState::finish(self)
+    }
+}
+
+struct Entry<S> {
     file_id: u64,
     /// Bytes consumed (always just after a newline).
     offset: u64,
-    state: LineState,
+    state: S,
     used: Instant,
 }
 
-#[derive(Default)]
-pub struct IncrementalReader {
-    entries: Mutex<HashMap<PathBuf, Entry>>,
+pub struct IncrementalReader<S = LineState> {
+    entries: Mutex<HashMap<PathBuf, Entry<S>>>,
+}
+
+impl<S> Default for IncrementalReader<S> {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -43,7 +67,7 @@ fn file_id(_meta: &std::fs::Metadata) -> u64 {
     0
 }
 
-impl IncrementalReader {
+impl<S: LineFeed> IncrementalReader<S> {
     pub fn parse(&self, path: &Path) -> std::io::Result<ParsedSession> {
         let mut file = std::fs::File::open(path)?;
         let meta = file.metadata()?;
@@ -56,7 +80,7 @@ impl IncrementalReader {
             _ => Entry {
                 file_id: id,
                 offset: 0,
-                state: LineState::default(),
+                state: S::default(),
                 used: Instant::now(),
             },
         };
@@ -125,7 +149,7 @@ mod tests {
         let path = dir.path().join("s.jsonl");
         let mut f = std::fs::File::create(&path).unwrap();
         writeln!(f, "{}", rec("a", None, "first prompt")).unwrap();
-        let r = IncrementalReader::default();
+        let r = IncrementalReader::<LineState>::default();
         assert_eq!(r.parse(&path).unwrap().chain.len(), 1);
         // A half-written line is seen once complete, and not before.
         write!(f, "{}", &rec("b", Some("a"), "second")[..20]).unwrap();

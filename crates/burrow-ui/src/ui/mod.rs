@@ -20,7 +20,7 @@ mod right;
 pub mod theme;
 
 use burrow_client::view::{self, HighlightStyle};
-use burrow_protocol::{ClientMsg, ThreadState, palette};
+use burrow_protocol::{ClientMsg, ThreadState, backends, palette};
 use rune::{Color, Cursor, Cx, El, Tx, col, el, icon, row, text, text_input};
 use theme::ty;
 
@@ -148,17 +148,47 @@ fn choice_row(caption: &str, choices: Vec<El>, dark: bool) -> El {
 
 /// The models on offer: Claude Code's default, then one row per family with
 /// "Latest" (the family's alias, which follows new releases) and its exact
-/// versions (newest first). The composer's picker and Settings show the
-/// same list; `pick` makes the handler for a model id or alias (None: the
-/// default). Keys are `{prefix}{id}`, `{prefix}{alias}` and
-/// `{prefix}default`.
+/// versions (newest first); for `copilot`, Copilot's default and its models
+/// by maker. The composer's picker and Settings show the same list; `pick`
+/// makes the handler for a model id or alias (None: the default). Keys are
+/// `{prefix}{id}`, `{prefix}{alias}` and `{prefix}default`.
 pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
     current: Option<&str>,
     prefix: &str,
     dark: bool,
+    copilot: bool,
     pick: impl Fn(Option<&'static str>) -> H,
 ) -> Vec<El> {
     let current = current.unwrap_or("");
+    if copilot {
+        let mut default = Some(
+            choice(
+                "Copilot's default",
+                format!("{prefix}default"),
+                current.is_empty(),
+                dark,
+            )
+            .on_press(pick(None)),
+        );
+        let mut rows = Vec::new();
+        for (caption, items) in view::copilot_model_groups() {
+            let mut choices: Vec<El> = items
+                .into_iter()
+                .map(|(id, short, full)| {
+                    choice(&short, format!("{prefix}{id}"), current == id, dark)
+                        .label(full)
+                        .on_press(pick(Some(id)))
+                })
+                .collect();
+            if caption.is_empty()
+                && let Some(d) = default.take()
+            {
+                choices.insert(0, d);
+            }
+            rows.push(choice_row(caption, choices, dark));
+        }
+        return rows;
+    }
     let default = choice(
         "Claude Code's default",
         format!("{prefix}default"),
@@ -340,9 +370,20 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
                     .center()
                     .gap(12.0)
                     .child(icon(&icons::LOGO, 56.0))
-                    .child(text("What should Claude work on?").font(ty::TITLE).color(t.text))
                     .child(
-                        text("Claude Code runs in this folder with your usual settings, CLAUDE.md, skills and MCP servers.")
+                        text(if view::is_copilot(&s.new_session_backend()) {
+                            "What should Copilot work on?"
+                        } else {
+                            "What should Claude work on?"
+                        })
+                        .font(ty::TITLE)
+                        .color(t.text),
+                    )
+                    .child(
+                        text(format!(
+                            "{} runs in this folder with your usual settings, instructions, skills and MCP servers.",
+                            backends::label(&s.new_session_backend())
+                        ))
                             .font(ty::UI)
                             .color(t.text_secondary)
                             .wrap()
@@ -523,19 +564,20 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             ),
         );
     }
-    // Jump to the same session in a terminal: `claude --resume` (SPEC §5.5).
+    // Jump to the same session in a terminal: `claude --resume` or
+    // `copilot --resume` (SPEC §5.5).
     if let Some(th) = th.filter(|t| !t.session_id.is_empty())
         && !narrow
     {
         let cmd = format!(
-            "cd {} && claude --resume {}",
+            "cd {} && {}",
             shell_quote(&th.cwd),
-            th.session_id
+            backends::resume_command(&th.backend, &th.session_id)
         );
         r = r.child(
             theme::icon_button(
                 &icons::TERMINAL,
-                "Copy the claude --resume command for this session",
+                "Copy the command that resumes this session in a terminal",
                 "copy-resume",
                 &t,
             )

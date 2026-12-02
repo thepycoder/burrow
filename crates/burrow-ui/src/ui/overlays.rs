@@ -3,7 +3,7 @@
 //! Import (§6.5) and Settings (§7).
 
 use super::theme::{self as th, ty};
-use burrow_protocol::{ClientMsg, ImportableProject, settings};
+use burrow_protocol::{ClientMsg, ImportableProject, features, settings};
 use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use super::{button, choice, effort_row, icons, link, model_rows};
@@ -153,7 +153,7 @@ fn dir_label(cwd: &str, dark: bool) -> El {
 fn new_session(s: &State, dark: bool) -> El {
     let t = th::theme(dark);
     let mut c = col().w_full().gap(10.0).min_h(0.0).child(
-        text("Pick a working directory. Claude Code runs there with your settings, CLAUDE.md, skills and MCP servers.")
+        text("Pick a working directory. The agent runs there with your settings, instructions, skills and MCP servers.")
             .font(ty::UI)
             .color(t.text_secondary)
             .wrap(),
@@ -451,12 +451,29 @@ fn settings_page(s: &State, dark: bool) -> El {
         dark,
         pick(settings::DEFAULT_EFFORT),
     );
-    let page = col()
-        .w_full()
-        .gap(8.0)
+    let copilot = m.has_feature(features::COPILOT);
+    let page = col().w_full().gap(8.0);
+    let page = if copilot {
+        page.child(setting_row(
+            "Agent for new sessions",
+            "Branches always run on their parent's agent. GitHub Copilot uses your Copilot sign-in and models.",
+            &[("claude", "Claude Code"), ("copilot", "GitHub Copilot")],
+            settings::DEFAULT_BACKEND,
+            m.setting(settings::DEFAULT_BACKEND),
+            dark,
+            narrow,
+        ))
+    } else {
+        page
+    };
+    let page = page
         .child(setting_row(
-            "Show all Claude Code sessions",
-            "Every Claude Code session appears here, grouped by project, and stays in sync as you use it elsewhere.",
+            if copilot {
+                "Show all Claude Code and Copilot sessions"
+            } else {
+                "Show all Claude Code sessions"
+            },
+            "Every session appears here, grouped by project, and stays in sync as you use it elsewhere.",
             &on_off,
             settings::MIRROR_SESSIONS,
             m.setting(settings::MIRROR_SESSIONS),
@@ -533,16 +550,38 @@ fn settings_page(s: &State, dark: bool) -> El {
             narrow,
         ))
         .child(setting_block(
-            "Model for new sessions",
+            if copilot {
+                "Claude model for new sessions"
+            } else {
+                "Model for new sessions"
+            },
             "Change it per thread from the composer; branches inherit their parent's.",
             model_rows(
                 Some(model),
                 "set-default_model-",
                 dark,
+                false,
                 pick(settings::DEFAULT_MODEL),
             ),
             dark,
+        ));
+    let page = if copilot {
+        page.child(setting_block(
+            "Copilot model for new sessions",
+            "For sessions on GitHub Copilot. Which models you can use depends on your Copilot plan.",
+            model_rows(
+                Some(m.setting(settings::COPILOT_DEFAULT_MODEL)),
+                "set-copilot_default_model-",
+                dark,
+                true,
+                pick(settings::COPILOT_DEFAULT_MODEL),
+            ),
+            dark,
         ))
+    } else {
+        page
+    };
+    let page = page
         .child(setting_block(
             "Effort for new sessions",
             "Higher effort thinks longer and uses more of your usage.",

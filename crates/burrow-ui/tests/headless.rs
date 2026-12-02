@@ -787,6 +787,60 @@ fn a_new_session_can_pick_claude_codes_default_over_the_settings() {
 }
 
 #[test]
+fn a_new_session_can_run_on_copilot() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("backend").is_none(),
+        "no choice when the daemon has no Copilot"
+    );
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::COPILOT.into())
+    });
+    set_setting(&mut rt, "copilot_default_model", "gpt-6.1-terra");
+    // The pill fades in and the row makes room: let it settle.
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("ultracode").is_some(), "Claude Code by default");
+    click(&mut rt, "backend");
+    assert_eq!(rt.state.new_backend.as_deref(), Some("copilot"));
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("ultracode").is_none(), "ultracode is Claude Code's");
+    click(&mut rt, "model");
+    assert!(
+        chosen(&rt, "model-gpt-6.1-terra"),
+        "Copilot's default model from Settings"
+    );
+    assert!(
+        rt.find("model-claude-opus-5-5").is_none(),
+        "no Claude Code ids"
+    );
+    click(&mut rt, "model-claude-haiku-5.5");
+    rt.update(|s, _| s.composer = rune::TextEdit::new("hi"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    match sent(&rt).last() {
+        Some(ClientMsg::NewSession {
+            backend,
+            model,
+            ultracode,
+            ..
+        }) => {
+            assert_eq!(backend.as_deref(), Some("copilot"));
+            assert_eq!(model.as_deref(), Some("claude-haiku-5.5"));
+            assert!(!ultracode);
+        }
+        other => panic!("expected a new session, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_pending_branch_shows_its_parents_options() {
     let mut rt = runtime();
     // Split layout: the child is focused, the root shown beside it.

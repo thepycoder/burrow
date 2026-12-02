@@ -172,7 +172,7 @@ export function newSessionSheet(body) {
   path.addEventListener("keydown", (e) => e.key === "Enter" && go());
   const recent = h("div.dirs");
   body.append(
-    h("p.note", { text: "Claude Code runs there with your settings, CLAUDE.md, skills and MCP servers." }),
+    h("p.note", { text: "The agent runs there with your settings, instructions, skills and MCP servers." }),
     h("div.row", null, path, h("button.btn.primary", { type: "button", onclick: go }, "Start")),
     h("h3", { text: "Recent folders" }),
     recent,
@@ -229,8 +229,30 @@ export function settingsSheet(body) {
         ["serif", "Serif"],
       ]),
       choices("Return to parent after sending", "return_to_parent", ON_OFF, "After a branch's first message, go back to its highlight and keep reading."),
-      choices("Show all Claude Code sessions", "mirror_sessions", ON_OFF),
-      h("div.set", null, h("span", { text: "Model for new sessions" }), ...modelRows(setting("default_model"), pick("default_model"))),
+      hasFeature("copilot") &&
+        choices(
+          "Agent for new sessions",
+          "default_backend",
+          [
+            ["claude", "Claude Code"],
+            ["copilot", "GitHub Copilot"],
+          ],
+          "Branches always run on their parent's agent.",
+        ),
+      choices(hasFeature("copilot") ? "Show all Claude Code and Copilot sessions" : "Show all Claude Code sessions", "mirror_sessions", ON_OFF),
+      h(
+        "div.set",
+        null,
+        h("span", { text: hasFeature("copilot") ? "Claude model for new sessions" : "Model for new sessions" }),
+        ...modelRows(setting("default_model"), pick("default_model")),
+      ),
+      hasFeature("copilot") &&
+        h(
+          "div.set",
+          null,
+          h("span", { text: "Copilot model for new sessions" }),
+          ...modelRows(setting("copilot_default_model"), pick("copilot_default_model"), true),
+        ),
       h("div.set", null, h("span", { text: "Effort for new sessions" }), effortRow(setting("default_effort"), pick("default_effort"))),
       hasFeature("dictation") &&
         choices(

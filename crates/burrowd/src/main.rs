@@ -35,6 +35,14 @@ enum Cmd {
         /// `claude` binary (or fake-claude for testing).
         #[arg(long, env = "BURROW_CLAUDE_BIN")]
         claude_bin: Option<PathBuf>,
+        /// `copilot` binary (GitHub Copilot CLI). Default: `copilot` on PATH,
+        /// else the copy `gh copilot` downloaded.
+        #[arg(long, env = "BURROW_COPILOT_BIN")]
+        copilot_bin: Option<PathBuf>,
+        /// Turn the GitHub Copilot backend off (no Copilot sessions, no
+        /// mirroring of ~/.copilot).
+        #[arg(long)]
+        no_copilot: bool,
         /// Don't give sessions the burrow_tree MCP tools.
         #[arg(long)]
         no_mcp: bool,
@@ -52,17 +60,22 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Check the `claude` installation (version, flags, sign-in) and dictation.
+    /// Check the `claude` and `copilot` installations (version, flags,
+    /// sign-in) and dictation.
     Doctor {
         #[arg(long, env = "BURROW_CLAUDE_BIN")]
         claude_bin: Option<PathBuf>,
+        #[arg(long, env = "BURROW_COPILOT_BIN")]
+        copilot_bin: Option<PathBuf>,
     },
-    /// MCP server for one thread (spawned by claude via --mcp-config).
+    /// MCP server for one thread (spawned by the agent via its MCP config).
     Mcp {
         #[arg(long)]
         thread: String,
         #[arg(long)]
         claude_config_dir: Option<PathBuf>,
+        #[arg(long)]
+        copilot_home: Option<PathBuf>,
     },
 }
 
@@ -96,16 +109,20 @@ async fn main() -> anyhow::Result<()> {
         listen: None,
         web_root: None,
         claude_bin: None,
+        copilot_bin: None,
+        no_copilot: false,
         no_mcp: false,
     });
 
     if let Cmd::Mcp {
         thread,
         claude_config_dir,
+        copilot_home,
     } = cmd
     {
         // stdout is the MCP channel: no logging there.
-        let server = burrowd::mcp::McpServer::new(thread, &data_dir, claude_config_dir);
+        let server =
+            burrowd::mcp::McpServer::new(thread, &data_dir, claude_config_dir, copilot_home);
         return server.run_stdio().await;
     }
 
@@ -122,6 +139,8 @@ async fn main() -> anyhow::Result<()> {
             listen,
             web_root,
             claude_bin,
+            copilot_bin,
+            no_copilot,
             no_mcp,
         } => {
             let (file, created) = config::load_or_create(&data_dir)?;
@@ -135,6 +154,15 @@ async fn main() -> anyhow::Result<()> {
             if let Some(b) = claude_bin {
                 cfg.claude.bin = b;
             }
+            let section = file.copilot.clone().unwrap_or_default();
+            if !no_copilot && section.enabled != Some(false) {
+                let mut c = burrow_adapter::copilot::CopilotConfig::default();
+                // The flag (or BURROW_COPILOT_BIN), then config.toml, then PATH.
+                if let Some(b) = copilot_bin.or(section.bin) {
+                    c.bin = b;
+                }
+                cfg.copilot = Some(c);
+            }
             if !no_mcp {
                 cfg.mcp_command = std::env::current_exe().ok();
             }
@@ -142,13 +170,12 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("dictation: {}", dictation::describe(&stt));
             cfg.dictation = stt.ok();
             let daemon = Daemon::start(cfg).await?;
-            let status = daemon.adapter().check().await;
+            let status = daemon.check_backends().await;
             for p in &status.problems {
                 tracing::warn!("{p}");
             }
-            daemon.set_problems(status.problems.clone());
             if let Some(v) = &status.version {
-                tracing::info!("claude {v}");
+                tracing::info!("agent: {v}");
             }
             let token = file.token.clone();
             burrowd::server::serve(daemon, file.token, listen, web_root, |addr| {
@@ -182,7 +209,10 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Cmd::Doctor { claude_bin } => {
+        Cmd::Doctor {
+            claude_bin,
+            copilot_bin,
+        } => {
             let mut cc = burrow_adapter::claude::ClaudeConfig::default();
             if let Some(b) = claude_bin {
                 cc.bin = b;
@@ -209,6 +239,34 @@ async fn main() -> anyhow::Result<()> {
                     .unwrap_or_else(|| "unknown".into())
             );
             println!("sessions dir   : {}", a.projects_dir().display());
+            // The Copilot backend is optional: its problems are reported
+            // but don't fail the check.
+            let mut pc = burrow_adapter::copilot::CopilotConfig::default();
+            let section = config::load(&data_dir)
+                .ok()
+                .flatten()
+                .and_then(|f| f.copilot)
+                .unwrap_or_default();
+            if let Some(b) = copilot_bin.or(section.bin) {
+                pc.bin = b;
+            }
+            let c = burrow_adapter::copilot::CopilotAdapter::new(pc);
+            let cs = c.check().await;
+            println!(
+                "copilot        : {} ({})",
+                cs.version.as_deref().unwrap_or("not found"),
+                c.cfg.bin.display()
+            );
+            println!(
+                "copilot signed in: {}",
+                cs.logged_in
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            println!("copilot sessions : {}", c.sessions_dir().display());
+            for p in &cs.problems {
+                println!("copilot note   : {p}");
+            }
             // Optional: never a problem, so it doesn't change the verdict.
             let file = config::load(&data_dir).unwrap_or_else(|e| {
                 println!("config.toml    : {e:#}");

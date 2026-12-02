@@ -320,6 +320,7 @@ async fn html_only_for_connections_that_ask() {
             effort: None,
             permission_mode: Some("auto".into()),
             ultracode: false,
+            backend: None,
         })
         .await;
     let thread = web

@@ -1,5 +1,5 @@
 //! Data directory and `config.toml` (listen address, access token, and the
-//! optional `[dictation]` section).
+//! optional `[dictation]` and `[copilot]` sections).
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,21 @@ pub struct FileConfig {
     /// environment (see `dictation::resolve`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictation: Option<DictationConfig>,
+    /// The GitHub Copilot backend. Absent: on, with `copilot` found on PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copilot: Option<CopilotSection>,
+}
+
+/// `[copilot]` in `config.toml`: where the daemon finds the GitHub Copilot
+/// CLI when it starts from the desktop launcher (which may not see the
+/// shell profile's PATH), or `enabled = false` to turn the backend off.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CopilotSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// The `copilot` binary; `BURROW_COPILOT_BIN` and `--copilot-bin` win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<PathBuf>,
 }
 
 /// `[dictation]` in `config.toml`. Every field is optional; a field set here
@@ -130,6 +145,7 @@ pub fn load_or_create(data_dir: &Path) -> Result<(FileConfig, bool)> {
         token: new_token(),
         listen: default_listen(),
         dictation: None,
+        copilot: None,
     };
     save(data_dir, &cfg)?;
     Ok((cfg, true))
@@ -169,6 +185,19 @@ mod tests {
         assert!(!created);
         assert_eq!(a, b);
         assert!(qr("http://x/?token=1").contains('█') || qr("x").contains('▀'));
+    }
+
+    #[test]
+    fn copilot_section() {
+        let cfg: FileConfig =
+            toml::from_str("token = \"t\"\n\n[copilot]\nenabled = false\nbin = \"/opt/copilot\"\n")
+                .unwrap();
+        let c = cfg.copilot.clone().unwrap();
+        assert_eq!(c.enabled, Some(false));
+        assert_eq!(c.bin.as_deref(), Some(Path::new("/opt/copilot")));
+        let plain: FileConfig = toml::from_str("token = \"t\"\n").unwrap();
+        assert!(plain.copilot.is_none());
+        assert!(!toml::to_string(&plain).unwrap().contains("copilot"));
     }
 
     #[test]

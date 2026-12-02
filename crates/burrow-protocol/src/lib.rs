@@ -111,7 +111,7 @@ impl Anchor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: ThreadId,
-    /// `"claude"` (v1), `"codex"` (v2) ...
+    /// Which agent runs it: [`backends::CLAUDE`] or [`backends::COPILOT`].
     pub backend: String,
     /// Backend session id. Empty until the backend has assigned one.
     pub session_id: SessionId,
@@ -340,6 +340,33 @@ pub mod features {
     pub const DICTATION: &str = "dictation";
     /// The daemon accepts `Upload`.
     pub const UPLOAD: &str = "upload";
+    /// GitHub Copilot is available as a backend: offer the choice.
+    pub const COPILOT: &str = "copilot";
+}
+
+pub mod backends {
+    //! The agents a thread can run on (`Thread::backend`).
+    /// Claude Code (`claude -p` stream-json).
+    pub const CLAUDE: &str = "claude";
+    /// GitHub Copilot CLI (`copilot --acp`).
+    pub const COPILOT: &str = "copilot";
+    pub const ALL: &[&str] = &[CLAUDE, COPILOT];
+
+    /// The agent's name, for the UI.
+    pub fn label(backend: &str) -> &'static str {
+        match backend {
+            COPILOT => "GitHub Copilot",
+            _ => "Claude Code",
+        }
+    }
+
+    /// The command that continues a session in a terminal.
+    pub fn resume_command(backend: &str, session_id: &str) -> String {
+        match backend {
+            COPILOT => format!("copilot --resume {session_id}"),
+            _ => format!("claude --resume {session_id}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- settings
@@ -353,6 +380,10 @@ pub mod settings {
     pub const IDLE_TIMEOUT_SECS: &str = "idle_timeout_secs"; // integer
     pub const THEME: &str = "theme"; // "dark" | "light" | "system"
     pub const DEFAULT_MODEL: &str = "default_model"; // "" = claude's default
+    /// The agent new sessions run on.
+    pub const DEFAULT_BACKEND: &str = "default_backend"; // "claude" | "copilot"
+    /// `default_model` for new Copilot sessions.
+    pub const COPILOT_DEFAULT_MODEL: &str = "copilot_default_model"; // "" = Copilot's default
     pub const DEFAULT_EFFORT: &str = "default_effort"; // "" = claude's default
     /// Font for Claude's replies in the UI.
     pub const REPLY_FONT: &str = "reply_font"; // "sans" | "serif"
@@ -373,6 +404,8 @@ pub mod settings {
             (THEME, "dark"),
             (DEFAULT_MODEL, ""),
             (DEFAULT_EFFORT, ""),
+            (DEFAULT_BACKEND, "claude"),
+            (COPILOT_DEFAULT_MODEL, ""),
             (MIRROR_SESSIONS, "true"),
             (REPLY_FONT, "sans"),
             (UI_FONT, "noto"),
@@ -461,6 +494,10 @@ pub enum ClientMsg {
         /// Run the session in ultracode (see [`ClientMsg::SetUltracode`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ultracode: bool,
+        /// [`backends::CLAUDE`] or [`backends::COPILOT`]; missing: the
+        /// `default_backend` setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
     },
     SendMessage {
         thread: ThreadId,

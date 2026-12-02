@@ -17,6 +17,8 @@ import {
   isBusy,
   modelLabel,
   setting,
+  copilotGroups,
+  defaultBackend,
 } from "./model.js";
 import { base64, decode, h, icon, memo, store, toast, utf8, words } from "./util.js";
 
@@ -53,6 +55,7 @@ export function init() {
   };
   $("modelpill").onclick = () => A.sheet("Model and effort", modelSheet);
   $("ultra").onclick = toggleUltracode;
+  $("backendpill").onclick = toggleBackend;
   $("mic").onclick = mic;
   $("dict-cancel").onclick = cancelDictation;
   audio.onchange = () => {
@@ -70,18 +73,20 @@ export function focus() {
  * pending branch's parent (the branch inherits them) or the focused one. */
 const optionsThread = () => S.threads.get(S.branch?.parent ?? S.focus);
 
-/** Model, effort and ultracode as the composer shows them. */
+/** Model, effort, ultracode and agent as the composer shows them. */
 function options() {
   if (S.newRoot) {
     const o = S.newOpts;
+    const backend = o.backend ?? defaultBackend();
     return {
-      model: o.model ?? setting("default_model"),
+      backend,
+      model: o.model ?? setting(backend === "copilot" ? "copilot_default_model" : "default_model"),
       effort: o.effort ?? setting("default_effort"),
-      ultracode: o.ultracode,
+      ultracode: o.ultracode && backend !== "copilot",
     };
   }
   const t = optionsThread();
-  return { model: t?.model, effort: t?.effort, ultracode: !!t?.ultracode };
+  return { backend: t?.backend ?? "claude", model: t?.model, effort: t?.effort, ultracode: !!t?.ultracode };
 }
 
 export function render() {
@@ -113,7 +118,7 @@ export function render() {
   input.placeholder = b
     ? "Ask about this…"
     : S.newRoot
-      ? "What should Claude work on?"
+      ? `What should ${options().backend === "copilot" ? "Copilot" : "Claude"} work on?`
       : isBusy(t)
         ? "Reply… (sent when the current turn ends)"
         : "Reply…";
@@ -121,6 +126,10 @@ export function render() {
   const eff = effortLabel(o.effort);
   $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "");
   $("ultra").setAttribute("aria-checked", String(o.ultracode));
+  // Ultracode is a Claude Code mode; a new session picks its agent.
+  $("ultra").hidden = o.backend === "copilot";
+  $("backendpill").hidden = !(S.newRoot && hasFeature("copilot"));
+  $("backendpill-label").textContent = o.backend === "copilot" ? "Copilot" : "Claude";
   const tr = S.transcripts.get(S.focus);
   $("cpbtn").hidden = !!(b || S.newRoot || !tr?.messages.length);
   $("stop").hidden = !!S.newRoot || !isBusy(t);
@@ -253,7 +262,16 @@ export function submit() {
   let kind = null;
   if (S.newRoot) {
     const o = S.newOpts;
-    msg = { type: "new_session", cwd: S.newRoot, text, model: o.model ?? undefined, effort: o.effort ?? undefined, ultracode: o.ultracode };
+    const backend = options().backend;
+    msg = {
+      type: "new_session",
+      cwd: S.newRoot,
+      text,
+      model: o.model ?? undefined,
+      effort: o.effort ?? undefined,
+      ultracode: o.ultracode && backend !== "copilot",
+      backend,
+    };
     kind = "root";
   } else if (S.branch) {
     msg = S.branch.checkpoint ? { type: "checkpoint", parent: S.branch.parent, text } : forkMsg(S.branch, text);
@@ -297,6 +315,16 @@ function insertText(text, sep = " ") {
   render();
 }
 
+/** New session: Claude Code ↔ GitHub Copilot. Their models differ, so a
+ * model picked for one is dropped. */
+function toggleBackend() {
+  if (!S.newRoot) return;
+  S.newOpts.backend = options().backend === "copilot" ? "claude" : "copilot";
+  S.newOpts.model = null;
+  S.newOpts.ultracode = false;
+  render();
+}
+
 function toggleUltracode() {
   if (S.newRoot) S.newOpts.ultracode = !S.newOpts.ultracode;
   else {
@@ -314,9 +342,17 @@ export const choice = (label, on, onclick, aria) =>
   h("button.choice", { type: "button", "aria-pressed": String(!!on), "aria-label": aria, onclick }, label);
 
 /** Claude Code's default, then per family "Latest" (its alias) and the
- * exact versions (view::MODELS); `pick(id | null)`. */
-export function modelRows(cur, pick) {
+ * exact versions (view::MODELS); for `copilot`, Copilot's default and its
+ * models by maker. `pick(id | null)`. */
+export function modelRows(cur, pick, copilot = false) {
   cur = cur || "";
+  if (copilot) {
+    return copilotGroups().map(([cap, items]) => {
+      const chs = items.map(([id, short, label]) => choice(short, cur === id, () => pick(id), label));
+      if (!cap) chs.unshift(choice("Copilot's default", !cur, () => pick(null)));
+      return h("div.chrow", null, h("span.cap", { text: cap }), h("div.chs", null, chs));
+    });
+  }
   const rows = [h("div.chs", null, choice("Claude Code's default", !cur, () => pick(null)))];
   for (const [fam, alias] of FAMILIES) {
     const versions = MODELS.filter((m) => m[1] === fam).map((m) => choice(m[2], cur === m[0], () => pick(m[0]), `${fam} ${m[2]}`));
@@ -358,7 +394,7 @@ function modelSheet(body) {
       render();
     };
     body.replaceChildren(
-      ...modelRows(o.model, set("model", "set_model")),
+      ...modelRows(o.model, set("model", "set_model"), o.backend === "copilot"),
       h("h3", { text: "Effort" }),
       effortRow(o.effort, set("effort", "set_effort")),
       h("p.note", {

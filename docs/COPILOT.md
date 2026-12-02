@@ -1,0 +1,80 @@
+# GitHub Copilot backend
+
+Burrow can run a thread on the **GitHub Copilot CLI** instead of Claude Code. Branching, checkpoints, bring-back, permissions, model and effort changes, the tree MCP tools and mirroring all work the same way; only the agent differs. Each thread is a real Copilot session (`~/.copilot/session-state/<id>/`), so it can also be continued with `copilot --resume <id>`, and Copilot sessions you started elsewhere (the CLI, VS Code's agent host) show up in Burrow.
+
+Verified against Copilot CLI 1.0.109 on Linux (2026-12-02), with real turns on Claude Haiku 5.5.
+
+## Setup
+
+1. Install the CLI and sign in once:
+
+   ```bash
+   gh copilot -- --version
+   ```
+
+   (`gh copilot` downloads the CLI to `~/.local/share/gh/copilot/copilot`, where Burrow looks for it; `npm install -g @github/copilot` works too.) Then run `copilot login`, or start `copilot` and type `/login`.
+
+2. Check what Burrow found:
+
+   ```bash
+   burrowd doctor
+   ```
+
+   It prints the Copilot version, binary and sign-in state alongside Claude's.
+
+3. If `copilot` isn't on the daemon's PATH (the desktop launcher may not see your shell profile), point `~/.local/share/burrow/config.toml` at it:
+
+   ```toml
+   [copilot]
+   bin = "/path/to/copilot"   # BURROW_COPILOT_BIN or --copilot-bin win over this
+   # enabled = false          # turns the backend off (also: burrowd serve --no-copilot)
+   ```
+
+4. In Burrow, pick the agent per new session with the **Claude / Copilot** pill in the composer, or make Copilot the default in Settings ("Agent for new sessions"). Settings also has "Copilot model for new sessions". Branches always run on their parent's agent.
+
+The pill and settings only appear when the daemon has the Copilot backend (`Snapshot.features` lists `copilot`).
+
+## How it works
+
+`burrow-adapter/src/copilot/` drives `copilot --acp --no-auto-update --no-ask-user` over the [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC 2.0 on stdio), one process per active thread, like the Claude adapter's `claude -p`.
+
+| Burrow | Copilot |
+|---|---|
+| New session | `session/new`; Copilot picks the session id, which reaches the daemon as `SessionIdAssigned` before the first message is sent. |
+| Resume | `session/load`. It replays the whole history as `session/update` notifications before answering; those are skipped. |
+| Fork at a record (passage branch, checkpoint, bring-back) | ACP has no fork call. `copilot/fork.rs` writes the fork's folder itself, as Copilot's own `/fork` does: the parent's `events.jsonl` up to the cut event (same event ids), the new id in `session.start`, a `session.info` fork note; then `session/load`. The parent is never touched. |
+| Send / turn end | `session/prompt`; its response (`stopReason`) ends the turn. |
+| Streaming | `agent_message_chunk` / `agent_thought_chunk` carry the `messageId` of the `assistant.message` event the CLI writes, so a live block is `messageId#1` (text) or `#0` (thinking), matching the records the parser makes. |
+| Interrupt | `session/cancel`; waiting permission requests are answered "cancelled". |
+| Permission prompts | `session/request_permission` → Burrow's permission card. Allow picks `allow_once`, Deny `reject_once`. |
+| Model, effort | `session/set_config_option` (`model`, `reasoning_effort`) at launch and live. |
+| Permission mode | `bypassPermissions`/`dontAsk` → `allow_all` on; `plan` → plan mode; `acceptEdits` → Burrow approves `edit` requests itself; anything else asks. |
+| Tree MCP tools | `--additional-mcp-config @<data>/mcp/<thread>.json` (Copilot reads Claude Code's `mcpServers` format). |
+| Uploads | `--add-dir <data>/uploads`. |
+| Transcript | `copilot/events.rs` parses `events.jsonl` (incrementally) into the same `ParsedSession` as Claude's JSONL; titles come from `workspace.yaml`. |
+| Mirroring | Sessions under `~/.copilot/session-state` are mirrored and watched like `~/.claude/projects`, under the same "Show all sessions" setting. |
+
+## Limits and differences
+
+- **No auto mode.** Copilot's "assisted approval" (the nearest thing to Claude Code's auto mode) is refused in ACP mode, so `auto` asks like the default mode. Copilot itself lets read-only shell commands through without asking.
+- **Deny messages and edited input** don't reach Copilot: ACP answers a permission request with an option only.
+- **Ultracode** is Claude Code's. The pill is hidden for Copilot threads and the daemon refuses `SetUltracode` on them.
+- **No questions form.** `--no-ask-user` turns off Copilot's `ask_user` tool (Burrow has no ACP form for it); the agent asks in its replies instead.
+- **Going back to "Copilot's default" model** live sets nothing new: a loaded session keeps the model it last used.
+- **Background shells** (`mode: "async"`) keep a turn running until they finish, because the `session/prompt` response waits for them.
+- **ACP `mcpServers` are ignored by Copilot 1.0.109** (checked: it never starts them), hence `--additional-mcp-config`.
+- **Model list.** The pickers offer the models Copilot CLI 1.0.109 listed for one account (`view::COPILOT_MODELS`, mirrored in `web/model.js`); which ones work depends on the Copilot plan.
+- **Throwaway forks** (bring-back's summary) are written with `client_name: burrow-throwaway` and deleted when their process exits; the session list skips them meanwhile.
+
+## Tests
+
+- `cargo test -p burrow-adapter copilot`: the parser, fork writer, ACP translation and store listing (no CLI needed).
+- `cargo test -p burrowd --test daemon backends`: backend selection in the daemon.
+- `cd crates/burrow-ui && cargo test a_new_session_can_run_on_copilot`: the composer pill and model picker.
+- Against the real CLI (uses your sign-in, about four premium requests on Claude Haiku 5.5, deletes the sessions it makes):
+
+  ```bash
+  BURROW_REAL_COPILOT=1 cargo test -p burrow-adapter --test live_copilot -- --nocapture
+  ```
+
+There is no fake Copilot yet, so the daemon's integration tests run Claude threads only; a `fake-copilot` speaking ACP and writing `events.jsonl` would let them cover Copilot threads too.
