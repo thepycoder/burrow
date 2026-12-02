@@ -845,6 +845,176 @@ async fn checkpoint_branches_keep_the_parent() {
     );
 }
 
+/// Editing a prompt rewinds the same thread (SPEC §6.2c): the prompt and
+/// everything after it are replaced, in the same session, and no branch is
+/// made. Also after the idle process was stopped, and for the first prompt.
+#[tokio::test]
+async fn edits_rewrite_the_thread_in_place() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[reply:One.]]", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    for text in ["second [[reply:Two.]]", "third [[reply:Three.]]"] {
+        c.request(ClientMsg::SendMessage {
+            thread: root.clone(),
+            text: text.into(),
+        })
+        .await;
+        assert!(!c.wait_turn(&root).await);
+    }
+    let session = h.daemon.thread(&root).unwrap().session_id;
+    let before = c.open(&root).await;
+    let prompt = |msgs: &[Message], text: &str| {
+        msgs.iter()
+            .find(|m| m.role == Role::User && m.markdown.starts_with(text))
+            .unwrap()
+            .uuid
+            .clone()
+    };
+    let user_texts = |msgs: &[Message]| -> Vec<String> {
+        msgs.iter()
+            .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+            .map(|m| m.markdown.clone())
+            .collect()
+    };
+
+    let ack = c
+        .request(ClientMsg::EditMessage {
+            thread: root.clone(),
+            message: prompt(&before, "second"),
+            text: "second, edited".into(),
+        })
+        .await;
+    assert!(matches!(ack, ServerEvent::Ack { .. }), "{ack:?}");
+    assert!(!c.wait_turn(&root).await);
+    let after = c.open(&root).await;
+    assert_eq!(
+        user_texts(&after),
+        ["first [[reply:One.]]", "second, edited"]
+    );
+    let replies = assistant_text(&after);
+    assert_eq!(replies[0], "One.");
+    assert!(replies[1].contains("I see 2 user texts"), "{replies:?}");
+    // Same thread, same session; nothing new in the tree.
+    let (threads, _) = c.snapshot().await;
+    assert_eq!(threads.len(), 1);
+    assert_eq!(h.daemon.thread(&root).unwrap().session_id, session);
+    // Clients holding the old transcript got the new end.
+    assert_eq!(c.transcripts[&root], after);
+
+    // The first prompt, with the idle process stopped: resumed, rewound.
+    c.request(ClientMsg::SetSetting {
+        key: "idle_timeout_secs".into(),
+        value: "0".into(),
+    })
+    .await;
+    for _ in 0..100 {
+        if h.daemon.live_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(h.daemon.live_count(), 0);
+    c.request(ClientMsg::SetSetting {
+        key: "idle_timeout_secs".into(),
+        value: "300".into(),
+    })
+    .await;
+    let ack = c
+        .request(ClientMsg::EditMessage {
+            thread: root.clone(),
+            message: prompt(&after, "first"),
+            text: "a new start".into(),
+        })
+        .await;
+    assert!(matches!(ack, ServerEvent::Ack { .. }), "{ack:?}");
+    assert!(!c.wait_turn(&root).await);
+    let fresh = c.open(&root).await;
+    assert_eq!(user_texts(&fresh), ["a new start"]);
+    assert!(assistant_text(&fresh)[0].contains("I see 1 user texts"));
+    assert_eq!(h.daemon.thread(&root).unwrap().session_id, session);
+}
+
+/// An edit is refused while a turn runs, when a branch starts in the part
+/// it would replace, and when `claude` can't rewind; the thread is then
+/// left as it was.
+#[tokio::test]
+async fn edits_that_cannot_be_made_in_place() {
+    let h = Harness::with_config(|cfg| {
+        cfg.claude
+            .extra_env
+            .push(("FAKE_CLAUDE_REFUSE_CONTROL".into(), "1".into()))
+    })
+    .await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[reply:One.]]", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "second [[reply:Two words.]]".into(),
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await);
+    let msgs = c.open(&root).await;
+    let first = msgs
+        .iter()
+        .find(|m| m.role == Role::User)
+        .unwrap()
+        .uuid
+        .clone();
+    let edit = |text: &str| ClientMsg::EditMessage {
+        thread: root.clone(),
+        message: first.clone(),
+        text: text.into(),
+    };
+
+    // claude refuses (an older CLI): told, and nothing changed.
+    let ack = c.request(edit("refused")).await;
+    assert!(matches!(ack, ServerEvent::Ack { .. }), "{ack:?}");
+    wait_thread_error(&mut c, &root, "Could not edit").await;
+    c.wait_thread(&root, |t| t.state == ThreadState::Idle).await;
+    assert_eq!(c.open(&root).await, msgs);
+
+    // A running turn.
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "third [[slow]]".into(),
+    })
+    .await;
+    match c.request(edit("too soon")).await {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::Busy),
+        other => panic!("expected Busy, got {other:?}"),
+    }
+    c.request(ClientMsg::Interrupt {
+        thread: root.clone(),
+    })
+    .await;
+    c.wait_turn(&root).await;
+
+    // A branch anchored after the edited prompt.
+    let two = msgs.iter().find(|m| m.markdown == "Two words.").unwrap();
+    let kid = c.ack_thread(fork_msg(&root, two, "words", "why?")).await;
+    assert!(!c.wait_turn(&kid).await);
+    match c.request(edit("would orphan")).await {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::Unanchorable),
+        other => panic!("expected Unanchorable, got {other:?}"),
+    }
+    // The branch's own first prompt isn't edited in place either.
+    let kid_msgs = c.open(&kid).await;
+    let q = kid_msgs.iter().find(|m| m.role == Role::User).unwrap();
+    match c
+        .request(ClientMsg::EditMessage {
+            thread: kid.clone(),
+            message: q.uuid.clone(),
+            text: "other question".into(),
+        })
+        .await
+    {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+        other => panic!("expected BadRequest, got {other:?}"),
+    }
+}
+
 /// "Branch from here" right after sending a message: `claude` has not
 /// recorded that message yet, so the parent's transcript still ends with
 /// the turn before. The branch must still start after the turn the message

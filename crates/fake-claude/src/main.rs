@@ -25,6 +25,12 @@
 //!   null picks the default, not the settings' `model`),
 //!   `apply_flag_settings` (`effortLevel`, `ultracode`; a null resets; no
 //!   answer body) and `get_settings` (`response.applied`).
+//! * `rewind_conversation` (verified on 2.1.331): drops the chain from the
+//!   target prompt on, so the next prompt is parented where it was, in the
+//!   same session; the old records stay in the file. Writes a `last-prompt`
+//!   record with `explicit: true`. Refused (a success with `rewound: false`)
+//!   mid-turn, for an unknown target, and when a later prompt is past
+//!   `last_seen_user_message_uuid` (or there is any, without it).
 //!
 //! Prompt directives (anywhere in the prompt):
 //!   [[slow]]          stream a long reply slowly (interrupt tests)
@@ -243,6 +249,9 @@ struct Session {
     queued: VecDeque<Value>,
     stdin: Receiver<Option<Value>>,
     eof: bool,
+    /// A turn is running (control requests then arrive through
+    /// `poll_control`).
+    in_turn: bool,
 }
 
 impl Session {
@@ -379,11 +388,98 @@ impl Session {
                 }
                 Ok(Value::Null)
             }
+            "rewind_conversation" if refuse => {
+                Err(format!("Unsupported control request subtype: {subtype}"))
+            }
+            "rewind_conversation" => Ok(self.rewind(req)),
             "get_settings" => Ok(json!({ "applied": {
                 "model": self.model, "effort": self.effort, "ultracode": self.ultracode,
                 "ultracodeRequested": self.ultracode, "ultracodeAvailable": true,
             }})),
             _ => Ok(json!({})),
+        }
+    }
+
+    /// `rewind_conversation`, as the real CLI answers it.
+    fn rewind(&mut self, req: &Value) -> Value {
+        let refuse = |reason: &str| {
+            json!({
+                "rewound": false, "prefillText": null, "precedingAssistantUuid": null,
+                "error": reason.replace('_', " "), "reason": reason,
+            })
+        };
+        if self.in_turn {
+            return refuse("turn_running");
+        }
+        let uuid_of = |r: &Value| r.get("uuid").and_then(Value::as_str).map(str::to_string);
+        let is_prompt = |r: &Value| {
+            r.get("type").and_then(Value::as_str) == Some("user")
+                && match r.pointer("/message/content") {
+                    Some(Value::String(_)) => true,
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .all(|b| b.get("type").and_then(Value::as_str) != Some("tool_result")),
+                    _ => false,
+                }
+        };
+        let target = req.get("target_message_uuid").and_then(Value::as_str);
+        let Some(i) = self
+            .chain
+            .iter()
+            .position(|r| is_prompt(r) && uuid_of(r).as_deref() == target)
+        else {
+            return refuse("target_not_found");
+        };
+        let seen = req
+            .get("last_seen_user_message_uuid")
+            .and_then(Value::as_str)
+            .and_then(|u| {
+                self.chain
+                    .iter()
+                    .position(|r| uuid_of(r).as_deref() == Some(u))
+            });
+        if self.chain[i + 1..].iter().any(is_prompt)
+            && seen.is_none_or(|k| self.chain[k + 1..].iter().any(is_prompt))
+        {
+            return refuse(if seen.is_none() {
+                "stale_target"
+            } else {
+                "unseen_later_turn"
+            });
+        }
+        let prefill = match self.chain[i].pointer("/message/content") {
+            Some(Value::String(t)) => t.clone(),
+            _ => String::new(),
+        };
+        let preceding = self.chain[..i]
+            .iter()
+            .rev()
+            .find(|r| r.get("type").and_then(Value::as_str) == Some("assistant"))
+            .and_then(uuid_of);
+        self.chain.truncate(i);
+        self.last_uuid = self.chain.last().and_then(uuid_of);
+        self.append(&json!({
+            "type": "last-prompt", "lastPrompt": prefill, "leafUuid": preceding,
+            "explicit": true, "sessionId": self.id,
+        }));
+        json!({
+            "rewound": true, "targetMessageUuid": target, "prefillText": prefill,
+            "precedingAssistantUuid": preceding,
+        })
+    }
+
+    /// Appends a line that isn't on the chain (after a pending fork copy).
+    fn append(&mut self, rec: &Value) {
+        let Some(p) = &self.path else { return };
+        let mut lines = String::new();
+        for c in self.pending_copy.drain(..) {
+            lines.push_str(&c.to_string());
+            lines.push('\n');
+        }
+        lines.push_str(&rec.to_string());
+        lines.push('\n');
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+            let _ = f.write_all(lines.as_bytes());
         }
     }
 
@@ -940,6 +1036,7 @@ fn main() {
         queued: VecDeque::new(),
         stdin: rx,
         eof: false,
+        in_turn: false,
     };
 
     loop {
@@ -956,7 +1053,11 @@ fn main() {
         };
         let Some(v) = next else { break };
         match v.get("type").and_then(Value::as_str) {
-            Some("user") => s.run_turn(&v),
+            Some("user") => {
+                s.in_turn = true;
+                s.run_turn(&v);
+                s.in_turn = false;
+            }
             _ => {
                 s.handle_control(&v);
             }

@@ -341,8 +341,9 @@ export function checkpoints(thread) {
   return out;
 }
 
-/** Where editing user message `uuid` branches from (view::edit_target):
- * {parent, at} for a checkpoint, {cwd} for a new session, or null. */
+/** How editing user message `uuid` goes (view::edit_target): {inPlace}
+ * to rewrite the thread from it on, else {parent, at} for a checkpoint,
+ * {cwd} for a new session, or null when it can't be edited. */
 export function editTarget(thread, uuid) {
   const t = S.threads.get(thread);
   const msgs = S.transcripts.get(thread)?.messages || [];
@@ -351,9 +352,25 @@ export function editTarget(thread, uuid) {
   const prev = msgs
     .slice(0, i)
     .findLast((m) => m.kind === "text" && m.unanchorable == null);
+  const inPlace =
+    t.backend === "claude" &&
+    hasFeature("edit_in_place") &&
+    (prev || !t.anchor) &&
+    !editCutsBranches(thread, uuid);
+  if (inPlace) return { inPlace: true };
   if (prev) return { parent: thread, at: prev.uuid };
   if (t.anchor?.checkpoint) return { parent: t.anchor.parent_id, at: t.anchor.message_uuid };
   return t.anchor ? null : { cwd: t.cwd };
+}
+
+/** Whether a branch of `thread` starts at message `uuid` or after it
+ * (view::edit_would_cut_branches). */
+export function editCutsBranches(thread, uuid) {
+  const msgs = S.transcripts.get(thread)?.messages || [];
+  const i = msgs.findIndex((m) => m.uuid === uuid);
+  if (i < 0) return false;
+  const cut = new Set(msgs.slice(i).map((m) => m.uuid));
+  return kids(thread).some((c) => c.anchor && cut.has(c.anchor.message_uuid));
 }
 
 // -- transcript items

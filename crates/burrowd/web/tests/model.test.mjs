@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, transcript } from "../model.js";
+import { S, apply, editCutsBranches, editTarget, transcript } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -101,4 +101,28 @@ test("archived threads leave the drawer, Active and the counts", async () => {
   assert.deepEqual(activeRows(), []);
   assert.deepEqual(archivedRows().map((r) => [r.t.id, r.context]), [["a", "Root"], ["r", "proj"]]);
   S.threads.clear();
+});
+
+test("an edit rewrites in place unless a branch starts further down (view::edit_target)", () => {
+  const th = (id, extra = {}) => ({ id, backend: "claude", cwd: "/w", parent_id: null, anchor: null, ...extra });
+  const prompt = (uuid) => msg(uuid, { role: "user" });
+  const snapshot = (threads, features) =>
+    apply({ type: "snapshot", threads, settings: [], features });
+  const root = th("r");
+  snapshot([root], ["edit_in_place"]);
+  apply({ type: "transcript", thread: "r", messages: [prompt("p1"), msg("a1"), prompt("p2"), msg("a2")] });
+  assert.deepEqual(editTarget("r", "p1"), { inPlace: true });
+  assert.deepEqual(editTarget("r", "p2"), { inPlace: true });
+  assert.equal(editTarget("r", "a1"), null);
+  // A branch anchored in a1: editing p1 would cut it off.
+  const kid = th("k", { parent_id: "r", anchor: { parent_id: "r", message_uuid: "a1", checkpoint: false } });
+  snapshot([root, kid], ["edit_in_place"]);
+  assert.equal(editCutsBranches("r", "p1"), true);
+  assert.deepEqual(editTarget("r", "p1"), { cwd: "/w" });
+  assert.deepEqual(editTarget("r", "p2"), { inPlace: true });
+  // Without the feature (an older daemon), or on Copilot: branches.
+  snapshot([root, kid], []);
+  assert.deepEqual(editTarget("r", "p2"), { parent: "r", at: "a1" });
+  snapshot([{ ...root, backend: "copilot" }, kid], ["edit_in_place"]);
+  assert.deepEqual(editTarget("r", "p2"), { parent: "r", at: "a1" });
 });

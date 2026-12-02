@@ -683,8 +683,9 @@ impl State {
         tx.focus("edit-input", false);
     }
 
-    /// Sends an edited message as a new branch from the turn before it (or
-    /// a new session for a first prompt): the original stays as it was.
+    /// Sends an edited message: in place, rewriting the thread from that
+    /// message on, or else as a new branch from the turn before it (or a new
+    /// session for a first prompt), the original staying as it was.
     pub fn submit_edit(&mut self, tx: &mut Tx) {
         let Some((thread, uuid)) = self.editing.take() else {
             return;
@@ -694,6 +695,16 @@ impl State {
             return;
         }
         let req = match burrow_client::view::edit_target(&self.model, &thread, &uuid) {
+            Some(burrow_client::view::EditTarget::InPlace) => {
+                // The thread stays open; its transcript follows.
+                self.send(ClientMsg::EditMessage {
+                    thread,
+                    message: uuid,
+                    text,
+                });
+                self.edit_text.clear();
+                return;
+            }
             Some(burrow_client::view::EditTarget::Checkpoint { parent, at }) => {
                 ClientMsg::Checkpoint {
                     parent,

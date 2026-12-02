@@ -69,6 +69,13 @@ impl SessionControl for ProcessControl {
         Ok(id)
     }
 
+    fn rewind(&self, target: &str, last_seen: Option<&str>) -> anyhow::Result<String> {
+        let n = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{}{n}", stream::REWIND_REQUEST_PREFIX);
+        self.write(stream::rewind_request(&id, target, last_seen))?;
+        Ok(id)
+    }
+
     fn shutdown(&self) {
         // Closing stdin makes `claude -p` finish and exit; the supervisor kills
         // it if it hasn't after a grace period.

@@ -119,6 +119,12 @@ pub enum AgentEvent {
         request_id: String,
         error: Option<String>,
     },
+    /// The process answered [`SessionControl::rewind`]. With `error` the
+    /// conversation is as it was.
+    RewindAnswered {
+        request_id: String,
+        error: Option<String>,
+    },
     /// Non-fatal protocol error or a stderr line worth surfacing.
     Error {
         message: String,
@@ -160,6 +166,16 @@ pub trait SessionControl: Send + Sync {
     /// that setting). Returns the request's id; the answer arrives later as
     /// [`AgentEvent::OptionAnswered`].
     fn apply_settings(&self, settings: serde_json::Value) -> anyhow::Result<String>;
+    /// Rewinds the conversation to just before user message `target`, in
+    /// the same session, so the next message takes its place (editing a
+    /// prompt). `last_seen` is the latest prompt the user has seen: later
+    /// turns the user hasn't seen make the agent refuse. Returns the
+    /// request's id; the answer arrives later as
+    /// [`AgentEvent::RewindAnswered`]. Agents that can't rewind refuse here.
+    fn rewind(&self, target: &str, last_seen: Option<&str>) -> anyhow::Result<String> {
+        let _ = (target, last_seen);
+        anyhow::bail!("this agent can't rewind a conversation")
+    }
     /// Close stdin and let the process exit; kill it if it lingers.
     fn shutdown(&self);
 }

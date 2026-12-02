@@ -622,6 +622,60 @@ fn editing_a_prompt_sends_a_branch_and_keeps_the_original() {
 }
 
 #[test]
+fn editing_a_later_prompt_rewrites_the_thread_in_place() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::EDIT_IN_PLACE.into());
+        let mut msgs = burrow_ui::demo::messages();
+        let mut later = msgs[0].clone();
+        later.uuid = "m-later".into();
+        later.markdown = "And the tests?".into();
+        msgs.push(later);
+        s.model
+            .apply_event(&burrow_protocol::ServerEvent::Transcript {
+                thread: "root".into(),
+                messages: msgs,
+            });
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    // Branches start in the first reply: the first prompt still branches.
+    assert_eq!(
+        burrow_client::view::edit_target(&rt.state.model, "root", "m-prompt"),
+        Some(burrow_client::view::EditTarget::NewRoot {
+            cwd: "/home/me/project".into()
+        })
+    );
+    let (x, y) = rt.find("md-m-later").unwrap();
+    rt.pointer_move(x, y);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "edit-m-later");
+    assert!(rt.find("editor").is_some(), "inline editor open");
+    rt.update(|s, _| s.edit_text = rune::TextEdit::new("And the benchmarks?"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "edit-send");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::EditMessage {
+            thread: "root".into(),
+            message: "m-later".into(),
+            text: "And the benchmarks?".into(),
+        })
+    );
+    assert!(rt.state.editing.is_none());
+    assert_eq!(
+        rt.state.nav.focus.as_deref(),
+        Some("root"),
+        "stays on the thread"
+    );
+}
+
+#[test]
 fn links_open_in_the_browser() {
     let mut rt = runtime();
     rt.update(|s, _| {

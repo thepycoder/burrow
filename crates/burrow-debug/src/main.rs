@@ -90,6 +90,14 @@ enum Cmd {
         #[arg(long)]
         message: Option<String>,
     },
+    /// Edit prompt --message (a uuid prefix) of THREAD in place: the thread
+    /// is rewound to just before it and TEXT sent instead.
+    Edit {
+        thread: String,
+        text: String,
+        #[arg(long)]
+        message: String,
+    },
     Interrupt {
         thread: String,
     },
@@ -475,6 +483,28 @@ async fn main() -> Result<()> {
             println!("checkpoint {child}");
             if wait {
                 c.follow(&child).await?;
+            }
+        }
+        Cmd::Edit {
+            thread,
+            text,
+            message,
+        } => {
+            c.open(&thread).await?;
+            let message = c
+                .model
+                .transcript(&thread)
+                .and_then(|t| t.messages().iter().find(|m| m.uuid.starts_with(&message)))
+                .map(|m| m.uuid.clone())
+                .context("no message with that uuid prefix")?;
+            c.request(ClientMsg::EditMessage {
+                thread: thread.clone(),
+                message,
+                text,
+            })
+            .await?;
+            if wait {
+                c.follow(&thread).await?;
             }
         }
         Cmd::Interrupt { thread } => {

@@ -370,15 +370,18 @@ A.editCancel = () => {
   invalidate("conv");
 };
 
-/** An edited prompt goes out as a new branch from the turn before it (or
- * a new session for a first prompt); the original stays. */
+/** An edited prompt rewrites the thread from it on, or else goes out as a
+ * new branch from the turn before it (or a new session for a first
+ * prompt), the original staying. */
 A.editSend = (text) => {
   const [thread, uuid] = S.editing || [];
   const tgt = thread && editTarget(thread, uuid);
   text = text.trim();
   if (!tgt || !text) return;
   const t = S.threads.get(thread);
-  const msg = tgt.cwd
+  const msg = tgt.inPlace
+    ? { type: "edit_message", thread, message: uuid, text }
+    : tgt.cwd
     ? {
         type: "new_session",
         cwd: tgt.cwd,

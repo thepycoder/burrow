@@ -13,6 +13,7 @@ import {
   activitySummary,
   checkpoints,
   colorVar,
+  editCutsBranches,
   editTarget,
   highlights,
   hlKind,
@@ -376,10 +377,18 @@ function message(m, editable) {
   return n;
 }
 
-/** Editing a sent prompt: sending makes a new branch from the turn before
- * it (or a new session for a first prompt); the original stays. */
+/** Editing a sent prompt: sending rewrites the thread from it on, or
+ * (where that can't be done) makes a new branch from the turn before it, or
+ * a new session for a first prompt; the original then stays. */
 function editor(id, m) {
-  const fresh = !!editTarget(id, m.uuid)?.cwd;
+  const tgt = editTarget(id, m.uuid);
+  const cuts = !tgt?.inPlace && editCutsBranches(id, m.uuid);
+  const why = cuts ? "Branches start further down, so this " : "";
+  const [note, label, ic] = tgt?.inPlace
+    ? ["Replaces this message and everything after it.", "Send", "send"]
+    : tgt?.cwd
+      ? [`${why ? why + "starts" : "Starts"} a new session in the same folder; this one stays as it is.`, "Send as new session", "branch"]
+      : [`${why ? why + "branches" : "Branches"} from the reply before this message; this thread stays as it is.`, "Send as new branch", "branch"];
   const ta = h("textarea.grow", { "aria-label": "Edit message", rows: 2, value: m.markdown });
   const send = () => A.editSend(ta.value);
   ta.addEventListener("keydown", (e) => {
@@ -400,16 +409,12 @@ function editor(id, m) {
       "div.bubble.editor",
       null,
       ta,
-      h("p.note", {
-        text: fresh
-          ? "Starts a new session in the same folder; this one stays as it is."
-          : "Branches from the reply before this message; this thread stays as it is.",
-      }),
+      h("p.note", { text: note }),
       h(
         "div.row.end",
         null,
         h("button.btn.ghost", { type: "button", onclick: () => A.editCancel() }, "Cancel"),
-        h("button.btn.primary", { type: "button", onclick: send }, icon("branch"), fresh ? "Send as new session" : "Send as new branch"),
+        h("button.btn.primary", { type: "button", onclick: send }, icon(ic), label),
       ),
     ),
   );

@@ -130,6 +130,9 @@ struct Live {
     /// A change can't be made live (or was refused): stop the process once
     /// every answer is in, and resume with the thread's options as flags.
     restart: bool,
+    /// An edit waiting for `claude` to rewind the conversation: the request
+    /// id and the prompt to send once it has (see [`Daemon::edit_message`]).
+    rewinding: Option<(String, String)>,
 }
 
 /// What a live process runs with, compared with its thread's settings.
@@ -823,7 +826,10 @@ impl Daemon {
 
     /// Optional capabilities clients may offer (`burrow_protocol::features`).
     fn features(&self) -> Vec<String> {
-        let mut features = vec![proto::features::UPLOAD.to_string()];
+        let mut features = vec![
+            proto::features::UPLOAD.to_string(),
+            proto::features::EDIT_IN_PLACE.to_string(),
+        ];
         if self.0.dictation.is_some() {
             features.push(proto::features::DICTATION.to_string());
         }
@@ -955,6 +961,14 @@ impl Daemon {
                 .send_message(&thread, &text)
                 .await
                 .inspect(|_| self.unarchive(&thread))
+                .map(|_| vec![ack(None)]),
+            ClientMsg::EditMessage {
+                thread,
+                message,
+                text,
+            } => self
+                .edit_message(&thread, &message, &text)
+                .await
                 .map(|_| vec![ack(None)]),
             ClientMsg::Interrupt { thread } => self.interrupt(&thread).map(|_| vec![ack(None)]),
             ClientMsg::Fork {
@@ -1284,8 +1298,8 @@ impl Daemon {
         let (has_live, held) = {
             let st = self.0.st.lock().unwrap();
             let live = st.live.get(id);
-            let held =
-                st.deferred.contains_key(id) || live.is_some_and(|l| !l.unanswered.is_empty());
+            let held = st.deferred.contains_key(id)
+                || live.is_some_and(|l| !l.unanswered.is_empty() || l.rewinding.is_some());
             (live.is_some(), held)
         };
         // Never queue into a running turn (SPEC §5.3: queued mid-turn messages
@@ -1325,6 +1339,204 @@ impl Daemon {
             }
         }
         self.start_turn(id, text)
+    }
+
+    /// Edits sent prompt `uuid` of thread `id` in place (SPEC §6.2c): the
+    /// agent rewinds the conversation to just before it, in the same
+    /// session, then `text` is sent in its place. What followed it stays in
+    /// the session file as an abandoned branch, which the transcript no
+    /// longer shows. Refused while a turn runs or is about to, and when a
+    /// branch starts in the part being replaced (it would lose its anchor).
+    pub async fn edit_message(&self, id: &str, uuid: &str, text: &str) -> ApiResult<()> {
+        let t = self
+            .thread(id)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        if t.backend != backends::CLAUDE {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "only Claude Code threads can be edited in place",
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err(ApiError::new(ErrorCode::BadRequest, "empty message"));
+        }
+        if t.session_id.is_empty() {
+            return Err(ApiError::new(ErrorCode::Busy, "thread has no session yet"));
+        }
+        let busy = || {
+            let st = self.0.st.lock().unwrap();
+            turn_pending(&st, id)
+                || st.queued.get(id).is_some_and(|q| !q.is_empty())
+                || st
+                    .live
+                    .get(id)
+                    .is_some_and(|l| !l.unanswered.is_empty() || l.rewinding.is_some())
+        };
+        if busy() {
+            return Err(ApiError::new(
+                ErrorCode::Busy,
+                "wait for the reply to finish (or stop it) before editing",
+            ));
+        }
+        let view = self
+            .read_view(&t)
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
+        let i = view
+            .iter()
+            .position(|m| m.uuid == uuid)
+            .ok_or_else(|| ApiError::not_found("message"))?;
+        let msg = &view[i];
+        if msg.role != Role::User || msg.kind != MessageKind::Text {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "only your own prompts can be edited",
+            ));
+        }
+        // A branch's first prompt belongs to its anchor: editing it branches
+        // again from the parent (clients send a Checkpoint).
+        let own_part = t.anchor.is_none()
+            || view[..i]
+                .iter()
+                .any(|m| m.kind == MessageKind::Text && m.is_anchorable());
+        if !own_part {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "a branch's first message is edited as a new branch",
+            ));
+        }
+        let replaced: HashSet<&str> = view[i..].iter().map(|m| m.uuid.as_str()).collect();
+        let anchored = {
+            let st = self.0.st.lock().unwrap();
+            st.threads.values().any(|c| {
+                c.anchor.as_ref().is_some_and(|a| {
+                    a.parent_id == id && replaced.contains(a.message_uuid.as_str())
+                })
+            })
+        };
+        if anchored {
+            return Err(ApiError::new(
+                ErrorCode::Unanchorable,
+                "a branch starts after this message; edit it as a new branch instead",
+            ));
+        }
+        // The latest prompt shown: `claude` refuses to drop turns it can't
+        // tell the user has seen.
+        let last_seen = view
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == Role::User && matches!(m.kind, MessageKind::Text | MessageKind::Notice)
+            })
+            .map(|m| m.uuid.clone());
+        let has_live = self.0.st.lock().unwrap().live.contains_key(id);
+        self.update(id, |t| {
+            t.state = ThreadState::Running;
+            t.error = None;
+        });
+        if !has_live
+            && let Err(e) = self
+                .spawn(
+                    id,
+                    Launch::Resume {
+                        session_id: t.session_id.clone(),
+                    },
+                    None,
+                )
+                .await
+        {
+            self.fail(id, format!("{e:#}"));
+            return Err(ApiError::new(ErrorCode::Backend, format!("{e:#}")));
+        }
+        let (control, generation) = {
+            let st = self.0.st.lock().unwrap();
+            let live = st
+                .live
+                .get(id)
+                .ok_or_else(|| ApiError::new(ErrorCode::Backend, "no live session"))?;
+            (live.control.clone(), live.generation)
+        };
+        let request_id = match control.rewind(uuid, last_seen.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                self.update(id, |t| t.state = ThreadState::Idle);
+                return Err(ApiError::new(ErrorCode::Backend, format!("{e:#}")));
+            }
+        };
+        if let Some(l) = self.0.st.lock().unwrap().live.get_mut(id) {
+            l.rewinding = Some((request_id.clone(), text.to_string()));
+            l.last_activity = Instant::now();
+        }
+        let weak = Arc::downgrade(&self.0);
+        let id = id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(OPTION_ANSWER_TIMEOUT).await;
+            if let Some(inner) = weak.upgrade() {
+                Daemon(inner)
+                    .rewind_overdue(&id, generation, &request_id)
+                    .await;
+            }
+        });
+        Ok(())
+    }
+
+    /// `claude` answered an edit's rewind: send the edited prompt, or put
+    /// the thread back as it was and say why.
+    async fn rewind_answered(&self, id: &str, request_id: &str, error: Option<String>) {
+        let text = {
+            let mut st = self.0.st.lock().unwrap();
+            let Some(live) = st.live.get_mut(id) else {
+                return;
+            };
+            if live.rewinding.as_ref().is_none_or(|(r, _)| r != request_id) {
+                return;
+            }
+            live.rewinding.take().map(|(_, text)| text)
+        };
+        let Some(text) = text else { return };
+        match error {
+            None => {
+                if let Err(e) = self.start_turn(id, &text) {
+                    self.fail(id, e.message);
+                }
+            }
+            Some(error) => {
+                tracing::warn!(thread = %id, "agent refused to rewind ({request_id}): {error}");
+                self.update(id, |t| t.state = ThreadState::Idle);
+                self.tell(
+                    id,
+                    format!("Could not edit the message: Claude Code refused to rewind ({error})."),
+                );
+                self.deliver_held(id).await;
+            }
+        }
+    }
+
+    /// `claude` hasn't answered a rewind in time: stop it (the conversation
+    /// may or may not be rewound) and leave the thread as the file says.
+    async fn rewind_overdue(&self, id: &str, generation: u64, request_id: &str) {
+        let control = {
+            let mut st = self.0.st.lock().unwrap();
+            let overdue = st.live.get(id).is_some_and(|l| {
+                l.generation == generation
+                    && l.rewinding.as_ref().is_some_and(|(r, _)| r == request_id)
+            });
+            if !overdue {
+                return;
+            }
+            st.live.remove(id).map(|l| l.control)
+        };
+        if let Some(c) = control {
+            c.shutdown();
+        }
+        tracing::warn!(thread = %id, "agent did not answer a rewind; stopped it");
+        self.update(id, |t| t.state = ThreadState::Idle);
+        self.tell(
+            id,
+            "Could not edit the message: Claude Code did not answer in time.".into(),
+        );
+        let _ = self.refresh(id).await;
+        self.deliver_held(id).await;
     }
 
     pub async fn fork(
@@ -1893,6 +2105,7 @@ impl Daemon {
                     options: LiveOptions::of(&t),
                     unanswered: HashMap::new(),
                     restart: false,
+                    rewinding: None,
                 },
             );
             generation
@@ -2345,6 +2558,10 @@ impl Daemon {
                 self.option_answered(id, &request_id, error).await;
             }
             AgentEvent::OptionAnswered { .. } => {}
+            AgentEvent::RewindAnswered { request_id, error } if current => {
+                self.rewind_answered(id, &request_id, error).await;
+            }
+            AgentEvent::RewindAnswered { .. } => {}
             AgentEvent::Error { message } => tracing::warn!(thread = %id, "agent: {message}"),
             AgentEvent::Exited { code, stderr_tail } => {
                 let was_current = {
@@ -2444,11 +2661,9 @@ impl Daemon {
     async fn deliver_held(&self, id: &str) {
         let next = {
             let mut st = self.0.st.lock().unwrap();
-            if st
-                .live
-                .get(id)
-                .is_some_and(|l| l.turn_running || !l.unanswered.is_empty())
-            {
+            if st.live.get(id).is_some_and(|l| {
+                l.turn_running || !l.unanswered.is_empty() || l.rewinding.is_some()
+            }) {
                 return;
             }
             st.queued.get_mut(id).and_then(|q| q.pop_front())
@@ -2489,6 +2704,7 @@ impl Daemon {
                             // message runs on.
                             !l.turn_running
                                 && l.unanswered.is_empty()
+                                && l.rewinding.is_none()
                                 && l.last_activity.elapsed() >= timeout
                         })
                         .map(|(k, _)| k.clone())

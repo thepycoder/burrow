@@ -261,7 +261,7 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
   - Settings `default_model` and `default_effort` apply to new sessions; the Settings page offers the same model and effort rows and scrolls inside the modal.
 - Left bar: each project row has a "+" (key `new-in-<cwd>`) that starts a new session in that folder. It shows on hover or keyboard focus, always on touch screens (`left::bar(.., touch)`), and never on Scratch chats.
 - Tooltips: Rune's `El::help()` (the "+", the paperclip, Ultracode). Use it for other icon-only controls.
-- Editing a sent prompt (hover → Edit): `view::edit_target` picks a checkpoint branch from the turn before (or a new session for a first prompt), `State::submit_edit` sends it, and the new branch opens. The original is never changed.
+- Editing a sent prompt (hover → Edit, SPEC §6.2c): `view::edit_target` returns `InPlace` for Claude Code threads, and `State::submit_edit` sends `EditMessage`. The daemon (`Daemon::edit_message`) resumes the process if needed, sends `rewind_conversation` (`SessionControl::rewind`, answered as `AgentEvent::RewindAnswered`), then the new prompt. Messages sent meanwhile wait (`Live::rewinding`). Edits that can't be done in place (branches anchored further down, a checkpoint branch's first prompt, Copilot, an older daemon) still become a checkpoint branch, or a new session for a first prompt.
 - Links in messages open in the browser (`Markdown::on_link_tx` → `tx.open_url`).
 - The right bar only shows when the focused thread has branches; its cards are tinted with each thread's colour.
 - Fonts: the app's sans family list is "Noto Sans, Inter" (setting `ui_font`, applied with `tx.set_font_families`). Replies use the same sans unless `reply_font` is `serif`.

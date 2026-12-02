@@ -326,22 +326,28 @@ pub fn effort_label(effort: Option<&str>) -> Option<&'static str> {
 
 // ---------------------------------------------------------------- editing a message
 
-/// Where an edited message goes: Burrow never rewrites history, so an edit
-/// becomes a new branch from the turn before the message (both versions
-/// stay, like Claude's apps keep both).
+/// Where an edited message goes. Like Claude's apps, an edit rewrites the
+/// thread in place: the agent rewinds to just before the message and the
+/// edit takes its place (SPEC §6.2c). Where it can't, the edit becomes a
+/// new branch from the turn before the message (both versions stay).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditTarget {
+    /// Rewind the thread and send the edit in place (`EditMessage`).
+    InPlace,
     /// Fork `parent` at the end of the turn holding `at`.
     Checkpoint { parent: ThreadId, at: String },
     /// The very first prompt of a session: a new session in the same folder.
     NewRoot { cwd: String },
 }
 
-/// How editing user message `uuid` of `thread` would branch, or `None` when
-/// it can't (not a prompt; a passage branch's question, which is tied to its
-/// highlight).
+/// How editing user message `uuid` of `thread` would go, or `None` when it
+/// can't (not a prompt; a passage branch's question, which is tied to its
+/// highlight). In place unless the thread's agent can't rewind (Copilot, or
+/// a daemon without `features::EDIT_IN_PLACE`), the message is a branch's
+/// first prompt, or a branch starts in the part the edit would replace
+/// ([`edit_would_cut_branches`]).
 pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget> {
-    use burrow_protocol::{MessageKind, Role};
+    use burrow_protocol::{MessageKind, Role, backends, features};
     let t = model.thread(thread)?;
     let tr = model.transcript(thread)?;
     let i = tr.index_of(uuid)?;
@@ -353,6 +359,13 @@ pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget
         .iter()
         .rev()
         .find(|m| m.kind == MessageKind::Text && m.is_anchorable());
+    let in_place = t.backend == backends::CLAUDE
+        && model.has_feature(features::EDIT_IN_PLACE)
+        && (before.is_some() || t.anchor.is_none())
+        && !edit_would_cut_branches(model, thread, uuid);
+    if in_place {
+        return Some(EditTarget::InPlace);
+    }
     if let Some(prev) = before {
         return Some(EditTarget::Checkpoint {
             parent: thread.to_string(),
@@ -367,6 +380,23 @@ pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget
         Some(_) => None,
         None => Some(EditTarget::NewRoot { cwd: t.cwd.clone() }),
     }
+}
+
+/// Whether a branch of `thread` starts at message `uuid` or after it, so
+/// rewriting from there would leave it without its anchor.
+pub fn edit_would_cut_branches(model: &Model, thread: &str, uuid: &str) -> bool {
+    let Some(tr) = model.transcript(thread) else {
+        return false;
+    };
+    let Some(i) = tr.index_of(uuid) else {
+        return false;
+    };
+    let cut = &tr.messages()[i..];
+    model.children(thread).any(|c| {
+        c.anchor
+            .as_ref()
+            .is_some_and(|a| cut.iter().any(|m| m.uuid == a.message_uuid))
+    })
 }
 
 // ---------------------------------------------------------------- transcript items
@@ -1274,7 +1304,86 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_prompt_rewrites_the_thread_in_place() {
+        let mut m = model();
+        m.features
+            .push(burrow_protocol::features::EDIT_IN_PLACE.into());
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "root".into(),
+            messages: vec![
+                text("p1", Role::User, "first"),
+                text("a1", Role::Assistant, "answer one"),
+                text("p2", Role::User, "second"),
+                text("a2", Role::Assistant, "answer two"),
+                text("p3", Role::User, "third"),
+                text("a3", Role::Assistant, "answer three"),
+            ],
+        });
+        assert_eq!(edit_target(&m, "root", "p1"), Some(EditTarget::InPlace));
+        assert_eq!(edit_target(&m, "root", "p3"), Some(EditTarget::InPlace));
+        assert_eq!(edit_target(&m, "root", "a1"), None, "only prompts");
+        // A branch anchored in a2: editing p2 or earlier would cut it off,
+        // so those edits branch; p3 comes after it.
+        put(&mut m, child("b", "root", "a2", 0, 0, ""));
+        assert!(edit_would_cut_branches(&m, "root", "p2"));
+        assert_eq!(
+            edit_target(&m, "root", "p2"),
+            Some(EditTarget::Checkpoint {
+                parent: "root".into(),
+                at: "a1".into()
+            })
+        );
+        assert_eq!(
+            edit_target(&m, "root", "p1"),
+            Some(EditTarget::NewRoot { cwd: "/w".into() })
+        );
+        assert_eq!(edit_target(&m, "root", "p3"), Some(EditTarget::InPlace));
+        // A checkpoint branch's first prompt belongs to its anchor; its
+        // later prompts are edited in place.
+        let mut k = child("k", "root", "a3", 0, 0, "");
+        k.anchor.as_mut().unwrap().checkpoint = true;
+        put(&mut m, k);
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "k".into(),
+            messages: vec![
+                text("kp", Role::User, "next?"),
+                text("ka", Role::Assistant, "next."),
+                text("kp2", Role::User, "and then?"),
+            ],
+        });
+        assert_eq!(
+            edit_target(&m, "k", "kp"),
+            Some(EditTarget::Checkpoint {
+                parent: "root".into(),
+                at: "a3".into()
+            })
+        );
+        assert_eq!(edit_target(&m, "k", "kp2"), Some(EditTarget::InPlace));
+        // Copilot can't rewind.
+        let mut c = m.thread("root").unwrap().clone();
+        c.id = "cop".into();
+        c.backend = burrow_protocol::backends::COPILOT.into();
+        put(&mut m, c);
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "cop".into(),
+            messages: vec![
+                text("cp1", Role::User, "first"),
+                text("ca1", Role::Assistant, "one"),
+                text("cp2", Role::User, "second"),
+            ],
+        });
+        assert_eq!(
+            edit_target(&m, "cop", "cp2"),
+            Some(EditTarget::Checkpoint {
+                parent: "cop".into(),
+                at: "ca1".into()
+            })
+        );
+    }
+
+    #[test]
     fn editing_a_prompt_branches_from_the_turn_before() {
+        // A daemon that can't edit in place.
         let mut m = model();
         m.apply_event(&ServerEvent::Transcript {
             thread: "root".into(),

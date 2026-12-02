@@ -523,23 +523,35 @@ fn may_link(md: &str) -> bool {
         .any(|p| md.contains(p))
 }
 
-/// Editing a sent prompt in place. Sending makes a new branch from the turn
-/// before it (or a new session for a first prompt); the original stays.
+/// Editing a sent prompt. Sending rewrites the thread from it on, or (where
+/// that can't be done) makes a new branch from the turn before it, or a new
+/// session for a first prompt; the original then stays.
 fn editor(s: &State, thread: &str, uuid: &str, t: &th::Theme) -> El {
-    let new_session = matches!(
-        view::edit_target(&s.model, thread, uuid),
-        Some(view::EditTarget::NewRoot { .. })
-    );
-    let (send_label, note) = if new_session {
-        (
+    let target = view::edit_target(&s.model, thread, uuid);
+    let (send_label, icon, note) = match target {
+        Some(view::EditTarget::InPlace) => (
+            "Send",
+            &icons::SEND,
+            "Replaces this message and everything after it.",
+        ),
+        Some(view::EditTarget::NewRoot { .. }) => (
             "Send as new session",
-            "Starts a new session in the same folder; this one stays as it is.",
-        )
-    } else {
-        (
+            &icons::BRANCH,
+            if view::edit_would_cut_branches(&s.model, thread, uuid) {
+                "Branches start further down, so this starts a new session in the same folder; this one stays as it is."
+            } else {
+                "Starts a new session in the same folder; this one stays as it is."
+            },
+        ),
+        _ => (
             "Send as new branch",
-            "Branches from the reply before this message; this thread stays as it is.",
-        )
+            &icons::BRANCH,
+            if view::edit_would_cut_branches(&s.model, thread, uuid) {
+                "Branches start further down, so this branches from the reply before this message; this thread stays as it is."
+            } else {
+                "Branches from the reply before this message; this thread stays as it is."
+            },
+        ),
     };
     col()
         .key("editor")
@@ -577,7 +589,7 @@ fn editor(s: &State, thread: &str, uuid: &str, t: &th::Theme) -> El {
                         .on_press(|s: &mut State| s.editing = None),
                 )
                 .child(
-                    th::primary(send_label, Some(&icons::BRANCH), "edit-send", t)
+                    th::primary(send_label, Some(icon), "edit-send", t)
                         .on_press_tx(|s: &mut State, tx: &mut Tx| s.submit_edit(tx)),
                 ),
         )

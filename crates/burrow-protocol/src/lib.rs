@@ -375,6 +375,8 @@ pub mod features {
     pub const UPLOAD: &str = "upload";
     /// GitHub Copilot is available as a backend: offer the choice.
     pub const COPILOT: &str = "copilot";
+    /// The daemon accepts `EditMessage` for Claude Code threads.
+    pub const EDIT_IN_PLACE: &str = "edit_in_place";
 }
 
 pub mod backends {
@@ -604,6 +606,17 @@ pub enum ClientMsg {
         parent: ThreadId,
         #[serde(default)]
         at: Option<RecordUuid>,
+        text: String,
+    },
+    /// Edit a sent prompt in place (SPEC §6.2c): `thread` is rewound to
+    /// just before user message `message` and `text` is sent in its place,
+    /// in the same session. What followed it is dropped from the thread.
+    /// Refused (`Busy`) while a turn runs, and (`Unanchorable`) when a
+    /// branch starts in the part it would replace. Claude Code threads only
+    /// (`features::EDIT_IN_PLACE`).
+    EditMessage {
+        thread: ThreadId,
+        message: RecordUuid,
         text: String,
     },
     AnswerPermission {

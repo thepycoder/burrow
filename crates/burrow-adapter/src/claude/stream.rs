@@ -138,7 +138,8 @@ impl StreamParser {
                 }
             }
             "control_response" => {
-                if let Some(ev) = option_answer(v.get("response").unwrap_or(&Value::Null)) {
+                let response = v.get("response").unwrap_or(&Value::Null);
+                if let Some(ev) = option_answer(response).or_else(|| rewind_answer(response)) {
                     out.events.push(ev);
                 }
             }
@@ -247,6 +248,39 @@ fn option_answer(response: &Value) -> Option<AgentEvent> {
         request_id,
         error: failed.then(|| s(response, "error").unwrap_or_default()),
     })
+}
+
+/// Request ids of rewinds start with this (see [`OPTION_REQUEST_PREFIX`]).
+pub const REWIND_REQUEST_PREFIX: &str = "burrow-rw-";
+
+/// Rewinds the conversation to just before user message `target` (Claude
+/// Code's `rewind_conversation`, verified on 2.1.331): the session stays,
+/// the next prompt is parented where `target` was, and the rewound records
+/// stay in the JSONL as an abandoned branch. Without `last_seen` a target
+/// with later turns is refused as a "stale target".
+pub fn rewind_request(request_id: &str, target: &str, last_seen: Option<&str>) -> Value {
+    let mut req = json!({ "subtype": "rewind_conversation", "target_message_uuid": target });
+    if let Some(u) = last_seen {
+        req["last_seen_user_message_uuid"] = json!(u);
+    }
+    json!({ "type": "control_request", "request_id": request_id, "request": req })
+}
+
+/// The answer to a rewind. A refusal comes as a success whose body says
+/// `rewound: false` with an `error`; an old CLI answers with an error.
+fn rewind_answer(response: &Value) -> Option<AgentEvent> {
+    let request_id = s(response, "request_id").filter(|r| r.starts_with(REWIND_REQUEST_PREFIX))?;
+    let error = if s(response, "subtype").as_deref() == Some("error") {
+        Some(s(response, "error").unwrap_or_else(|| "refused".into()))
+    } else {
+        let body = response.get("response").unwrap_or(&Value::Null);
+        (body.get("rewound").and_then(Value::as_bool) != Some(true)).then(|| {
+            s(body, "error")
+                .or_else(|| s(body, "reason"))
+                .unwrap_or_else(|| "refused".into())
+        })
+    };
+    Some(AgentEvent::RewindAnswered { request_id, error })
 }
 
 pub fn permission_response(request_id: &str, answer: &PermissionAnswer) -> Value {
@@ -407,6 +441,43 @@ mod tests {
                     request_id: "burrow-opt-2".into(),
                     error: Some("unknown subtype".into())
                 }
+            ]
+        );
+    }
+
+    #[test]
+    fn rewind_answers() {
+        let r = rewind_request("burrow-rw-1", "u2", Some("u3"));
+        assert_eq!(r["request"]["subtype"], "rewind_conversation");
+        assert_eq!(r["request"]["target_message_uuid"], "u2");
+        assert_eq!(r["request"]["last_seen_user_message_uuid"], "u3");
+        assert!(
+            rewind_request("x", "u", None)["request"]
+                .get("last_seen_user_message_uuid")
+                .is_none()
+        );
+        // As 2.1.331 answers: done, refused, and an old CLI's error.
+        let ev = parse_all(&[
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"burrow-rw-1","response":{"rewound":true,"targetMessageUuid":"u2","prefillText":"hi","precedingAssistantUuid":"a1"}}}"#,
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"burrow-rw-2","response":{"rewound":false,"prefillText":null,"precedingAssistantUuid":null,"error":"stale target","reason":"stale_target"}}}"#,
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"burrow-rw-3","error":"Unsupported control request subtype: rewind_conversation"}}"#,
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"burrow-int-1","response":{}}}"#,
+        ]);
+        assert_eq!(
+            ev,
+            vec![
+                AgentEvent::RewindAnswered {
+                    request_id: "burrow-rw-1".into(),
+                    error: None
+                },
+                AgentEvent::RewindAnswered {
+                    request_id: "burrow-rw-2".into(),
+                    error: Some("stale target".into())
+                },
+                AgentEvent::RewindAnswered {
+                    request_id: "burrow-rw-3".into(),
+                    error: Some("Unsupported control request subtype: rewind_conversation".into())
+                },
             ]
         );
     }
