@@ -1,6 +1,12 @@
 //! Wire protocol between `burrowd` and its clients (SPEC §8).
 //!
 //! Transport: WebSocket, one JSON object per text frame.
+//! * `GET /ws?token=…` opens it. Optional query parameters: `html=1` does what
+//!   `Hello { html: true }` does, from the first frame on (so the Snapshot
+//!   isn't sent twice); `z=1` lets the daemon send any message whose JSON is
+//!   [`COMPRESS_MIN_BYTES`] or more as a *binary* frame holding that JSON
+//!   compressed with raw DEFLATE (RFC 1951, `DecompressionStream("deflate-raw")`
+//!   in a browser). Text frames stay plain JSON.
 //! * Client → daemon: [`ClientMsg`], optionally tagged with a `req` id that the
 //!   daemon echoes in [`ServerEvent::Ack`] / [`ServerEvent::Error`].
 //! * Daemon → client: [`ServerMsg`] = `{ "seq": n, ...ServerEvent }`. `seq` is
@@ -16,7 +22,14 @@ pub mod palette;
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any breaking change to these types. Sent in `Snapshot`.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 2: [`ServerEvent::TranscriptTail`]; transcript events only reach the
+/// connections that opened the thread; `Thread` and `Message` leave out
+/// empty optional fields.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// With `z=1` on `/ws`, messages whose JSON is at least this long are sent
+/// compressed (see the module docs). Smaller ones would barely shrink.
+pub const COMPRESS_MIN_BYTES: usize = 8 * 1024;
 
 pub type ThreadId = String;
 pub type SessionId = String;
@@ -105,30 +118,43 @@ pub struct Thread {
     pub cwd: String,
     /// Id of the root thread of this tree (equal to `id` for roots).
     pub tree_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Palette key (see [`palette`]); `None` until the thread first finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     pub state: ThreadState,
     /// Finished (or failed) since the user last opened it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
     /// Opened from an existing Claude Code session rather than started here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub imported: bool,
     /// Unix milliseconds.
     pub created_at: i64,
     pub updated_at: i64,
     /// Set for every non-root thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Anchor>,
     /// For forks: the user's question (first prompt minus the quote).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
     /// First line of the latest assistant text, for right-bar cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_answer_line: Option<String>,
     /// Outstanding permission request / question, if `state == NeedsInput`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PermissionRequest>,
     /// Human-readable reason when `state == Error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Ultracode (Claude Code's standing multi-agent workflow mode) for this
     /// thread's turns. Branches started from it inherit it.
@@ -205,11 +231,15 @@ pub struct Message {
     pub turn: u32,
     /// API message id (`msg_...`) and content-block index, for matching a
     /// streamed live block to its final record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_index: Option<u32>,
     /// `None` means a Branch may start here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unanchorable: Option<Unanchorable>,
     /// Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<i64>,
     /// For a fork's first user message: the anchor quote was stripped from
     /// `markdown` (the UI pins the quote above the conversation instead).
@@ -402,11 +432,16 @@ pub enum ClientMsg {
     },
     /// Re-send the Snapshot.
     ListTrees,
-    /// Subscribe to a thread's transcript; answered with `Transcript`.
+    /// Subscribe to a thread's transcript; answered with `Transcript`. Until
+    /// the connection closes it (or disconnects), it also gets the thread's
+    /// `MessagesAppended` and `TranscriptTail`.
     OpenThread {
         thread: ThreadId,
     },
-    /// Stop streaming transcript updates for a thread.
+    /// Stop sending this connection the thread's transcript updates. Send it
+    /// when the thread leaves the screen: the daemon drops its copy of the
+    /// transcript once no connection has the thread open. Closing a thread
+    /// that isn't open is harmless.
     CloseThread {
         thread: ThreadId,
     },
@@ -584,6 +619,15 @@ pub enum ServerEvent {
     /// Messages appended to an open transcript (e.g. completed blocks).
     MessagesAppended {
         thread: ThreadId,
+        messages: Vec<Message>,
+    },
+    /// The end of an open transcript changed (parallel tool calls settling,
+    /// a turn ending, a record rewritten): keep its first `from` messages and
+    /// replace the rest with `messages`. A client holding fewer than `from`
+    /// messages is out of step and should send `OpenThread` again.
+    TranscriptTail {
+        thread: ThreadId,
+        from: u32,
         messages: Vec<Message>,
     },
     /// Streaming text for a block that has no record yet.
@@ -774,6 +818,81 @@ mod tests {
         let v = serde_json::to_value(&a).unwrap();
         assert!(v.get("checkpoint").is_none(), "omitted when false");
         assert!(serde_json::from_value::<Anchor>(v).is_ok());
+    }
+
+    #[test]
+    fn empty_fields_are_left_out() {
+        let t = Thread {
+            id: "t".into(),
+            backend: "claude".into(),
+            session_id: "s".into(),
+            cwd: "/w".into(),
+            tree_id: "t".into(),
+            parent_id: None,
+            title: None,
+            color: None,
+            state: ThreadState::Idle,
+            unread: false,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            imported: false,
+            created_at: 1,
+            updated_at: 2,
+            anchor: None,
+            question: None,
+            last_answer_line: None,
+            pending: None,
+            error: None,
+            ultracode: false,
+        };
+        let s = serde_json::to_string(&t).unwrap();
+        assert_eq!(
+            s,
+            r#"{"id":"t","backend":"claude","session_id":"s","cwd":"/w","tree_id":"t","state":"idle","created_at":1,"updated_at":2}"#
+        );
+        assert_eq!(serde_json::from_str::<Thread>(&s).unwrap(), t);
+        // Older daemons send nulls and falses: still accepted.
+        let old = r#"{"id":"t","backend":"claude","session_id":"s","cwd":"/w","tree_id":"t","parent_id":null,"title":null,"color":null,"state":"idle","unread":false,"model":null,"effort":null,"permission_mode":null,"imported":false,"created_at":1,"updated_at":2,"anchor":null,"question":null,"last_answer_line":null,"pending":null,"error":null}"#;
+        assert_eq!(serde_json::from_str::<Thread>(old).unwrap(), t);
+
+        let m = Message {
+            uuid: "u".into(),
+            role: Role::User,
+            kind: MessageKind::Text,
+            markdown: "hi".into(),
+            turn: 0,
+            api_id: None,
+            block_index: None,
+            unanchorable: None,
+            timestamp: None,
+            is_fork_prompt: false,
+            html: None,
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            s,
+            r#"{"uuid":"u","role":"user","kind":"text","markdown":"hi","turn":0}"#
+        );
+        assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), m);
+    }
+
+    #[test]
+    fn transcript_tail_wire_shape() {
+        let m = ServerMsg {
+            seq: 9,
+            event: ServerEvent::TranscriptTail {
+                thread: "t".into(),
+                from: 3,
+                messages: vec![],
+            },
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            s,
+            r#"{"seq":9,"type":"transcript_tail","thread":"t","from":3,"messages":[]}"#
+        );
+        assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), m);
     }
 
     #[test]

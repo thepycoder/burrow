@@ -129,6 +129,7 @@ function onEvent(m, settled) {
       else if (focused) invalidate("conv", "composer");
       break;
     case "messages_appended":
+    case "transcript_tail":
     case "turn_complete":
       if (focused) invalidate("conv", "composer");
       break;

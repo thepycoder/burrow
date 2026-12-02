@@ -33,7 +33,8 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser,
 /// as one plain line, so their HTML would only cost bytes on a phone link.
 pub fn annotate(ev: &mut ServerEvent) {
     if let ServerEvent::Transcript { messages, .. }
-    | ServerEvent::MessagesAppended { messages, .. } = ev
+    | ServerEvent::MessagesAppended { messages, .. }
+    | ServerEvent::TranscriptTail { messages, .. } = ev
     {
         for m in messages {
             if m.kind == MessageKind::Text {

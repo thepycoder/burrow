@@ -150,6 +150,17 @@ export function apply(ev) {
         if (m.role === "user" && m.kind === "text") tr.sent = null;
       }
       break;
+    case "transcript_tail":
+      dropArrived(ev.thread, ev.messages);
+      if (!tr) break;
+      // Out of step: reloaded on the next OpenThread.
+      if (ev.from > tr.messages.length) tr.loaded = false;
+      else {
+        tr.messages.length = ev.from;
+        tr.messages.push(...ev.messages);
+        if (ev.messages.some((m) => m.role === "user" && m.kind === "text")) tr.sent = null;
+      }
+      break;
     case "delta": {
       const live = liveOf(ev.thread);
       const l = live.find((x) => x.id === ev.live_id);

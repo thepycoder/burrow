@@ -208,6 +208,23 @@ impl Model {
                 }
                 t.drop_arrived_live();
             }
+            ServerEvent::TranscriptTail {
+                thread,
+                from,
+                messages,
+            } => {
+                if let Some(t) = self.transcripts.get_mut(thread) {
+                    let from = *from as usize;
+                    if from <= t.messages.len() {
+                        t.messages.truncate(from);
+                        t.messages.extend(messages.iter().cloned());
+                        t.drop_arrived_live();
+                    } else {
+                        // Out of step: reload it on the next open.
+                        t.loaded = false;
+                    }
+                }
+            }
             ServerEvent::Delta {
                 thread,
                 live_id,
