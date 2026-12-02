@@ -42,7 +42,7 @@ export function init() {
   });
   input.addEventListener("input", sendState);
   $("send").onclick = submit;
-  $("stop").onclick = () => send({ type: "interrupt", thread: S.focus });
+  $("stop").onclick = stop;
   $("cpbtn").onclick = () => {
     S.branch = { parent: S.focus, checkpoint: true };
     focus();
@@ -113,6 +113,7 @@ export function render() {
         ]
       : []),
   );
+  renderQueue(t);
   renderChips();
   renderFiles();
   input.placeholder = b
@@ -120,7 +121,7 @@ export function render() {
     : S.newRoot
       ? `What should ${options().backend === "copilot" ? "Copilot" : "Claude"} work on?`
       : isBusy(t)
-        ? "Reply… (sent when the current turn ends)"
+        ? "Queue a reply… (sent when the current turn ends)"
         : "Reply…";
   const o = options();
   const eff = effortLabel(o.effort);
@@ -155,6 +156,51 @@ export function grow(ta) {
 
 function cancelBranch() {
   S.branch = null;
+  render();
+}
+
+/** Replies sent during the turn, waiting for it to end: each goes out as a
+ * turn of its own, in order. Edit takes one back into the composer; × drops
+ * it. Both only once the daemon confirms it hasn't gone out yet. */
+function renderQueue(t) {
+  const list = (!S.newRoot && t?.queued) || [];
+  $("cqueue").replaceChildren(
+    ...list.map((q) =>
+      h(
+        "div.qchip",
+        null,
+        h("small", { text: "Queued" }),
+        h("span", { text: words(q.text, 40), title: q.text }),
+        h("button.ib.sm", { type: "button", "aria-label": "Edit", onclick: () => takeBack(t.id, q, true) }, icon("pencil")),
+        h("button.ib.sm", { type: "button", "aria-label": "Don't send", onclick: () => takeBack(t.id, q, false) }, icon("close")),
+      ),
+    ),
+  );
+}
+
+function takeBack(thread, q, edit) {
+  request({ type: "remove_queued", thread, id: q.id }).then(
+    () => {
+      if (edit && S.focus === thread) restore([q.text]);
+    },
+    (err) => toast(err.code === "not_found" ? "Already sent." : err.message),
+  );
+}
+
+/** Stop: the daemon drops the replies queued behind the turn, so they come
+ * back into the composer, as in Claude Code, to be sent again or not. */
+function stop() {
+  const queued = (S.threads.get(S.focus)?.queued || []).map((q) => q.text);
+  send({ type: "interrupt", thread: S.focus });
+  restore(queued);
+}
+
+/** Puts replies that weren't sent back in the composer, before what is
+ * being written there (they were written first). */
+function restore(texts) {
+  if (!texts.length) return;
+  const draft = input.value.trim();
+  input.value = [...texts, ...(draft ? [draft] : [])].join("\n\n");
   render();
 }
 
@@ -279,10 +325,12 @@ export function submit() {
   } else msg = { type: "send_message", thread: S.focus, text };
   // Put back if the daemon doesn't take it, so a retry sends the same.
   const kept = { text: input.value, attachments: S.attachments, branch: S.branch };
+  // Shown at the end until its record arrives; one sent mid-turn shows
+  // in the queue above the composer instead, once the daemon lists it.
   const tr = !kind && S.transcripts.get(S.focus);
+  const queued = tr && isBusy(S.threads.get(S.focus));
   if (tr) {
-    tr.sent = text;
-    tr.queued = isBusy(S.threads.get(S.focus));
+    if (!queued) tr.sent = text;
     A.toLatest();
   }
   input.value = "";

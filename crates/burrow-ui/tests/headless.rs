@@ -2181,7 +2181,10 @@ fn archiving_hides_a_tree_until_restored() {
     rt.update(|s, _| edit_thread(s, "root", |t| t.archived = true));
     rt.frame(1.0 / 60.0);
     assert!(rt.find("tree-root").is_none());
-    assert!(rt.find("archived-root").is_none(), "Archived starts collapsed");
+    assert!(
+        rt.find("archived-root").is_none(),
+        "Archived starts collapsed"
+    );
     click(&mut rt, "archived-toggle");
     assert!(rt.find("archived-root").is_some());
 
@@ -2212,4 +2215,95 @@ fn archiving_hides_a_tree_until_restored() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("tree-root").is_some());
     assert!(rt.find("archived-toggle").is_none());
+}
+
+fn queue(rt: &mut Runtime<State>, entries: &[(&str, &str)]) {
+    let queued = entries
+        .iter()
+        .map(|(id, text)| burrow_protocol::QueuedMessage {
+            id: id.to_string(),
+            text: text.to_string(),
+        })
+        .collect();
+    rt.update(|s, _| {
+        edit_thread(s, "root", |t| {
+            t.state = burrow_protocol::ThreadState::Running;
+            t.queued = queued;
+        })
+    });
+    // The composer grows to its new size over a few frames.
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn queued_replies_show_above_the_composer_and_can_be_taken_back() {
+    let mut rt = runtime();
+    queue(&mut rt, &[("q1", "First queued"), ("q2", "Second queued")]);
+    assert!(rt.find("queued-q1").is_some() && rt.find("queued-q2").is_some());
+    let _ = text_rect(&rt, "Second queued");
+
+    click(&mut rt, "queued-cancel-q2");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::RemoveQueued {
+            thread: "root".into(),
+            id: "q2".into()
+        })
+    );
+
+    // Edit: into the composer once the daemon confirms it wasn't sent,
+    // before what is being written there.
+    rt.update(|s, _| s.composer = rune::TextEdit::new("a draft"));
+    click(&mut rt, "queued-edit-q1");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::RemoveQueued {
+            thread: "root".into(),
+            id: "q1".into()
+        })
+    );
+    assert_eq!(rt.state.composer.text, "a draft");
+    let req = rt.state.queued_edits[0].0;
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Ack {
+            req: Some(req),
+            thread: None,
+        },
+    );
+    assert_eq!(rt.state.composer.text, "First queued\n\na draft");
+
+    // Already sent: nothing comes back.
+    queue(&mut rt, &[("q3", "Gone")]);
+    click(&mut rt, "queued-edit-q3");
+    let req = rt.state.queued_edits[0].0;
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Error {
+            req: Some(req),
+            code: burrow_protocol::ErrorCode::NotFound,
+            message: "not found: queued message (already sent?)".into(),
+            thread: None,
+        },
+    );
+    assert!(rt.state.queued_edits.is_empty());
+    assert_eq!(rt.state.composer.text, "First queued\n\na draft");
+}
+
+#[test]
+fn stop_puts_the_queued_replies_back_in_the_composer() {
+    let mut rt = runtime();
+    queue(&mut rt, &[("q1", "One"), ("q2", "Two")]);
+
+    rt.update(|s, _| s.composer = rune::TextEdit::new("draft"));
+    click(&mut rt, "interrupt");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::Interrupt {
+            thread: "root".into()
+        })
+    );
+    assert_eq!(rt.state.composer.text, "One\n\nTwo\n\ndraft");
 }

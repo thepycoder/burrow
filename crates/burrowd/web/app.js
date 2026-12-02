@@ -139,7 +139,7 @@ function onEvent(m, settled, first) {
       const t = m.thread;
       if (t.id === S.focus) markRead();
       const near = t.id === S.focus || t.parent_id === S.focus || t.id === S.branch?.parent;
-      invalidate("top", "drawer", ...(near ? ["composer"] : []));
+      invalidate("top", "drawer", ...(near ? ["composer"] : []), ...(t.id === S.focus ? ["live"] : []));
       // The focused thread, a child (its highlight) or the parent (the pin).
       const drawn = near || t.id === S.threads.get(S.focus)?.parent_id;
       if (drawn && conv.redraws(was, t)) invalidate("conv");

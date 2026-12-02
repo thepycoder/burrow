@@ -320,9 +320,6 @@ export function renderLive(id) {
     n._l = l;
     n._set(l.text);
   }
-  // Sent mid-turn, it waits for that turn to end: what still streams is
-  // the reply before it.
-  if (p.sentNode && tr.queued && p.live.lastChild !== p.sentNode) p.live.append(p.sentNode);
   const t = S.threads.get(id);
   p.tail.querySelector(".typing")?.toggleAttribute("hidden", !!live.length || t?.state !== "running");
 }

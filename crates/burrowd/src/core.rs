@@ -5,7 +5,7 @@
 //! across an `.await`. Transcript refreshes are serialized by an async mutex
 //! so incremental diffs reach clients in order.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,8 @@ use burrow_adapter::{
 };
 use burrow_protocol::{
     self as proto, Anchor, BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode,
-    ImportableProject, ImportableSession, Message, MessageKind, PermissionRequest, Role,
-    ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, backends, palette,
+    ImportableProject, ImportableSession, Message, MessageKind, PermissionRequest, QueuedMessage,
+    Role, ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, backends, palette,
     settings,
 };
 use tokio::sync::{broadcast, mpsc};
@@ -212,8 +212,9 @@ struct State {
     threads: HashMap<ThreadId, Thread>,
     live: HashMap<ThreadId, Live>,
     next_generation: u64,
-    /// Messages waiting for the current turn to end.
-    queued: HashMap<ThreadId, VecDeque<String>>,
+    /// Numbers [`Thread::queued`] entries (the messages waiting for the
+    /// current turn to end, which live on their thread).
+    next_queued: u64,
     /// Forks waiting for their parent's turn to end, by child.
     deferred: HashMap<ThreadId, Deferred>,
     /// Transcripts some connection has open. A thread nobody views has no
@@ -971,6 +972,9 @@ impl Daemon {
                 .await
                 .map(|_| vec![ack(None)]),
             ClientMsg::Interrupt { thread } => self.interrupt(&thread).map(|_| vec![ack(None)]),
+            ClientMsg::RemoveQueued { thread, id } => {
+                self.remove_queued(&thread, &id).map(|_| vec![ack(None)])
+            }
             ClientMsg::Fork {
                 parent,
                 message_uuid,
@@ -1277,6 +1281,7 @@ impl Daemon {
             // A Claude Code mode.
             ultracode: ultracode && !copilot,
             archived: false,
+            queued: Vec::new(),
         };
         let session_id = Some(t.session_id.clone()).filter(|s| !s.is_empty());
         self.insert_thread(t)?;
@@ -1306,14 +1311,7 @@ impl Daemon {
         // are lost on resume and would blur fork points). Hold it instead,
         // also while a live option change may still be refused.
         if t.state.is_busy() || held {
-            self.0
-                .st
-                .lock()
-                .unwrap()
-                .queued
-                .entry(id.to_string())
-                .or_default()
-                .push_back(text.to_string());
+            self.queue_message(id, text);
             return Ok(());
         }
         if !has_live {
@@ -1366,7 +1364,7 @@ impl Daemon {
         let busy = || {
             let st = self.0.st.lock().unwrap();
             turn_pending(&st, id)
-                || st.queued.get(id).is_some_and(|q| !q.is_empty())
+                || st.threads.get(id).is_some_and(|t| !t.queued.is_empty())
                 || st
                     .live
                     .get(id)
@@ -1658,6 +1656,7 @@ impl Daemon {
             error: None,
             ultracode: parent.ultracode,
             archived: false,
+            queued: Vec::new(),
         };
         let child_session = child.session_id.clone();
         let prompt = proto::fork_prompt(quote, question);
@@ -1773,6 +1772,7 @@ impl Daemon {
             error: None,
             ultracode: parent.ultracode,
             archived: false,
+            queued: Vec::new(),
         };
         let child_session = child.session_id.clone();
         match fork_at {
@@ -1922,13 +1922,54 @@ impl Daemon {
         }
     }
 
+    /// Adds `text` to the thread's queue, to go out when its turn ends.
+    fn queue_message(&self, id: &str, text: &str) {
+        let mut st = self.0.st.lock().unwrap();
+        st.next_queued += 1;
+        let entry = QueuedMessage {
+            id: format!("q{}", st.next_queued),
+            text: text.to_string(),
+        };
+        if let Some(t) = st.threads.get_mut(id) {
+            t.queued.push(entry);
+            // Under the lock, so queue changes go out in the order they're made.
+            self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+        }
+    }
+
+    /// Takes the thread's queued messages out (all of them, or the one
+    /// `which` picks), telling clients. Not persisted: the queue isn't.
+    fn take_queued(&self, id: &str, which: impl Fn(&QueuedMessage) -> bool) -> Vec<QueuedMessage> {
+        let mut st = self.0.st.lock().unwrap();
+        let Some(t) = st.threads.get_mut(id) else {
+            return Vec::new();
+        };
+        let (taken, kept) = std::mem::take(&mut t.queued).into_iter().partition(which);
+        t.queued = kept;
+        if !taken.is_empty() {
+            self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+        }
+        taken
+    }
+
+    /// Cancels queued message `queued_id` (or takes it back for editing).
+    pub fn remove_queued(&self, id: &str, queued_id: &str) -> ApiResult<()> {
+        if self.thread(id).is_none() {
+            return Err(ApiError::not_found("thread"));
+        }
+        if self.take_queued(id, |q| q.id == queued_id).is_empty() {
+            return Err(ApiError::not_found("queued message (already sent?)"));
+        }
+        Ok(())
+    }
+
     pub fn interrupt(&self, id: &str) -> ApiResult<()> {
         if self.thread(id).is_none() {
             return Err(ApiError::not_found("thread"));
         }
+        self.take_queued(id, |_| true);
         let (was_deferred, control) = {
             let mut st = self.0.st.lock().unwrap();
-            st.queued.remove(id);
             let was_deferred = st.deferred.remove(id).is_some();
             let control = st
                 .live
@@ -2399,9 +2440,18 @@ impl Daemon {
     }
 
     fn fail(&self, id: &str, message: String) {
-        let message = self.explain_failure(id, &message);
+        let mut message = self.explain_failure(id, &message);
         tracing::warn!(thread = %id, "{message}");
-        self.0.st.lock().unwrap().queued.remove(id);
+        // What was queued behind the failed turn isn't sent, but kept in
+        // the error, so it can be copied and sent again.
+        let unsent = self.take_queued(id, |_| true);
+        if !unsent.is_empty() {
+            message.push_str("\n\nNot sent (queued behind it):");
+            for q in unsent {
+                message.push_str("\n\n");
+                message.push_str(&q.text);
+            }
+        }
         self.update(id, |t| {
             t.state = ThreadState::Error;
             t.error = Some(message);
@@ -2666,7 +2716,12 @@ impl Daemon {
             }) {
                 return;
             }
-            st.queued.get_mut(id).and_then(|q| q.pop_front())
+            let t = st.threads.get_mut(id).filter(|t| !t.queued.is_empty());
+            t.map(|t| {
+                let next = t.queued.remove(0);
+                self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+                next.text
+            })
         };
         let Some(text) = next else { return };
         let live = self.0.st.lock().unwrap().live.contains_key(id);
@@ -3112,6 +3167,7 @@ impl Daemon {
                             error: None,
                             ultracode: false,
                             archived: false,
+                            queued: Vec::new(),
                         });
                     }
                     Some(id) => {
@@ -3322,6 +3378,7 @@ impl Daemon {
             error: None,
             ultracode: false,
             archived: false,
+            queued: Vec::new(),
         })?;
         let _ = self.refresh(&id).await;
         Ok(id)
@@ -3636,6 +3693,7 @@ mod tests {
             error: None,
             ultracode: false,
             archived: false,
+            queued: Vec::new(),
         }
     }
 

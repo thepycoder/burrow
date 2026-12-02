@@ -42,6 +42,7 @@ fn thread(
         error: None,
         ultracode: false,
         archived: false,
+        queued: Vec::new(),
     }
 }
 

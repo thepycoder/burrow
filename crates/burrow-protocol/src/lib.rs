@@ -180,6 +180,19 @@ pub struct Thread {
     /// An archived root hides its whole tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// Messages sent while a turn was running, waiting for it to end, in the
+    /// order they will go out (one turn each). Not stored: a daemon restart
+    /// drops them. See [`ClientMsg::RemoveQueued`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<QueuedMessage>,
+}
+
+/// A message waiting in [`Thread::queued`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    /// Unique for the daemon's lifetime.
+    pub id: String,
+    pub text: String,
 }
 
 impl Thread {
@@ -572,12 +585,23 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backend: Option<String>,
     },
+    /// Sent at once when the thread is idle; while a turn is running (or a
+    /// fork or option change holds it), added to [`Thread::queued`] instead
+    /// and sent when that turn ends.
     SendMessage {
         thread: ThreadId,
         text: String,
     },
+    /// Stops the running turn. Messages queued behind it are dropped (the
+    /// client that asked may put them back in its composer).
     Interrupt {
         thread: ThreadId,
+    },
+    /// Takes a message out of [`Thread::queued`] before it is sent, to cancel
+    /// it or to edit it in the composer. `NotFound` once it has gone out.
+    RemoveQueued {
+        thread: ThreadId,
+        id: String,
     },
     /// Branch from a passage (SPEC §6.2). `start`/`end` are byte offsets into
     /// the `markdown` of message `message_uuid` in `parent`'s transcript.
@@ -989,6 +1013,7 @@ mod tests {
             error: None,
             ultracode: false,
             archived: false,
+            queued: Vec::new(),
         };
         let s = serde_json::to_string(&t).unwrap();
         assert_eq!(

@@ -1185,6 +1185,97 @@ async fn interrupt_is_not_an_error() {
     assert!(!c.wait_turn(&root).await);
 }
 
+/// Messages sent mid-turn wait on the thread, where clients see them and
+/// can take one back before it goes out; the rest go out in order, one turn
+/// each.
+#[tokio::test]
+async fn queued_messages_are_listed_and_can_be_removed() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "go [[slow]]", "auto").await;
+    c.wait_for(|e| matches!(e, ServerEvent::Delta { thread, .. } if *thread == root))
+        .await;
+    for text in ["one", "two", "three"] {
+        c.request(ClientMsg::SendMessage {
+            thread: root.clone(),
+            text: text.into(),
+        })
+        .await;
+    }
+    let t = c.wait_thread(&root, |t| t.queued.len() == 3).await;
+    let texts: Vec<&str> = t.queued.iter().map(|q| q.text.as_str()).collect();
+    assert_eq!(texts, ["one", "two", "three"]);
+    let two = t.queued[1].id.clone();
+    match c
+        .request(ClientMsg::RemoveQueued {
+            thread: root.clone(),
+            id: two.clone(),
+        })
+        .await
+    {
+        ServerEvent::Ack { .. } => {}
+        other => panic!("expected Ack, got {other:?}"),
+    }
+    let t = c.wait_thread(&root, |t| t.queued.len() == 2).await;
+    assert!(t.queued.iter().all(|q| q.id != two));
+    // Gone already: refused, so a client knows it can't take it back.
+    match c
+        .request(ClientMsg::RemoveQueued {
+            thread: root.clone(),
+            id: two,
+        })
+        .await
+    {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::NotFound),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+    for _ in 0..3 {
+        assert!(!c.wait_turn(&root).await);
+    }
+    let t = c.wait_thread(&root, |t| t.state == ThreadState::Idle).await;
+    assert!(t.queued.is_empty());
+    let msgs = c.open(&root).await;
+    let prompts: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .map(|m| m.markdown.as_str())
+        .collect();
+    assert_eq!(prompts, ["go [[slow]]", "one", "three"]);
+}
+
+/// Stop drops what was queued behind the turn: nothing goes out after it.
+#[tokio::test]
+async fn interrupt_drops_the_queue() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "go [[slow]]", "auto").await;
+    c.wait_for(|e| matches!(e, ServerEvent::Delta { thread, .. } if *thread == root))
+        .await;
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "later".into(),
+    })
+    .await;
+    c.wait_thread(&root, |t| t.queued.len() == 1).await;
+    c.request(ClientMsg::Interrupt {
+        thread: root.clone(),
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await);
+    let t = c.wait_thread(&root, |t| t.state == ThreadState::Idle).await;
+    assert!(t.queued.is_empty());
+    // No turn for "later".
+    let quiet = c.events_during(Duration::from_millis(500)).await;
+    assert!(
+        !quiet
+            .iter()
+            .any(|e| matches!(e, ServerEvent::TurnComplete { thread, .. } if *thread == root)),
+        "{quiet:?}"
+    );
+    let msgs = c.open(&root).await;
+    assert!(!msgs.iter().any(|m| m.markdown == "later"));
+}
+
 #[tokio::test]
 async fn bring_back_reroll_and_settings() {
     let h = Harness::new().await;

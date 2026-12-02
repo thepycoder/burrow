@@ -102,6 +102,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         // Absent in a database a newer burrowd hasn't migrated yet.
         ultracode: r.get::<_, i64>("ultracode").unwrap_or(0) != 0,
         archived: r.get::<_, i64>("archived").unwrap_or(0) != 0,
+        queued: Vec::new(),
     })
 }
 
@@ -478,6 +479,7 @@ mod tests {
             error: None,
             ultracode: false,
             archived: false,
+            queued: Vec::new(),
         }
     }
 

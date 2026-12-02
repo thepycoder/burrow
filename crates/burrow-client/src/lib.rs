@@ -590,6 +590,7 @@ pub(crate) mod fixtures {
             error: None,
             ultracode: false,
             archived: false,
+            queued: Vec::new(),
         }
     }
 

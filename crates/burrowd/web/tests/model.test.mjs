@@ -126,3 +126,13 @@ test("an edit rewrites in place unless a branch starts further down (view::edit_
   snapshot([{ ...root, backend: "copilot" }, kid], ["edit_in_place"]);
   assert.deepEqual(editTarget("r", "p2"), { parent: "r", at: "a1" });
 });
+
+test("a prompt the daemon queued leaves the end of the transcript for the queue", () => {
+  const tr = transcript("t");
+  tr.sent = "later";
+  const thread = { id: "t", state: "running" };
+  apply({ type: "thread_updated", thread });
+  assert.equal(tr.sent, "later");
+  apply({ type: "thread_updated", thread: { ...thread, queued: [{ id: "q1", text: "later" }] } });
+  assert.equal(tr.sent, null);
+});

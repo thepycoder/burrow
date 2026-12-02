@@ -64,7 +64,7 @@ button:disabled { cursor: default; opacity: 0.45; }
 .i { width: 18px; height: 18px; flex: none; }
 .grow { flex: 1; min-width: 0; }
 /* One line, cut with an ellipsis. */
-.pill span, .crumb span, .title span, .two > *, .notice span, .sum, .chip span, .bchip span, .file > span {
+.pill span, .crumb span, .title span, .two > *, .notice span, .sum, .chip span, .bchip span, .qchip span, .file > span {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .note { color: var(--text3); font-size: 13px; margin: 0; }
@@ -442,6 +442,12 @@ mark.hl.unread.end::after {
   border-radius: 12px; background: var(--raised); border-left: 3px solid var(--hc); font-size: 14px;
 }
 .bchip span { flex: 1; min-width: 0; }
+.qchip {
+  display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 3px 3px 10px;
+  border-radius: 12px; background: var(--raised); font-size: 14px;
+}
+.qchip small { flex: none; }
+.qchip span { flex: 1; min-width: 0; }
 .file {
   display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 2px 2px 9px;
   border-radius: 10px; background: var(--raised); font-size: 13px;

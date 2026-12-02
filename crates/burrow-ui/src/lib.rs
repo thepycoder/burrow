@@ -83,6 +83,9 @@ pub struct State {
     pub flash: Option<(ThreadId, rune::time::Instant)>,
     /// Requests whose Ack should navigate (req id → what to do).
     pub pending_nav: Vec<(u64, AfterAck)>,
+    /// Queued messages taken back for editing, by request: they go into the
+    /// composer once the daemon confirms they weren't sent yet.
+    pub queued_edits: Vec<(u64, String)>,
     pub left_open: bool,
     pub status: String,
     /// Split layout: the parent shown left of the focused child (SPEC §6.1).
@@ -198,6 +201,7 @@ impl Default for State {
             selection_hint: None,
             flash: None,
             pending_nav: Vec::new(),
+            queued_edits: Vec::new(),
             left_open: true,
             status: "connecting…".into(),
             split_parent: None,
@@ -462,6 +466,10 @@ impl State {
                 req: Some(r),
                 thread,
             } => {
+                if let Some(pos) = self.queued_edits.iter().position(|(q, _)| q == r) {
+                    let (_, text) = self.queued_edits.remove(pos);
+                    self.restore_to_composer(&[text]);
+                }
                 if let Some(pos) = self.pending_nav.iter().position(|(q, _)| q == r) {
                     let (_, what) = self.pending_nav.remove(pos);
                     if let Some(id) = thread.clone() {
@@ -493,6 +501,7 @@ impl State {
             } => {
                 if let Some(r) = req {
                     self.pending_nav.retain(|(q, _)| q != r);
+                    self.queued_edits.retain(|(q, _)| q != r);
                 }
                 if *code != ErrorCode::Overlap {
                     self.error = Some(message.clone());
@@ -640,6 +649,48 @@ impl State {
             self.send(ClientMsg::SendMessage { thread: f, text });
         }
         self.composer.clear();
+    }
+
+    /// Stop: interrupts the thread's turn. The daemon drops the messages
+    /// queued behind it, so they come back into the composer, as in Claude
+    /// Code, to be sent again or not.
+    pub fn stop(&mut self, thread: &str) {
+        let queued: Vec<String> = self
+            .model
+            .thread(thread)
+            .map(|t| t.queued.iter().map(|q| q.text.clone()).collect())
+            .unwrap_or_default();
+        self.send(ClientMsg::Interrupt {
+            thread: thread.to_string(),
+        });
+        if self.focused() == Some(thread) {
+            self.restore_to_composer(&queued);
+        }
+    }
+
+    /// Takes a queued message back into the composer, once the daemon has
+    /// confirmed it wasn't sent yet.
+    pub fn edit_queued(&mut self, thread: &str, id: &str, text: String) {
+        let r = self.send(ClientMsg::RemoveQueued {
+            thread: thread.to_string(),
+            id: id.to_string(),
+        });
+        self.queued_edits.push((r, text));
+    }
+
+    /// Puts messages that weren't sent back in the composer, before what is
+    /// being written there (they were written first).
+    fn restore_to_composer(&mut self, texts: &[String]) {
+        if texts.is_empty() {
+            return;
+        }
+        let mut all = texts.join("\n\n");
+        let draft = self.composer.text.trim();
+        if !draft.is_empty() {
+            all.push_str("\n\n");
+            all.push_str(draft);
+        }
+        self.composer = TextEdit::new(all);
     }
 
     /// Branch button: open the pending branch (quote pinned, composer focused).

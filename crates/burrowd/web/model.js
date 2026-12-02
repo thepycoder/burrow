@@ -83,10 +83,9 @@ export const S = {
   threads: new Map(),
   settings: new Map(),
   features: [],
-  /** thread → {messages, loaded, sent, queued}; only for threads with a
-   * pane (the conversation keeps a few). `sent` is a prompt sent from here
-   * whose record hasn't arrived yet; `queued` while it waits for the turn
-   * that was running when it was sent. */
+  /** thread → {messages, loaded, sent}; only for threads with a pane (the
+   * conversation keeps a few). `sent` is a prompt sent from here whose
+   * record hasn't arrived yet (one the daemon queued shows in the queue). */
   transcripts: new Map(),
   /** thread → streaming blocks [{id, kind, text, done}], for every thread
    * (one opened mid-reply shows the whole block), until their records
@@ -168,6 +167,9 @@ export function apply(ev) {
       const prev = S.threads.get(ev.thread.id);
       S.threads.set(ev.thread.id, ev.thread);
       S.ver++;
+      // Sent as the turn began: the daemon queued it, and the queue shows it.
+      const sent = S.transcripts.get(ev.thread.id);
+      if (sent?.sent && ev.thread.queued?.some((q) => q.text === sent.sent)) sent.sent = null;
       if (prev?.state !== "needs_input" && ev.thread.state === "needs_input")
         cues.push(["needs_input", ev.thread.id]);
       break;
@@ -227,7 +229,6 @@ export function apply(ev) {
     }
     case "turn_complete":
       S.live.delete(ev.thread);
-      if (tr) tr.queued = false;
       cues.push([ev.is_error ? "failed" : "finished", ev.thread]);
       break;
     case "bring_back_ready": {

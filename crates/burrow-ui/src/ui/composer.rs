@@ -6,12 +6,59 @@
 //! here, Stop and Send.
 
 use burrow_client::view;
-use burrow_protocol::{ClientMsg, backends, features, settings};
+use burrow_protocol::{ClientMsg, QueuedMessage, backends, features, settings};
 use rune::{Cursor, El, Tx, col, el, icon, row, text, text_input};
 
 use super::theme::{self as th, ty};
 use super::{effort_row, icons, model_rows, swatch_rgb};
 use crate::{PendingBranch, State};
+
+/// A queued reply above the input: "Queued", its text, Edit and cancel.
+fn queued_card(thread: &str, q: &QueuedMessage, narrow: bool, t: &th::Theme) -> El {
+    let (edit_thread, edit_id, edit_text) = (thread.to_string(), q.id.clone(), q.text.clone());
+    let (cancel_thread, cancel_id) = (thread.to_string(), q.id.clone());
+    let edit_key = format!("queued-edit-{}", q.id);
+    let edit = if narrow {
+        th::icon_button(&icons::PENCIL, "Edit", edit_key, t)
+    } else {
+        th::ghost("Edit", Some(&icons::PENCIL), edit_key, t)
+    };
+    row()
+        .key(format!("queued-{}", q.id))
+        .gap(8.0)
+        .padding(5.0)
+        .pl(10.0)
+        .pr(5.0)
+        .radius(10.0)
+        .fill(t.raised)
+        .center_y()
+        .child(text("Queued").font(ty::SMALL).color(t.text3))
+        .child(
+            text(view::words(&q.text, 40))
+                .font(ty::UI)
+                .color(t.text)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(edit.on_press(move |s: &mut State| {
+            s.edit_queued(&edit_thread, &edit_id, edit_text.clone())
+        }))
+        .child(
+            th::icon_button(
+                &icons::CLOSE,
+                "Don't send",
+                format!("queued-cancel-{}", q.id),
+                t,
+            )
+            .on_press(move |s: &mut State| {
+                s.send(ClientMsg::RemoveQueued {
+                    thread: cancel_thread.clone(),
+                    id: cancel_id.clone(),
+                });
+            }),
+        )
+}
 
 /// `narrow`: the phone layout, where the controls show as icons.
 pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El {
@@ -120,6 +167,17 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         }
     }
 
+    // Replies sent during the turn, waiting for it to end: each goes out as
+    // a turn of its own, in order. Edit takes one back into the composer.
+    if let Some(f) = focus
+        && let Some(thread) = s.model.thread(f)
+        && s.new_root.is_none()
+    {
+        for q in &thread.queued {
+            card = card.child(queued_card(f, q, narrow, &t));
+        }
+    }
+
     // Attached files, as removable chips.
     if !s.attachments.is_empty() {
         let mut files = row().gap(6.0).flex_wrap();
@@ -169,7 +227,7 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
             "What should Copilot work on?"
         }
         (None, Some(_), _) => "What should Claude work on?",
-        (None, None, true) => "Reply\u{2026} (sent when the current turn ends)",
+        (None, None, true) => "Queue a reply\u{2026} (sent when the current turn ends)",
         (None, None, false) => "Reply\u{2026}",
     };
     // The paperclip sits in the input row, left of the text, where the eye
@@ -309,9 +367,7 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
             } else {
                 th::secondary("Stop", Some(&icons::STOP), "interrupt", &t)
             };
-            controls = controls.child(stop.on_press(move |s: &mut State| {
-                s.send(ClientMsg::Interrupt { thread: id.clone() });
-            }));
+            controls = controls.child(stop.on_press(move |s: &mut State| s.stop(&id)));
         }
     }
     let can_send = !s.composer.text.trim().is_empty() || !s.attachments.is_empty();
