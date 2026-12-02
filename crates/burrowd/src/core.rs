@@ -3223,9 +3223,15 @@ impl Daemon {
             .or(t.question.clone());
         let change = {
             let mut st = self.0.st.lock().unwrap();
-            // Blocks whose record is in are done streaming.
+            // Blocks whose record is in are done streaming. So are blocks
+            // that ended before this read, once it brings new records: a
+            // block's record, if it has one, is written by then. Some never
+            // match one (Copilot's reasoning, its "Info:" lines).
+            let grew = st.views.get(id).is_none_or(|v| v.messages != msgs);
             if let Some(blocks) = st.streaming.get_mut(id) {
-                blocks.retain(|b| !msgs.iter().rev().any(|m| is_record_of(m, &b.live_id)));
+                blocks.retain(|b| {
+                    !(b.done && grew) && !msgs.iter().rev().any(|m| is_record_of(m, &b.live_id))
+                });
                 if blocks.is_empty() {
                     st.streaming.remove(id);
                 }

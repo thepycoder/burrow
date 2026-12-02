@@ -191,17 +191,24 @@ impl Transcript {
     }
 
     /// Drops the live blocks whose records are among `arrived`. Only records
-    /// of the latest turn count (see [`Transcript::latest_turn`]).
+    /// of the latest turn count (see [`Transcript::latest_turn`]). Blocks
+    /// done streaming go too once any record of the latest turn arrives:
+    /// the daemon reads the transcript after a block ends, so its record,
+    /// if it has one, is among those. Some never match one: Copilot keys
+    /// streamed reasoning by an id it doesn't save, and its "Info:" lines
+    /// have no record at all.
     fn drop_arrived_live(&mut self, arrived: &[Message]) {
         if !self.live.is_empty() {
             let turn = self.messages.last().map(|m| m.turn);
-            self.live.retain(|l| {
-                !arrived
-                    .iter()
-                    .rev()
-                    .take_while(|m| Some(m.turn) == turn)
-                    .any(|m| l.is_record(m))
-            });
+            let latest: Vec<&Message> = arrived
+                .iter()
+                .rev()
+                .take_while(|m| Some(m.turn) == turn)
+                .collect();
+            if !latest.is_empty() {
+                self.live
+                    .retain(|l| !l.done && !latest.iter().any(|m| l.is_record(m)));
+            }
         }
     }
 
@@ -853,6 +860,36 @@ mod tests {
             is_error: false,
         }));
         assert_eq!(cues, vec![Cue::Finished("t".into())]);
+    }
+
+    /// Copilot streams reasoning under an id its records don't carry: the
+    /// block still goes once it is done and the turn's next records arrive,
+    /// not at the end of the turn. One still streaming stays.
+    #[test]
+    fn finished_blocks_without_a_record_go_when_records_arrive() {
+        let mut m = Model::new();
+        m.apply(&ev(ServerEvent::Transcript {
+            thread: "t".into(),
+            messages: vec![text("u1", Role::User, "hi")],
+        }));
+        m.apply(&ev(ServerEvent::Delta {
+            thread: "t".into(),
+            live_id: "reasoning-1#0".into(),
+            kind: DeltaKind::Thinking,
+            text: "hm".into(),
+        }));
+        m.apply(&ev(ServerEvent::MessageComplete {
+            thread: "t".into(),
+            live_id: "reasoning-1#0".into(),
+        }));
+        m.apply(&ev(delta("t", "M2#1", "Stre")));
+        m.apply(&ev(ServerEvent::MessagesAppended {
+            thread: "t".into(),
+            messages: vec![record("a1", "hm", "M1")],
+        }));
+        let t = m.transcript("t").unwrap();
+        assert_eq!(t.live.len(), 1, "the finished reasoning went");
+        assert_eq!(t.live[0].live_id, "M2#1", "the streaming block stayed");
     }
 
     fn record(uuid: &str, md: &str, api_id: &str) -> Message {

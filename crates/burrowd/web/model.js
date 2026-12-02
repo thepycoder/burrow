@@ -143,13 +143,16 @@ export function transcript(id) {
 /** `id`'s streaming blocks. */
 export const liveOf = (id) => S.live.get(id) || [];
 
-/** Live blocks whose record is among `messages` are dropped. */
+/** Live blocks whose record is among `messages` are dropped, and so are
+ * blocks done streaming once any record arrives: the daemon reads the
+ * transcript after a block ends, so its record, if it has one, is among
+ * them. Some never match one (Copilot's reasoning, its "Info:" lines). */
 function dropArrived(id, messages) {
   const live = S.live.get(id);
-  if (!live) return;
+  if (!live || !messages.length) return;
   const arrived = new Set();
   for (const m of messages) if (m.api_id != null) arrived.add(`${m.api_id}#${m.block_index}`);
-  const left = live.filter((l) => !arrived.has(l.id));
+  const left = live.filter((l) => !l.done && !arrived.has(l.id));
   if (left.length) S.live.set(id, left);
   else S.live.delete(id);
 }
