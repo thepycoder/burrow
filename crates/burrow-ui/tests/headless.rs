@@ -67,6 +67,60 @@ fn demo_renders_every_highlight_and_card() {
     assert!(rt.find("up").is_none(), "root has no Up button");
 }
 
+/// A prompt's bubble holds all of it: a code block whose long lines wrap
+/// once the bubble reaches its width stays inside, and a short prompt
+/// still gets a small bubble.
+#[test]
+fn prompt_bubbles_fit_their_text() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    let long = "Nested ones don't:\n\n```\nSuggested reading order:\n\n1. control_server.py (the largest change)\n   - One owner: a single manager thread now builds pipelines, processes chunks and cleans up. The gRPC handlers only send it commands and wait for the result.\n   - Pipeline identity: each pipeline gets a numbered ID. Stale chunks, cleanups and aborts that belong to an older pipeline are rejected or ignored.\n```";
+    // The bubble (the Markdown's parent) and the bottom of its lowest text.
+    let measure = |rt: &mut Runtime<State>, prompt: &str| {
+        let mut uuid = String::new();
+        rt.update(|s, _| {
+            for t in s.model.transcripts.values_mut() {
+                if let Some(m) = t
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.role == burrow_protocol::Role::User)
+                {
+                    m.markdown = prompt.into();
+                    uuid = m.uuid.clone();
+                }
+            }
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let key = format!("md-{uuid}");
+        let els = rt.elements();
+        let md = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap();
+        let parent = md.path.rsplit_once('/').unwrap().0;
+        let bubble = els.iter().find(|e| e.path == parent).unwrap().rect;
+        let text_bottom = els
+            .iter()
+            .filter(|e| e.path.starts_with(&md.path) && e.text.is_some())
+            .map(|e| e.rect[1] + e.rect[3])
+            .fold(0.0f32, f32::max);
+        (bubble, text_bottom)
+    };
+    let (bubble, text_bottom) = measure(&mut rt, long);
+    assert!(
+        text_bottom <= bubble[1] + bubble[3],
+        "text ends at {text_bottom}, the bubble at {}",
+        bubble[1] + bubble[3]
+    );
+    let (bubble, _) = measure(&mut rt, "Short question?");
+    assert!(
+        bubble[2] < 250.0,
+        "a short prompt's bubble is {} wide",
+        bubble[2]
+    );
+}
+
 /// A tight numbered list with nested bullets and inline code, as replies
 /// often are: whole items, and an item with its sublist, offer Branch.
 #[test]
