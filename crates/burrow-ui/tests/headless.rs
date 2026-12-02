@@ -1009,6 +1009,21 @@ fn plus_in_the_phone_drawer_closes_it() {
     assert!(rt.find("left-bar").is_none());
 }
 
+/// Scrolls the modal's page down until `key` is on screen in it.
+fn scroll_to(rt: &mut Runtime<State>, key: &str) {
+    let modal = rt.presented("modal").unwrap().0;
+    for _ in 0..40 {
+        let r = rt.presented(key).map(|(r, _)| r);
+        if r.is_some_and(|r| r[1] >= modal[1] && r[1] + r[3] <= modal[1] + modal[3]) {
+            break;
+        }
+        rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -150.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+}
+
 #[test]
 fn settings_offer_exact_models_and_efforts() {
     let mut rt = runtime_sized((1280.0, 1000.0));
@@ -1026,6 +1041,7 @@ fn settings_offer_exact_models_and_efforts() {
     let opus = rt.presented("set-default_model-claude-opus-5-5").unwrap().0;
     let opus_old = rt.presented("set-default_model-claude-opus-4-6").unwrap().0;
     assert_eq!(opus[1], opus_old[1], "a family's versions share a row");
+    scroll_to(&mut rt, "set-default_model-claude-opus-5-5");
     click(&mut rt, "set-default_model-claude-opus-5-5");
     // The page scrolls inside the modal.
     rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -5000.0);
@@ -1259,6 +1275,69 @@ fn settings_fit_a_short_window() {
     assert!(rt.state.overlay.is_none());
 }
 
+/// Settings has a wider card than the other pages, its settings grouped
+/// under headings, each name in a fixed column with its choices beside it.
+#[test]
+fn settings_group_beside_a_name_column() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    rt.update(|s, _| s.show_overlay(burrow_ui::Overlay::NewSession));
+    settle(&mut rt);
+    let narrow_card = rt.presented("modal").unwrap().0;
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::COPILOT.into());
+        s.show_overlay(burrow_ui::Overlay::Settings);
+    });
+    settle(&mut rt);
+    let card = rt.presented("modal").unwrap().0;
+    assert!(
+        card[2] > narrow_card[2] + 150.0,
+        "{card:?} wider than {narrow_card:?}"
+    );
+    for section in ["appearance", "conversations", "new-sessions", "system"] {
+        assert!(
+            rt.find(&format!("settings-section-{section}")).is_some(),
+            "a {section} heading"
+        );
+    }
+    // The choices of every setting start in one column, right of the names,
+    // and the permission modes stay on one line beside a one-line name.
+    let theme = rt.presented("set-theme-dark").unwrap().0;
+    let name = text_rect(&rt, "Theme");
+    assert!(theme[0] > name[0] + 200.0, "choices beside the name");
+    scroll_to(&mut rt, "set-default_effort-default");
+    let mode = rt
+        .presented("set-default_permission_mode-inherit")
+        .unwrap()
+        .0;
+    let plan = rt.presented("set-default_permission_mode-plan").unwrap().0;
+    assert_eq!(mode[1], plan[1], "the modes share a row");
+    let label = text_rect(&rt, "Claude Code permissions");
+    assert!(label[3] < 24.0, "the name keeps one line: {label:?}");
+    // No empty caption before Claude Code's default or the efforts.
+    for key in [
+        "set-default_model-default",
+        "set-default_effort-default",
+        "set-copilot_agent_mode-agent",
+    ] {
+        let r = rt.presented(key).unwrap().0;
+        assert_eq!(r[0], theme[0], "{key} lines up with the others");
+    }
+    // On a phone the choices go under the name.
+    let mut rt = runtime_sized((390.0, 844.0));
+    rt.update(|s, _| s.show_overlay(burrow_ui::Overlay::Settings));
+    settle(&mut rt);
+    let theme = rt.presented("set-theme-dark").unwrap().0;
+    let name = text_rect(&rt, "Theme");
+    assert!(theme[1] > name[1] + name[3] - 1.0, "choices under the name");
+}
+
 #[test]
 fn plus_shows_at_rest_without_hover() {
     // A tablet: wide, but touch.
@@ -1402,19 +1481,6 @@ fn settings_offer_each_agents_permission_modes() {
     assert!(rt.find("set-copilot_permission_mode-autopilot").is_none());
     assert!(chosen(&rt, "set-copilot_agent_mode-agent"));
     // Scroll the page inside the modal until a row is in view.
-    fn scroll_to(rt: &mut Runtime<State>, key: &str) {
-        let modal = rt.presented("modal").unwrap().0;
-        for _ in 0..40 {
-            let r = rt.presented(key).map(|(r, _)| r);
-            if r.is_some_and(|r| r[1] >= modal[1] && r[1] + r[3] <= modal[1] + modal[3]) {
-                break;
-            }
-            rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -150.0);
-            for _ in 0..20 {
-                rt.frame(1.0 / 60.0);
-            }
-        }
-    }
     scroll_to(&mut rt, "set-copilot_agent_mode-autopilot");
     click(&mut rt, "set-copilot_agent_mode-autopilot");
     assert!(sent(&rt).contains(&ClientMsg::SetSetting {

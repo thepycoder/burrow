@@ -630,8 +630,8 @@ fn model_menu(
                         .on_press(|s: &mut State| s.model_menu = false),
                 ),
         )
-        .children(model_rows(model, "model-", dark, copilot, set_model));
-    let efforts = effort_row("Effort", effort, "effort-", dark, set_effort);
+        .children(model_rows(model, "model-", dark, copilot, true, set_model));
+    let efforts = effort_row(Some("Effort"), effort, "effort-", dark, set_effort);
     panel
         .child(el().h(1.0).w_full().fill(t.separator))
         .child(efforts)

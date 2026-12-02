@@ -447,7 +447,11 @@ export function modelRows(cur, pick, copilot = false) {
   if (copilot) {
     return copilotGroups().map(([cap, items]) => {
       const chs = items.map(([id, short, label]) => choice(short, cur === id, () => pick(id), label));
-      if (!cap) chs.unshift(choice("Copilot's default", !cur, () => pick(null)));
+      if (!cap) {
+        // No empty caption column: as Claude Code's default below.
+        chs.unshift(choice("Copilot's default", !cur, () => pick(null)));
+        return h("div.chs", null, chs);
+      }
       return h("div.chrow", null, h("span.cap", { text: cap }), h("div.chs", null, chs));
     });
   }

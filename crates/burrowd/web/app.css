@@ -509,6 +509,10 @@ mark.hl.unread.end::after {
 .set { display: flex; flex-direction: column; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--sep); }
 .set .two > * { white-space: normal; }
 .set:last-child { border-bottom: 0; }
+/* Settings headings: space above, no rule between a group and the next. */
+#sheet-body h3.sec { margin: 14px 0 -4px; }
+#sheet-body h3.sec:first-child { margin-top: 4px; }
+.set:has(+ h3.sec) { border-bottom: 0; }
 .mi { min-height: 48px; padding: 0 10px; border-radius: 10px; text-align: left; width: 100%; }
 .mi .i { color: var(--text2); }
 .dirs { display: flex; flex-direction: column; gap: 2px; }

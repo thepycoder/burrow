@@ -218,8 +218,19 @@ pub(crate) fn choice(label: &str, key: String, on: bool, dark: bool) -> El {
 }
 
 /// A captioned row of choices (a model family, "Effort"). The choices wrap
-/// among themselves, staying clear of the caption column.
-fn choice_row(caption: &str, choices: Vec<El>, dark: bool) -> El {
+/// among themselves, staying clear of the caption column. An empty caption
+/// keeps the column, lining the row up with captioned ones; `None` has no
+/// caption column at all.
+fn choice_row(caption: Option<&str>, choices: Vec<El>, dark: bool) -> El {
+    let choices = row()
+        .gap(6.0)
+        .flex_wrap()
+        .grow(1.0)
+        .min_w(0.0)
+        .children(choices);
+    let Some(caption) = caption else {
+        return row().w_full().child(choices);
+    };
     row()
         .w_full()
         .gap(6.0)
@@ -231,14 +242,7 @@ fn choice_row(caption: &str, choices: Vec<El>, dark: bool) -> El {
                 .padding(6.0)
                 .px(0.0),
         )
-        .child(
-            row()
-                .gap(6.0)
-                .flex_wrap()
-                .grow(1.0)
-                .min_w(0.0)
-                .children(choices),
-        )
+        .child(choices)
 }
 
 /// The models on offer: Claude Code's default, then one row per family with
@@ -246,15 +250,19 @@ fn choice_row(caption: &str, choices: Vec<El>, dark: bool) -> El {
 /// versions (newest first); for `copilot`, Copilot's default and its models
 /// by maker. The composer's picker and Settings show the same list; `pick`
 /// makes the handler for a model id or alias (None: the default). Keys are
-/// `{prefix}{id}`, `{prefix}{alias}` and `{prefix}default`.
+/// `{prefix}{id}`, `{prefix}{alias}` and `{prefix}default`. With `align`,
+/// the uncaptioned row (the default) lines up with the captioned ones (the
+/// picker, under "Effort"); without, it starts at the edge (Settings).
 pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
     current: Option<&str>,
     prefix: &str,
     dark: bool,
     copilot: bool,
+    align: bool,
     pick: impl Fn(Option<&'static str>) -> H,
 ) -> Vec<El> {
     let current = current.unwrap_or("");
+    let caption = |c: &'static str| (align || !c.is_empty()).then_some(c);
     if copilot {
         let mut default = Some(
             choice(
@@ -266,7 +274,7 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
             .on_press(pick(None)),
         );
         let mut rows = Vec::new();
-        for (caption, items) in view::copilot_model_groups() {
+        for (caption_text, items) in view::copilot_model_groups() {
             let mut choices: Vec<El> = items
                 .into_iter()
                 .map(|(id, short, full)| {
@@ -275,12 +283,12 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
                         .on_press(pick(Some(id)))
                 })
                 .collect();
-            if caption.is_empty()
+            if caption_text.is_empty()
                 && let Some(d) = default.take()
             {
                 choices.insert(0, d);
             }
-            rows.push(choice_row(caption, choices, dark));
+            rows.push(choice_row(caption(caption_text), choices, dark));
         }
         return rows;
     }
@@ -291,7 +299,7 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
         dark,
     )
     .on_press(pick(None));
-    let mut rows = vec![choice_row("", vec![default], dark)];
+    let mut rows = vec![choice_row(caption(""), vec![default], dark)];
     for (family, alias) in view::MODEL_FAMILIES {
         let latest = choice(
             "Latest",
@@ -315,15 +323,15 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
                 .on_press(pick(Some(m.id)))
             });
         let choices = std::iter::once(latest).chain(versions).collect();
-        rows.push(choice_row(family, choices, dark));
+        rows.push(choice_row(Some(family), choices, dark));
     }
     rows
 }
 
-/// "Default" and the effort levels Claude Code accepts, after `caption`;
-/// keyed like [`model_rows`].
+/// "Default" and the effort levels Claude Code accepts, after `caption`
+/// (`None`: none); keyed like [`model_rows`].
 pub(crate) fn effort_row<H: Fn(&mut State) + 'static>(
-    caption: &str,
+    caption: Option<&str>,
     current: Option<&str>,
     prefix: &str,
     dark: bool,

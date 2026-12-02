@@ -259,10 +259,22 @@ const ON_OFF = [
   ["false", "Off"],
 ];
 
+const IDLE_TIMEOUTS = [
+  ["60", "1 min"],
+  ["300", "5 min"],
+  ["900", "15 min"],
+  ["3600", "1 h"],
+];
+
 export function settingsSheet(body) {
   const update = memo(() => JSON.stringify([...S.settings, ...S.features]), () => {
     const pick = (key) => (v) => A.setSetting(key, v ?? "");
+    const copilot = hasFeature("copilot");
+    // Grouped like the desktop Settings page. Font, Open branches and Sound
+    // are desktop-only: the phone uses the system font, always opens a
+    // branch full screen and plays no chime.
     const rows = [
+      section("Appearance"),
       choices("Theme", "theme", [
         ["dark", "Dark"],
         ["light", "Light"],
@@ -272,57 +284,8 @@ export function settingsSheet(body) {
         ["sans", "Sans"],
         ["serif", "Serif"],
       ]),
+      section("Conversations"),
       choices("Return to parent after sending", "return_to_parent", ON_OFF, "After a branch's first message, go back to its highlight and keep reading."),
-      hasFeature("copilot") &&
-        choices(
-          "Agent for new sessions",
-          "default_backend",
-          [
-            ["claude", "Claude Code"],
-            ["copilot", "GitHub Copilot"],
-          ],
-          "Branches always run on their parent's agent.",
-        ),
-      choices(hasFeature("copilot") ? "Show all Claude Code and Copilot sessions" : "Show all Claude Code sessions", "mirror_sessions", ON_OFF),
-      // Each agent has its own permission modes, beside its model.
-      choices(
-        hasFeature("copilot") ? "Claude Code permissions" : "Permission mode for new sessions",
-        "default_permission_mode",
-        PERMISSION_MODES.claude,
-        "Branches inherit their parent's mode.",
-      ),
-      h(
-        "div.set",
-        null,
-        h("span", { text: hasFeature("copilot") ? "Claude model for new sessions" : "Model for new sessions" }),
-        ...modelRows(setting("default_model"), pick("default_model")),
-      ),
-      // Copilot's two settings: how it works, and what it may do without
-      // asking.
-      hasFeature("copilot") &&
-        choices(
-          "Copilot agent mode",
-          "copilot_agent_mode",
-          COPILOT_AGENT_MODES,
-          "Interactive works with you turn by turn; Plan drafts a plan before it changes anything; Autopilot keeps going until the task is done.",
-        ),
-      hasFeature("copilot") &&
-        choices(
-          "Copilot permissions",
-          "copilot_permission_mode",
-          PERMISSION_MODES.copilot,
-          setting("copilot_agent_mode") === "autopilot"
-            ? "Autopilot turns on Allow all, also under Copilot's default; pick Ask or Assisted to keep reviewing its requests."
-            : "Copilot's default follows Copilot's own settings. Assisted lets Copilot's own review approve what it judges safe; Allow all approves every tool, path and URL.",
-        ),
-      hasFeature("copilot") &&
-        h(
-          "div.set",
-          null,
-          h("span", { text: "Copilot model for new sessions" }),
-          ...modelRows(setting("copilot_default_model"), pick("copilot_default_model"), true),
-        ),
-      h("div.set", null, h("span", { text: "Effort for new sessions" }), effortRow(setting("default_effort"), pick("default_effort"))),
       hasFeature("dictation") &&
         choices(
           "Dictation language",
@@ -337,6 +300,59 @@ export function settingsSheet(body) {
           ],
           "What you speak to the microphone. Naming it helps short clips.",
         ),
+      section("New sessions"),
+      copilot &&
+        choices(
+          "Agent",
+          "default_backend",
+          [
+            ["claude", "Claude Code"],
+            ["copilot", "GitHub Copilot"],
+          ],
+          "Branches always run on their parent's agent.",
+        ),
+      // Each agent has its own permission modes, beside its model.
+      choices(
+        copilot ? "Claude Code permissions" : "Permission mode",
+        "default_permission_mode",
+        PERMISSION_MODES.claude,
+        "Branches inherit their parent's mode.",
+      ),
+      h(
+        "div.set",
+        null,
+        h("span", { text: copilot ? "Claude model" : "Model" }),
+        ...modelRows(setting("default_model"), pick("default_model")),
+      ),
+      // Copilot's two settings: how it works, and what it may do without
+      // asking.
+      copilot &&
+        choices(
+          "Copilot agent mode",
+          "copilot_agent_mode",
+          COPILOT_AGENT_MODES,
+          "Interactive works with you turn by turn; Plan drafts a plan before it changes anything; Autopilot keeps going until the task is done.",
+        ),
+      copilot &&
+        choices(
+          "Copilot permissions",
+          "copilot_permission_mode",
+          PERMISSION_MODES.copilot,
+          setting("copilot_agent_mode") === "autopilot"
+            ? "Autopilot turns on Allow all, also under Copilot's default; pick Ask or Assisted to keep reviewing its requests."
+            : "Copilot's default follows Copilot's own settings. Assisted lets Copilot's own review approve what it judges safe; Allow all approves every tool, path and URL.",
+        ),
+      copilot &&
+        h(
+          "div.set",
+          null,
+          h("span", { text: "Copilot model" }),
+          ...modelRows(setting("copilot_default_model"), pick("copilot_default_model"), true),
+        ),
+      h("div.set", null, h("span", { text: "Effort" }), effortRow(setting("default_effort"), pick("default_effort"))),
+      section("System"),
+      choices(copilot ? "Show all Claude Code and Copilot sessions" : "Show all Claude Code sessions", "mirror_sessions", ON_OFF),
+      choices("Stop idle Claude processes after", "idle_timeout_secs", IDLE_TIMEOUTS, "They resume on the next message."),
       h(
         "div.set",
         null,

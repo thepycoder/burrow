@@ -1178,6 +1178,17 @@ fn demo_bringing_scene(s: &mut State) {
     });
 }
 
+/// The Settings page, with the Copilot backend on (all of its settings).
+fn demo_settings_scene(s: &mut State) {
+    demo::load(s);
+    s.model
+        .features
+        .push(burrow_protocol::features::COPILOT.into());
+    // As the daemon sends them.
+    burrow_protocol::settings::normalize(&mut s.model.settings);
+    s.overlay = Some(Overlay::Settings);
+}
+
 /// The composer while dictating (native; elsewhere the plain demo).
 fn demo_dictation_scene(s: &mut State) {
     demo::load(s);
@@ -1204,6 +1215,7 @@ pub fn spec() -> AppSpec<State> {
             ("demo-dictation", demo_dictation_scene),
             ("demo-opening", demo_opening_scene),
             ("demo-bringing", demo_bringing_scene),
+            ("demo-settings", demo_settings_scene),
         ],
         setup: Some(setup),
         poll: Some(poll),

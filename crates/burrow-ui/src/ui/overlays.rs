@@ -55,13 +55,18 @@ pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
         Overlay::Import => ("Import a Claude Code session", import(s, dark)),
         Overlay::Settings => ("Settings", settings_page(s, dark)),
     };
-    // Fits the window both ways: 640 wide at most (narrower on a phone), and
-    // shrinking with a short window, where a long page scrolls inside it.
+    // Fits the window both ways: 640 wide at most (Settings, with its name
+    // column, 860; narrower on a phone), and shrinking with a short window,
+    // where a long page scrolls inside it.
+    let (max_w, max_h) = match o {
+        Overlay::Settings => (SETTINGS_W, 760.0),
+        _ => (640.0, 680.0),
+    };
     let card = col()
         .key("modal")
         .w_full()
-        .max_w(640.0)
-        .max_h(680.0)
+        .max_w(max_w)
+        .max_h(max_h)
         .min_h(0.0)
         .shrink()
         .gap(14.0)
@@ -359,6 +364,29 @@ fn import(s: &State, dark: bool) -> El {
         )
 }
 
+/// Widest the Settings card gets.
+const SETTINGS_W: f32 = 860.0;
+
+/// Width of the Settings page's name column. Fixed, so a setting's choices
+/// wrap beside it instead of squeezing its name.
+const LABEL_W: f32 = 270.0;
+
+/// A heading over a group of settings.
+fn settings_section(title: &str, dark: bool) -> El {
+    let t = th::theme(dark);
+    text(title.to_uppercase())
+        .font(ty::SECTION)
+        .color(t.text3)
+        .key(format!(
+            "settings-section-{}",
+            title.to_lowercase().replace(' ', "-")
+        ))
+        .pt(18.0)
+        .pb(2.0)
+        .px(4.0)
+}
+
+/// A setting with one row of choices, chosen at once.
 fn setting_row(
     label: &str,
     note: &str,
@@ -376,35 +404,35 @@ fn setting_row(
                 .on_press(move |s: &mut State| set_setting(s, key, &v)),
         );
     }
-    // On a phone the choices go under the name, not squeezing it.
+    setting(label, note, vec![opts], dark, narrow)
+}
+
+/// A setting: its name and note in the name column, its rows of choices
+/// beside them. On a phone the choices go under the name instead.
+fn setting(label: &str, note: &str, rows: Vec<El>, dark: bool, narrow: bool) -> El {
+    let info = setting_info(label, note, dark);
     if narrow {
-        return setting_block(label, note, vec![opts], dark);
+        return col()
+            .w_full()
+            .gap(8.0)
+            .padding(4.0)
+            .child(info)
+            .children(rows);
     }
     row()
         .w_full()
-        .gap(12.0)
+        .gap(20.0)
         .padding(4.0)
-        .center_y()
-        .child(setting_info(label, note, dark))
-        .child(opts)
-}
-
-/// A setting whose choices don't fit beside it: its name and note on top,
-/// the rows of choices under them.
-fn setting_block(label: &str, note: &str, rows: Vec<El>, dark: bool) -> El {
-    col()
-        .w_full()
-        .gap(8.0)
-        .padding(4.0)
-        .child(setting_info(label, note, dark))
-        .children(rows)
+        .items_start()
+        // Down to the text of the choices beside it.
+        .child(info.w(LABEL_W).pt(6.0))
+        .child(col().grow(1.0).min_w(0.0).gap(8.0).children(rows))
 }
 
 fn setting_info(label: &str, note: &str, dark: bool) -> El {
     let t = th::theme(dark);
     let mut info = col()
         .gap(2.0)
-        .grow(1.0)
         .min_w(0.0)
         .child(text(label.to_string()).font(ty::UI).color(t.text).wrap());
     if !note.is_empty() {
@@ -444,175 +472,54 @@ fn settings_page(s: &State, dark: bool) -> El {
             move |s: &mut State| set_setting(s, key, value.unwrap_or(""))
         }
     };
-    let efforts = effort_row(
-        "",
-        Some(effort),
-        "set-default_effort-",
-        dark,
-        pick(settings::DEFAULT_EFFORT),
-    );
     let copilot = m.has_feature(features::COPILOT);
-    let page = col().w_full().gap(8.0);
-    let page = if copilot {
-        page.child(setting_row(
-            "Agent for new sessions",
-            "Branches always run on their parent's agent. GitHub Copilot uses your Copilot sign-in and models.",
-            &[("claude", "Claude Code"), ("copilot", "GitHub Copilot")],
-            settings::DEFAULT_BACKEND,
-            m.setting(settings::DEFAULT_BACKEND),
-            dark,
-            narrow,
-        ))
-    } else {
-        page
+    let row = |label: &str, note: &str, options: &[(&str, &str)], key: &'static str| {
+        setting_row(label, note, options, key, m.setting(key), dark, narrow)
     };
-    let page = page
-        .child(setting_row(
-            if copilot {
-                "Show all Claude Code and Copilot sessions"
-            } else {
-                "Show all Claude Code sessions"
-            },
-            "Every session appears here, grouped by project, and stays in sync as you use it elsewhere.",
-            &on_off,
-            settings::MIRROR_SESSIONS,
-            m.setting(settings::MIRROR_SESSIONS),
-            dark,
-            narrow,
-        ))
-        .child(setting_row(
-            "Return to parent after sending",
-            "After a branch's first message, jump back to the highlight and keep reading.",
-            &on_off,
-            settings::RETURN_TO_PARENT,
-            m.setting(settings::RETURN_TO_PARENT),
-            dark,
-            narrow,
-        ))
-        .child(setting_row(
-            "Open branches",
-            "Split shows the parent to the left of the branch.",
-            &[("split", "Split"), ("full", "Full")],
-            settings::CHILD_LAYOUT,
-            m.setting(settings::CHILD_LAYOUT),
-            dark,
-            narrow,
-        ))
-        .child(setting_row(
-            "Sound",
-            "A subtle chime when a branch you aren't looking at finishes or needs input.",
-            &on_off,
-            settings::SOUND,
-            m.setting(settings::SOUND),
-            dark,
-            narrow,
-        ))
-        .child(setting_row(
+
+    let appearance = vec![
+        settings_section("Appearance", dark),
+        row(
             "Theme",
             "",
             &[("dark", "Dark"), ("light", "Light"), ("system", "System")],
             settings::THEME,
-            m.setting(settings::THEME),
-            dark,
-            narrow,
-        ))
-        .child(setting_row(
+        ),
+        row(
             "Font",
             "Noto Sans is Google's; Inter is built in (used where Noto Sans isn't installed).",
             &[("noto", "Noto Sans"), ("inter", "Inter")],
             settings::UI_FONT,
-            m.setting(settings::UI_FONT),
-            dark,
-            narrow,
-        ))
-        .child(setting_row(
+        ),
+        row(
             "Reply font",
             "Claude's replies in the interface font, or in a serif.",
             &[("sans", "Sans"), ("serif", "Serif")],
             settings::REPLY_FONT,
-            m.setting(settings::REPLY_FONT),
-            dark,
-            narrow,
-        ))
-        // Each agent has its own permission modes, beside its model.
-        .child(setting_row(
-            if copilot {
-                "Claude Code permissions"
-            } else {
-                "Permission mode for new sessions"
-            },
-            "Branches inherit their parent's mode.",
-            backends::permission_modes(backends::CLAUDE),
-            settings::DEFAULT_PERMISSION_MODE,
-            m.setting(settings::DEFAULT_PERMISSION_MODE),
-            dark,
-            narrow,
-        ))
-        .child(setting_block(
-            if copilot {
-                "Claude model for new sessions"
-            } else {
-                "Model for new sessions"
-            },
-            "Change it per thread from the composer; branches inherit their parent's.",
-            model_rows(
-                Some(model),
-                "set-default_model-",
-                dark,
-                false,
-                pick(settings::DEFAULT_MODEL),
-            ),
-            dark,
-        ));
-    let page = if copilot {
-        // Copilot's two settings: how it works, and what it may do
-        // without asking.
-        let autopilot = m.setting(settings::COPILOT_AGENT_MODE) == "autopilot";
-        page.child(setting_row(
-            "Copilot agent mode",
-            "Interactive works with you turn by turn; Plan drafts a plan before it changes anything; Autopilot keeps going until the task is done. Branches inherit their parent's.",
-            backends::COPILOT_AGENT_MODES,
-            settings::COPILOT_AGENT_MODE,
-            m.setting(settings::COPILOT_AGENT_MODE),
-            dark,
-            narrow,
-        ))
-        .child(setting_row(
-            "Copilot permissions",
-            if autopilot {
-                "Autopilot turns on Allow all, also under Copilot's default; pick Ask or Assisted to keep reviewing its requests. Assisted lets Copilot's own review approve what it judges safe."
-            } else {
-                "Copilot's default follows Copilot's own settings. Assisted lets Copilot's own review approve what it judges safe and asks about the rest; Allow all approves every tool, path and URL. Branches inherit their parent's."
-            },
-            backends::permission_modes(backends::COPILOT),
-            settings::COPILOT_PERMISSION_MODE,
-            m.setting(settings::COPILOT_PERMISSION_MODE),
-            dark,
-            narrow,
-        ))
-        .child(setting_block(
-            "Copilot model for new sessions",
-            "For sessions on GitHub Copilot. Which models you can use depends on your Copilot plan.",
-            model_rows(
-                Some(m.setting(settings::COPILOT_DEFAULT_MODEL)),
-                "set-copilot_default_model-",
-                dark,
-                true,
-                pick(settings::COPILOT_DEFAULT_MODEL),
-            ),
-            dark,
-        ))
-    } else {
-        page
-    };
-    let page = page
-        .child(setting_block(
-            "Effort for new sessions",
-            "Higher effort thinks longer and uses more of your usage.",
-            vec![efforts],
-            dark,
-        ))
-        .child(setting_row(
+        ),
+    ];
+
+    let conversations = vec![
+        settings_section("Conversations", dark),
+        row(
+            "Return to parent after sending",
+            "After a branch's first message, jump back to the highlight and keep reading.",
+            &on_off,
+            settings::RETURN_TO_PARENT,
+        ),
+        row(
+            "Open branches",
+            "Split shows the parent to the left of the branch.",
+            &[("split", "Split"), ("full", "Full")],
+            settings::CHILD_LAYOUT,
+        ),
+        row(
+            "Sound",
+            "A subtle chime when a branch you aren't looking at finishes or needs input.",
+            &on_off,
+            settings::SOUND,
+        ),
+        row(
             "Dictation language",
             "What you speak to the microphone button. Detect works for most; naming it helps short clips.",
             &[
@@ -624,25 +531,132 @@ fn settings_page(s: &State, dark: bool) -> El {
                 ("es", "Spanish"),
             ],
             settings::DICTATION_LANGUAGE,
-            m.setting(settings::DICTATION_LANGUAGE),
+        ),
+    ];
+
+    let mut new_sessions = vec![settings_section("New sessions", dark)];
+    if copilot {
+        new_sessions.push(row(
+            "Agent",
+            "Branches always run on their parent's agent. GitHub Copilot uses your Copilot sign-in and models.",
+            &[("claude", "Claude Code"), ("copilot", "GitHub Copilot")],
+            settings::DEFAULT_BACKEND,
+        ));
+    }
+    // Each agent has its own permission modes, beside its model.
+    new_sessions.push(row(
+        if copilot {
+            "Claude Code permissions"
+        } else {
+            "Permission mode"
+        },
+        "Branches inherit their parent's mode.",
+        backends::permission_modes(backends::CLAUDE),
+        settings::DEFAULT_PERMISSION_MODE,
+    ));
+    new_sessions.push(setting(
+        if copilot { "Claude model" } else { "Model" },
+        "Change it per thread from the composer; branches inherit their parent's.",
+        model_rows(
+            Some(model),
+            "set-default_model-",
+            dark,
+            false,
+            false,
+            pick(settings::DEFAULT_MODEL),
+        ),
+        dark,
+        narrow,
+    ));
+    if copilot {
+        // Copilot's two settings: how it works, and what it may do
+        // without asking.
+        let autopilot = m.setting(settings::COPILOT_AGENT_MODE) == "autopilot";
+        new_sessions.push(row(
+            "Copilot agent mode",
+            "Interactive works with you turn by turn; Plan drafts a plan before it changes anything; Autopilot keeps going until the task is done. Branches inherit their parent's.",
+            backends::COPILOT_AGENT_MODES,
+            settings::COPILOT_AGENT_MODE,
+        ));
+        new_sessions.push(row(
+            "Copilot permissions",
+            if autopilot {
+                "Autopilot turns on Allow all, also under Copilot's default; pick Ask or Assisted to keep reviewing its requests. Assisted lets Copilot's own review approve what it judges safe."
+            } else {
+                "Copilot's default follows Copilot's own settings. Assisted lets Copilot's own review approve what it judges safe and asks about the rest; Allow all approves every tool, path and URL. Branches inherit their parent's."
+            },
+            backends::permission_modes(backends::COPILOT),
+            settings::COPILOT_PERMISSION_MODE,
+        ));
+        new_sessions.push(setting(
+            "Copilot model",
+            "Which models you can use depends on your Copilot plan.",
+            model_rows(
+                Some(m.setting(settings::COPILOT_DEFAULT_MODEL)),
+                "set-copilot_default_model-",
+                dark,
+                true,
+                false,
+                pick(settings::COPILOT_DEFAULT_MODEL),
+            ),
             dark,
             narrow,
-        ))
-        .child(setting_row(
+        ));
+    }
+    new_sessions.push(setting(
+        "Effort",
+        "Higher effort thinks longer and uses more of your usage.",
+        vec![effort_row(
+            None,
+            Some(effort),
+            "set-default_effort-",
+            dark,
+            pick(settings::DEFAULT_EFFORT),
+        )],
+        dark,
+        narrow,
+    ));
+
+    let system = vec![
+        settings_section("System", dark),
+        row(
+            if copilot {
+                "Show all Claude Code and Copilot sessions"
+            } else {
+                "Show all Claude Code sessions"
+            },
+            "Every session appears here, grouped by project, and stays in sync as you use it elsewhere.",
+            &on_off,
+            settings::MIRROR_SESSIONS,
+        ),
+        row(
             "Stop idle Claude processes after",
             "They resume on the next message.",
             &[("60", "1 min"), ("300", "5 min"), ("900", "15 min"), ("3600", "1 h")],
             settings::IDLE_TIMEOUT_SECS,
-            m.setting(settings::IDLE_TIMEOUT_SECS),
+        ),
+        setting(
+            "Phone",
+            "",
+            vec![
+                text("burrowd serves the phone UI itself. Reach it over Tailscale with HTTPS (the microphone needs it): run `tailscale serve --bg 7878`, then `burrowd token --qr --host https://<machine>.<tailnet>.ts.net` and open the link on the phone.")
+                    .font(ty::SMALL)
+                    .color(t.text_secondary)
+                    .wrap()
+                    .pt(if narrow { 0.0 } else { 6.0 }),
+            ],
             dark,
             narrow,
-        ))
-        .child(
-            text("Phone: burrowd serves the phone UI itself. Reach it over Tailscale with HTTPS (the microphone needs it): run `tailscale serve --bg 7878`, then `burrowd token --qr --host https://<machine>.<tailnet>.ts.net` and open the link on the phone.")
-                .font(ty::SMALL)
-                .color(t.text_secondary)
-                .wrap(),
-        );
+        ),
+    ];
+
+    let page = col()
+        .w_full()
+        .gap(6.0)
+        .children(appearance)
+        .children(conversations)
+        .children(new_sessions)
+        .children(system);
     // Scrolls within the modal: the page is taller than a laptop screen.
     col()
         .key("settings-scroll")
