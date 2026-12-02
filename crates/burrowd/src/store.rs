@@ -365,6 +365,7 @@ impl Store {
                 None => out.push((k, v)),
             }
         }
+        burrow_protocol::settings::normalize(&mut out);
         Ok(out)
     }
 

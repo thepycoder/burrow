@@ -1080,30 +1080,43 @@ fn settings_offer_each_agents_permission_modes() {
             .push(burrow_protocol::features::COPILOT.into())
     });
     set_setting(&mut rt, "copilot_permission_mode", "inherit");
+    set_setting(&mut rt, "copilot_agent_mode", "agent");
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
-    // Claude's modes and Copilot's, each on its own row.
+    // Claude's modes and Copilot's, each on its own row; Copilot's agent
+    // mode on a row apart from its permissions.
     assert!(rt.find("set-default_permission_mode-acceptEdits").is_some());
     assert!(rt.find("set-default_permission_mode-autopilot").is_none());
     assert!(chosen(&rt, "set-copilot_permission_mode-inherit"));
-    // Scroll the page inside the modal until the row is in view.
-    let modal = rt.presented("modal").unwrap().0;
-    let key = "set-copilot_permission_mode-autopilot";
-    for _ in 0..40 {
-        let r = rt.presented(key).map(|(r, _)| r);
-        if r.is_some_and(|r| r[1] >= modal[1] && r[1] + r[3] <= modal[1] + modal[3]) {
-            break;
-        }
-        rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -150.0);
-        for _ in 0..20 {
-            rt.frame(1.0 / 60.0);
+    assert!(rt.find("set-copilot_permission_mode-assisted").is_some());
+    assert!(rt.find("set-copilot_permission_mode-autopilot").is_none());
+    assert!(chosen(&rt, "set-copilot_agent_mode-agent"));
+    // Scroll the page inside the modal until a row is in view.
+    fn scroll_to(rt: &mut Runtime<State>, key: &str) {
+        let modal = rt.presented("modal").unwrap().0;
+        for _ in 0..40 {
+            let r = rt.presented(key).map(|(r, _)| r);
+            if r.is_some_and(|r| r[1] >= modal[1] && r[1] + r[3] <= modal[1] + modal[3]) {
+                break;
+            }
+            rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -150.0);
+            for _ in 0..20 {
+                rt.frame(1.0 / 60.0);
+            }
         }
     }
-    click(&mut rt, key);
+    scroll_to(&mut rt, "set-copilot_agent_mode-autopilot");
+    click(&mut rt, "set-copilot_agent_mode-autopilot");
+    assert!(sent(&rt).contains(&ClientMsg::SetSetting {
+        key: "copilot_agent_mode".into(),
+        value: "autopilot".into(),
+    }));
+    scroll_to(&mut rt, "set-copilot_permission_mode-assisted");
+    click(&mut rt, "set-copilot_permission_mode-assisted");
     assert!(sent(&rt).contains(&ClientMsg::SetSetting {
         key: "copilot_permission_mode".into(),
-        value: "autopilot".into(),
+        value: "assisted".into(),
     }));
 }
 

@@ -398,17 +398,18 @@ pub mod backends {
     }
 
     /// The permission modes a session on `backend` can run in, as (value,
-    /// label): each agent has its own, and `Thread::permission_mode` holds
-    /// one of its values. `inherit` leaves it to the agent's own settings.
+    /// label): each agent has its own. `inherit` leaves it to the agent's
+    /// own settings. A Claude thread's `Thread::permission_mode` is one of
+    /// these; a Copilot thread's also holds its agent mode (see
+    /// [`copilot_mode`]).
     pub fn permission_modes(backend: &str) -> &'static [(&'static str, &'static str)] {
         match backend {
+            // Copilot's own three (`allow_all` off, auto, on).
             COPILOT => &[
                 ("inherit", "Copilot's default"),
                 ("manual", "Ask"),
-                ("accept-edits", "Accept edits"),
+                ("assisted", "Assisted"),
                 ("allow-all", "Allow all"),
-                ("plan", "Plan"),
-                ("autopilot", "Autopilot"),
             ],
             _ => &[
                 ("inherit", "Claude's default"),
@@ -417,6 +418,45 @@ pub mod backends {
                 ("auto", "Auto"),
                 ("plan", "Plan"),
             ],
+        }
+    }
+
+    /// Copilot's agent modes, as (value, label): how it works, apart from
+    /// what it may do without asking (its permissions).
+    pub const COPILOT_AGENT_MODES: &[(&str, &str)] = &[
+        ("agent", "Interactive"),
+        ("plan", "Plan"),
+        ("autopilot", "Autopilot"),
+    ];
+
+    /// A Copilot thread's `permission_mode`: its agent mode and permissions
+    /// in one value, `<agent mode>+<permissions>`, or the permissions alone
+    /// for the interactive agent.
+    pub fn copilot_mode(agent_mode: &str, permissions: &str) -> String {
+        let permissions = if permissions.is_empty() {
+            "inherit"
+        } else {
+            permissions
+        };
+        match agent_mode {
+            "" | "agent" => permissions.to_string(),
+            m => format!("{m}+{permissions}"),
+        }
+    }
+
+    /// The agent mode and permissions of a Copilot thread's
+    /// `permission_mode` ([`copilot_mode`]). Older single values: `plan` is
+    /// Plan and Ask, `autopilot` Autopilot and Allow all, anything else the
+    /// interactive agent with those permissions.
+    pub fn split_copilot_mode(value: &str) -> (&str, &str) {
+        match value {
+            "" => ("agent", "inherit"),
+            "plan" => ("plan", "manual"),
+            "autopilot" => ("autopilot", "allow-all"),
+            v => match v.split_once('+') {
+                Some((m, p)) => (m, p),
+                None => ("agent", v),
+            },
         }
     }
 
@@ -447,6 +487,9 @@ pub mod settings {
     /// `default_permission_mode` for new Copilot sessions: one of
     /// `backends::permission_modes("copilot")`.
     pub const COPILOT_PERMISSION_MODE: &str = "copilot_permission_mode"; // "inherit" | mode
+    /// Copilot's agent mode for new sessions: one of
+    /// `backends::COPILOT_AGENT_MODES` ("" until chosen: see [`normalize`]).
+    pub const COPILOT_AGENT_MODE: &str = "copilot_agent_mode";
     pub const DEFAULT_EFFORT: &str = "default_effort"; // "" = claude's default
     /// Font for Claude's replies in the UI.
     pub const REPLY_FONT: &str = "reply_font"; // "sans" | "serif"
@@ -470,11 +513,42 @@ pub mod settings {
             (DEFAULT_BACKEND, "claude"),
             (COPILOT_DEFAULT_MODEL, ""),
             (COPILOT_PERMISSION_MODE, "inherit"),
+            (COPILOT_AGENT_MODE, ""),
             (MIRROR_SESSIONS, "true"),
             (REPLY_FONT, "sans"),
             (UI_FONT, "noto"),
             (DICTATION_LANGUAGE, ""),
         ]
+    }
+
+    /// Settings as the clients see them, from defaults overlaid with
+    /// stored values. `copilot_permission_mode` once also held Copilot's
+    /// agent modes (`plan`, `autopilot`) and Burrow's `accept-edits`: such
+    /// a value becomes the pair it meant, unless an agent mode was chosen
+    /// since (accept-edits, Burrow's stand-in, becomes Copilot's Assisted).
+    pub fn normalize(settings: &mut [(String, String)]) {
+        let get = |s: &[(String, String)], k: &str| {
+            s.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let perms = get(settings, COPILOT_PERMISSION_MODE);
+        let chosen = get(settings, COPILOT_AGENT_MODE);
+        let (mode, perms) = super::backends::split_copilot_mode(&perms);
+        let perms = match perms {
+            "accept-edits" | "acceptEdits" => "assisted",
+            p => p,
+        };
+        let mode = if chosen.is_empty() { mode } else { &chosen };
+        let (mode, perms) = (mode.to_string(), perms.to_string());
+        for (k, v) in settings.iter_mut() {
+            if k == COPILOT_PERMISSION_MODE {
+                *v = perms.clone();
+            } else if k == COPILOT_AGENT_MODE {
+                *v = mode.clone();
+            }
+        }
     }
 }
 
@@ -833,6 +907,57 @@ pub enum ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_mode_pairs() {
+        use backends::{copilot_mode, split_copilot_mode};
+        for (m, _) in backends::COPILOT_AGENT_MODES {
+            for (p, _) in backends::permission_modes(backends::COPILOT) {
+                assert_eq!(split_copilot_mode(&copilot_mode(m, p)), (*m, *p));
+            }
+        }
+        // The interactive agent's values are the permissions alone, as
+        // before the split.
+        assert_eq!(copilot_mode("agent", "allow-all"), "allow-all");
+        assert_eq!(copilot_mode("plan", ""), "plan+inherit");
+        assert_eq!(split_copilot_mode("autopilot"), ("autopilot", "allow-all"));
+        assert_eq!(split_copilot_mode("plan"), ("plan", "manual"));
+        assert_eq!(
+            split_copilot_mode("accept-edits"),
+            ("agent", "accept-edits")
+        );
+
+        let norm = |perms: &str, mode: Option<&str>| {
+            let mut s: Vec<(String, String)> = settings::defaults()
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            for (k, v) in s.iter_mut() {
+                if k == settings::COPILOT_PERMISSION_MODE {
+                    *v = perms.into();
+                }
+                if k == settings::COPILOT_AGENT_MODE
+                    && let Some(m) = mode
+                {
+                    *v = m.into();
+                }
+            }
+            settings::normalize(&mut s);
+            let get = |k: &str| s.iter().find(|(x, _)| x == k).unwrap().1.clone();
+            (
+                get(settings::COPILOT_AGENT_MODE),
+                get(settings::COPILOT_PERMISSION_MODE),
+            )
+        };
+        let pair = |m: &str, p: &str| (m.to_string(), p.to_string());
+        assert_eq!(norm("inherit", None), pair("agent", "inherit"));
+        assert_eq!(norm("autopilot", None), pair("autopilot", "allow-all"));
+        assert_eq!(norm("plan", None), pair("plan", "manual"));
+        assert_eq!(norm("accept-edits", None), pair("agent", "assisted"));
+        // An agent mode chosen since wins over the old value's.
+        assert_eq!(norm("autopilot", Some("agent")), pair("agent", "allow-all"));
+        assert_eq!(norm("assisted", Some("plan")), pair("plan", "assisted"));
+    }
 
     #[test]
     fn client_msg_wire_shape() {

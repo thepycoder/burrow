@@ -565,9 +565,25 @@ fn settings_page(s: &State, dark: bool) -> El {
             dark,
         ));
     let page = if copilot {
+        // Copilot's two settings: how it works, and what it may do
+        // without asking.
+        let autopilot = m.setting(settings::COPILOT_AGENT_MODE) == "autopilot";
         page.child(setting_row(
+            "Copilot agent mode",
+            "Interactive works with you turn by turn; Plan drafts a plan before it changes anything; Autopilot keeps going until the task is done. Branches inherit their parent's.",
+            backends::COPILOT_AGENT_MODES,
+            settings::COPILOT_AGENT_MODE,
+            m.setting(settings::COPILOT_AGENT_MODE),
+            dark,
+            narrow,
+        ))
+        .child(setting_row(
             "Copilot permissions",
-            "Copilot's default follows Copilot's own settings. Allow all approves every tool, path and URL; Autopilot also keeps going until the task is done. Branches inherit their parent's mode.",
+            if autopilot {
+                "Autopilot turns on Allow all, also under Copilot's default; pick Ask or Assisted to keep reviewing its requests. Assisted lets Copilot's own review approve what it judges safe."
+            } else {
+                "Copilot's default follows Copilot's own settings. Assisted lets Copilot's own review approve what it judges safe and asks about the rest; Allow all approves every tool, path and URL. Branches inherit their parent's."
+            },
             backends::permission_modes(backends::COPILOT),
             settings::COPILOT_PERMISSION_MODE,
             m.setting(settings::COPILOT_PERMISSION_MODE),

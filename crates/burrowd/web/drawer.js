@@ -7,6 +7,7 @@ import { effortRow, modelRows, choice } from "./composer.js";
 import {
   A,
   PERMISSION_MODES,
+  COPILOT_AGENT_MODES,
   S,
   SCRATCH,
   activeRows,
@@ -254,12 +255,23 @@ export function settingsSheet(body) {
         h("span", { text: hasFeature("copilot") ? "Claude model for new sessions" : "Model for new sessions" }),
         ...modelRows(setting("default_model"), pick("default_model")),
       ),
+      // Copilot's two settings: how it works, and what it may do without
+      // asking.
+      hasFeature("copilot") &&
+        choices(
+          "Copilot agent mode",
+          "copilot_agent_mode",
+          COPILOT_AGENT_MODES,
+          "Interactive works with you turn by turn; Plan drafts a plan before it changes anything; Autopilot keeps going until the task is done.",
+        ),
       hasFeature("copilot") &&
         choices(
           "Copilot permissions",
           "copilot_permission_mode",
           PERMISSION_MODES.copilot,
-          "Copilot's default follows Copilot's own settings. Allow all approves every tool, path and URL; Autopilot also keeps going until the task is done.",
+          setting("copilot_agent_mode") === "autopilot"
+            ? "Autopilot turns on Allow all, also under Copilot's default; pick Ask or Assisted to keep reviewing its requests."
+            : "Copilot's default follows Copilot's own settings. Assisted lets Copilot's own review approve what it judges safe; Allow all approves every tool, path and URL.",
         ),
       hasFeature("copilot") &&
         h(
