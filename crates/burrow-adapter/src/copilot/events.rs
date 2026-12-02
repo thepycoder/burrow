@@ -15,11 +15,17 @@
 //!   0), text (block 1, uuid = the event id) and one per tool call (blocks
 //!   2…), so a streamed block and its record share `messageId#block`.
 //! * `tool.execution_complete` is a tool result (`toolCallId`, `success`).
+//! * A `task_complete` call (how an autopilot turn ends) carries the reply
+//!   the user is meant to read in `arguments.summary`: it becomes a text
+//!   record in place of the tool step (same uuid and block), and its result
+//!   is hidden.
 //! * Events with a top-level `agentId` (or `data.parentToolCallId`) are a
 //!   subagent's: hidden, like Claude's sidechains.
 //! * Compaction doesn't remove events: a fork copies the events it keeps
 //!   (see [`super::fork`]), so a passage before a compaction can still be
 //!   branched from. Nothing is marked pre-compact.
+
+use std::collections::HashSet;
 
 use burrow_protocol::Message;
 use serde_json::Value;
@@ -43,6 +49,17 @@ pub fn event_id(record_uuid: &str) -> &str {
 pub const TEXT_BLOCK: u32 = 1;
 pub const THINKING_BLOCK: u32 = 0;
 const FIRST_TOOL_BLOCK: u32 = 2;
+
+/// Copilot's tool that ends an autopilot turn; its `summary` is the reply.
+pub const TASK_COMPLETE: &str = "task_complete";
+
+/// The reply of a `task_complete` call's arguments, if it has one.
+pub fn task_complete_summary(arguments: &Value) -> Option<&str> {
+    arguments
+        .get("summary")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
 
 /// An RFC 3339 timestamp as Unix ms.
 pub(crate) fn parse_ts_str(s: &str) -> Option<i64> {
@@ -106,6 +123,8 @@ pub struct EventLines {
     cwd: Option<String>,
     updated_at: i64,
     lines: usize,
+    /// `task_complete` calls shown as replies: their results are hidden.
+    task_completes: HashSet<String>,
 }
 
 impl EventLines {
@@ -223,13 +242,29 @@ impl EventLines {
                 let tools = data.get("toolRequests").and_then(Value::as_array);
                 for (i, t) in tools.into_iter().flatten().enumerate() {
                     let name = str_field(t, "name").unwrap_or("tool").to_string();
-                    let summary =
-                        summarize_copilot_tool(&name, t.get("arguments").unwrap_or(&null));
+                    let call_id = str_field(t, "toolCallId").unwrap_or("").to_string();
+                    let args = t.get("arguments").unwrap_or(&null);
+                    let uuid = format!("{id}{PART_SEP}tool{i}");
+                    if name == TASK_COMPLETE
+                        && let Some(reply) = task_complete_summary(args)
+                    {
+                        self.task_completes.insert(call_id);
+                        let mut r = rec(
+                            uuid,
+                            "assistant",
+                            RecKind::AssistantText,
+                            reply.to_string(),
+                        );
+                        r.block_index = Some(FIRST_TOOL_BLOCK + i as u32);
+                        parts.push(r);
+                        continue;
+                    }
+                    let summary = summarize_copilot_tool(&name, args);
                     let mut r = rec(
-                        format!("{id}{PART_SEP}tool{i}"),
+                        uuid,
                         "assistant",
                         RecKind::ToolUse {
-                            tool_use_id: str_field(t, "toolCallId").unwrap_or("").to_string(),
+                            tool_use_id: call_id,
                             name,
                         },
                         summary,
@@ -252,6 +287,14 @@ impl EventLines {
                 }
             }
             "tool.execution_complete" => {
+                let call_id = str_field(data, "toolCallId").unwrap_or("");
+                if self.task_completes.contains(call_id) {
+                    // "✓ Task completed: …" repeats the reply; kept on the
+                    // chain as the turn's last record (its fork point).
+                    self.chain
+                        .push(rec(id.to_string(), "user", RecKind::Hidden, String::new()));
+                    return;
+                }
                 let success = data.get("success").and_then(Value::as_bool).unwrap_or(true);
                 let text = data
                     .pointer("/result/content")
@@ -589,6 +632,59 @@ pub(crate) mod tests {
         );
         assert_eq!(msgs[2].markdown, "No match found");
         assert_eq!(msgs[3].markdown, "Interrupted");
+    }
+
+    #[test]
+    fn task_complete_summary_is_the_reply() {
+        let raw = [
+            ev("user.message", "u1", None, json!({"content": "What is left?", "delivery": "idle"})),
+            ev("assistant.message", "a1", Some("u1"), json!({
+                "messageId": "M1", "content": "",
+                "toolRequests": [{"toolCallId": "c1", "name": "bash", "arguments": {"command": "cat TODO.md"}}]
+            })),
+            ev("tool.execution_complete", "r1", Some("a1"), json!({"toolCallId": "c1", "success": true, "result": {"content": "- [ ] x"}})),
+            ev("assistant.message", "a2", Some("r1"), json!({
+                "messageId": "M2", "content": "",
+                "toolRequests": [{"toolCallId": "c2", "name": "task_complete", "arguments": {"summary": "One item is left:\n\n- **x**"}}]
+            })),
+            ev("tool.execution_start", "x2", Some("a2"), json!({"toolCallId": "c2", "toolName": "task_complete"})),
+            ev("tool.execution_complete", "r2", Some("x2"), json!({"toolCallId": "c2", "success": true, "result": {"content": "One item is left", "detailedContent": "✓ Task completed: One item is left"}})),
+            ev("session.task_complete", "t2", Some("r2"), json!({"summary": "One item is left", "success": true})),
+            ev("assistant.turn_end", "te", Some("t2"), json!({"turnId": "0"})),
+        ]
+        .join("\n");
+        let p = parse_str(&raw);
+        let msgs = messages(&p);
+        let shape: Vec<_> = msgs
+            .iter()
+            .map(|m| (m.uuid.as_str(), m.kind.clone(), m.markdown.as_str()))
+            .collect();
+        assert_eq!(shape.len(), 4, "{shape:?}");
+        assert_eq!(
+            shape[3],
+            ("a2:tool0", MessageKind::Text, "One item is left:\n\n- **x**")
+        );
+        assert_eq!(msgs[3].role, Role::Assistant);
+        assert_eq!(msgs[3].unanchorable, None);
+        // Its stream id is the call's block.
+        assert_eq!(msgs[3].api_id.as_deref(), Some("M2"));
+        assert_eq!(msgs[3].block_index, Some(FIRST_TOOL_BLOCK));
+        // Branching from the reply cuts after the hidden result, the turn's
+        // last event; the fork copies up to that event.
+        assert_eq!(
+            p.fork_point("a2:tool0", false),
+            Ok(ForkPoint::At("r2".into()))
+        );
+        assert_eq!(p.fork_point("u1", false), Ok(ForkPoint::At("r2".into())));
+        assert_eq!(event_id("a2:tool0"), "a2");
+        assert_eq!(p.last_answer_line().as_deref(), Some("One item is left:"));
+        // Without a summary it stays a tool step.
+        let raw = ev("assistant.message", "a9", None, json!({
+            "messageId": "M9", "content": "",
+            "toolRequests": [{"toolCallId": "c9", "name": "task_complete", "arguments": {}}]
+        }));
+        let p = parse_str(&raw);
+        assert!(matches!(messages(&p)[0].kind, MessageKind::ToolUse { .. }));
     }
 
     #[test]
