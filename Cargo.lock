@@ -279,6 +279,7 @@ dependencies = [
  "clap",
  "dirs",
  "futures",
+ "libc",
  "miniz_oxide",
  "notify",
  "pulldown-cmark",

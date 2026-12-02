@@ -81,9 +81,13 @@ impl McpServer {
                 let pad = "  ".repeat(depth + 1);
                 if let Some(a) = t.anchor.as_ref().filter(|a| a.checkpoint) {
                     let q = t.question.as_deref().unwrap_or("");
+                    // Empty while it waits for the running turn to end.
+                    let after = match a.message_uuid.as_str() {
+                        "" => "the running turn".to_string(),
+                        m => format!("turn of {m}"),
+                    };
                     out.push_str(&format!(
-                        "{pad}checkpoint branch (after turn of {}), question: {:?}\n",
-                        a.message_uuid,
+                        "{pad}checkpoint branch (after {after}), question: {:?}\n",
                         excerpt(q, 200)
                     ));
                 } else if let Some(a) = &t.anchor {

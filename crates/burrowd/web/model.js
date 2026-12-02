@@ -110,7 +110,8 @@ function dropArrived(id, messages) {
   else S.live.delete(id);
 }
 
-/** Applies one daemon event; returns cues ([kind, thread]) for the UI. */
+/** Applies one daemon event; returns cues ([kind, thread]) for the UI:
+ * needs_input, finished, failed, flash, and reload (send OpenThread). */
 export function apply(ev) {
   const cues = [];
   const tr = S.transcripts.get(ev.thread);
@@ -136,6 +137,7 @@ export function apply(ev) {
       const t = transcript(ev.thread);
       t.messages = ev.messages;
       t.loaded = true;
+      t.opening = false;
       if (t.messages.some((m) => m.role === "user" && m.markdown === t.sent)) t.sent = null;
       dropArrived(ev.thread, ev.messages);
       break;
@@ -153,9 +155,12 @@ export function apply(ev) {
     case "transcript_tail":
       dropArrived(ev.thread, ev.messages);
       if (!tr) break;
-      // Out of step: reloaded on the next OpenThread.
-      if (ev.from > tr.messages.length) tr.loaded = false;
-      else {
+      // Out of step: reloaded by an OpenThread (one is on its way already
+      // when the transcript wasn't loaded).
+      if (ev.from > tr.messages.length) {
+        if (tr.loaded) cues.push(["reload", ev.thread]);
+        tr.loaded = false;
+      } else {
         tr.messages.length = ev.from;
         tr.messages.push(...ev.messages);
         if (ev.messages.some((m) => m.role === "user" && m.kind === "text")) tr.sent = null;
@@ -168,6 +173,14 @@ export function apply(ev) {
       else S.live.set(ev.thread, [...live, { id: ev.live_id, kind: ev.kind, text: ev.text, done: false }]);
       break;
     }
+    case "streaming":
+      // The blocks streaming when the transcript just opened was read, with
+      // their text so far: what was held of them may lack their start.
+      S.live.set(
+        ev.thread,
+        ev.blocks.map((b) => ({ id: b.live_id, kind: b.kind, text: b.text, done: !!b.done })),
+      );
+      break;
     case "message_complete": {
       const l = liveOf(ev.thread).find((x) => x.id === ev.live_id);
       if (l) l.done = true;

@@ -69,7 +69,7 @@ fn open(app: AppHandle<State>, backoff_ms: i32) {
             return;
         };
         match serde_json::from_str::<ServerMsg>(&t) {
-            Ok(msg) => a.update(move |s, tx| s.apply(&msg, tx)),
+            Ok(msg) => a.update_if(move |s, tx| s.apply(&msg, tx)),
             Err(err) => web_sys::console::warn_1(&format!("burrow: bad frame: {err}").into()),
         }
     });

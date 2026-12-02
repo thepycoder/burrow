@@ -6,7 +6,7 @@ use burrow_client::view::{self, Swatch};
 use burrow_protocol::ThreadState;
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
-use super::{dot, icons, link, marker, state_color};
+use super::{MARKER, dot, icons, link, marker, state_color};
 use crate::{Overlay, State};
 
 fn section(label: &str, dark: bool) -> El {
@@ -16,6 +16,35 @@ fn section(label: &str, dark: bool) -> El {
         .color(t.text3)
         .padding(6.0)
         .px(8.0)
+}
+
+/// The trees of the project or search list are built again only when
+/// something they show changes. The version lists everything they read
+/// besides what the caller adds: every thread (`threads_rev`), the focused
+/// thread, the open subtrees and the theme. Their handlers capture only ids.
+///
+/// Trees with something running are built every time instead: a pulsing
+/// marker in a reused subtree costs a full paint per step, where on its own
+/// Rune redraws just the marker.
+fn trees_memo(
+    s: &State,
+    id: String,
+    running: bool,
+    version: impl std::hash::Hash,
+    dark: bool,
+    build: impl FnOnce() -> El,
+) -> El {
+    if running {
+        return build();
+    }
+    let version = (
+        version,
+        s.model.threads_rev(),
+        s.focused(),
+        &s.expanded,
+        dark,
+    );
+    rune::memo(id, version, build)
 }
 
 /// `touch`: the pointer can't hover (a phone, a tablet), so row actions
@@ -94,7 +123,7 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
         };
         let mut sw = dot(color, 8.0);
         if r.state == ThreadState::Running {
-            sw = sw.looping(rune::LoopSpec::opacity(1.6, 0.0, 0.25, 1.0));
+            sw = sw.looping(MARKER.spec());
         } else if r.state == ThreadState::NeedsInput {
             sw = el().size(8.0, 8.0).radius(4.0).border(1.5, t.text);
         }
@@ -145,14 +174,27 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                     .padding(4.0),
             );
         }
-        for tree in found.iter().take(60) {
-            list = list.child(tree_row(s, tree, 0, dark)).child(
-                text(view::folder_name(&tree.thread.cwd))
-                    .font(ty::SMALL)
-                    .color(t.text_secondary)
-                    .px(26.0),
-            );
-        }
+        let shown = &found[..found.len().min(60)];
+        let running = shown.iter().any(|n| n.any_running);
+        list = list.child(trees_memo(
+            s,
+            "matches".into(),
+            running,
+            &query,
+            dark,
+            || {
+                let mut matches = col().w_full().gap(4.0);
+                for tree in shown {
+                    matches = matches.child(tree_row(s, tree, 0, dark)).child(
+                        text(view::folder_name(&tree.thread.cwd))
+                            .font(ty::SMALL)
+                            .color(t.text_secondary)
+                            .px(26.0),
+                    );
+                }
+                matches
+            },
+        ));
     } else {
         list = list.child(el().h(8.0)).child(section("PROJECTS", dark));
         let projects = view::projects(&s.model);
@@ -172,32 +214,16 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
             let open = s.open_projects.contains(&p.cwd)
                 || (focus_cwd.as_deref() == Some(p.cwd.as_str())
                     && !s.closed_projects.contains(&p.cwd));
-            list = list.child(project_row(p, open, touch, dark));
-            if !open {
-                continue;
-            }
             let all = s.all_projects.contains(&p.cwd);
-            let cap = if all { usize::MAX } else { PROJECT_TREES };
-            for tree in p.trees.iter().take(cap) {
-                list = list.child(tree_row(s, tree, 1, dark));
-            }
-            if p.trees.len() > PROJECT_TREES {
-                let cwd = p.cwd.clone();
-                let label = if all {
-                    "Show fewer".to_string()
-                } else {
-                    format!("Show all {}", p.trees.len())
-                };
-                list = list.child(
-                    link(label, format!("more-{}", p.cwd), dark)
-                        .px(30.0)
-                        .on_press(move |s: &mut State| {
-                            if !s.all_projects.remove(&cwd) {
-                                s.all_projects.insert(cwd.clone());
-                            }
-                        }),
-                );
-            }
+            let id = format!("project-block-{}", p.cwd);
+            list = list.child(trees_memo(
+                s,
+                id,
+                p.any_running,
+                (open, all, touch),
+                dark,
+                || project_block(s, p, open, all, touch, dark),
+            ));
         }
     }
 
@@ -241,6 +267,46 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
 /// Trees shown per open project before "Show all".
 const PROJECT_TREES: usize = 8;
 
+/// A project's row and, when open, its most recent trees (`all`: every one).
+fn project_block(
+    s: &State,
+    p: &view::Project,
+    open: bool,
+    all: bool,
+    touch: bool,
+    dark: bool,
+) -> El {
+    let mut block = col()
+        .w_full()
+        .gap(4.0)
+        .child(project_row(p, open, touch, dark));
+    if !open {
+        return block;
+    }
+    let cap = if all { usize::MAX } else { PROJECT_TREES };
+    for tree in p.trees.iter().take(cap) {
+        block = block.child(tree_row(s, tree, 1, dark));
+    }
+    if p.trees.len() > PROJECT_TREES {
+        let cwd = p.cwd.clone();
+        let label = if all {
+            "Show fewer".to_string()
+        } else {
+            format!("Show all {}", p.trees.len())
+        };
+        block = block.child(
+            link(label, format!("more-{}", p.cwd), dark)
+                .px(30.0)
+                .on_press(move |s: &mut State| {
+                    if !s.all_projects.remove(&cwd) {
+                        s.all_projects.insert(cwd.clone());
+                    }
+                }),
+        );
+    }
+    block
+}
+
 /// `touch`: nothing hovers, so "+" always shows.
 fn project_row(p: &view::Project, open: bool, touch: bool, dark: bool) -> El {
     let t = th::theme(dark);
@@ -281,10 +347,7 @@ fn project_row(p: &view::Project, open: bool, touch: bool, dark: bool) -> El {
     if !open && p.any_needs_input {
         r = r.child(el().size(8.0, 8.0).radius(4.0).border(1.5, t.text));
     } else if !open && p.any_running {
-        r = r.child(
-            dot(state_color(ThreadState::Running, dark), 8.0)
-                .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.25, 1.0)),
-        );
+        r = r.child(dot(state_color(ThreadState::Running, dark), 8.0).looping(MARKER.spec()));
     }
     if p.unread > 0 && !open {
         r = r.child(
@@ -351,8 +414,7 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
     let mark = if !open && node.any_needs_input {
         el().size(8.0, 8.0).radius(4.0).border(1.5, t.text)
     } else if !open && node.any_running {
-        dot(state_color(ThreadState::Running, dark), 8.0)
-            .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.25, 1.0))
+        dot(state_color(ThreadState::Running, dark), 8.0).looping(MARKER.spec())
     } else if th.color.is_some() || th.state != ThreadState::Idle {
         marker(th, dark, 8.0)
     } else {

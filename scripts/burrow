@@ -2,7 +2,7 @@
 # Burrow launcher (installed as ~/.local/bin/burrow by scripts/install-desktop.sh).
 #
 #   burrow            start burrowd in the background if it isn't running, then open the window
-#   burrow --stop     stop the background burrowd (running branches are interrupted)
+#   burrow --stop     stop the background burrowd on its address (running branches are interrupted)
 #   burrow --status   say whether burrowd is running
 #
 # burrowd keeps running after the window closes, so branches you started keep
@@ -32,15 +32,24 @@ daemon_up() {
   (exec 3<>"/dev/tcp/${host//[\[\]]/}/$port") 2>/dev/null
 }
 
+# The burrowd serving $addr: the one listening on its port. Other daemons
+# (dev and test ones on other ports, `burrowd mcp` helpers) are left alone.
 daemon_pids() {
-  pgrep -u "$(id -u)" -x burrowd || true
+  local line
+  ss -ltnpH "sport = :$port" 2>/dev/null | while read -r line; do
+    if [[ "$line" =~ \"burrowd\",pid=([0-9]+), ]]; then echo "${BASH_REMATCH[1]}"; fi
+  done | sort -u
 }
 
 case "${1:-}" in
   --stop)
+    if ! command -v ss >/dev/null 2>&1; then
+      echo "burrow: \`ss\` (iproute2) is needed to find burrowd" >&2
+      exit 1
+    fi
     pids=$(daemon_pids)
     if [[ -z "$pids" ]]; then
-      echo "burrowd is not running"
+      echo "burrowd is not running on $addr"
       exit 0
     fi
     # shellcheck disable=SC2086

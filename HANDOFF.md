@@ -6,7 +6,7 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 
 - **M1 (daemon + Claude adapter) is done**, with tests. It was verified against the real `claude` (2.1.331 on the laptop, 2.1.333 in the cloud), both through the mock Messages API and with a real login (haiku).
 - **M2 (the v1 UI) is done** on Rune: every item of SPEC §6 except mobile polish (details under "UI" below). The window runs natively on Wayland (KDE Plasma).
-- **Mirroring Claude Code (new, D14).** Every Claude Code session shows in Burrow as a tree, grouped by project, and stays in sync (new sessions, titles, recency, and open transcripts live), so switching between Claude Code and Burrow is instant. On the laptop: 227 sessions (~700 MB) mirror in ~3 s on first start; the daemon stays at ~37 MB of memory.
+- **Mirroring Claude Code (new, D14).** Every Claude Code session shows in Burrow as a tree, grouped by project, and stays in sync (new sessions, titles, recency, and open transcripts live), so switching between Claude Code and Burrow is instant. See the performance measurements below.
 - **Look and feel (new).** A warm, layered theme (`ui/theme.rs`): darker sidebars, lighter cards and inputs, soft text tones, one orange accent from the app icon for primary actions. An icon set (`ui/icons.rs`), serif replies (setting), a Claude-style composer with attachments and a model picker, and tool calls folded into collapsible activity blocks.
 - **Checkpoint branches (new, D13).** Fork from the end of a turn without a highlight, keeping the parent as it is. This works in the protocol, store, daemon, debug client and UI.
 - **Phone web client (new).** `burrowd` serves a small HTML/CSS/JS client at `/` (no framework, no build step, ~131 KB, ~43 KB gzipped), with Markdown rendered to HTML on the daemon so selections map to exact source offsets. See "Phone web client" below.
@@ -16,17 +16,51 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 
 ![v1 demo scene](docs/screenshots/v1-demo-dark.png)
 
+## Performance
+
+Measurements compare the pre-optimization commit `33255f1` with the reviewed
+speedups at `971607e`. Results are from three alternating runs per build on the
+same machine.
+
+- On a copy of 232 sessions with fake-claude and the database on tmpfs, cold
+  mirroring went from about 1.33 s to 0.15 s. Settled daemon RSS after a cold
+  start fell from 51 MB to 18 MB. Mirroring on warm restart took about 14 ms
+  with the saved summaries.
+- During the 75 s replay of a growing session with its transcript open,
+  the daemon sent about 60 KB per run, down from 4.5–6.4 MB. It sent zero
+  full transcript replacements in those runs.
+- In headless Chromium at a phone viewport and 4× CPU throttling, drawing the
+  first transcript took 653–672 ms, down from 1,827–1,910 ms.
+- The headless desktop replay used a 1,451-message conversation. A view commit
+  triggered by an unrelated thread update fell from 47.0 million to 13.4 million
+  instructions. A streaming commit fell from 61.9 million to 25.1 million
+  instructions at 60 updates per virtual second. Typing fell from 47.8 million
+  to 11.4 million instructions per key. A running child caused 38 view commits
+  over five virtual seconds, down from 300. First-open timing varied between
+  runs, with overlapping ranges of 68–88 ms before and 67–81 ms after.
+- In the desktop app under headless Wayland, a loopback server replayed the same
+  transcript and streamed at 25 updates per second. Median app CPU during
+  focused streaming fell from 30.7% to 14.7% of one core. While a child thread
+  was running, CPU fell from 54.3% to 5.0% and redraws fell from 62 to 15 per
+  second. Idle RSS rose from about 121 MiB to 123 MiB in this compositor test.
+  The WebSocket threads made zero voluntary context switches per second in
+  the idle samples, down from about 47 before.
+- After browsing 20 conversations and switching to an empty one, the desktop
+  retained four transcripts, down from 21. The estimated retained transcript
+  data fell from 6.5 MB to 0.7 MB. Whole-process RSS in this replay stayed
+  close to 120 MiB on both builds.
+
 ## Layout
 
 | Crate | What | Tests |
 |---|---|---|
-| `burrow-protocol` | Wire types (SPEC §8), the colour palette and assignment rules (§6.4), and the fork-prompt format (§5.4). serde only, so it builds for wasm. | 11 |
-| `burrow-adapter` | `AgentAdapter` trait plus the Claude implementation: the `claude -p` stream-json driver (start, resume, fork, permissions over stdio, interrupt), a JSONL transcript parser, and the fork-point rules of §5.3. | 20 unit + 3 live |
+| `burrow-protocol` | Wire types (SPEC §8), the colour palette and assignment rules (§6.4), and the fork-prompt format (§5.4). serde only, so it builds for wasm. | 13 |
+| `burrow-adapter` | `AgentAdapter` trait plus the Claude implementation: the `claude -p` stream-json driver (start, resume, fork, permissions over stdio, interrupt), a JSONL transcript parser, and the fork-point rules of §5.3. | 46 unit + 4 live |
 | `fake-claude` | Test double for the CLI, modelled on observed 2.1.333 behaviour. Prompt directives `[[long]] [[slow]] [[tool:CMD]] [[question]] [[thinking]] [[reply:…]] [[error]] [[crash]]`. | via others |
-| `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, the phone client (`web/`, `src/web.rs`, `src/html.rs`), dictation (`src/dictation.rs`), `burrowd mcp`, `doctor`, `token --qr`. | 33 unit + 28 integration (+1 real-claude) |
-| `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 30 |
+| `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, the phone client (`web/`, `src/web.rs`, `src/html.rs`), dictation (`src/dictation.rs`), `burrowd mcp`, `doctor`, `token --qr`. | 47 unit + 42 integration |
+| `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 37 |
 | `burrow-debug` | Terminal client: `tree`, `new`, `send`, `show`, `fork`, `checkpoint`, `allow`/`deny`, `bring-back`, `import`, `watch`, `upload`, `transcribe`, … | manual e2e |
-| `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`; it also builds with Arch's system Rust 1.100). Native window, web transport (`src/web.rs`, wasm only), synthesized cue sound (`src/chime.rs`), dictation recorder (`src/dictation.rs`). | 5 unit + 36 headless |
+| `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`; it also builds with Arch's system Rust 1.100). Native window, web transport (`src/web.rs`, wasm only), synthesized cue sound (`src/chime.rs`), dictation recorder (`src/dictation.rs`). | 5 unit + 3 connection + 55 headless |
 | `tools/mock-anthropic` | Messages API mock for driving the real `claude` without a login. | — |
 
 `burrow-client` covers:
@@ -41,7 +75,7 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 cargo test
 ```
 
-Runs everything except the UI: about 130 tests, about 15 s, using fake-claude. Two of them are the real-`claude` smoke tests, which skip unless `BURROW_REAL_CLAUDE` is set.
+Runs the root Rust workspace tests, using fake-claude. Two of them are the real-`claude` smoke tests, which skip unless `BURROW_REAL_CLAUDE` is set.
 
 Cargo 1.9x moved test binaries out of `target/<profile>/deps/`; `burrow_adapter::testing::fake_claude_bin` now asks cargo for the fake-claude path (`--message-format=json`) instead of guessing it.
 
@@ -119,7 +153,7 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
 
 **Checkpoints.** `Checkpoint { parent, at, text }` forks at the end of the turn of `at` (default: the latest text message). The anchor has `checkpoint = true`, offsets 0 and no quote; the first message is the question as typed, so nothing is stripped from the child's view. A checkpoint on a running parent waits for its turn to end, like a passage fork.
 
-**Mirroring.** With `DaemonConfig::mirror_sessions` (default on) and the `mirror_sessions` setting (default `"true"`), `Daemon::sync_sessions` imports every Claude Code session with a prompt as an `imported` root. It runs at startup (in the background) and, debounced by 750 ms, after any write under `~/.claude/projects`. It uses `ClaudeAdapter::scan_sessions`, whose per-file summaries are cached by size and mtime and computed in `spawn_blocking`. Mirrored roots follow Claude Code's title (custom-title) unless renamed in Burrow (`State::synced_titles`), and their `updated_at`, but are never unread. The startup refresh and the watcher's full refresh skip mirrored roots unless a client has opened them. Sessions Burrow started are already threads and are never mirrored twice.
+**Mirroring.** With `DaemonConfig::mirror_sessions` (default on) and the `mirror_sessions` setting (default `"true"`), `Daemon::sync_sessions` imports every Claude Code session with a prompt as an `imported` root. It runs at startup (in the background) and, debounced by 750 ms, after a write to a session file or a new project dir under `~/.claude/projects` (the watcher ignores opens and reads, Burrow's own included). It uses `ClaudeAdapter::scan_sessions` in `spawn_blocking`, whose per-file summaries are cached by path and used while the inode, size and mtime stay the same (not the device number, which can change across a reboot). Those summaries are also stored in burrow.db (`session_summary`; `Store::load_summaries`, `Store::apply_summary_changes`), so a restart reads only the session files that changed while burrowd was down; bump `burrow_adapter::claude::SUMMARY_FORMAT` when what a summary holds changes. Mirrored roots follow Claude Code's title (custom-title) unless renamed in Burrow (`State::synced_titles`), and their `updated_at`, but are never unread. The startup refresh and the watcher's full refresh skip mirrored roots unless a client has opened them. Sessions Burrow started are already threads and are never mirrored twice. A mirrored root whose session file is gone (Claude Code deletes sessions older than `cleanupPeriodDays`) is put in the Error state with a message saying so, and back to Idle if the file returns.
 
 **Anchors.** `start`/`end` are byte offsets into `Message.markdown` exactly as the daemon sends it. The daemon re-checks the quote against its own copy, rejects overlaps (`ErrorCode::Overlap` plus the existing child's id, which the UI should flash) and rejects unanchorable text: thinking, tool output, text before a `/compact`, and messages sent mid-turn.
 
@@ -127,6 +161,13 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
 - `Delta { live_id = "<api msg id>#<block index>" }` carries the text of a block that is still streaming.
 - `MessageComplete` marks a block done.
 - `MessagesAppended` delivers the finished records; each carries `api_id`/`block_index`, so `burrow-client` swaps the live block for the record.
+- `TranscriptTail` replaces a changed suffix of the transcript. `Streaming`
+  follows a freshly opened transcript when a reply is in flight, so the client
+  can resume drawing the reply with the text already received by burrowd.
+- Transcript events are scoped to clients that opened that thread. The desktop
+  and web clients close subscriptions when threads leave the view.
+- The web client requests HTML with `html=1` at connection time and requests
+  raw DEFLATE frames with `z=1` when the browser supports decoding them.
 - `TurnComplete` arrives after the turn's last record.
 
 **Ordering.** `seq` is per connection. Events a request causes arrive before its `Ack`.

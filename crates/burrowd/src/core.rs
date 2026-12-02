@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
-use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig};
+use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig, SUMMARY_FORMAT};
 use burrow_adapter::{
     AgentAdapter, AgentEvent, ForkError, ForkPoint, Launch, PermissionAnswer, RunOpts,
-    SessionControl,
+    SessionControl, SessionSummary,
 };
 use burrow_protocol::{
     self as proto, Anchor, BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode,
     ImportableProject, ImportableSession, Message, MessageKind, PermissionRequest, Role,
-    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, palette, settings,
+    ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, palette, settings,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -202,10 +202,20 @@ struct State {
     next_generation: u64,
     /// Messages waiting for the current turn to end.
     queued: HashMap<ThreadId, VecDeque<String>>,
-    /// Forks waiting for their parent's turn to end: child → first prompt.
-    deferred: HashMap<ThreadId, String>,
-    /// Last transcript view sent per thread.
-    transcripts: HashMap<ThreadId, Vec<Message>>,
+    /// Forks waiting for their parent's turn to end, by child.
+    deferred: HashMap<ThreadId, Deferred>,
+    /// Transcripts some connection has open. A thread nobody views has no
+    /// entry, so its copy of the transcript isn't kept.
+    views: HashMap<ThreadId, View>,
+    /// Threads being opened (how many opens are under way), which have no
+    /// view yet: see [`Opening`].
+    opening: HashMap<ThreadId, usize>,
+    /// The blocks each thread is streaming, with their text so far, until
+    /// their record is read or the turn ends: a connection that opens the
+    /// thread mid-block gets them (`Streaming`). Their deltas are emitted
+    /// under the lock of this state, so a bus position read under it splits
+    /// them into those in this text and those after it.
+    streaming: HashMap<ThreadId, Vec<StreamingBlock>>,
     interrupting: HashSet<ThreadId>,
     refresh_pending: HashSet<ThreadId>,
     /// A mirror sync is scheduled.
@@ -213,6 +223,253 @@ struct State {
     /// Claude Code's title for each mirrored session at the last sync, so a
     /// rename there is followed but a rename in Burrow isn't undone.
     synced_titles: HashMap<String, String>,
+    /// The settings as stored (defaults overlaid), so reading one (every
+    /// watcher event asks whether to mirror) costs no SQL query.
+    settings: Vec<(String, String)>,
+}
+
+/// A fork waiting for its parent's turn to end.
+struct Deferred {
+    /// Its first message.
+    prompt: String,
+    /// A checkpoint at the end of the latest turn (`at: None`), asked for
+    /// while that turn was running or about to: it is anchored in the
+    /// latest text once the turn has ended. Until then its anchor's message
+    /// is empty, since `claude` may not even have recorded the turn's prompt.
+    latest: bool,
+}
+
+/// Whether thread `id` has a turn running or about to run: from the moment
+/// a message to it is sent (before `claude` has recorded it, or even
+/// started) until the turn ends. A fork waiting to start counts too.
+fn turn_pending(st: &State, id: &str) -> bool {
+    st.threads.get(id).is_some_and(|t| t.state.is_busy())
+        || st.live.get(id).is_some_and(|l| l.turn_running)
+        || st.deferred.contains_key(id)
+}
+
+/// The latest message a checkpoint at the end of the latest turn of a
+/// thread showing `view` may be anchored in.
+fn latest_text(view: &[Message]) -> Option<&Message> {
+    view.iter()
+        .rev()
+        .find(|m| m.kind == MessageKind::Text && m.is_anchorable())
+}
+
+/// A transcript that connections have open.
+struct View {
+    /// How many connections have it open (at least one).
+    viewers: usize,
+    /// The last view they were sent.
+    messages: Vec<Message>,
+}
+
+/// Thread `id` is being opened while this lives. Until its view exists, a
+/// change to its session file must still schedule a refresh: the open's
+/// read stops at the size the file had when it began, so it can miss what
+/// is written meanwhile. The refresh waits for the open (`refresh_lock`)
+/// and sends the opener what that read missed.
+struct Opening<'a> {
+    daemon: &'a Daemon,
+    id: &'a str,
+}
+
+impl<'a> Opening<'a> {
+    fn new(daemon: &'a Daemon, id: &'a str) -> Self {
+        let mut st = daemon.0.st.lock().unwrap();
+        *st.opening.entry(id.to_string()).or_default() += 1;
+        Opening { daemon, id }
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        let mut st = self.daemon.0.st.lock().unwrap();
+        if let Some(n) = st.opening.get_mut(self.id) {
+            *n -= 1;
+            if *n == 0 {
+                st.opening.remove(self.id);
+            }
+        }
+    }
+}
+
+/// What a client holding transcript `old` of `thread` needs to get to `new`:
+/// nothing, the messages added at the end, the end after the start they
+/// share, or the whole transcript when they share nothing.
+fn transcript_change(thread: &str, old: &[Message], new: &[Message]) -> Option<ServerEvent> {
+    let k = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if k == old.len() {
+        (new.len() > k).then(|| ServerEvent::MessagesAppended {
+            thread: thread.to_string(),
+            messages: new[k..].to_vec(),
+        })
+    } else if k > 0 {
+        Some(ServerEvent::TranscriptTail {
+            thread: thread.to_string(),
+            from: k as u32,
+            messages: new[k..].to_vec(),
+        })
+    } else {
+        Some(ServerEvent::Transcript {
+            thread: thread.to_string(),
+            messages: new.to_vec(),
+        })
+    }
+}
+
+/// Whether `m` is the record of the block `live_id` streamed (see
+/// [`proto::live_id`]).
+fn is_record_of(m: &Message, live_id: &str) -> bool {
+    let (Some(api_id), Some(index)) = (&m.api_id, m.block_index) else {
+        return false;
+    };
+    live_id
+        .strip_prefix(api_id.as_str())
+        .and_then(|rest| rest.strip_prefix('#'))
+        .is_some_and(|i| i.parse() == Ok(index))
+}
+
+/// The thread a transcript event (`Transcript`, `MessagesAppended`,
+/// `TranscriptTail`) is about; `None` for any other event.
+fn transcript_thread(ev: &ServerEvent) -> Option<&str> {
+    match ev {
+        ServerEvent::Transcript { thread, .. }
+        | ServerEvent::MessagesAppended { thread, .. }
+        | ServerEvent::TranscriptTail { thread, .. } => Some(thread),
+        _ => None,
+    }
+}
+
+/// Whether a watcher event of `kind` about `path` may change a thread or the
+/// mirror: a change to a session file
+/// (`<projects>/<project dir>/<session>.jsonl`; deeper files are subagent
+/// transcripts, which no thread shows and the mirror doesn't read), or a
+/// project dir appearing. The watch on a new dir comes a moment after it
+/// appears, so a session written into it at once raises no event of its
+/// own; the mirror sync this schedules finds it. A symlink to a project
+/// dir is created as a file (inotify sets no IN_ISDIR for it), but the
+/// mirror reads the sessions behind it too.
+///
+/// Opens and reads are never changes: Burrow's own reads would schedule
+/// the next refresh or sync, forever.
+fn is_watched(projects: &Path, kind: &notify::EventKind, path: &Path) -> bool {
+    use notify::event::{AccessKind, AccessMode, CreateKind, EventKind, ModifyKind, RenameMode};
+    let ends_write = matches!(
+        kind,
+        EventKind::Access(AccessKind::Close(AccessMode::Write))
+    );
+    if matches!(kind, EventKind::Access(_)) && !ends_write {
+        return false;
+    }
+    match path
+        .strip_prefix(projects)
+        .map(|rel| rel.components().count())
+    {
+        Ok(1) => match kind {
+            EventKind::Create(CreateKind::Folder | CreateKind::Any)
+            | EventKind::Modify(ModifyKind::Name(
+                RenameMode::To | RenameMode::Both | RenameMode::Any,
+            )) => true,
+            EventKind::Create(CreateKind::File) => path.is_dir(),
+            _ => false,
+        },
+        Ok(2) => path.extension().is_some_and(|e| e == "jsonl"),
+        _ => false,
+    }
+}
+
+/// What the watcher passes on from one notify event: each path that may
+/// change a thread or the mirror ([`is_watched`]), or `None` when events
+/// were lost (the kernel's queue overflowed), so that anything may have
+/// changed.
+fn watched_changes(projects: &Path, ev: notify::Event) -> Vec<Option<PathBuf>> {
+    if ev.need_rescan() {
+        return vec![None];
+    }
+    let kind = ev.kind;
+    ev.paths
+        .into_iter()
+        .filter(|p| is_watched(projects, &kind, p))
+        .map(Some)
+        .collect()
+}
+
+/// The threads one connection has open: it gets their transcript events
+/// (see [`Subscriptions::wants`]). Dropping it closes them all.
+pub struct Subscriptions {
+    daemon: Daemon,
+    /// Each open thread → the bus position of the transcript the connection
+    /// was sent. Transcript events from before it are already in that copy.
+    open: HashMap<ThreadId, u64>,
+}
+
+impl Subscriptions {
+    /// Opens `id` (again, if it is open: a fresh copy) and returns its
+    /// `Transcript`, and the blocks streaming then (`Streaming`), if any.
+    /// Events this connection gets from the bus build on them from
+    /// [`Self::since`] on.
+    async fn open(&mut self, id: &str) -> ApiResult<Vec<ServerEvent>> {
+        let first = !self.open.contains_key(id);
+        let (messages, blocks, at) = self.daemon.open_view(id, first).await?;
+        self.open.insert(id.to_string(), at);
+        let mut out = vec![ServerEvent::Transcript {
+            thread: id.to_string(),
+            messages,
+        }];
+        if !blocks.is_empty() {
+            out.push(ServerEvent::Streaming {
+                thread: id.to_string(),
+                blocks,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Stops sending this connection `id`'s transcript events. Harmless
+    /// when it isn't open.
+    fn close(&mut self, id: &str) {
+        if self.open.remove(id).is_some() {
+            self.daemon.release_view(id);
+        }
+    }
+
+    /// The bus position the transcript of open thread `id` was read at.
+    pub fn since(&self, id: &str) -> Option<u64> {
+        self.open.get(id).copied()
+    }
+
+    /// Fresh copies of every open transcript, for a connection that missed
+    /// events (it lagged behind the bus).
+    pub async fn reopen_all(&mut self) -> Vec<ServerEvent> {
+        let ids: Vec<ThreadId> = self.open.keys().cloned().collect();
+        let mut out = Vec::new();
+        for id in ids {
+            match self.open(&id).await {
+                Ok(evs) => out.extend(evs),
+                Err(_) => self.close(&id),
+            }
+        }
+        out
+    }
+
+    /// Whether this connection gets a message from the bus: transcript
+    /// events only for threads it has open, and only those that build on
+    /// the copy it was sent.
+    pub fn wants(&self, m: &ServerMsg) -> bool {
+        match transcript_thread(&m.event) {
+            None => true,
+            Some(t) => self.open.get(t).is_some_and(|&since| m.seq >= since),
+        }
+    }
+}
+
+impl Drop for Subscriptions {
+    fn drop(&mut self) {
+        for id in self.open.keys() {
+            self.daemon.release_view(id);
+        }
+    }
 }
 
 struct Inner {
@@ -224,7 +481,11 @@ struct Inner {
     dictation: Option<Arc<Dictation>>,
     store: Mutex<Store>,
     st: Mutex<State>,
-    bus: broadcast::Sender<ServerMsg>,
+    /// Every event, to every connection; shared, so a connection that
+    /// skips one (a transcript it doesn't have open) never copies it.
+    bus: broadcast::Sender<Arc<ServerMsg>>,
+    /// Numbers bus messages: a connection compares them with where it
+    /// opened a transcript (see [`Subscriptions`]).
     seq: AtomicU64,
     refresh_lock: tokio::sync::Mutex<()>,
     sync_lock: tokio::sync::Mutex<()>,
@@ -258,6 +519,10 @@ fn is_auth_failure(message: &str) -> bool {
     .iter()
     .any(|k| m.contains(k))
 }
+
+/// The error of a mirrored root whose session file is gone.
+const SESSION_GONE: &str = "Claude Code no longer has this session: it deletes sessions older \
+                            than its cleanupPeriodDays setting (30 days by default).";
 
 /// A root that mirrors a Claude Code session Burrow didn't start.
 fn is_mirrored(t: &Thread) -> bool {
@@ -317,7 +582,7 @@ impl Daemon {
         let uploads = cfg.data_dir.join("uploads");
         std::fs::create_dir_all(&uploads)?;
         let uploads = std::fs::canonicalize(&uploads)?;
-        let store = Store::open(&cfg.data_dir.join("burrow.db")).context("open burrow.db")?;
+        let mut store = Store::open(&cfg.data_dir.join("burrow.db")).context("open burrow.db")?;
         let mut threads = store.load_threads()?;
         for t in threads.iter_mut() {
             if t.state.is_busy() {
@@ -336,7 +601,22 @@ impl Daemon {
         }
         let (bus, _) = broadcast::channel(4096);
         let adapter = Arc::new(ClaudeAdapter::new(cfg.claude.clone()));
+        // The session summaries the last run stored, so that the first scan
+        // reads only the session files that changed since.
+        let stored = store.load_summaries(SUMMARY_FORMAT).unwrap_or_else(|e| {
+            tracing::warn!("loading stored session summaries: {e:#}");
+            Vec::new()
+        });
+        // Claude Code's titles as the last run last read them, which its
+        // mirror syncs followed: a rename made there while burrowd was down
+        // is then followed too, and one made in Burrow still kept.
+        let synced_titles = stored
+            .iter()
+            .map(|c| (c.summary.session_id.clone(), c.summary.title.clone()))
+            .collect();
+        adapter.seed_summaries(stored);
         let dictation = cfg.dictation.clone().map(|p| Arc::new(Dictation::new(p)));
+        let settings = store.settings()?;
         let d = Daemon(Arc::new(Inner {
             cfg,
             adapter,
@@ -345,6 +625,8 @@ impl Daemon {
             store: Mutex::new(store),
             st: Mutex::new(State {
                 threads: threads.into_iter().map(|t| (t.id.clone(), t)).collect(),
+                settings,
+                synced_titles,
                 ..Default::default()
             }),
             bus,
@@ -394,30 +676,48 @@ impl Daemon {
         self.0.adapter.clone()
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<ServerMsg> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<ServerMsg>> {
         self.0.bus.subscribe()
     }
 
-    pub fn wrap(&self, event: ServerEvent) -> ServerMsg {
-        ServerMsg {
-            seq: self.0.seq.fetch_add(1, Ordering::Relaxed),
-            event,
+    /// A new connection's set of open threads (none yet).
+    pub fn subscriptions(&self) -> Subscriptions {
+        Subscriptions {
+            daemon: self.clone(),
+            open: HashMap::new(),
         }
     }
 
+    /// Sends an event to every connection. Events report changes already
+    /// made to the state a Snapshot holds (see [`Self::bus_position`]).
     fn emit(&self, event: ServerEvent) {
-        let _ = self.0.bus.send(self.wrap(event));
+        let msg = ServerMsg {
+            seq: self.0.seq.fetch_add(1, Ordering::Release),
+            event,
+        };
+        let _ = self.0.bus.send(Arc::new(msg));
+    }
+
+    /// The number the next bus message gets. A Snapshot made after this
+    /// returns holds what every message numbered below it reports.
+    pub fn bus_position(&self) -> u64 {
+        self.0.seq.load(Ordering::Acquire)
     }
 
     fn setting(&self, key: &str) -> String {
         self.0
-            .store
+            .st
             .lock()
             .unwrap()
-            .settings()
-            .ok()
-            .and_then(|s| s.into_iter().find(|(k, _)| k == key).map(|(_, v)| v))
+            .settings
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
             .unwrap_or_default()
+    }
+
+    fn settings(&self) -> Vec<(String, String)> {
+        self.0.st.lock().unwrap().settings.clone()
     }
 
     pub fn thread(&self, id: &str) -> Option<Thread> {
@@ -443,12 +743,13 @@ impl Daemon {
         let mut active: Vec<&Thread> = threads.iter().filter(|t| t.is_active()).collect();
         active.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let active = active.into_iter().map(|t| t.id.clone()).collect();
+        let settings = st.settings.clone();
         drop(st);
         ServerEvent::Snapshot {
             protocol: proto::PROTOCOL_VERSION,
             threads,
             active,
-            settings: self.0.store.lock().unwrap().settings().unwrap_or_default(),
+            settings,
             features: self.features(),
         }
     }
@@ -517,17 +818,47 @@ impl Daemon {
         Ok(())
     }
 
+    /// Adds fork `t`, to start when its parent's turn ends. Should that turn
+    /// have ended since the fork was asked for, after the forks it started
+    /// were picked, the fork starts now.
+    async fn insert_deferred(&self, t: Thread, wait: Deferred) -> ApiResult<()> {
+        let parent_id = t.anchor.as_ref().expect("a fork").parent_id.clone();
+        {
+            let store = self.0.store.lock().unwrap();
+            store.insert_thread(&t)?;
+            if let Some(a) = &t.anchor {
+                store.insert_anchor(&t.id, a)?;
+            }
+        }
+        let waits = {
+            let mut st = self.0.st.lock().unwrap();
+            st.deferred.insert(t.id.clone(), wait);
+            st.threads.insert(t.id.clone(), t.clone());
+            // Under the lock: starting it updates it, and must be sent after.
+            self.emit(ServerEvent::ThreadUpdated { thread: t });
+            turn_pending(&st, &parent_id)
+        };
+        if !waits {
+            self.start_deferred_forks(&parent_id).await;
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------ requests
 
-    /// Handles one client request. Returns events for the requesting
-    /// connection only; broadcasts go through the bus.
-    pub async fn handle(&self, env: ClientEnvelope) -> Vec<ServerEvent> {
+    /// Handles one client request from the connection whose open threads
+    /// are `subs`. Returns events for that connection only; broadcasts go
+    /// through the bus.
+    pub async fn handle(&self, env: ClientEnvelope, subs: &mut Subscriptions) -> Vec<ServerEvent> {
         let req = env.req;
         let ack = |thread: Option<ThreadId>| ServerEvent::Ack { req, thread };
         let res: ApiResult<Vec<ServerEvent>> = match env.msg {
             ClientMsg::Hello { .. } | ClientMsg::ListTrees => Ok(vec![self.snapshot()]),
-            ClientMsg::OpenThread { thread } => self.open_thread(&thread).await.map(|ev| vec![ev]),
-            ClientMsg::CloseThread { .. } => Ok(vec![ack(None)]),
+            ClientMsg::OpenThread { thread } => subs.open(&thread).await,
+            ClientMsg::CloseThread { thread } => {
+                subs.close(&thread);
+                Ok(vec![ack(None)])
+            }
             ClientMsg::NewSession {
                 cwd,
                 text,
@@ -625,18 +956,25 @@ impl Daemon {
                 .await
                 .map(|id| vec![ack(Some(id))]),
             ClientMsg::GetSettings => Ok(vec![ServerEvent::Settings {
-                settings: self.0.store.lock().unwrap().settings().unwrap_or_default(),
+                settings: self.settings(),
             }]),
             ClientMsg::SetSetting { key, value } => {
-                let r = self.0.store.lock().unwrap().set_setting(&key, &value);
-                match r {
-                    Ok(()) => {
+                // Kept and sent under the store lock, so that changes made
+                // at once reach the daemon's copy, and clients, in the order
+                // they were stored. (Nothing takes the store lock while
+                // holding `st`.)
+                let store = self.0.store.lock().unwrap();
+                match store
+                    .set_setting(&key, &value)
+                    .and_then(|()| store.settings())
+                {
+                    Ok(all) => {
+                        self.0.st.lock().unwrap().settings = all.clone();
+                        self.emit(ServerEvent::Settings { settings: all });
+                        drop(store);
                         if key == settings::MIRROR_SESSIONS {
                             self.schedule_sync();
                         }
-                        self.emit(ServerEvent::Settings {
-                            settings: self.0.store.lock().unwrap().settings().unwrap_or_default(),
-                        });
                         Ok(vec![ack(None)])
                     }
                     Err(e) => Err(e.into()),
@@ -654,10 +992,24 @@ impl Daemon {
         }
     }
 
-    async fn open_thread(&self, id: &str) -> ApiResult<ServerEvent> {
+    /// Reads thread `id`'s transcript for a connection that opens it
+    /// (`new_viewer`: it didn't have it open yet). Returns it with the
+    /// blocks streaming then (that it holds no record of), and the bus
+    /// position from which on the thread's transcript events and deltas
+    /// build on those.
+    async fn open_view(
+        &self,
+        id: &str,
+        new_viewer: bool,
+    ) -> ApiResult<(Vec<Message>, Vec<StreamingBlock>, u64)> {
         let t = self
             .thread(id)
             .ok_or_else(|| ApiError::not_found("thread"))?;
+        // Ends after the view below exists.
+        let _opening = Opening::new(self, id);
+        // Transcript events are only emitted under this lock, so the
+        // position read below splits them into older and newer than this
+        // copy.
         let _g = self.0.refresh_lock.lock().await;
         // A thread whose session file doesn't exist yet (just started, or a
         // fork waiting for its parent) has an empty transcript.
@@ -665,16 +1017,68 @@ impl Daemon {
             tracing::debug!("open {id}: {e:#}");
             vec![]
         });
-        self.0
-            .st
-            .lock()
-            .unwrap()
-            .transcripts
-            .insert(id.to_string(), messages.clone());
-        Ok(ServerEvent::Transcript {
-            thread: id.to_string(),
-            messages,
-        })
+        let (streaming, at) = {
+            let mut st = self.0.st.lock().unwrap();
+            let (viewers, change) = match st.views.get_mut(id) {
+                // Other connections have it open: they get what changed
+                // since their copy.
+                Some(v) => {
+                    v.viewers += usize::from(new_viewer);
+                    let change = transcript_change(id, &v.messages, &messages);
+                    v.messages = messages.clone();
+                    (v.viewers, change)
+                }
+                None => {
+                    let view = View {
+                        viewers: 1,
+                        messages: messages.clone(),
+                    };
+                    st.views.insert(id.to_string(), view);
+                    (1, None)
+                }
+            };
+            tracing::debug!(
+                thread = %id,
+                viewers,
+                messages = messages.len(),
+                open_transcripts = st.views.len(),
+                "transcript opened"
+            );
+            // Under the lock, as deltas are emitted: the position read
+            // here comes after every delta in this text.
+            if let Some(ev) = change {
+                self.emit(ev);
+            }
+            let streaming = st
+                .streaming
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|b| !messages.iter().rev().any(|m| is_record_of(m, &b.live_id)))
+                .cloned()
+                .collect();
+            (streaming, self.0.seq.load(Ordering::Relaxed))
+        };
+        Ok((messages, streaming, at))
+    }
+
+    /// One connection fewer has thread `id` open; the last one to close it
+    /// drops the daemon's copy of its transcript.
+    fn release_view(&self, id: &str) {
+        let mut st = self.0.st.lock().unwrap();
+        if let Some(v) = st.views.get_mut(id) {
+            v.viewers -= 1;
+            let viewers = v.viewers;
+            if viewers == 0 {
+                st.views.remove(id);
+            }
+            tracing::debug!(
+                thread = %id,
+                viewers,
+                open_transcripts = st.views.len(),
+                "transcript closed"
+            );
+        }
     }
 
     fn default_permission_mode(&self, requested: Option<String>) -> Option<String> {
@@ -923,20 +1327,19 @@ impl Daemon {
             ultracode: parent.ultracode,
         };
         let child_session = child.session_id.clone();
-        self.insert_thread(child)?;
         let prompt = proto::fork_prompt(quote, question);
         match fork_at {
             Some(at) => {
+                self.insert_thread(child)?;
                 self.launch_fork(&id, &parent.session_id, &at, &child_session, &prompt)
                     .await
             }
             None => {
-                self.0
-                    .st
-                    .lock()
-                    .unwrap()
-                    .deferred
-                    .insert(id.clone(), prompt);
+                let wait = Deferred {
+                    prompt,
+                    latest: false,
+                };
+                self.insert_deferred(child, wait).await?;
             }
         }
         Ok(id)
@@ -945,6 +1348,12 @@ impl Daemon {
     /// Checkpoint branch: forks `parent_id` at the end of a turn (the turn
     /// of message `at`, or the latest one) with no highlighted passage; the
     /// parent is left as it is. Any number of checkpoints may share a turn.
+    ///
+    /// The latest turn of a parent with a turn running or about to run (a
+    /// message was just sent) is that turn: the branch waits for it to end
+    /// and is anchored in it then. Until `claude` has recorded the turn's
+    /// prompt, the parent's transcript ends with the turn before, which is
+    /// not where the user asked to branch.
     pub async fn checkpoint(
         &self,
         parent_id: &str,
@@ -960,39 +1369,40 @@ impl Daemon {
         if question.trim().is_empty() {
             return Err(ApiError::new(ErrorCode::BadRequest, "empty question"));
         }
-        let parsed = self
-            .read_parsed(&parent)
-            .await
-            .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
-        let view = self.view_from(&parent, &parsed);
-        let msg = match at {
-            Some(u) => view
-                .iter()
-                .find(|m| m.uuid == u)
-                .ok_or_else(|| ApiError::not_found("message"))?,
-            None => view
-                .iter()
-                .rev()
-                .find(|m| m.kind == MessageKind::Text && m.is_anchorable())
-                .ok_or_else(|| {
+        let latest = at.is_none() && turn_pending(&self.0.st.lock().unwrap(), parent_id);
+        let (message_uuid, fork_at) = if latest {
+            (String::new(), None)
+        } else {
+            let parsed = self
+                .read_parsed(&parent)
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
+            let view = self.view_from(&parent, &parsed);
+            let msg = match at {
+                Some(u) => view
+                    .iter()
+                    .find(|m| m.uuid == u)
+                    .ok_or_else(|| ApiError::not_found("message"))?,
+                None => latest_text(&view).ok_or_else(|| {
                     ApiError::new(ErrorCode::Unanchorable, "nothing to branch from yet")
                 })?,
-        };
-        let message_uuid = msg.uuid.clone();
-        let parent_running = {
-            let st = self.0.st.lock().unwrap();
-            st.live.get(parent_id).is_some_and(|l| l.turn_running)
-                || st.deferred.contains_key(parent_id)
-        };
-        let point = parsed
-            .fork_point(&message_uuid, parent_running)
-            .map_err(|e| match e {
-                ForkError::NotFound(_) => ApiError::not_found("message"),
-                other => ApiError::new(ErrorCode::Unanchorable, other.to_string()),
-            })?;
-        let fork_at = match &point {
-            ForkPoint::At(u) => Some(u.clone()),
-            ForkPoint::AfterRunningTurn => None,
+            };
+            let parent_running = {
+                let st = self.0.st.lock().unwrap();
+                st.live.get(parent_id).is_some_and(|l| l.turn_running)
+                    || st.deferred.contains_key(parent_id)
+            };
+            let point = parsed
+                .fork_point(&msg.uuid, parent_running)
+                .map_err(|e| match e {
+                    ForkError::NotFound(_) => ApiError::not_found("message"),
+                    other => ApiError::new(ErrorCode::Unanchorable, other.to_string()),
+                })?;
+            let fork_at = match point {
+                ForkPoint::At(u) => Some(u),
+                ForkPoint::AfterRunningTurn => None,
+            };
+            (msg.uuid.clone(), fork_at)
         };
         let id = ulid::Ulid::new().to_string();
         let now = now_ms();
@@ -1031,19 +1441,18 @@ impl Daemon {
             ultracode: parent.ultracode,
         };
         let child_session = child.session_id.clone();
-        self.insert_thread(child)?;
         match fork_at {
             Some(at) => {
+                self.insert_thread(child)?;
                 self.launch_fork(&id, &parent.session_id, &at, &child_session, question)
                     .await
             }
             None => {
-                self.0
-                    .st
-                    .lock()
-                    .unwrap()
-                    .deferred
-                    .insert(id.clone(), question.to_string());
+                let wait = Deferred {
+                    prompt: question.to_string(),
+                    latest,
+                };
+                self.insert_deferred(child, wait).await?;
             }
         }
         Ok(id)
@@ -1088,20 +1497,25 @@ impl Daemon {
         })
     }
 
-    /// Starts deferred forks of `parent` now that its turn is over.
+    /// Starts the forks waiting for `parent`'s turn to end, now that it has
+    /// (or never will). Each is taken off the waiting list before it starts,
+    /// so none starts twice (two calls at once) or after being cancelled.
     async fn start_deferred_forks(&self, parent_id: &str) {
-        let waiting: Vec<(ThreadId, String)> = {
+        let (waiting, any_latest) = {
             let st = self.0.st.lock().unwrap();
-            st.deferred
-                .iter()
-                .filter(|(child, _)| {
+            let waiting: Vec<ThreadId> = st
+                .deferred
+                .keys()
+                .filter(|child| {
                     st.threads
                         .get(*child)
                         .and_then(|t| t.anchor.as_ref())
                         .is_some_and(|a| a.parent_id == parent_id)
                 })
-                .map(|(c, p)| (c.clone(), p.clone()))
-                .collect()
+                .cloned()
+                .collect();
+            let any_latest = waiting.iter().any(|c| st.deferred[c].latest);
+            (waiting, any_latest)
         };
         if waiting.is_empty() {
             return;
@@ -1109,29 +1523,51 @@ impl Daemon {
         let Some(parent) = self.thread(parent_id) else {
             return;
         };
-        let parsed = match self.read_parsed(&parent).await {
-            Ok(p) => p,
-            Err(e) => {
-                for (c, _) in waiting {
-                    self.0.st.lock().unwrap().deferred.remove(&c);
-                    self.fail(&c, format!("could not read the parent transcript: {e:#}"));
-                }
-                return;
-            }
+        let parsed = self.read_parsed(&parent).await;
+        // Where checkpoints at the end of the parent's latest turn go.
+        let latest = match &parsed {
+            Ok(p) if any_latest => latest_text(&self.view_from(&parent, p)).map(|m| m.uuid.clone()),
+            _ => None,
         };
-        for (child_id, prompt) in waiting {
-            self.0.st.lock().unwrap().deferred.remove(&child_id);
+        for child_id in waiting {
+            let Some(wait) = self.0.st.lock().unwrap().deferred.remove(&child_id) else {
+                continue;
+            };
             let Some(child) = self.thread(&child_id) else {
                 continue;
             };
-            let anchor = child.anchor.clone().unwrap();
-            match parsed.fork_point(&anchor.message_uuid, false) {
+            let parsed = match &parsed {
+                Ok(p) => p,
+                Err(e) => {
+                    self.fail(
+                        &child_id,
+                        format!("could not read the parent transcript: {e:#}"),
+                    );
+                    continue;
+                }
+            };
+            let message_uuid = match (wait.latest, &latest) {
+                (false, _) => child.anchor.as_ref().unwrap().message_uuid.clone(),
+                (true, Some(u)) => u.clone(),
+                (true, None) => {
+                    self.fail(&child_id, "The parent has nothing to branch from.".into());
+                    continue;
+                }
+            };
+            match parsed.fork_point(&message_uuid, false) {
                 Ok(ForkPoint::At(at)) => {
-                    if let Err(e) = self.0.store.lock().unwrap().set_fork_at(&child_id, &at) {
+                    let stored =
+                        self.0
+                            .store
+                            .lock()
+                            .unwrap()
+                            .set_fork_point(&child_id, &message_uuid, &at);
+                    if let Err(e) = stored {
                         tracing::error!("persist fork point: {e:#}");
                     }
                     self.update(&child_id, |t| {
                         if let Some(a) = t.anchor.as_mut() {
+                            a.message_uuid = message_uuid.clone();
                             a.fork_at_uuid = Some(at.clone());
                         }
                     });
@@ -1140,7 +1576,7 @@ impl Daemon {
                         &parent.session_id,
                         &at,
                         &child.session_id,
-                        &prompt,
+                        &wait.prompt,
                     )
                     .await;
                 }
@@ -1280,7 +1716,8 @@ impl Daemon {
             "--data-dir".into(),
             self.0.cfg.data_dir.display().to_string(),
         ];
-        if let Some(cd) = &self.0.cfg.claude.config_dir {
+        // The adapter's: made absolute, as the server runs in the session's cwd.
+        if let Some(cd) = &self.0.adapter.cfg.config_dir {
             args.extend(["--claude-config-dir".into(), cd.display().to_string()]);
         }
         let cfg = serde_json::json!({
@@ -1592,6 +2029,43 @@ impl Daemon {
             t.pending = None;
             t.unread = true;
         });
+        // Forks waiting for its turn to end start from where it got to: no
+        // turn of it is running, and none is about to.
+        let waited_on = {
+            let st = self.0.st.lock().unwrap();
+            st.deferred.keys().any(|c| {
+                st.threads
+                    .get(c)
+                    .and_then(|t| t.anchor.as_ref())
+                    .is_some_and(|a| a.parent_id == id)
+            })
+        };
+        if waited_on {
+            let (d, id) = (self.clone(), id.to_string());
+            tokio::spawn(async move { d.start_deferred_forks(&id).await });
+        }
+    }
+
+    /// Streams `text` of block `live_id`, and adds it to the block's text so
+    /// far (see `State::streaming`).
+    fn delta(&self, id: &str, live_id: String, kind: DeltaKind, text: String) {
+        let mut st = self.0.st.lock().unwrap();
+        let blocks = st.streaming.entry(id.to_string()).or_default();
+        match blocks.iter_mut().find(|b| b.live_id == live_id) {
+            Some(b) => b.text.push_str(&text),
+            None => blocks.push(StreamingBlock {
+                live_id: live_id.clone(),
+                kind,
+                text: text.clone(),
+                done: false,
+            }),
+        }
+        self.emit(ServerEvent::Delta {
+            thread: id.to_string(),
+            live_id,
+            kind,
+            text,
+        });
     }
 
     async fn on_event(&self, id: &str, generation: u64, ev: AgentEvent) {
@@ -1615,27 +2089,34 @@ impl Daemon {
                 api_id,
                 index,
                 text,
-            } => self.emit(ServerEvent::Delta {
-                thread: id.to_string(),
-                live_id: proto::live_id(&api_id, index),
-                kind: DeltaKind::Text,
-                text,
-            }),
+            } => self.delta(id, proto::live_id(&api_id, index), DeltaKind::Text, text),
             AgentEvent::ThinkingDelta {
                 api_id,
                 index,
                 text,
-            } => self.emit(ServerEvent::Delta {
-                thread: id.to_string(),
-                live_id: proto::live_id(&api_id, index),
-                kind: DeltaKind::Thinking,
+            } => self.delta(
+                id,
+                proto::live_id(&api_id, index),
+                DeltaKind::Thinking,
                 text,
-            }),
+            ),
             AgentEvent::BlockStop { api_id, index } => {
-                self.emit(ServerEvent::MessageComplete {
-                    thread: id.to_string(),
-                    live_id: proto::live_id(&api_id, index),
-                });
+                let live_id = proto::live_id(&api_id, index);
+                {
+                    // Under the lock, as deltas (see `State::streaming`).
+                    let mut st = self.0.st.lock().unwrap();
+                    if let Some(b) = st
+                        .streaming
+                        .get_mut(id)
+                        .and_then(|bs| bs.iter_mut().find(|b| b.live_id == live_id))
+                    {
+                        b.done = true;
+                    }
+                    self.emit(ServerEvent::MessageComplete {
+                        thread: id.to_string(),
+                        live_id,
+                    });
+                }
                 self.schedule_refresh(id);
             }
             AgentEvent::MessageComplete { .. } => self.schedule_refresh(id),
@@ -1716,8 +2197,15 @@ impl Daemon {
                         msg.push_str(stderr_tail.trim());
                     }
                     let _ = self.refresh(id).await;
+                    // Starts the forks waiting for this turn, too.
                     self.fail(id, msg);
-                    self.start_deferred_forks(id).await;
+                    // The turn is over: clients drop what it streamed (a
+                    // crashed block never gets a record).
+                    self.0.st.lock().unwrap().streaming.remove(id);
+                    self.emit(ServerEvent::TurnComplete {
+                        thread: id.to_string(),
+                        is_error: true,
+                    });
                 } else if was_current {
                     // It died while a message waited for its option answers.
                     self.deliver_held(id).await;
@@ -1764,6 +2252,8 @@ impl Daemon {
                 t.color = Some(c.to_string());
             }
         });
+        // What it streamed is over (clients drop it at TurnComplete).
+        self.0.st.lock().unwrap().streaming.remove(id);
         self.emit(ServerEvent::TurnComplete {
             thread: id.to_string(),
             is_error: failed,
@@ -1844,6 +2334,12 @@ impl Daemon {
         self.0.st.lock().unwrap().live.len()
     }
 
+    /// Number of transcripts some connection has open, of which the daemon
+    /// keeps a copy (for tests and diagnostics).
+    pub fn open_transcripts(&self) -> usize {
+        self.0.st.lock().unwrap().views.len()
+    }
+
     // ------------------------------------------------------------ uploads
 
     /// Stores an uploaded file and returns its path. Decoding and writing
@@ -1916,7 +2412,8 @@ impl Daemon {
         });
     }
 
-    /// Re-reads a thread's transcript and broadcasts what changed.
+    /// Re-reads a thread's transcript: updates its last answer and question,
+    /// and sends the connections that have it open what changed.
     pub async fn refresh(&self, id: &str) -> anyhow::Result<()> {
         let _g = self.0.refresh_lock.lock().await;
         let Some(t) = self.thread(id) else {
@@ -1948,26 +2445,22 @@ impl Daemon {
             .find(|m| m.is_fork_prompt)
             .map(|m| m.markdown.clone())
             .or(t.question.clone());
-        let event = {
+        let change = {
             let mut st = self.0.st.lock().unwrap();
-            let prev = st.transcripts.get(id);
-            let ev = match prev {
-                Some(p) if *p == msgs => None,
-                Some(p) if p.len() < msgs.len() && msgs[..p.len()] == p[..] => {
-                    Some(ServerEvent::MessagesAppended {
-                        thread: id.to_string(),
-                        messages: msgs[p.len()..].to_vec(),
-                    })
+            // Blocks whose record is in are done streaming.
+            if let Some(blocks) = st.streaming.get_mut(id) {
+                blocks.retain(|b| !msgs.iter().rev().any(|m| is_record_of(m, &b.live_id)));
+                if blocks.is_empty() {
+                    st.streaming.remove(id);
                 }
-                _ => Some(ServerEvent::Transcript {
-                    thread: id.to_string(),
-                    messages: msgs.clone(),
-                }),
-            };
-            st.transcripts.insert(id.to_string(), msgs);
-            ev
+            }
+            st.views.get_mut(id).and_then(|v| {
+                let change = transcript_change(id, &v.messages, &msgs);
+                v.messages = msgs;
+                change
+            })
         };
-        if let Some(ev) = event {
+        if let Some(ev) = change {
             self.emit(ev);
         }
         if t.last_answer_line != last_answer_line || t.question != question {
@@ -1985,50 +2478,72 @@ impl Daemon {
 
     fn start_watcher(&self) -> anyhow::Result<()> {
         use notify::{RecursiveMode, Watcher};
-        let dir = self.0.adapter.projects_dir();
+        // Absolute, as notify reports paths: it resolves a relative watch
+        // path (a relative CLAUDE_CONFIG_DIR) against the current dir.
+        let dir = std::path::absolute(self.0.adapter.projects_dir())?;
         if !dir.is_dir() {
             anyhow::bail!("{} does not exist", dir.display());
         }
-        let (tx, mut rx) = mpsc::unbounded_channel::<PathBuf>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Option<PathBuf>>();
+        let projects = dir.clone();
         let mut watcher =
             notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                if let Ok(ev) = res {
-                    for p in ev.paths {
-                        if p.extension().is_some_and(|e| e == "jsonl") {
-                            let _ = tx.send(p);
-                        }
-                    }
+                let Ok(ev) = res else { return };
+                for change in watched_changes(&projects, ev) {
+                    let _ = tx.send(change);
                 }
             })?;
         watcher.watch(&dir, RecursiveMode::Recursive)?;
         *self.0.watcher.lock().unwrap() = Some(watcher);
         let weak = Arc::downgrade(&self.0);
         tokio::spawn(async move {
-            while let Some(path) = rx.recv().await {
+            while let Some(change) = rx.recv().await {
                 let Some(inner) = weak.upgrade() else { return };
-                let d = Daemon(inner);
-                let Some(sid) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
-                    continue;
-                };
-                // Full transcript refreshes only for threads a client has
-                // open or that Burrow runs; mirrored roots get their title
-                // and recency from the (debounced) mirror sync.
-                let ids: Vec<ThreadId> = {
-                    let st = d.0.st.lock().unwrap();
-                    st.threads
-                        .values()
-                        .filter(|t| t.session_id == sid)
-                        .filter(|t| !is_mirrored(t) || st.transcripts.contains_key(&t.id))
-                        .map(|t| t.id.clone())
-                        .collect()
-                };
-                for id in ids {
-                    d.schedule_refresh(&id);
-                }
-                d.schedule_sync();
+                Daemon(inner).on_change(change.as_deref());
             }
         });
         Ok(())
+    }
+
+    /// Acts on a change the watcher saw at `path` (a session file or a new
+    /// project dir), or anywhere (`None`: its events were lost). The
+    /// threads of a changed session are refreshed if Burrow runs them or a
+    /// connection has them open (or is opening them); mirrored roots
+    /// nobody views get their title and recency from the (debounced)
+    /// mirror sync.
+    fn on_change(&self, path: Option<&Path>) {
+        if path.is_none() {
+            tracing::info!("Claude Code session events were lost: reading changes again");
+        }
+        let session = path.and_then(|p| {
+            p.extension()
+                .is_some_and(|e| e == "jsonl")
+                .then(|| p.file_stem())
+                .flatten()
+                .map(|s| s.to_string_lossy())
+        });
+        if path.is_none() || session.is_some() {
+            let ids: Vec<ThreadId> = {
+                let st = self.0.st.lock().unwrap();
+                st.threads
+                    .values()
+                    .filter(|t| match &session {
+                        Some(sid) => t.session_id == *sid,
+                        None => !t.session_id.is_empty(),
+                    })
+                    .filter(|t| {
+                        !is_mirrored(t)
+                            || st.views.contains_key(&t.id)
+                            || st.opening.contains_key(&t.id)
+                    })
+                    .map(|t| t.id.clone())
+                    .collect()
+            };
+            for id in ids {
+                self.schedule_refresh(&id);
+            }
+        }
+        self.schedule_sync();
     }
 
     // ------------------------------------------------------------ mirror
@@ -2069,8 +2584,8 @@ impl Daemon {
             return Ok(0);
         }
         let _g = self.0.sync_lock.lock().await;
-        let adapter = self.0.adapter.clone();
-        let sessions = tokio::task::spawn_blocking(move || adapter.scan_sessions()).await?;
+        let sessions = self.scan_sessions().await?;
+        let scanned: HashSet<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
         let mut new_threads = Vec::new();
         let mut changed = Vec::new();
         {
@@ -2080,6 +2595,27 @@ impl Daemon {
                 .values()
                 .map(|t| (t.session_id.clone(), t.id.clone()))
                 .collect();
+            // Mirrored roots whose session Claude Code deleted (it does after
+            // `cleanupPeriodDays`): they say so, rather than opening empty.
+            let projects = self.0.adapter.projects_dir();
+            if projects.is_dir() {
+                for t in st.threads.values_mut() {
+                    let gone = is_mirrored(t)
+                        && !t.state.is_busy()
+                        && t.error.as_deref() != Some(SESSION_GONE)
+                        && !scanned.contains(&t.session_id)
+                        && !self
+                            .0
+                            .adapter
+                            .session_path(Path::new(&t.cwd), &t.session_id)
+                            .exists();
+                    if gone {
+                        t.state = ThreadState::Error;
+                        t.error = Some(SESSION_GONE.into());
+                        changed.push(t.clone());
+                    }
+                }
+            }
             for s in sessions {
                 if s.message_count == 0 || s.cwd.is_empty() {
                     continue;
@@ -2123,6 +2659,12 @@ impl Daemon {
                             continue;
                         }
                         let mut dirty = false;
+                        // Its session is back (restored from a backup, say).
+                        if t.error.as_deref() == Some(SESSION_GONE) {
+                            t.state = ThreadState::Idle;
+                            t.error = None;
+                            dirty = true;
+                        }
                         // Follow a rename in Claude Code; keep one made in Burrow.
                         let renamed_there = last_title.as_ref().is_some_and(|l| *l != s.title);
                         let untitled = t
@@ -2146,26 +2688,60 @@ impl Daemon {
                 }
             }
         }
-        let imported = new_threads.len();
-        for t in new_threads {
-            // insert_thread persists and announces it.
-            if let Err(e) = self.insert_thread(t) {
-                tracing::warn!("mirror import: {}", e.message);
+        let saved = self
+            .0
+            .store
+            .lock()
+            .unwrap()
+            .save_threads(&new_threads, &changed);
+        let imported = match saved {
+            Ok(()) => {
+                let mut st = self.0.st.lock().unwrap();
+                for t in &new_threads {
+                    st.threads.insert(t.id.clone(), t.clone());
+                }
+                new_threads.len()
             }
-        }
-        for t in changed {
-            if let Err(e) = self.0.store.lock().unwrap().update_thread(&t) {
-                tracing::warn!("mirror update: {e:#}");
+            // Not imported: the next sync tries again.
+            Err(e) => {
+                tracing::warn!("mirror sync: {e:#}");
+                new_threads.clear();
+                0
             }
+        };
+        for t in new_threads.into_iter().chain(changed) {
             self.emit(ServerEvent::ThreadUpdated { thread: t });
         }
         Ok(imported)
     }
 
+    /// Every Claude Code session's summary, newest first. The summaries
+    /// this scan made are stored, so the next start reads only the session
+    /// files that change in between (see [`Store::load_summaries`]). Runs
+    /// off the runtime: a cold scan reads every file, on several threads.
+    async fn scan_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
+        let d = self.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            let sessions = d.0.adapter.scan_sessions();
+            let mut store = d.0.store.lock().unwrap();
+            // Taken under the store lock, so concurrent scans store their
+            // changes in the order they were made.
+            let changes = d.0.adapter.take_summary_changes();
+            if (!changes.changed.is_empty() || !changes.removed.is_empty())
+                && let Err(e) = store.apply_summary_changes(&changes)
+            {
+                // Only a cache: those sessions are read again next start.
+                tracing::warn!("storing session summaries: {e:#}");
+            }
+            sessions
+        });
+        Ok(scan.await?)
+    }
+
     // ------------------------------------------------------------ import
 
     pub async fn list_importable(&self) -> ApiResult<Vec<ImportableProject>> {
-        let sessions = self.0.adapter.list_sessions().await?;
+        let sessions = self.scan_sessions().await?;
         let known: HashMap<String, ThreadId> = {
             let st = self.0.st.lock().unwrap();
             st.threads
@@ -2387,6 +2963,573 @@ mod tests {
             "Invalid API key · Please run /login"
         ));
         assert!(!super::is_auth_failure("Overloaded"));
+    }
+
+    #[test]
+    fn watched_paths() {
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, DataChange, EventKind as K, MetadataKind,
+            ModifyKind, RemoveKind, RenameMode,
+        };
+        let p = Path::new("/c/projects");
+        let reads = [
+            K::Access(AccessKind::Open(AccessMode::Any)),
+            K::Access(AccessKind::Open(AccessMode::Read)),
+            K::Access(AccessKind::Read),
+            K::Access(AccessKind::Close(AccessMode::Read)),
+            K::Access(AccessKind::Any),
+        ];
+        let writes = [
+            K::Create(CreateKind::File),
+            K::Modify(ModifyKind::Data(DataChange::Any)),
+            K::Access(AccessKind::Close(AccessMode::Write)),
+            K::Modify(ModifyKind::Name(RenameMode::To)),
+        ];
+        let appears = [
+            K::Create(CreateKind::Folder),
+            K::Create(CreateKind::Any),
+            K::Modify(ModifyKind::Name(RenameMode::To)),
+            K::Modify(ModifyKind::Name(RenameMode::Both)),
+        ];
+        let session = p.join("-home-u-x/0a1b2c3d.jsonl");
+        let project = p.join("-home-u-y");
+        for k in &writes {
+            assert!(is_watched(p, k, &session), "{k:?}");
+        }
+        // Burrow's own opens and reads, of a session or of a project dir
+        // (a scan lists it), never count.
+        for k in &reads {
+            assert!(!is_watched(p, k, &session), "{k:?}");
+            assert!(!is_watched(p, k, &project), "{k:?}");
+        }
+        // Subagent transcripts, other files, paths elsewhere.
+        for k in writes.iter().chain(&appears) {
+            let subagent = p.join("-home-u-x/0a1b2c3d/subagents/agent-1.jsonl");
+            assert!(!is_watched(p, k, &subagent), "{k:?}");
+            assert!(!is_watched(p, k, &p.join("-home-u-x/notes.txt")), "{k:?}");
+            let elsewhere = Path::new("/elsewhere/x/0a1b2c3d.jsonl");
+            assert!(!is_watched(p, k, elsewhere), "{k:?}");
+        }
+        // A project dir only when it appears (created or moved in).
+        for k in &appears {
+            assert!(is_watched(p, k, &project), "{k:?}");
+        }
+        for k in [
+            K::Create(CreateKind::File),
+            K::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            K::Modify(ModifyKind::Name(RenameMode::From)),
+            K::Remove(RemoveKind::Folder),
+        ] {
+            assert!(!is_watched(p, &k, &project), "{k:?}");
+        }
+        // A symlink to a project dir is created as a file; a stray file
+        // still doesn't count.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (p, elsewhere) = (tmp.path().join("projects"), tmp.path().join("x"));
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            let linked = p.join("-home-u-linked");
+            std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+            let stray = p.join("notes.txt");
+            std::fs::write(&stray, "").unwrap();
+            let created = K::Create(CreateKind::File);
+            assert!(is_watched(&p, &created, &linked));
+            assert!(!is_watched(&p, &created, &stray));
+        }
+    }
+
+    fn msg(uuid: &str, text: &str) -> Message {
+        Message {
+            uuid: uuid.into(),
+            role: Role::Assistant,
+            kind: MessageKind::Text,
+            markdown: text.into(),
+            turn: 0,
+            api_id: None,
+            block_index: None,
+            unanchorable: None,
+            timestamp: None,
+            is_fork_prompt: false,
+            html: None,
+        }
+    }
+
+    #[test]
+    fn transcript_changes() {
+        let (a, b, c, c2) = (msg("a", "A"), msg("b", "B"), msg("c", "C"), msg("c", "C2"));
+        let old = vec![a.clone(), b.clone(), c.clone()];
+        assert_eq!(transcript_change("t", &old, &old), None);
+        // Messages added at the end.
+        let new = vec![a.clone(), b.clone(), c.clone(), b.clone()];
+        assert_eq!(
+            transcript_change("t", &old, &new),
+            Some(ServerEvent::MessagesAppended {
+                thread: "t".into(),
+                messages: vec![b.clone()],
+            })
+        );
+        assert_eq!(
+            transcript_change("t", &[], &old),
+            Some(ServerEvent::MessagesAppended {
+                thread: "t".into(),
+                messages: old.clone(),
+            })
+        );
+        // The end changed, grew or shrank: only the new end.
+        for (new, from) in [
+            (vec![a.clone(), b.clone(), c2.clone()], 2),
+            (vec![a.clone(), c2.clone(), c.clone(), b.clone()], 1),
+            (vec![a.clone()], 1),
+        ] {
+            assert_eq!(
+                transcript_change("t", &old, &new),
+                Some(ServerEvent::TranscriptTail {
+                    thread: "t".into(),
+                    from: from as u32,
+                    messages: new[from..].to_vec(),
+                })
+            );
+        }
+        // Nothing in common: all of it.
+        for new in [vec![b.clone(), c.clone()], vec![]] {
+            assert_eq!(
+                transcript_change("t", &old, &new),
+                Some(ServerEvent::Transcript {
+                    thread: "t".into(),
+                    messages: new,
+                })
+            );
+        }
+    }
+
+    /// A daemon on `dir` that neither watches nor mirrors Claude Code's
+    /// sessions, and has no `claude` to run.
+    async fn quiet_daemon(dir: &Path) -> Daemon {
+        let mut cfg = DaemonConfig::new(dir.join("data"));
+        cfg.claude.bin = dir.join("no-claude");
+        cfg.claude.config_dir = Some(dir.join("claude"));
+        cfg.watch_sessions = false;
+        cfg.mirror_sessions = false;
+        Daemon::start(cfg).await.unwrap()
+    }
+
+    /// A root thread on session `session_id` in `cwd`; with `imported`, one
+    /// that mirrors a Claude Code session.
+    fn root(id: &str, session_id: &str, cwd: &str, imported: bool) -> Thread {
+        Thread {
+            id: id.into(),
+            backend: "claude".into(),
+            session_id: session_id.into(),
+            cwd: cwd.into(),
+            tree_id: id.into(),
+            parent_id: None,
+            title: None,
+            color: None,
+            state: ThreadState::Idle,
+            unread: false,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            imported,
+            created_at: 1,
+            updated_at: 1,
+            anchor: None,
+            question: None,
+            last_answer_line: None,
+            pending: None,
+            error: None,
+            ultracode: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn subscriptions_count_viewers_and_split_events_at_the_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = quiet_daemon(tmp.path()).await;
+        for id in ["t", "u"] {
+            d.insert_thread(root(id, "", "/w", false)).unwrap();
+        }
+        let appended = |seq: u64, thread: &str| ServerMsg {
+            seq,
+            event: ServerEvent::MessagesAppended {
+                thread: thread.into(),
+                messages: vec![],
+            },
+        };
+
+        let mut a = d.subscriptions();
+        assert!(matches!(
+            a.open("t").await.as_deref(),
+            Ok([ServerEvent::Transcript { .. }])
+        ));
+        assert!(a.open("nope").await.is_err());
+        let since = a.since("t").unwrap();
+        assert!(!a.wants(&appended(since - 1, "t")), "already in the copy");
+        assert!(a.wants(&appended(since, "t")));
+        assert!(!a.wants(&appended(since, "u")), "not open");
+        let delta = ServerMsg {
+            seq: 1,
+            event: ServerEvent::Delta {
+                thread: "u".into(),
+                live_id: "m#0".into(),
+                kind: DeltaKind::Text,
+                text: "x".into(),
+            },
+        };
+        assert!(a.wants(&delta), "not a transcript event");
+        assert_eq!(d.open_transcripts(), 1);
+
+        // Opened twice by one connection, once by another: one copy, kept
+        // until both are done with it.
+        let mut b = d.subscriptions();
+        a.open("t").await.unwrap();
+        b.open("t").await.unwrap();
+        b.close("u");
+        a.close("t");
+        assert_eq!(d.open_transcripts(), 1);
+        a.close("t");
+        assert_eq!(d.open_transcripts(), 1);
+        drop(b);
+        assert_eq!(d.open_transcripts(), 0);
+    }
+
+    /// One answered prompt (turn `n`) of session `sid` in `cwd`, as JSONL.
+    fn session_turn(sid: &str, cwd: &str, n: u32) -> String {
+        let rec = |kind: &str, uuid: String, parent: Option<String>, message| {
+            serde_json::json!({
+                "parentUuid": parent,
+                "isSidechain": false,
+                "cwd": cwd,
+                "sessionId": sid,
+                "type": kind,
+                "uuid": uuid,
+                "timestamp": format!("2026-11-30T10:{n:02}:00.000Z"),
+                "message": message,
+            })
+        };
+        let user = rec(
+            "user",
+            format!("u{n}"),
+            (n > 1).then(|| format!("a{}", n - 1)),
+            serde_json::json!({"role": "user", "content": format!("Question {n}")}),
+        );
+        let reply = rec(
+            "assistant",
+            format!("a{n}"),
+            Some(format!("u{n}")),
+            serde_json::json!({
+                "id": format!("msg{n}"),
+                "role": "assistant",
+                "content": [{"type": "text", "text": format!("Reply {n}.")}],
+            }),
+        );
+        format!("{user}\n{reply}\n")
+    }
+
+    /// When the watcher's events were lost (the kernel's queue overflowed),
+    /// whatever they may have reported is read again: open transcripts
+    /// follow, and threads Burrow runs get their last answer.
+    #[tokio::test]
+    async fn lost_watcher_events_are_made_up_for() {
+        use notify::event::{EventKind, Flag};
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        // It doesn't watch: no change below is seen.
+        let d = quiet_daemon(tmp.path()).await;
+        let cwd = "/w";
+        let file = |sid: &str| d.adapter().session_path(Path::new(cwd), sid);
+        let (mirrored, native) = ("0a1b2c3d-mirrored", "0a1b2c3d-native");
+        std::fs::create_dir_all(file(mirrored).parent().unwrap()).unwrap();
+        for (id, sid, imported) in [("m", mirrored, true), ("n", native, false)] {
+            std::fs::write(file(sid), session_turn(sid, cwd, 1)).unwrap();
+            d.insert_thread(root(id, sid, cwd, imported)).unwrap();
+        }
+        let mut subs = d.subscriptions();
+        subs.open("m").await.unwrap();
+        let mut bus = d.subscribe();
+        for sid in [mirrored, native] {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(file(sid))
+                .unwrap();
+            f.write_all(session_turn(sid, cwd, 2).as_bytes()).unwrap();
+        }
+
+        let lost = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        let changes = watched_changes(Path::new("/c/projects"), lost);
+        assert_eq!(changes, [None]);
+        for change in changes {
+            d.on_change(change.as_deref());
+        }
+        let (mut followed, mut answered) = (false, false);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(followed && answered) {
+            let m = tokio::time::timeout_at(deadline, bus.recv())
+                .await
+                .unwrap_or_else(|_| panic!("followed: {followed}, answered: {answered}"))
+                .unwrap();
+            match &m.event {
+                ServerEvent::MessagesAppended { thread, messages } if thread == "m" => {
+                    followed = messages.iter().any(|m| m.markdown == "Reply 2.");
+                }
+                ServerEvent::ThreadUpdated { thread } if thread.id == "n" => {
+                    answered = thread.last_answer_line.as_deref() == Some("Reply 2.");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    type Ws = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// A WebSocket client of `d` (token "k"), past the first Snapshot.
+    async fn connect(d: &Daemon) -> Ws {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let listen = "127.0.0.1:0".parse().unwrap();
+        tokio::spawn(crate::server::serve(
+            d.clone(),
+            "k".into(),
+            listen,
+            None,
+            |a| {
+                let _ = tx.send(a);
+            },
+        ));
+        let url = format!("ws://{}/ws?token=k", rx.await.unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        assert!(matches!(
+            next_event(&mut ws).await,
+            ServerEvent::Snapshot { .. }
+        ));
+        ws
+    }
+
+    async fn next_event(ws: &mut Ws) -> ServerEvent {
+        use futures::StreamExt;
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(20), ws.next())
+                .await
+                .expect("timed out waiting for an event")
+                .expect("socket closed")
+                .unwrap();
+            if let tokio_tungstenite::tungstenite::Message::Text(t) = frame {
+                return serde_json::from_str::<ServerMsg>(&t).unwrap().event;
+            }
+        }
+    }
+
+    async fn send(ws: &mut Ws, req: u64, msg: ClientMsg) {
+        use futures::SinkExt;
+        let env = ClientEnvelope {
+            req: Some(req),
+            msg,
+        };
+        let text = serde_json::to_string(&env).unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
+            .await
+            .unwrap();
+    }
+
+    /// A connection that falls behind while it opens a thread is resynced
+    /// with one fresh copy of each transcript it has open, the one it is
+    /// opening included: not the open's answer and then another copy.
+    #[tokio::test]
+    async fn a_resync_sends_each_open_transcript_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = quiet_daemon(tmp.path()).await;
+        let cwd = "/w";
+        for (id, sid) in [("a", "0a1b2c3d-a"), ("b", "0a1b2c3d-b")] {
+            let file = d.adapter().session_path(Path::new(cwd), sid);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, session_turn(sid, cwd, 1)).unwrap();
+            d.insert_thread(root(id, sid, cwd, false)).unwrap();
+        }
+        let mut ws = connect(&d).await;
+        send(&mut ws, 1, ClientMsg::OpenThread { thread: "a".into() }).await;
+        assert!(matches!(
+            next_event(&mut ws).await,
+            ServerEvent::Transcript { thread, .. } if thread == "a"
+        ));
+
+        // The open of b waits for transcript reads to be allowed...
+        let reads = d.0.refresh_lock.lock().await;
+        send(&mut ws, 2, ClientMsg::OpenThread { thread: "b".into() }).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !d.0.st.lock().unwrap().opening.contains_key("b") {
+            assert!(tokio::time::Instant::now() < deadline, "b not opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // ...while more events than the bus keeps go by.
+        for _ in 0..5000 {
+            d.emit(ServerEvent::Settings { settings: vec![] });
+        }
+        drop(reads);
+        // Its Ack comes after everything the open caused.
+        send(&mut ws, 3, ClientMsg::CloseThread { thread: "-".into() }).await;
+        let mut got = Vec::new();
+        loop {
+            match next_event(&mut ws).await {
+                ServerEvent::Ack { req: Some(3), .. } => break,
+                ServerEvent::Snapshot { .. } => got.push("snapshot".to_string()),
+                ServerEvent::Transcript { thread, .. } => got.push(thread),
+                _ => {}
+            }
+        }
+        let (resync, copies) = got.split_first().expect("nothing sent");
+        assert_eq!(resync, "snapshot", "{got:?}");
+        let mut copies = copies.to_vec();
+        copies.sort();
+        assert_eq!(copies, ["a", "b"], "one copy of each: {got:?}");
+
+        // And the connection follows b from that copy on.
+        let file = d.adapter().session_path(Path::new(cwd), "0a1b2c3d-b");
+        let mut f = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        std::io::Write::write_all(&mut f, session_turn("0a1b2c3d-b", cwd, 2).as_bytes()).unwrap();
+        d.refresh("b").await.unwrap();
+        loop {
+            if let ServerEvent::MessagesAppended { thread, messages } = next_event(&mut ws).await {
+                assert_eq!(thread, "b");
+                assert_eq!(messages.last().unwrap().markdown, "Reply 2.");
+                break;
+            }
+        }
+    }
+
+    /// A checkpoint at the end of the latest turn of a parent that was just
+    /// sent a message waits for that turn, even before `claude` runs. If
+    /// the turn never runs, it starts from the end of the turn before.
+    #[tokio::test]
+    async fn a_checkpoint_waits_for_the_turn_about_to_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = quiet_daemon(tmp.path()).await;
+        let (cwd, sid) = ("/w", "0a1b2c3d-p");
+        let file = d.adapter().session_path(Path::new(cwd), sid);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, session_turn(sid, cwd, 1)).unwrap();
+        // Sent a message: `claude` is being started for it.
+        let mut parent = root("p", sid, cwd, false);
+        parent.state = ThreadState::Running;
+        d.insert_thread(parent).unwrap();
+        let mut bus = d.subscribe();
+        let child = d.checkpoint("p", None, "next?").await.unwrap();
+        let waiting = d.thread(&child).unwrap().anchor.unwrap();
+        assert_eq!(waiting.fork_at_uuid, None, "it waits");
+        assert_eq!(waiting.message_uuid, "", "anchored once the turn ends");
+
+        // `claude` could not be started: no turn will run.
+        d.fail("p", "could not start".into());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut picked = None;
+        loop {
+            let m = tokio::time::timeout_at(deadline, bus.recv())
+                .await
+                .unwrap_or_else(|_| panic!("the branch never started ({picked:?})"))
+                .unwrap();
+            if let ServerEvent::ThreadUpdated { thread } = &m.event
+                && thread.id == child
+            {
+                let a = thread.anchor.as_ref().unwrap();
+                if a.fork_at_uuid.is_some() {
+                    picked = Some((a.message_uuid.clone(), a.fork_at_uuid.clone()));
+                }
+                // There is no `claude` to start it with.
+                if thread.state == ThreadState::Error {
+                    break;
+                }
+            }
+        }
+        let a1 = Some(("a1".to_string(), Some("a1".to_string())));
+        assert_eq!(picked, a1, "from the end of the turn before");
+    }
+
+    /// A fork to start when its parent's turn ends, added once that turn has
+    /// ended (and the forks waiting for it were started), starts at once
+    /// instead of waiting for another turn.
+    #[tokio::test]
+    async fn a_fork_whose_turn_is_over_starts_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = quiet_daemon(tmp.path()).await;
+        let (cwd, sid) = ("/w", "0a1b2c3d-p");
+        let file = d.adapter().session_path(Path::new(cwd), sid);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, session_turn(sid, cwd, 1)).unwrap();
+        d.insert_thread(root("p", sid, cwd, false)).unwrap();
+        let child = Thread {
+            tree_id: "p".into(),
+            parent_id: Some("p".into()),
+            state: ThreadState::Running,
+            anchor: Some(Anchor {
+                parent_id: "p".into(),
+                message_uuid: String::new(),
+                fork_at_uuid: None,
+                start: 0,
+                end: 0,
+                quote: String::new(),
+                prefix: String::new(),
+                suffix: String::new(),
+                checkpoint: true,
+            }),
+            ..root("c", "0a1b2c3d-c", cwd, false)
+        };
+        let wait = Deferred {
+            prompt: "next?".into(),
+            latest: true,
+        };
+        d.insert_deferred(child, wait).await.unwrap();
+        assert!(!d.0.st.lock().unwrap().deferred.contains_key("c"));
+        let a = d.thread("c").unwrap().anchor.unwrap();
+        let point = (a.message_uuid.as_str(), a.fork_at_uuid.as_deref());
+        assert_eq!(point, ("a1", Some("a1")));
+    }
+
+    /// Settings changed at the same time from two connections: the daemon's
+    /// copy (what Snapshot and GetSettings send) stays what is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_settings_are_kept_as_stored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = quiet_daemon(tmp.path()).await;
+        let set = |key: &'static str, i: usize| {
+            let d = d.clone();
+            tokio::spawn(async move {
+                let msg = ClientMsg::SetSetting {
+                    key: key.into(),
+                    value: i.to_string(),
+                };
+                let mut none = d.subscriptions();
+                d.handle(ClientEnvelope { req: None, msg }, &mut none).await
+            })
+        };
+        // Something else using the daemon's state makes both changes wait
+        // for it after they were stored, and taking it again right after
+        // letting it go puts the first one to wait behind the second.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy = {
+            let (d, done) = (d.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let st = d.0.st.lock().unwrap();
+                    std::thread::sleep(Duration::from_micros(200));
+                    drop(st);
+                    let st = d.0.st.lock().unwrap();
+                    std::thread::sleep(Duration::from_micros(20));
+                    drop(st);
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            })
+        };
+        for i in 0..300 {
+            let (a, b) = (set("zz_a", i), set("zz_b", i));
+            a.await.unwrap();
+            b.await.unwrap();
+            let stored = d.0.store.lock().unwrap().settings().unwrap();
+            assert_eq!(d.settings(), stored, "after {i}");
+        }
+        done.store(true, Ordering::Relaxed);
+        busy.join().unwrap();
     }
 
     #[test]

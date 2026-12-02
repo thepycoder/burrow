@@ -368,6 +368,65 @@ async fn real_claude_scenario() {
     }
 }
 
+/// Like the real API's, fake-claude's message, request and tool use ids are
+/// never reused, also not by a later process resuming the session: a reused
+/// message id makes a client take a streamed block for one it already has.
+#[tokio::test]
+async fn fake_claude_never_reuses_api_ids() {
+    let r = fake_rig();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut live = r
+        .adapter
+        .start(&r.cwd, opts(&r, "auto", Some(id.clone())))
+        .await
+        .unwrap();
+    run_turn(&mut live, "one [[tool:true]]", None).await;
+    live.control.shutdown();
+    for prompt in ["two [[tool:true]]", "three"] {
+        let mut live = r
+            .adapter
+            .resume(&r.cwd, &id, opts(&r, "auto", None))
+            .await
+            .unwrap();
+        assert!(!run_turn(&mut live, prompt, None).await.is_error);
+        live.control.shutdown();
+    }
+    let path = r
+        .adapter
+        .list_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.session_id == id)
+        .unwrap()
+        .path;
+    // Each block of an API message is written once; a request and a tool
+    // use belong to one API message each.
+    let mut blocks = std::collections::HashSet::new();
+    let mut requests = std::collections::HashMap::new();
+    let mut tools = std::collections::HashMap::new();
+    for line in std::fs::read_to_string(&path).unwrap().lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["type"] != "assistant" {
+            continue;
+        }
+        let msg = v["message"]["id"].as_str().unwrap().to_string();
+        let block = (msg.clone(), v["apiBlockIndex"].as_u64().unwrap());
+        assert!(blocks.insert(block), "{msg} block written twice: {line}");
+        let req = v["requestId"].as_str().unwrap().to_string();
+        assert_eq!(requests.entry(req).or_insert_with(|| msg.clone()), &msg);
+        for b in v["message"]["content"].as_array().unwrap() {
+            if b["type"] == "tool_use" {
+                let tool = b["id"].as_str().unwrap().to_string();
+                assert_eq!(tools.entry(tool).or_insert_with(|| msg.clone()), &msg);
+            }
+        }
+    }
+    // Two API messages in each of the turns with a tool, one in the last.
+    assert_eq!(requests.len(), 5, "{requests:?}");
+    assert_eq!(tools.len(), 2, "{tools:?}");
+}
+
 #[tokio::test]
 async fn fake_claude_reports_bad_fork_point() {
     let r = fake_rig();

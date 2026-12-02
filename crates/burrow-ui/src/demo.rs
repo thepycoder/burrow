@@ -206,5 +206,6 @@ pub fn load(s: &mut State) {
         messages: messages(),
     });
     s.nav.focus = Some("root".into());
+    s.opened = vec!["root".into()];
     s.status = String::new();
 }

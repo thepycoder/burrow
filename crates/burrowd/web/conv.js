@@ -1,10 +1,11 @@
 // The conversation (SPEC §6.2–6.3): one pane per thread, the last few kept
-// so going back is instant. A pane is patched in place: one node per
-// transcript item, keyed by uuid and rebuilt only when its content changes;
-// streaming blocks grow by appending text; highlights are painted onto the
-// daemon's HTML without re-rendering it.
+// (hidden) so going back is instant. A pane is patched in place: one node
+// per transcript item, keyed by uuid and rebuilt only when its content
+// changes, and laid out only near the screen when far above the end
+// (app.css); streaming blocks grow by appending text; highlights are
+// painted onto the daemon's HTML without re-rendering it.
 
-import { request } from "./conn.js";
+import { request, send } from "./conn.js";
 import { paint } from "./marks.js";
 import {
   A,
@@ -27,57 +28,145 @@ const panes = new Map();
 /** Panes (and their transcripts) kept besides the one on screen. */
 const KEEP = 4;
 
+const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+export const toBottom = () => {
+  el.scrollTop = el.scrollHeight;
+};
+
+// The view stays on the latest message while the conversation grows (a
+// reply streaming in) and while the composer or the on-screen keyboard
+// changes its height. Sizes are observed after layout, so following the
+// end costs no layout of its own.
+let pinned = true;
+el.addEventListener("scroll", () => (pinned = atBottom()), { passive: true });
+const follow = new ResizeObserver(() => pinned && toBottom());
+follow.observe(el);
+/** After placing the view (at a highlight, or where it was): the scroll
+ * event saying so comes a frame later, and a composer of another height
+ * resizing the view before that must not send it to the bottom. */
+export const placed = () => (pinned = atBottom());
+
+/** The pane on screen, if any. */
+let shown = null;
+
+/** Notes where the view is in the pane on screen, before it is hidden:
+ * the scroll offset, and the first item not wholly above the view with
+ * how far below the view's top it starts. Below every item (in a reply
+ * streaming in, or a card after them), the last item holds the place: the
+ * record that replaces a streamed block comes right after it. */
+function leave() {
+  if (!shown) return;
+  shown.scroll = el.scrollTop;
+  const items = shown.list.children;
+  const top = el.getBoundingClientRect().top;
+  let lo = 0;
+  let hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (items[mid].getBoundingClientRect().bottom <= top) lo = mid + 1;
+    else hi = mid;
+  }
+  const n = items[Math.min(lo, items.length - 1)];
+  shown.anchor = n?._key ? { key: n._key, at: n.getBoundingClientRect().top - top } : null;
+}
+
+/** Puts the view back where it was when `p` was left: that item at the
+ * same height, else the same offset. The offset alone is off when items
+ * above changed height meanwhile: messages that arrived while the pane was
+ * hidden push items into on-demand layout (app.css), where they have only
+ * an estimated height until they come near the screen. */
+export function restore(p) {
+  const n = p.anchor && p.nodes.get(p.anchor.key);
+  if (n) el.scrollTop += n.getBoundingClientRect().top - el.getBoundingClientRect().top - p.anchor.at;
+  else el.scrollTop = p.scroll;
+  placed();
+}
+
 /** Puts `id`'s pane on screen (created on first use) and returns it. The
- * least recently shown pane beyond KEEP is dropped with its transcript. */
+ * least recently shown pane beyond KEEP is dropped with its transcript,
+ * and the daemon stops sending that thread's updates. */
 export function show(id) {
-  const cur = el.firstChild?._pane;
-  if (cur) cur.scroll = el.scrollTop;
+  leave();
   let p = panes.get(id);
   if (p) panes.delete(id);
   else {
     p = { id, nodes: new Map(), lives: new Map(), scroll: null };
     p.pin = h("div");
-    p.list = h("div.list");
+    p.list = h("div.list.items");
     p.live = h("div.list");
     p.tail = h("div.list");
     p.el = h("div.pane", null, p.pin, p.list, p.live, p.tail);
     p.el._pane = p;
+    el.append(p.el);
+    follow.observe(p.el);
   }
   panes.set(id, p);
-  for (const old of panes.keys()) {
+  for (const [old, q] of panes) {
     if (panes.size <= KEEP + 1) break;
     panes.delete(old);
+    follow.unobserve(q.el);
+    q.el.remove();
     S.transcripts.delete(old);
+    send({ type: "close_thread", thread: old });
   }
-  if (el.firstChild !== p.el) el.replaceChildren(p.el);
+  onScreen(p.el);
+  shown = p;
   return p;
 }
 
 /** Shows nothing (a new session being written, or no thread yet). */
 export function clear(note) {
-  const cur = el.firstChild?._pane;
-  if (cur) cur.scroll = el.scrollTop;
-  el.replaceChildren(note);
+  leave();
+  shown = null;
+  el.append(note);
+  onScreen(note);
 }
 
-export const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-export const toBottom = () => {
-  el.scrollTop = el.scrollHeight;
-};
+/** Puts `node` on screen. The other panes stay in the page, hidden: an
+ * item drawn on demand remembers its size only while it is in the page,
+ * so a pane comes back exactly where it was. */
+function onScreen(node) {
+  for (const c of [...el.children]) {
+    if (c === node) c.hidden = false;
+    else if (c._pane) c.hidden = true;
+    else c.remove();
+  }
+}
+
 export const paneOf = (id) => panes.get(id);
+
+/** Whether a thread update changes what the conversation draws of that
+ * thread: in its own pane the pin, error, card and working dots; in its
+ * parent's, its highlight or chip; in a child's pin, its label. Most
+ * updates (times, options, a mirrored session's progress) change none. */
+export function redraws(was, t) {
+  return (
+    !was ||
+    was.state !== t.state ||
+    was.error !== t.error ||
+    was.color !== t.color ||
+    was.unread !== t.unread ||
+    was.title !== t.title ||
+    was.question !== t.question ||
+    was.pending?.id !== t.pending?.id ||
+    JSON.stringify(was.anchor) !== JSON.stringify(t.anchor)
+  );
+}
 
 /** Scrolls a child's highlight (or checkpoint chip) to the middle and
  * flashes it; false when it isn't drawn. */
 export function scrollToChild(child) {
-  const t = el.querySelector(`[data-child="${CSS.escape(child)}"]`);
+  const t = shown?.el.querySelector(`[data-child="${CSS.escape(child)}"]`);
   if (!t) return false;
   t.scrollIntoView({ block: "center" });
   flash(child);
   return true;
 }
 
+/** Flashes a child's highlight in the pane on screen (a hidden pane would
+ * have to be laid out to restart the animation). */
 export function flash(child) {
-  for (const t of el.querySelectorAll(`[data-child="${CSS.escape(child)}"]`)) {
+  for (const t of shown?.el.querySelectorAll(`[data-child="${CSS.escape(child)}"]`) ?? []) {
     t.removeAttribute("data-flash");
     void t.offsetWidth; // restart the animation
     t.setAttribute("data-flash", "");
@@ -109,26 +198,25 @@ export function render(id) {
     if (it.steps) {
       const live = i === lastAct;
       const sig = `${it.steps.length}/${it.steps.filter((s) => s.result).length}/${live}`;
-      want.push(["a" + it.key, sig, () => activity(it, live)]);
+      want.push(["a" + it.key, sig, "", () => activity(it, live)]);
       return;
     }
     const m = it.m;
     if (m.kind === "notice") {
       // A failed turn's notice shows once, in the error block.
-      if (!err?.includes(m.markdown.trim())) want.push(["n" + m.uuid, m.markdown, () => notice(m)]);
+      if (!err?.includes(m.markdown.trim())) want.push(["n" + m.uuid, m, "", () => notice(m)]);
     } else {
       const editable = m.role === "user" && (prev || !t?.anchor || !!t.anchor.checkpoint);
       const ed = editing === m.uuid;
-      const sig = `${m.role}${editable}${ed}${m.html ?? m.markdown}`;
-      want.push(["m" + m.uuid, sig, () => (ed ? editor(id, m) : message(m, editable))]);
+      want.push(["m" + m.uuid, m, `${editable}/${ed}`, () => (ed ? editor(id, m) : message(m, editable))]);
       if (m.unanchorable == null) prev = true;
     }
     const c = cps.get(m.uuid);
-    if (c) want.push(["c" + m.uuid, cpSig(c), () => cpRow(c)]);
+    if (c) want.push(["c" + m.uuid, cpSig(c), "", () => cpRow(c)]);
   });
   if (!want.length) {
     const note = !tr.loaded ? "Loading…" : running ? "Starting…" : "Nothing here yet.";
-    want.push(["note", note, () => h("p.note", { text: note })]);
+    want.push(["note", note, "", () => h("p.note", { text: note })]);
   }
   reconcile(p.list, p.nodes, want);
   const hl = highlights(id);
@@ -148,20 +236,23 @@ export function render(id) {
   tail(p, id, t, tr, cps.get(""));
 }
 
-/** Makes `parent`'s children match `want` ([key, sig, make]): a node is
- * kept while its signature holds, so unchanged messages are never rebuilt. */
+/** Makes `parent`'s children match `want` ([key, what, how, make]): a node
+ * is kept while it shows the same `what` (a message, or a signature
+ * string) the same `how`, so unchanged messages are never rebuilt. */
 function reconcile(parent, nodes, want) {
   const keep = new Map();
   let cur = parent.firstChild;
-  for (const [key, sig, make] of want) {
+  for (const [key, what, how, make] of want) {
     let n = nodes.get(key);
-    if (!n || n._sig !== sig) {
+    if (!n || n._how !== how || !shows(n, what)) {
       if (n) {
         if (n === cur) cur = n.nextSibling;
         n.remove();
       }
       n = make();
-      n._sig = sig;
+      n._key = key;
+      n._what = what;
+      n._how = how;
     }
     keep.set(key, n);
     if (n === cur) cur = cur.nextSibling;
@@ -174,6 +265,17 @@ function reconcile(parent, nodes, want) {
   }
   nodes.clear();
   for (const [k, n] of keep) nodes.set(k, n);
+}
+
+/** Whether node `n` shows `what`. Usually the very same message; a copy
+ * that says the same (a transcript loaded again) is taken over, so the
+ * next check is by identity again. */
+function shows(n, what) {
+  const was = n._what;
+  if (was === what) return true;
+  if (typeof what !== "object" || was.role !== what.role || (was.html ?? was.markdown) !== (what.html ?? what.markdown)) return false;
+  n._what = what;
+  return true;
 }
 
 /** Streaming blocks: plain text, appended as it arrives, until their
@@ -201,11 +303,20 @@ export function renderLive(id) {
   }
   for (const l of live) {
     let n = p.lives.get(l.id);
+    // Not the block it was drawn from: its text was replaced (a Streaming
+    // event brought the start it lacked), so it is drawn again.
+    if (n && n._l !== l) {
+      const again = liveNode(l.kind);
+      n.replaceWith(again);
+      n = again;
+      p.lives.set(l.id, n);
+    }
     if (!n) {
       n = liveNode(l.kind);
       p.lives.set(l.id, n);
       p.live.append(n);
     }
+    n._l = l;
     n._set(l.text);
   }
   // Sent mid-turn, it waits for that turn to end: what still streams is
@@ -224,11 +335,22 @@ function liveNode(kind) {
     };
     return n;
   }
-  const t = document.createTextNode("");
-  const n = h("div.msg.asst", null, h("div.md.stream", null, h("p", null, t)));
-  let len = 0;
+  // A block per line, each ending with its line break: drawn as one text
+  // would be, but new words lay out only the last line again.
+  const md = h("div.md.stream");
+  let t;
+  const line = () => md.append(h("p", null, (t = document.createTextNode(""))));
+  line();
+  let len = 0; // characters of the text shown
+  const n = h("div.msg.asst", null, md);
   n._set = (text) => {
-    if (text.length > len) t.appendData(text.slice(len));
+    if (text.length <= len) return;
+    for (let i = text.indexOf("\n", len); i >= 0; i = text.indexOf("\n", len)) {
+      t.appendData(text.slice(len, i + 1));
+      len = i + 1;
+      line();
+    }
+    t.appendData(text.slice(len));
     len = text.length;
   };
   return n;

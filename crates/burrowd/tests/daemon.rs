@@ -241,6 +241,19 @@ impl Client {
                     .or_default()
                     .extend(messages.iter().cloned());
             }
+            ServerEvent::TranscriptTail {
+                thread,
+                from,
+                messages,
+            } => {
+                let t = self
+                    .transcripts
+                    .get_mut(thread)
+                    .expect("tail of an open transcript");
+                assert!(t.len() >= *from as usize, "tail past the end");
+                t.truncate(*from as usize);
+                t.extend(messages.iter().cloned());
+            }
             ServerEvent::TurnComplete { thread, is_error } => {
                 self.turns
                     .entry(thread.clone())
@@ -284,6 +297,16 @@ impl Client {
         self.request(ClientMsg::CloseThread { thread: "-".into() })
             .await;
         self.transcripts.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Every event that arrives within `window`.
+    async fn events_during(&mut self, window: Duration) -> Vec<ServerEvent> {
+        let mut got: Vec<ServerEvent> = self.pending.drain(..).collect();
+        let end = tokio::time::Instant::now() + window;
+        while let Ok(ev) = tokio::time::timeout_at(end, self.recv()).await {
+            got.push(ev);
+        }
+        got
     }
 
     async fn pending_permission(&mut self, id: &str) -> burrow_protocol::PermissionRequest {
@@ -350,6 +373,85 @@ async fn token_is_required() {
     assert!(tokio_tungstenite::connect_async(url).await.is_err());
     let url = format!("ws://{}/ws", h.addr);
     assert!(tokio_tungstenite::connect_async(url).await.is_err());
+}
+
+/// Kills a child process (by its PID) when dropped.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `burrowd serve` stopped with SIGTERM (or Ctrl-C) closes each WebSocket
+/// with a Close frame (1001, going away) and exits cleanly, so clients can
+/// tell a restart from a network failure.
+#[tokio::test]
+async fn sigterm_closes_connections_cleanly() {
+    use std::io::BufRead;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("claude/projects")).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_burrowd"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--no-mcp"])
+        .env("BURROW_DATA_DIR", tmp.path().join("data"))
+        .env(
+            "BURROW_CLAUDE_BIN",
+            burrow_adapter::testing::fake_claude_bin(),
+        )
+        .env("CLAUDE_CONFIG_DIR", tmp.path().join("claude"))
+        .env("RUST_LOG", "burrowd=info")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+    let child = KillOnDrop(child);
+    // The first run prints the URL with its token.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            if let Some(i) = line.find("http://") {
+                let _ = tx.send(line[i + "http://".len()..].trim().to_string());
+            }
+        }
+    });
+    let url = loop {
+        let line = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        if line.contains("token=") {
+            break line;
+        }
+    };
+    let (host, token) = url.split_once("/?token=").unwrap();
+    let ws_url = format!("ws://{host}/ws?token={token}");
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url).await.unwrap();
+    // The Snapshot: the connection runs.
+    assert!(matches!(ws.next().await, Some(Ok(Ws::Text(_)))));
+    let pid = child.0.id().to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let close = loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+            Ok(Some(Ok(Ws::Close(frame)))) => break frame,
+            Ok(Some(Ok(_))) => continue,
+            other => panic!("no Close frame: {other:?}"),
+        }
+    };
+    let code = close.map(|f| u16::from(f.code));
+    assert_eq!(code, Some(1001));
+    let mut child = child;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(std::time::Instant::now() < deadline, "still running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(status.success(), "{status:?}");
 }
 
 #[tokio::test]
@@ -670,6 +772,14 @@ async fn checkpoint_branches_keep_the_parent() {
     .await;
     c.wait_thread(&root, |t| t.state == ThreadState::Running)
         .await;
+    // Asked mid-turn, once claude has recorded the prompt (for before that,
+    // see a_checkpoint_right_after_a_message_follows_its_turn).
+    while !c.transcripts[&root]
+        .iter()
+        .any(|m| m.role == Role::User && m.markdown == "third [[slow]]")
+    {
+        c.recv().await;
+    }
     let late = c
         .ack_thread(ClientMsg::Checkpoint {
             parent: root.clone(),
@@ -677,21 +787,88 @@ async fn checkpoint_branches_keep_the_parent() {
             text: "after three".into(),
         })
         .await;
-    assert!(
-        h.daemon
-            .thread(&late)
-            .unwrap()
-            .anchor
-            .unwrap()
-            .fork_at_uuid
-            .is_none()
-    );
+    let waiting = h.daemon.thread(&late).unwrap().anchor.unwrap();
+    assert!(waiting.fork_at_uuid.is_none(), "{waiting:?}");
     assert!(!c.wait_turn(&root).await);
     c.wait_thread(&late, |t| t.anchor.as_ref().unwrap().fork_at_uuid.is_some())
         .await;
     assert!(!c.wait_turn(&late).await);
     let m = c.open(&late).await;
     assert!(assistant_text(&m)[0].contains("I see 4 user texts"));
+    // Anchored in the turn's reply, which ended while it waited.
+    let parent = c.open(&root).await;
+    let third_reply = parent
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant && m.kind == MessageKind::Text);
+    assert_eq!(
+        h.daemon.thread(&late).unwrap().anchor.unwrap().message_uuid,
+        third_reply.unwrap().uuid
+    );
+}
+
+/// "Branch from here" right after sending a message: `claude` has not
+/// recorded that message yet, so the parent's transcript still ends with
+/// the turn before. The branch must still start after the turn the message
+/// starts, as it does once that turn shows.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checkpoint_right_after_a_message_follows_its_turn() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[reply:One.]]", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    let pid = live_settings(&mut c, &root).await["pid"].clone();
+    // Holds claude still, so that it records the message only once the
+    // branch has been asked for.
+    let signal = |sig: &str| {
+        let sent = std::process::Command::new("kill")
+            .args([sig, pid.as_str()])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "kill {sig} {pid}");
+    };
+    signal("-STOP");
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "third [[reply:Three.]]".into(),
+    })
+    .await;
+    let late = c
+        .ack_thread(ClientMsg::Checkpoint {
+            parent: root.clone(),
+            at: None,
+            text: "after three".into(),
+        })
+        .await;
+    let recorded = c.open(&root).await;
+    signal("-CONT");
+    assert!(
+        !recorded.iter().any(|m| m.markdown.starts_with("third")),
+        "claude recorded the message before the branch was asked for"
+    );
+    let waiting = h.daemon.thread(&late).unwrap().anchor.unwrap();
+    assert!(waiting.fork_at_uuid.is_none(), "{waiting:?}");
+
+    assert!(!c.wait_turn(&root).await);
+    c.wait_thread(&late, |t| t.anchor.as_ref().unwrap().fork_at_uuid.is_some())
+        .await;
+    assert!(!c.wait_turn(&late).await);
+    let m = c.open(&late).await;
+    let reply = assistant_text(&m)[0];
+    assert!(reply.contains("I see 4 user texts"), "{reply}");
+    assert!(reply.contains("third [[reply:Three.]]"), "{reply}");
+    // Its anchor, unknown while it waited, is in that turn.
+    assert!(waiting.message_uuid.is_empty(), "{waiting:?}");
+    let parent = c.open(&root).await;
+    let three = parent.iter().find(|m| m.markdown == "Three.").unwrap();
+    let anchor = h.daemon.thread(&late).unwrap().anchor.unwrap();
+    assert_eq!(anchor.message_uuid, three.uuid);
+    assert_eq!(
+        assistant_text(&parent).last(),
+        Some(&"Three."),
+        "the parent goes on"
+    );
 }
 
 #[tokio::test]
@@ -750,12 +927,14 @@ async fn permission_deny_and_api_error() {
     c.wait_thread(&root, |t| t.state == ThreadState::Idle && t.error.is_none())
         .await;
 
-    // Crash → error with stderr.
+    // Crash → error with stderr, and the turn ends (clients drop what it
+    // streamed).
     c.request(ClientMsg::SendMessage {
         thread: root.clone(),
         text: "[[crash]]".into(),
     })
     .await;
+    assert!(c.wait_turn(&root).await, "a crash ends the turn as failed");
     let t = c
         .wait_thread(&root, |t| t.state == ThreadState::Error)
         .await;
@@ -1806,6 +1985,871 @@ async fn mirrors_claude_code_sessions() {
     outside_turn(&h, &d, false, "not mirrored").await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(count(&h, &d), 0);
+}
+
+/// A mirrored session whose file Claude Code deleted (its cleanup of old
+/// sessions) says so instead of opening empty, until the file is back.
+#[tokio::test]
+async fn a_deleted_mirrored_session_says_so() {
+    let h = Harness::with_config(|c| c.mirror_sessions = true).await;
+    let mut c = h.client().await;
+    let a = uuid::Uuid::new_v4().to_string();
+    outside_turn(&h, &a, false, "outside [[reply:Answer A.]]").await;
+    wait_session(&mut c, &a, |_| true).await;
+    let file = session_file(&h, &a);
+    let saved = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let t = wait_session(&mut c, &a, |t| t.state == ThreadState::Error).await;
+    assert!(t.error.unwrap().contains("no longer has this session"));
+    std::fs::write(&file, saved).unwrap();
+    let t = wait_session(&mut c, &a, |t| t.state == ThreadState::Idle).await;
+    assert_eq!(t.error, None);
+}
+
+/// Records the files any process opens under a directory.
+struct SessionOpens {
+    opened: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    _watcher: notify::RecommendedWatcher,
+}
+
+fn is_session_file(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|e| e == "jsonl")
+}
+
+impl SessionOpens {
+    fn watch(dir: &std::path::Path) -> Self {
+        use notify::Watcher;
+        use notify::event::{AccessKind, EventKind};
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = opened.clone();
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res
+                && matches!(ev.kind, EventKind::Access(AccessKind::Open(_)))
+            {
+                seen.lock().unwrap().extend(ev.paths);
+            }
+        })
+        .unwrap();
+        watcher
+            .watch(dir, notify::RecursiveMode::Recursive)
+            .unwrap();
+        SessionOpens {
+            opened,
+            _watcher: watcher,
+        }
+    }
+
+    /// Session file opens since the last call.
+    fn take(&self) -> usize {
+        self.take_until_now(None).len()
+    }
+
+    /// The session files opened since the last call. With `marker` (a file
+    /// in a watched dir that neither the daemon nor this counts as a
+    /// session) it first opens that file and waits until the open is seen:
+    /// inotify reports events in order, so every earlier open was seen too.
+    fn take_until_now(&self, marker: Option<&std::path::Path>) -> Vec<PathBuf> {
+        if let Some(m) = marker {
+            std::fs::write(m, "").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !self.opened.lock().unwrap().iter().any(|p| p == m) {
+                assert!(std::time::Instant::now() < deadline, "marker open not seen");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        std::mem::take(&mut *self.opened.lock().unwrap())
+            .into_iter()
+            .filter(|p| is_session_file(p))
+            .collect()
+    }
+}
+
+/// The daemon's own reads of a session file must not count as changes:
+/// that made it re-read an open thread's file every 150 ms, forever.
+#[tokio::test]
+async fn a_changed_session_is_read_once() {
+    let h = Harness::with_config(|c| c.mirror_sessions = true).await;
+    let mut c = h.client().await;
+    let a = uuid::Uuid::new_v4().to_string();
+    outside_turn(&h, &a, false, "first outside [[reply:Answer A.]]").await;
+    let mirrored = wait_session(&mut c, &a, |_| true).await.id;
+    let native = new_root(&mut c, &h, "native [[reply:Native.]]", "auto").await;
+    c.wait_turn(&native).await;
+    c.open(&native).await;
+    let before = c.open(&mirrored).await.len();
+    let opens = SessionOpens::watch(&h.claude_dir.join("projects"));
+
+    // Continued in Claude Code: the open transcript follows...
+    outside_turn(&h, &a, true, "second outside [[reply:Answer B.]]").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while c.transcripts[&mirrored].len() <= before {
+        assert!(tokio::time::Instant::now() < deadline, "not refreshed");
+        c.recv().await;
+    }
+    // ...and once the refresh and the mirror sync are done, nothing reads
+    // the files again or sends anything.
+    c.events_during(Duration::from_millis(1500)).await;
+    assert!(opens.take() > 0, "the change was read");
+    let late = c.events_during(Duration::from_secs(1)).await;
+    assert!(late.is_empty(), "{late:?}");
+    assert_eq!(opens.take(), 0, "session files read again without a change");
+}
+
+/// One answered prompt of a synthetic Claude Code session, as JSONL lines.
+/// `n` numbers the turn: its uuids are `u<n>` and `a<n>`, its minute `n`
+/// (after 10:00).
+fn session_turn(sid: &str, cwd: &str, n: u32, parent: Option<&str>, prompt: &str) -> String {
+    let (hour, minute) = (10 + n / 60, n % 60);
+    let rec = |kind: &str, uuid: String, parent: Option<String>, message: serde_json::Value| {
+        serde_json::json!({
+            "parentUuid": parent,
+            "isSidechain": false,
+            "cwd": cwd,
+            "sessionId": sid,
+            "type": kind,
+            "uuid": uuid,
+            "timestamp": format!("2026-11-30T{hour:02}:{minute:02}:00.000Z"),
+            "message": message,
+        })
+        .to_string()
+    };
+    let user = rec(
+        "user",
+        format!("u{n}"),
+        parent.map(str::to_string),
+        serde_json::json!({"role": "user", "content": prompt}),
+    );
+    let reply = rec(
+        "assistant",
+        format!("a{n}"),
+        Some(format!("u{n}")),
+        serde_json::json!({
+            "id": format!("msg{n}"),
+            "role": "assistant",
+            "content": [{"type": "text", "text": format!("Reply {n}.")}],
+        }),
+    );
+    format!("{user}\n{reply}\n")
+}
+
+/// Starts a daemon on `cfg` and runs `f` with it, on a runtime of its own.
+/// Dropping the runtime at the end stops the daemon, its watcher included,
+/// as the end of the process would.
+fn with_daemon<T>(cfg: DaemonConfig, f: impl AsyncFnOnce(&Daemon) -> T) -> T {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let d = Daemon::start(cfg).await.unwrap();
+        f(&d).await
+    })
+}
+
+/// Waits until `pred` holds for the daemon's mirrored threads, and returns
+/// them by session id.
+async fn mirrored(d: &Daemon, pred: impl Fn(&[Thread]) -> bool) -> Vec<Thread> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut threads: Vec<Thread> = d
+            .snapshot_threads()
+            .into_iter()
+            .filter(|t| t.imported)
+            .collect();
+        threads.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        if pred(&threads) {
+            return threads;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{threads:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// (session id, cwd, title, updated_at, message_count) by session id.
+type Listed = Vec<(String, String, String, i64, u32)>;
+
+/// The import list, as the summaries it was made from.
+async fn importable(d: &Daemon) -> Listed {
+    let mut out: Listed = d
+        .list_importable()
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|p| p.sessions)
+        .map(|s| (s.session_id, s.cwd, s.title, s.updated_at, s.message_count))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Session summaries are stored: a restart reads only the session files
+/// that changed while burrowd was down, and shows the same threads.
+#[test]
+fn a_restart_reads_only_the_sessions_that_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let claude_dir = tmp.path().join("claude");
+    let projects = claude_dir.join("projects");
+    let (one, two) = ("/work/one", "/work/two");
+    let write = |cwd: &str, sid: &str, body: &str| {
+        let dir = projects.join(burrow_adapter::claude::cwd_slug(cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{sid}.jsonl"));
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let mut ids: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    ids.sort();
+    let (a, b, c) = (&ids[0], &ids[1], &ids[2]);
+    write(one, a, &session_turn(a, one, 1, None, "Alpha question"));
+    let two_turns = session_turn(b, one, 2, None, "Beta question")
+        + &session_turn(b, one, 3, Some("a2"), "Beta again");
+    write(one, b, &two_turns);
+    let changed = write(two, c, &session_turn(c, two, 4, None, "Gamma question"));
+    let config = || {
+        let mut cfg = daemon_config(data_dir.clone(), claude_dir.clone());
+        cfg.mirror_sessions = true;
+        cfg
+    };
+
+    let (threads, listed) = with_daemon(config(), async |d| {
+        let threads = mirrored(d, |t| t.len() == 3).await;
+        (threads, importable(d).await)
+    });
+    assert_eq!(listed[1].2, "Beta question");
+    assert_eq!(listed[1].4, 2);
+
+    // While burrowd is down, one session goes on and is renamed.
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&changed)
+            .unwrap();
+        write!(
+            f,
+            "{}",
+            session_turn(c, two, 5, Some("a4"), "Gamma follow-up")
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"custom-title","customTitle":"Gamma renamed","sessionId":"{c}"}}"#
+        )
+        .unwrap();
+    }
+    let opens = SessionOpens::watch(&projects);
+    let marker = projects
+        .join(burrow_adapter::claude::cwd_slug(one))
+        .join("marker.txt");
+
+    let (threads2, listed2) = with_daemon(config(), async |d| {
+        // The startup sync is done once the changed session's thread moved.
+        let threads = mirrored(d, |t| {
+            t.len() == 3 && t[2].updated_at > threads[2].updated_at
+        })
+        .await;
+        (threads, importable(d).await)
+    });
+    // Only the changed file was read.
+    assert_eq!(
+        opens.take_until_now(Some(&marker)),
+        std::slice::from_ref(&changed)
+    );
+    // The same threads, the changed one moved up.
+    let key = |t: &Thread| (t.id.clone(), t.session_id.clone(), t.created_at);
+    assert_eq!(
+        threads.iter().map(key).collect::<Vec<_>>(),
+        threads2.iter().map(key).collect::<Vec<_>>()
+    );
+    assert_eq!(threads[..2], threads2[..2]);
+    // The same summaries for the unchanged sessions; the changed one's are
+    // new, and all of them equal a fresh read of the files.
+    assert_eq!(listed[..2], listed2[..2]);
+    assert_eq!(listed2[2].2, "Gamma renamed");
+    assert_eq!(listed2[2].4, 2);
+    let fresh = burrow_adapter::claude::ClaudeAdapter::new(config().claude);
+    let mut fresh: Listed = fresh
+        .scan_sessions()
+        .into_iter()
+        .map(|s| (s.session_id, s.cwd, s.title, s.updated_at, s.message_count))
+        .collect();
+    fresh.sort();
+    assert_eq!(listed2, fresh);
+
+    // The second run stored what it read: a third reads nothing.
+    let opens = SessionOpens::watch(&projects);
+    let listed3 = with_daemon(config(), async |d| importable(d).await);
+    assert_eq!(opens.take_until_now(Some(&marker)), Vec::<PathBuf>::new());
+    assert_eq!(listed3, fresh);
+}
+
+/// Transcript events reach only the connections that have the thread open;
+/// the daemon keeps its copy of a transcript only while one does.
+#[tokio::test]
+async fn transcript_updates_reach_only_connections_with_the_thread_open() {
+    let is_transcript_event = |e: &ServerEvent| {
+        matches!(
+            e,
+            ServerEvent::Transcript { .. }
+                | ServerEvent::MessagesAppended { .. }
+                | ServerEvent::TranscriptTail { .. }
+        )
+    };
+    let h = Harness::new().await;
+    let mut a = h.client().await;
+    let mut b = h.client().await;
+    let root = new_root(&mut a, &h, "first [[reply:One.]]", "auto").await;
+    assert!(!a.wait_turn(&root).await);
+    assert_eq!(h.daemon.open_transcripts(), 0, "nobody opened it yet");
+    a.open(&root).await;
+    assert_eq!(h.daemon.open_transcripts(), 1);
+    // Closing a thread it doesn't have open is harmless (the web client's
+    // heartbeat closes "-").
+    for t in [root.as_str(), "-"] {
+        assert!(matches!(
+            b.request(ClientMsg::CloseThread { thread: t.into() }).await,
+            ServerEvent::Ack { .. }
+        ));
+    }
+    assert_eq!(h.daemon.open_transcripts(), 1);
+
+    a.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "second [[reply:Two.]]".into(),
+    })
+    .await;
+    assert!(!a.wait_turn(&root).await);
+    assert!(assistant_text(&a.transcripts[&root]).contains(&"Two."));
+    // b saw both turns end, but none of the transcript updates.
+    assert!(!b.wait_turn(&root).await);
+    assert!(!b.wait_turn(&root).await);
+    assert!(
+        b.seen
+            .iter()
+            .any(|e| matches!(e, ServerEvent::Delta { thread, .. } if *thread == root)),
+        "deltas still reach every connection"
+    );
+    assert!(!b.seen.iter().any(is_transcript_event), "{:?}", b.seen);
+
+    // b opens it, a closes it: now only b follows it.
+    b.open(&root).await;
+    a.request(ClientMsg::CloseThread {
+        thread: root.clone(),
+    })
+    .await;
+    assert_eq!(h.daemon.open_transcripts(), 1);
+    let closed_at = a.seen.len();
+    b.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "third [[reply:Three.]]".into(),
+    })
+    .await;
+    assert!(!b.wait_turn(&root).await);
+    assert!(!a.wait_turn(&root).await);
+    assert!(!a.seen[closed_at..].iter().any(is_transcript_event));
+    let followed = b.transcripts[&root].clone();
+    assert!(assistant_text(&followed).contains(&"Three."));
+    assert_eq!(
+        followed,
+        b.open(&root).await,
+        "updates add up to a fresh copy"
+    );
+
+    // A connection that goes away closes what it had open.
+    drop(b);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while h.daemon.open_transcripts() > 0 {
+        assert!(tokio::time::Instant::now() < deadline, "copy kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// When the end of a transcript changes (a reply redone), connections get
+/// only the new end; a transcript that changes from its start comes whole.
+#[tokio::test]
+async fn a_rewritten_end_sends_only_the_new_tail() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[reply:One.]]", "auto").await;
+    c.wait_turn(&root).await;
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "second [[reply:Two.]]".into(),
+    })
+    .await;
+    c.wait_turn(&root).await;
+    let old = c.open(&root).await;
+    let file = session_file(&h, &h.daemon.thread(&root).unwrap().session_id);
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let append = |rec: serde_json::Value| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(f, "{rec}").unwrap();
+    };
+
+    // The last reply, redone: a sibling record with other text.
+    let mut redo = records
+        .iter()
+        .rev()
+        .find(|r| r["type"] == "assistant")
+        .unwrap()
+        .clone();
+    redo["uuid"] = uuid::Uuid::new_v4().to_string().into();
+    redo["message"]["id"] = "msg_redo".into();
+    redo["message"]["content"][0]["text"] = "Two, again.".into();
+    append(redo);
+    let ev = c
+        .wait_for(|e| matches!(e, ServerEvent::TranscriptTail { thread, .. } if *thread == root))
+        .await;
+    let ServerEvent::TranscriptTail { from, messages, .. } = ev else {
+        unreachable!()
+    };
+    let from = from as usize;
+    assert!(0 < from && from < old.len(), "{from} of {}", old.len());
+    assert_eq!(assistant_text(&messages), ["Two, again."]);
+    let followed = c.transcripts[&root].clone();
+    assert_eq!(followed[..from], old[..from]);
+    assert_eq!(followed, c.open(&root).await);
+
+    // A new first record: nothing in common, the whole transcript.
+    let mut restart = records
+        .iter()
+        .find(|r| r["type"] == "user")
+        .unwrap()
+        .clone();
+    restart["uuid"] = uuid::Uuid::new_v4().to_string().into();
+    restart["parentUuid"] = serde_json::Value::Null;
+    restart["message"]["content"] = "Starting over".into();
+    append(restart);
+    let ev = c
+        .wait_for(|e| {
+            matches!(e, ServerEvent::Transcript { thread, messages }
+                | ServerEvent::TranscriptTail { thread, messages, .. }
+                if *thread == root && messages.iter().any(|m| m.markdown == "Starting over"))
+        })
+        .await;
+    let ServerEvent::Transcript { messages, .. } = ev else {
+        panic!("expected a whole transcript, got {ev:?}")
+    };
+    assert_eq!(messages.len(), 1, "{messages:?}");
+}
+
+/// Appends `text` to a session file, as Claude Code does.
+fn append(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+/// A mirrored session written to while its first viewer's open reads it:
+/// the open copy still gets what that read missed, with no further write.
+#[tokio::test]
+async fn a_write_during_the_first_open_reaches_the_open_copy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let h = Harness::with_config(|c| c.mirror_sessions = true).await;
+    let mut c = h.client().await;
+    // A long session, so that reading it takes a while.
+    let cwd = h.cwd();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let dir = h
+        .claude_dir
+        .join("projects")
+        .join(burrow_adapter::claude::cwd_slug(&cwd));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{sid}.jsonl"));
+    let turns = 1500;
+    let filler = "lorem ipsum dolor sit amet ".repeat(20);
+    let body: String = (1..=turns)
+        .map(|n| {
+            let parent = (n > 1).then(|| format!("a{}", n - 1));
+            let prompt = format!("Question {n}: {filler}");
+            session_turn(&sid, &cwd, n, parent.as_deref(), &prompt)
+        })
+        .collect();
+    std::fs::write(&file, body).unwrap();
+    let id = wait_session(&mut c, &sid, |_| true).await.id;
+
+    // As soon as the daemon opens the file to read it, Claude Code goes on.
+    let more = session_turn(
+        &sid,
+        &cwd,
+        turns + 1,
+        Some(&format!("a{turns}")),
+        "Asked during the open",
+    );
+    let appended = std::sync::Arc::new(AtomicBool::new(false));
+    let _watcher = {
+        use notify::Watcher;
+        use notify::event::{AccessKind, EventKind};
+        let (file, appended) = (file.clone(), appended.clone());
+        let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res
+                && matches!(ev.kind, EventKind::Access(AccessKind::Open(_)))
+                && ev.paths.contains(&file)
+                && !appended.swap(true, Ordering::SeqCst)
+            {
+                append(&file, &more);
+            }
+        })
+        .unwrap();
+        w.watch(&dir, notify::RecursiveMode::NonRecursive).unwrap();
+        w
+    };
+    let reply = c.open(&id).await.len();
+    assert!(
+        appended.load(Ordering::SeqCst),
+        "the daemon's open not seen"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !c.transcripts[&id]
+        .iter()
+        .any(|m| m.markdown == "Asked during the open")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the open copy missed the write (it has {} messages, the reply had {reply})",
+            c.transcripts[&id].len()
+        );
+        let _ = tokio::time::timeout_at(deadline, c.recv()).await;
+    }
+}
+
+/// Puts the current dir back when dropped.
+struct CurrentDir(PathBuf);
+
+impl Drop for CurrentDir {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+/// `CLAUDE_CONFIG_DIR` may be relative (to burrowd's cwd): changes in it
+/// still reach the daemon, and the sessions Burrow runs (in their own cwd)
+/// are written there too.
+#[tokio::test]
+async fn a_relative_claude_dir_is_watched() {
+    let cwd = "/work/rel";
+    let write = |claude_dir: &std::path::Path, n: u32| {
+        let dir = claude_dir
+            .join("projects")
+            .join(burrow_adapter::claude::cwd_slug(cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let prompt = format!("Question {n}");
+        let body = session_turn(&sid, cwd, n, None, &prompt);
+        std::fs::write(dir.join(format!("{sid}.jsonl")), body).unwrap();
+    };
+    // Every other test uses absolute paths only.
+    let _back = CurrentDir(std::env::current_dir().unwrap());
+    let h = Harness::with_config(|c| {
+        c.mirror_sessions = true;
+        let abs = c.claude.config_dir.take().unwrap();
+        // Found by the startup sync: once it shows, that sync is done.
+        write(&abs, 1);
+        // The same dir, relative to the current dir.
+        std::env::set_current_dir(abs.parent().unwrap()).unwrap();
+        c.claude.config_dir = Some(PathBuf::from("claude"));
+    })
+    .await;
+    mirrored(&h.daemon, |t| t.len() == 1).await;
+    // Written now, it can only be found through the watcher.
+    write(&h.claude_dir, 2);
+    mirrored(&h.daemon, |t| t.len() == 2).await;
+    // A session Burrow runs.
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "hi [[reply:Hello from claude.]]", "auto").await;
+    c.wait_turn(&root).await;
+    let msgs = c.open(&root).await;
+    assert_eq!(assistant_text(&msgs), ["Hello from claude."]);
+    assert!(
+        !h.cwd.join("claude").exists(),
+        "written under the session's cwd"
+    );
+}
+
+/// Renames made while burrowd is down: Claude Code's is followed, while one
+/// made in Burrow before stays, even though the session went on meanwhile.
+#[test]
+fn renames_made_while_burrowd_is_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let claude_dir = tmp.path().join("claude");
+    let cwd = "/work/one";
+    let dir = claude_dir
+        .join("projects")
+        .join(burrow_adapter::claude::cwd_slug(cwd));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ids: Vec<String> = (0..2).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    ids.sort();
+    let (a, b) = (&ids[0], &ids[1]);
+    let file = |sid: &str| dir.join(format!("{sid}.jsonl"));
+    std::fs::write(file(a), session_turn(a, cwd, 1, None, "Alpha question")).unwrap();
+    std::fs::write(file(b), session_turn(b, cwd, 2, None, "Beta question")).unwrap();
+    let config = || {
+        let mut cfg = daemon_config(data_dir.clone(), claude_dir.clone());
+        cfg.mirror_sessions = true;
+        cfg
+    };
+
+    with_daemon(config(), async |d| {
+        let threads = mirrored(d, |t| t.len() == 2).await;
+        let rename = ClientMsg::SetTitle {
+            thread: threads[1].id.clone(),
+            title: "Renamed in Burrow".into(),
+        };
+        let mut none = d.subscriptions();
+        d.handle(
+            ClientEnvelope {
+                req: None,
+                msg: rename,
+            },
+            &mut none,
+        )
+        .await;
+    });
+
+    // While burrowd is down, a is renamed in Claude Code and b goes on.
+    let title = serde_json::json!({
+        "type": "custom-title",
+        "customTitle": "Renamed in Claude Code",
+        "sessionId": a,
+    });
+    append(&file(a), &format!("{title}\n"));
+    append(&file(b), &session_turn(b, cwd, 3, Some("a2"), "Beta again"));
+
+    let threads = with_daemon(config(), async |d| {
+        // At least one sync has run since the start once this returns.
+        d.sync_sessions().await.unwrap();
+        mirrored(d, |t| t.len() == 2).await
+    });
+    let titles: Vec<_> = threads.iter().map(|t| t.title.as_deref()).collect();
+    assert_eq!(
+        titles,
+        [Some("Renamed in Claude Code"), Some("Renamed in Burrow")]
+    );
+}
+
+/// A connection too slow to keep up gets a fresh Snapshot, then only what
+/// happens after it: the older events still on the bus are in it already.
+#[tokio::test]
+async fn a_lagging_connection_gets_nothing_older_than_its_resync() {
+    let h = Harness::new().await;
+    let mut slow = h.client().await;
+    let mut none = h.daemon.subscriptions();
+    let set = |key: &str, value: String| ClientEnvelope {
+        req: None,
+        msg: ClientMsg::SetSetting {
+            key: key.into(),
+            value,
+        },
+    };
+    // A message larger than the socket buffers, which `slow` doesn't read
+    // yet, holds up its connection...
+    h.daemon
+        .handle(set("zz_big", "x".repeat(8 << 20)), &mut none)
+        .await;
+    h.daemon
+        .handle(set("zz_big", String::new()), &mut none)
+        .await;
+    // ...while more events than the bus keeps go by.
+    for i in 0..5000 {
+        h.daemon.handle(set("zz", i.to_string()), &mut none).await;
+    }
+    let zz = |settings: &[(String, String)]| {
+        settings
+            .iter()
+            .find(|(k, _)| k == "zz")
+            .map_or(-1, |(_, v)| v.parse::<i64>().unwrap())
+    };
+    let resynced = loop {
+        if let ServerEvent::Snapshot { settings, .. } = slow.recv().await {
+            break zz(&settings);
+        }
+    };
+    let older: Vec<i64> = slow
+        .events_during(Duration::from_millis(500))
+        .await
+        .iter()
+        .filter_map(|e| match e {
+            ServerEvent::Settings { settings } => Some(zz(settings)),
+            _ => None,
+        })
+        .filter(|&v| v < resynced)
+        .collect();
+    assert!(
+        older.is_empty(),
+        "{} events older than the Snapshot ({resynced}) after it: {:?}…",
+        older.len(),
+        &older[..older.len().min(5)]
+    );
+}
+
+/// A connection that opens a thread while a reply streams (a client that
+/// reconnected mid-reply) gets the block so far, then its deltas: the whole
+/// reply, not one that starts mid-sentence.
+#[tokio::test]
+async fn a_thread_opened_mid_reply_gets_the_block_so_far() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "go [[reply:Ready.]]", "auto").await;
+    c.wait_turn(&root).await;
+    c.request(ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: "[[slow]]".into(),
+    })
+    .await;
+    // A few words in, another client opens the thread.
+    let mut words = 0;
+    while words < 5 {
+        if let ServerEvent::Delta { thread, .. } = c.recv().await
+            && thread == root
+        {
+            words += 1;
+        }
+    }
+    let mut late = h.client().await;
+    late.send(ClientMsg::OpenThread {
+        thread: root.clone(),
+    })
+    .await;
+    let mut streamed: std::collections::HashMap<String, String> = Default::default();
+    loop {
+        match late.recv().await {
+            ServerEvent::Streaming { thread, blocks } if thread == root => {
+                for b in blocks {
+                    streamed.insert(b.live_id, b.text);
+                }
+            }
+            ServerEvent::Delta {
+                thread,
+                live_id,
+                text,
+                ..
+            } if thread == root => streamed.entry(live_id).or_default().push_str(&text),
+            ServerEvent::TurnComplete { thread, .. } if thread == root => break,
+            _ => {}
+        }
+    }
+    let msgs = late.open(&root).await;
+    let reply = assistant_text(&msgs).last().unwrap().trim().to_string();
+    assert!(reply.starts_with("Fake reply"), "{reply:?}");
+    assert!(
+        streamed.values().any(|t| t.trim() == reply),
+        "streamed {streamed:?}, recorded {reply:?}"
+    );
+}
+
+/// A connection that lagged once is resynced once, although events keep
+/// coming while its resync reads and sends the transcripts it has open:
+/// it catches up with the bus first. After it, a thread it has open streams
+/// on, and no block its fresh copy holds streams again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lagging_connection_is_resynced_once_while_events_flow() {
+    let h = Harness::with_config(|c| c.mirror_sessions = true).await;
+    let mut none = h.daemon.subscriptions();
+    let mut slow = h.client().await;
+    // A long session it has open: a few MB to read and send.
+    let cwd = h.cwd();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let dir = h
+        .claude_dir
+        .join("projects")
+        .join(burrow_adapter::claude::cwd_slug(&cwd));
+    std::fs::create_dir_all(&dir).unwrap();
+    let filler = "lorem ipsum dolor sit amet ".repeat(20);
+    let body: String = (1..=3000)
+        .map(|n| {
+            let parent = (n > 1).then(|| format!("a{}", n - 1));
+            let prompt = format!("Question {n}: {filler}");
+            session_turn(&sid, &cwd, n, parent.as_deref(), &prompt)
+        })
+        .collect();
+    std::fs::write(dir.join(format!("{sid}.jsonl")), body).unwrap();
+    let x = wait_session(&mut slow, &sid, |_| true).await.id;
+    let y = new_root(&mut slow, &h, "y [[reply:Y one.]]", "auto").await;
+    slow.wait_turn(&y).await;
+    slow.open(&x).await;
+    slow.open(&y).await;
+    // It stops reading: a message larger than the socket buffers holds it
+    // up while more events than the bus keeps go by...
+    let set = |key: &str, value: String| ClientEnvelope {
+        req: None,
+        msg: ClientMsg::SetSetting {
+            key: key.into(),
+            value,
+        },
+    };
+    h.daemon
+        .handle(set("zz_big", "x".repeat(8 << 20)), &mut none)
+        .await;
+    h.daemon
+        .handle(set("zz_big", String::new()), &mut none)
+        .await;
+    for i in 0..5000 {
+        h.daemon.handle(set("zz", i.to_string()), &mut none).await;
+    }
+    // ...and y streams a reply meanwhile, and on after it reads again.
+    let send = ClientMsg::SendMessage {
+        thread: y.clone(),
+        text: "[[thinking]] [[slow]]".into(),
+    };
+    h.daemon
+        .handle(
+            ClientEnvelope {
+                req: None,
+                msg: send,
+            },
+            &mut none,
+        )
+        .await;
+    let (mut snapshots, mut deltas) = (0, 0);
+    let mut again = Vec::new();
+    loop {
+        match slow.recv().await {
+            ServerEvent::Snapshot { .. } => snapshots += 1,
+            ServerEvent::Delta {
+                thread, live_id, ..
+            }
+            | ServerEvent::MessageComplete { thread, live_id }
+                if thread == y =>
+            {
+                deltas += 1;
+                let held = slow.transcripts[&y].iter().any(|m| {
+                    m.api_id
+                        .as_ref()
+                        .zip(m.block_index)
+                        .is_some_and(|(a, i)| burrow_protocol::live_id(a, i) == live_id)
+                });
+                if held {
+                    again.push(live_id);
+                }
+            }
+            ServerEvent::TurnComplete { thread, .. } if thread == y => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        snapshots, 1,
+        "resynced {snapshots} times after lagging once"
+    );
+    assert!(deltas > 0, "y's reply didn't stream after the resync");
+    assert!(
+        again.is_empty(),
+        "blocks streamed after their record: {again:?}"
+    );
 }
 
 /// `BURROW_REAL_CLAUDE=mock`: the daemon drives the real `claude` binary

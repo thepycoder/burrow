@@ -19,13 +19,14 @@ mod ui;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::time::Duration;
 
 use burrow_client::nav::{Nav, Target};
 use burrow_client::selection::{self, Selection};
-use burrow_client::{Cue, Model, Requests};
+use burrow_client::{Cue, Model, Requests, Transcript, view::Item};
 use burrow_protocol::{ClientMsg, ErrorCode, ServerEvent, ServerMsg, ThreadId, ThreadState};
 use rune::{AppSpec, Cx, El, Live, TextEdit, Tx};
 
@@ -86,8 +87,14 @@ pub struct State {
     pub status: String,
     /// Split layout: the parent shown left of the focused child (SPEC §6.1).
     pub split_parent: Option<ThreadId>,
+    /// Threads open on the daemon (OpenThread sent, no CloseThread since):
+    /// the focused thread and the split layout's parent.
+    pub opened: Vec<ThreadId>,
+    /// Threads closed lately whose transcripts are kept, most recent first,
+    /// so going back to one shows it at once (it is reloaded too).
+    pub recent: VecDeque<ThreadId>,
     /// Trees (and subtrees) opened with the disclosure toggle; collapsed by default.
-    pub expanded: HashSet<ThreadId>,
+    pub expanded: BTreeSet<ThreadId>,
     pub overlay: Option<Overlay>,
     /// Working directory typed in the New session page.
     pub path_edit: TextEdit,
@@ -110,7 +117,7 @@ pub struct State {
     pub font: String,
     /// Right-bar scroll offset, driven by the conversation's scroll (SPEC §6.6).
     pub bar_offset: Live<[f32; 2]>,
-    /// Phase (0..1) of the running-highlight pulse.
+    /// Phase (0..1) of the running-highlight pulse, in steps of 1/12.
     pub pulse: f32,
     /// Phone layout: the left drawer is open.
     pub drawer: bool,
@@ -146,6 +153,9 @@ pub struct State {
     pub pending_scroll: Option<(ThreadId, Option<ThreadId>)>,
     /// Set by the view: the window is narrow (phone layout).
     pub narrow: Cell<bool>,
+    /// Conversation items of the transcripts drawn lately, by transcript
+    /// revision (see [`State::items`]).
+    items: RefCell<Vec<(u64, Rc<[Item]>)>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub chime: chime::Chime,
     /// Dictation's recorder program, found at startup (`setup`); None hides
@@ -186,7 +196,9 @@ impl Default for State {
             left_open: true,
             status: "connecting…".into(),
             split_parent: None,
-            expanded: HashSet::new(),
+            opened: Vec::new(),
+            recent: VecDeque::new(),
+            expanded: BTreeSet::new(),
             overlay: None,
             path_edit: TextEdit::new(""),
             new_root: None,
@@ -217,6 +229,7 @@ impl Default for State {
             all_projects: HashSet::new(),
             pending_scroll: None,
             narrow: Cell::new(false),
+            items: RefCell::new(Vec::new()),
             #[cfg(not(target_arch = "wasm32"))]
             chime: chime::Chime::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -228,6 +241,12 @@ impl Default for State {
 }
 
 const FLASH: Duration = Duration::from_millis(1200);
+
+/// Transcripts kept after their thread leaves the screen (see `recent`).
+const RECENT: usize = 3;
+
+/// Item lists cached: one per conversation pane.
+const PANES: usize = 2;
 
 impl State {
     pub fn focused(&self) -> Option<&str> {
@@ -245,6 +264,15 @@ impl State {
             None => self.outbox.push(json),
         }
         req
+    }
+
+    /// Frames queued while disconnected went out on a connection that then
+    /// dropped before any of its messages were handled (or one was given
+    /// up): what they asked is answered on no connection. Comes before the
+    /// [`Self::disconnected`] of that connection.
+    pub fn answers_lost(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.dictation_answer_lost();
     }
 
     /// The connection to burrowd dropped (it reconnects by itself).
@@ -267,6 +295,11 @@ impl State {
 
     pub fn go(&mut self, t: Target, tx: &mut Tx) {
         for r in t.requests.clone() {
+            if let ClientMsg::OpenThread { thread } = &r
+                && !self.needs_open(thread)
+            {
+                continue;
+            }
             self.send(r);
         }
         if self.nav.focus.as_deref() != Some(t.focus.as_str()) || self.new_root.is_some() {
@@ -282,21 +315,81 @@ impl State {
         self.selection = None;
         self.drawer = false;
         self.split_parent = t.split_parent.clone();
-        if let Some(p) = &t.split_parent {
+        if let Some(p) = &t.split_parent
+            && self.needs_open(p)
+        {
             self.send(ClientMsg::OpenThread { thread: p.clone() });
         }
+        self.keep_open(
+            std::iter::once(t.focus.clone())
+                .chain(t.split_parent.clone())
+                .collect(),
+        );
         if let Some(child) = &t.scroll_to_highlight {
             self.flash = Some((child.clone(), rune::time::now()));
         }
-        let loaded = self.model.transcript(&t.focus).is_some_and(|x| x.loaded);
-        if loaded {
+        // A transcript kept from an earlier visit shows at once, and is
+        // scrolled again once its reload arrives.
+        let held = self.model.transcript(&t.focus);
+        let loaded = held.is_some_and(|x| x.loaded);
+        if held.is_some_and(|x| x.loaded || !x.messages().is_empty()) {
             scroll_to(tx, &t.focus, t.scroll_to_highlight.as_deref());
-        } else {
-            self.pending_scroll = Some((t.focus.clone(), t.scroll_to_highlight.clone()));
         }
+        self.pending_scroll = (!loaded).then(|| (t.focus.clone(), t.scroll_to_highlight.clone()));
         if t.focus_composer {
             tx.focus("composer-input", false);
         }
+    }
+
+    /// Whether showing `id` takes an OpenThread. Not for a thread open here
+    /// and following the daemon already: the daemon would send its whole
+    /// transcript again. Nor while disconnected: the next connection's
+    /// Snapshot opens what is on screen then.
+    fn needs_open(&self, id: &str) -> bool {
+        self.model.connected
+            && !(self.opened.iter().any(|o| o == id)
+                && self.model.transcript(id).is_some_and(|t| t.loaded))
+    }
+
+    /// Closes the split layout's parent pane.
+    pub fn close_split(&mut self) {
+        self.split_parent = None;
+        self.keep_open(self.nav.focus.iter().cloned().collect());
+    }
+
+    /// `visible` are now the threads on screen: the others opened before
+    /// are closed (CloseThread), so the daemon stops sending their updates
+    /// and can drop its copy. The last few closed keep their transcripts
+    /// here for going back; older ones are forgotten.
+    fn keep_open(&mut self, visible: Vec<ThreadId>) {
+        for id in std::mem::take(&mut self.opened) {
+            if !visible.contains(&id) {
+                self.send(ClientMsg::CloseThread { thread: id.clone() });
+                self.model.close_transcript(&id);
+                self.recent.retain(|r| *r != id);
+                self.recent.push_front(id);
+            }
+        }
+        self.recent.retain(|r| !visible.contains(r));
+        while self.recent.len() > RECENT {
+            if let Some(old) = self.recent.pop_back() {
+                self.model.forget_transcript(&old);
+            }
+        }
+        self.opened = visible;
+    }
+
+    /// The conversation items of `tr`, built again only when its messages
+    /// change: building them walks every message.
+    pub(crate) fn items(&self, tr: &Transcript) -> Rc<[Item]> {
+        let mut cache = self.items.borrow_mut();
+        let items = match cache.iter().position(|(rev, _)| *rev == tr.rev()) {
+            Some(i) => cache.remove(i).1,
+            None => burrow_client::view::transcript_items(tr.messages()).into(),
+        };
+        cache.insert(0, (tr.rev(), items.clone()));
+        cache.truncate(PANES);
+        items
     }
 
     /// Opens a child thread (highlight click, card, checkpoint chip).
@@ -311,8 +404,13 @@ impl State {
         self.go(t, tx);
     }
 
-    /// Applies one daemon message (called from the connection).
-    pub fn apply(&mut self, msg: &ServerMsg, tx: &mut Tx) {
+    /// Applies one daemon message (called from the connection). Returns
+    /// whether the screen may need redrawing: false for a message that
+    /// changes nothing the view draws (see [`State::unseen`]), so the
+    /// connection can skip building the view for it.
+    pub fn apply(&mut self, msg: &ServerMsg, tx: &mut Tx) -> bool {
+        // The first message of a connection (its Snapshot).
+        let fresh = !self.model.connected;
         let cues = self.model.apply(msg);
         for c in cues {
             match c {
@@ -325,6 +423,22 @@ impl State {
                     self.cue_sound(&id, c_kind(&self.model, &id))
                 }
                 Cue::Failed(_) => {}
+                Cue::OutOfStep(id) => {
+                    if self.visible().any(|v| v == id) {
+                        self.send(ClientMsg::OpenThread { thread: id });
+                    }
+                }
+            }
+        }
+        // The answer to an OpenThread sent before the thread left the
+        // screen: it was closed since, so no update will follow.
+        if let ServerEvent::Transcript { thread, .. } = &msg.event
+            && !self.visible().any(|v| v == thread)
+        {
+            if self.recent.contains(thread) {
+                self.model.close_transcript(thread);
+            } else {
+                self.model.forget_transcript(thread);
             }
         }
         match &msg.event {
@@ -379,12 +493,17 @@ impl State {
             }
             ServerEvent::Snapshot { .. } => {
                 self.status = String::new();
-                // Re-open what was on screen after a reconnect.
                 if let Some(f) = self.nav.focus.clone() {
-                    self.send(ClientMsg::OpenThread { thread: f });
-                    if let Some(p) = self.split_parent.clone() {
-                        self.send(ClientMsg::OpenThread { thread: p });
+                    // Re-open what is on screen on a new connection. One
+                    // that fell behind gets a Snapshot again, and fresh
+                    // copies of the transcripts it has open with it.
+                    if fresh {
+                        self.send(ClientMsg::OpenThread { thread: f });
+                        if let Some(p) = self.split_parent.clone() {
+                            self.send(ClientMsg::OpenThread { thread: p });
+                        }
                     }
+                    self.opened = self.visible().map(str::to_string).collect();
                 } else if let Some(first) = burrow_client::view::trees(&self.model).first() {
                     let id = first.thread.id.clone();
                     self.open(&id, tx);
@@ -419,6 +538,26 @@ impl State {
             tx.set_title(title.clone());
             self.title = title;
         }
+        !self.unseen(&msg.event)
+    }
+
+    /// Events that change nothing the view draws: tool notices and
+    /// permission requests (the `ThreadUpdated` that comes with them carries
+    /// what shows), and the streaming and transcripts of threads that aren't
+    /// on screen. Every client gets the streaming of every thread.
+    fn unseen(&self, ev: &ServerEvent) -> bool {
+        let thread = match ev {
+            ServerEvent::ToolEvent { .. } | ServerEvent::PermissionRequest { .. } => return true,
+            ServerEvent::Delta { thread, .. }
+            | ServerEvent::Streaming { thread, .. }
+            | ServerEvent::MessageComplete { thread, .. }
+            | ServerEvent::TurnComplete { thread, .. }
+            | ServerEvent::Transcript { thread, .. }
+            | ServerEvent::MessagesAppended { thread, .. }
+            | ServerEvent::TranscriptTail { thread, .. } => thread,
+            _ => return false,
+        };
+        !self.visible().any(|v| v == thread)
     }
 
     /// Subtle sound when a thread that isn't on screen finishes or needs
@@ -485,10 +624,12 @@ impl State {
             let r = self.send(req);
             self.pending_nav.push((r, AfterAck::ForkSent));
         } else if let Some(f) = self.focused().map(str::to_string) {
+            // The prompt and its reply come at the end: the view goes there,
+            // wherever it was (a highlight "Up" centred, say).
+            tx.scroll_to_bottom(ui::scroll_key(&f));
             self.send(ClientMsg::SendMessage { thread: f, text });
         }
         self.composer.clear();
-        let _ = tx;
     }
 
     /// Branch button: open the pending branch (quote pinned, composer focused).
@@ -683,12 +824,23 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         .visible()
         .any(|v| s.model.children(v).any(|c| c.state == ThreadState::Running));
     if running {
-        s.pulse = ((now / 1.6).fract()) as f32;
-        tx.wake_after(Duration::from_millis(66));
-        changed = true;
+        // Stepped: the view is built again only when the step changes, not
+        // on every frame something else animates.
+        let x = (now / PULSE_PERIOD).fract() * PULSE_STEPS;
+        let step = (x.floor() / PULSE_STEPS) as f32;
+        if step != s.pulse {
+            s.pulse = step;
+            changed = true;
+        }
+        let next = (1.0 - x.fract()) * PULSE_PERIOD / PULSE_STEPS;
+        tx.wake_after(Duration::from_secs_f64(next.max(0.005)));
     }
     changed
 }
+
+/// The running-highlight pulse: its period (seconds) and steps per period.
+const PULSE_PERIOD: f64 = 1.6;
+const PULSE_STEPS: f64 = 12.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     ui::root(s, cx)
@@ -702,6 +854,7 @@ fn demo_split_scene(s: &mut State) {
     demo::load(s);
     s.nav.focus = Some("c-done".into());
     s.split_parent = Some("root".into());
+    s.opened = vec!["c-done".into(), "root".into()];
 }
 
 /// The composer while dictating (native; elsewhere the plain demo).

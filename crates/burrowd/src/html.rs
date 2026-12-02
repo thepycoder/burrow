@@ -22,6 +22,7 @@
 //! It uses the parser and options of `burrow_client::locate` and Rune's
 //! Markdown, so every client sees the same structure.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::ops::Range;
 
@@ -31,10 +32,23 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser,
 /// Adds `Message::html` to the text messages (prompts and replies) an event
 /// carries: the only ones a passage can be selected in. Notices are shown
 /// as one plain line, so their HTML would only cost bytes on a phone link.
-pub fn annotate(ev: &mut ServerEvent) {
+/// A borrowed event (bus events are shared by every connection) is copied
+/// only when it has a text message.
+pub fn annotate(ev: &mut Cow<'_, ServerEvent>) {
+    let has_text = match &**ev {
+        ServerEvent::Transcript { messages, .. }
+        | ServerEvent::MessagesAppended { messages, .. }
+        | ServerEvent::TranscriptTail { messages, .. } => {
+            messages.iter().any(|m| m.kind == MessageKind::Text)
+        }
+        _ => false,
+    };
+    if !has_text {
+        return;
+    }
     if let ServerEvent::Transcript { messages, .. }
     | ServerEvent::MessagesAppended { messages, .. }
-    | ServerEvent::TranscriptTail { messages, .. } = ev
+    | ServerEvent::TranscriptTail { messages, .. } = ev.to_mut()
     {
         for m in messages {
             if m.kind == MessageKind::Text {
@@ -683,7 +697,7 @@ mod tests {
             is_fork_prompt: false,
             html: None,
         };
-        let mut ev = ServerEvent::Transcript {
+        let shared = ServerEvent::Transcript {
             thread: "t".into(),
             messages: vec![
                 msg(MessageKind::Text, "*hi*"),
@@ -698,9 +712,10 @@ mod tests {
                 msg(MessageKind::Notice, "Interrupted"),
             ],
         };
+        let mut ev = Cow::Borrowed(&shared);
         annotate(&mut ev);
-        let ServerEvent::Transcript { messages, .. } = &ev else {
-            unreachable!()
+        let Cow::Owned(ServerEvent::Transcript { messages, .. }) = &ev else {
+            panic!("a copy with HTML")
         };
         let html: Vec<Option<&str>> = messages.iter().map(|m| m.html.as_deref()).collect();
         assert_eq!(
@@ -712,5 +727,13 @@ mod tests {
                 None,
             ]
         );
+        // Nothing to add: not copied.
+        let notices = ServerEvent::MessagesAppended {
+            thread: "t".into(),
+            messages: vec![msg(MessageKind::Notice, "Interrupted")],
+        };
+        let mut ev = Cow::Borrowed(&notices);
+        annotate(&mut ev);
+        assert!(matches!(ev, Cow::Borrowed(_)));
     }
 }

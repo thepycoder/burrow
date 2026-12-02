@@ -8,22 +8,26 @@
 //!   pre-compaction tip in `logicalParentUuid`.
 //! * One record per *content block*: thinking, text and each tool_use of one
 //!   API message are separate `assistant` records sharing `message.id`.
-//! * Parallel tool calls make the tree branch: each `tool_result` record's
-//!   parent is its own `tool_use` record, and the conversation continues from
-//!   the last result. Walking back from the leaf therefore misses all but one
-//!   result; those are re-attached as siblings.
+//! * Parallel tool calls make the tree branch: the `tool_use` records of one
+//!   API message are chained, each `tool_result` record's parent is its own
+//!   `tool_use` record, and the conversation continues from the last result
+//!   written (not always the last block's). Walking back from the leaf
+//!   therefore misses the other results and any later `tool_use` blocks;
+//!   blocks are re-attached by API message id, results as siblings.
 //! * `isSidechain` records are subagent traffic: hidden.
 //! * `attachment` records with `attachment.type == "queued_command"` are
 //!   messages the user typed mid-turn. Not resumable anchors.
 //! * Everything before the last compact boundary cannot be resumed at.
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use burrow_protocol::{Message, MessageKind, Role, Unanchorable};
 use serde_json::Value;
 
 use super::clean::clean_text;
+use super::fxhash::FxHashMap;
+use super::record::Head;
+use super::uuids::{NONE, Uuids};
 use crate::tool_summary::{summarize_tool_input, truncate_chars};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,15 +70,22 @@ pub struct ChainRecord {
     pub block_index: Option<u32>,
     pub timestamp: Option<i64>,
     pub pre_compact: bool,
+    /// Shown, but not on the path back from the tip: another block of an
+    /// API message on that path (parallel tool calls), or such a block's
+    /// tool result. Resuming there would drop the rest of the path.
+    pub off_path: bool,
     /// Line number in the file (0-based), for ordering.
     pub line: usize,
 }
 
 impl ChainRecord {
     /// Records the CLI's resume loader indexes (valid `--resume-session-at`
-    /// targets): user/assistant messages, not attachments or system records.
+    /// targets): user/assistant messages, not attachments or system records,
+    /// on the path back from the tip.
     pub fn is_indexable(&self) -> bool {
-        (self.rtype == "user" || self.rtype == "assistant") && self.kind != RecKind::MidTurnPrompt
+        !self.off_path
+            && (self.rtype == "user" || self.rtype == "assistant")
+            && self.kind != RecKind::MidTurnPrompt
     }
     pub fn is_turn_boundary(&self) -> bool {
         matches!(self.kind, RecKind::UserPrompt | RecKind::CommandPrompt)
@@ -116,11 +127,15 @@ pub enum ForkError {
     NoIndexableRecord,
 }
 
-fn parse_ts(v: &Value) -> Option<i64> {
-    let s = v.get("timestamp")?.as_str()?;
+/// A record's `timestamp` (RFC 3339) as Unix ms.
+pub(crate) fn parse_ts_str(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.timestamp_millis())
+}
+
+fn parse_ts(v: &Value) -> Option<i64> {
+    parse_ts_str(v.get("timestamp")?.as_str()?)
 }
 
 fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -151,8 +166,7 @@ fn classify(v: &Value) -> (RecKind, String) {
     match rtype {
         "user" => {
             if v.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
-                let msg = v.get("message").cloned().unwrap_or(Value::Null);
-                let text = match msg.get("content") {
+                let text = match v.get("message").and_then(|m| m.get("content")) {
                     Some(c) => tool_result_text(c),
                     None => String::new(),
                 };
@@ -161,13 +175,9 @@ fn classify(v: &Value) -> (RecKind, String) {
             if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
                 return (RecKind::Hidden, String::new());
             }
-            let content = v
-                .pointer("/message/content")
-                .cloned()
-                .unwrap_or(Value::Null);
-            match &content {
-                Value::String(s) => classify_prompt_text(s),
-                Value::Array(blocks) => {
+            match v.pointer("/message/content") {
+                Some(Value::String(s)) => classify_user_text(s, 0),
+                Some(Value::Array(blocks)) => {
                     if let Some(tr) = blocks
                         .iter()
                         .find(|b| str_field(b, "type") == Some("tool_result"))
@@ -183,30 +193,11 @@ fn classify(v: &Value) -> (RecKind, String) {
                             truncate_chars(&text, 600),
                         );
                     }
-                    let mut text = String::new();
-                    let mut media = 0;
+                    let mut prompt = PromptBlocks::default();
                     for b in blocks {
-                        match str_field(b, "type") {
-                            Some("text") => {
-                                if !text.is_empty() {
-                                    text.push_str("\n\n");
-                                }
-                                text.push_str(str_field(b, "text").unwrap_or(""));
-                            }
-                            Some("image") | Some("document") => media += 1,
-                            _ => {}
-                        }
+                        prompt.add(str_field(b, "type"), str_field(b, "text"));
                     }
-                    let (kind, mut t) = classify_prompt_text(&text);
-                    if t.is_empty() && media > 0 {
-                        t = if media > 1 {
-                            format!("[{media} attachments]")
-                        } else {
-                            "[image]".into()
-                        };
-                        return (RecKind::UserPrompt, t);
-                    }
-                    (kind, t)
+                    prompt.classify()
                 }
                 _ => (RecKind::Hidden, String::new()),
             }
@@ -244,8 +235,8 @@ fn classify(v: &Value) -> (RecKind, String) {
                 Some("tool_use") | Some("server_tool_use") | Some("mcp_tool_use") => {
                     let name = str_field(b, "name").unwrap_or("tool").to_string();
                     let id = str_field(b, "id").unwrap_or("").to_string();
-                    let input = b.get("input").cloned().unwrap_or(Value::Null);
-                    let summary = summarize_tool_input(&name, &input);
+                    let summary =
+                        summarize_tool_input(&name, b.get("input").unwrap_or(&Value::Null));
                     (
                         RecKind::ToolUse {
                             tool_use_id: id,
@@ -268,14 +259,14 @@ fn classify(v: &Value) -> (RecKind, String) {
             }
         }
         "attachment" => {
-            let a = v.get("attachment").cloned().unwrap_or(Value::Null);
-            let is_queued = str_field(&a, "type") == Some("queued_command");
+            let a = v.get("attachment").unwrap_or(&Value::Null);
+            let is_queued = str_field(a, "type") == Some("queued_command");
             let human = a
                 .pointer("/origin/kind")
                 .and_then(Value::as_str)
                 .map(|k| k == "human")
                 .unwrap_or(true);
-            let notif = str_field(&a, "commandMode") == Some("task-notification");
+            let notif = str_field(a, "commandMode") == Some("task-notification");
             if is_queued && human && !notif {
                 let prompt = match a.get("prompt") {
                     Some(Value::String(s)) => s.clone(),
@@ -291,6 +282,59 @@ fn classify(v: &Value) -> (RecKind, String) {
         }
         _ => (RecKind::Hidden, String::new()),
     }
+}
+
+/// The text and attachments of a user record's content blocks, joined as
+/// the transcript shows them. Shared by the full parse and the session
+/// summaries, so both classify prompts the same way.
+#[derive(Debug, Default)]
+pub(crate) struct PromptBlocks {
+    text: String,
+    media: u32,
+    /// A `tool_result` block: the record is a tool result, not a prompt.
+    pub tool_result: bool,
+}
+
+impl PromptBlocks {
+    pub fn add(&mut self, kind: Option<&str>, text: Option<&str>) {
+        match kind {
+            Some("text") => {
+                if !self.text.is_empty() {
+                    self.text.push_str("\n\n");
+                }
+                self.text.push_str(text.unwrap_or(""));
+            }
+            Some("image") | Some("document") => self.media += 1,
+            Some("tool_result") => self.tool_result = true,
+            _ => {}
+        }
+    }
+
+    /// What a user record with these blocks (and no tool result) is.
+    pub fn classify(&self) -> (RecKind, String) {
+        classify_user_text(&self.text, self.media)
+    }
+}
+
+/// What a user record with this text and `media` images or documents is: a
+/// prompt (possibly only attachments), slash-command plumbing, an
+/// interruption notice, or nothing to show.
+pub(crate) fn classify_user_text(text: &str, media: u32) -> (RecKind, String) {
+    let (kind, t) = classify_prompt_text(text);
+    if t.is_empty() && media > 0 {
+        let t = if media > 1 {
+            format!("[{media} attachments]")
+        } else {
+            "[image]".into()
+        };
+        return (RecKind::UserPrompt, t);
+    }
+    (kind, t)
+}
+
+/// A session's title made from its first prompt: one line, at most 90 chars.
+pub(crate) fn prompt_title(text: &str) -> String {
+    truncate_chars(&text.split_whitespace().collect::<Vec<_>>().join(" "), 90)
 }
 
 fn classify_prompt_text(raw: &str) -> (RecKind, String) {
@@ -315,6 +359,17 @@ fn classify_prompt_text(raw: &str) -> (RecKind, String) {
 #[derive(Debug, Clone, Default)]
 pub struct LineState {
     all: Vec<ChainRecord>,
+    /// Per record of `all`: its uuid and parent as numbers from `uuids`.
+    links: Vec<Link>,
+    uuids: Uuids,
+    /// Per uuid: the parent of the last record with that uuid (`NONE` for a
+    /// root, or for a uuid only seen as a parent).
+    parent_of: Vec<u32>,
+    /// API message ids of assistant records, numbered in order of first
+    /// sight, and how many records each has had so far (to number blocks
+    /// when the writer didn't record `apiBlockIndex`).
+    messages: FxHashMap<Box<str>, u32>,
+    blocks_per_message: Vec<u32>,
     custom_title: Option<String>,
     updated_at: i64,
     session_id: Option<String>,
@@ -322,6 +377,14 @@ pub struct LineState {
     last_compact_line: Option<usize>,
     /// Lines seen so far (the next line's number).
     lines: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Link {
+    node: u32,
+    parent: u32,
+    /// The API message (from `messages`), or `NONE`.
+    message: u32,
 }
 
 impl LineState {
@@ -334,20 +397,41 @@ impl LineState {
             if line.trim().is_empty() {
                 continue;
             }
+            // Records without a uuid (API request logs are a quarter of the
+            // bytes) count only for their timestamp or a custom title, which
+            // the typed read finds without building a Value. Claude Code
+            // writes `type` first in those and `parentUuid` first in the
+            // others, so only those take this way; a uuid found anyway falls
+            // through to the full parse.
+            if line.starts_with("{\"type\":")
+                && let Some(head) = Head::parse(line)
+                && head.uuid.is_none()
+            {
+                if let Some(ts) = head.timestamp.as_deref().and_then(parse_ts_str) {
+                    self.updated_at = self.updated_at.max(ts);
+                }
+                if head.rtype.as_deref() == Some("custom-title")
+                    && let Some(t) = head.custom_title
+                {
+                    self.custom_title = Some(t.into_owned());
+                }
+                continue;
+            }
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue; // torn last line of a session being written
             };
-            if let Some(ts) = parse_ts(&v) {
+            let timestamp = parse_ts(&v);
+            if let Some(ts) = timestamp {
                 self.updated_at = self.updated_at.max(ts);
             }
-            let rtype = str_field(&v, "type").unwrap_or("").to_string();
+            let rtype = str_field(&v, "type").unwrap_or("");
             if rtype == "custom-title" {
                 if let Some(t) = str_field(&v, "customTitle") {
                     self.custom_title = Some(t.to_string());
                 }
                 continue;
             }
-            let Some(uuid) = str_field(&v, "uuid").map(str::to_string) else {
+            let Some(uuid) = str_field(&v, "uuid") else {
                 continue;
             };
             if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
@@ -359,38 +443,67 @@ impl LineState {
             if self.cwd.is_none() {
                 self.cwd = str_field(&v, "cwd").map(str::to_string);
             }
-            let parent = str_field(&v, "parentUuid")
-                .or_else(|| str_field(&v, "logicalParentUuid"))
-                .map(str::to_string);
+            let parent = str_field(&v, "parentUuid").or_else(|| str_field(&v, "logicalParentUuid"));
+            let node = self.node(uuid);
+            let parent_node = parent.map_or(NONE, |p| self.node(p));
+            self.parent_of[node as usize] = parent_node;
             let (kind, text) = classify(&v);
             if kind == RecKind::CompactBoundary {
                 self.last_compact_line = Some(line_no);
             }
-            let api_id = v
-                .pointer("/message/id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let block_index = v
+            let api_id = match rtype {
+                "assistant" => v.pointer("/message/id").and_then(Value::as_str),
+                _ => None,
+            };
+            let mut block_index = v
                 .get("apiBlockIndex")
                 .and_then(Value::as_u64)
                 .map(|n| n as u32);
+            let message = match api_id {
+                Some(id) => {
+                    let m = match self.messages.get(id) {
+                        Some(&m) => m,
+                        None => {
+                            let m = self.messages.len() as u32;
+                            self.messages.insert(id.into(), m);
+                            self.blocks_per_message.push(0);
+                            m
+                        }
+                    };
+                    let seen = &mut self.blocks_per_message[m as usize];
+                    block_index = block_index.or(Some(*seen));
+                    *seen += 1;
+                    m
+                }
+                None => NONE,
+            };
+            self.links.push(Link {
+                node,
+                parent: parent_node,
+                message,
+            });
             self.all.push(ChainRecord {
-                uuid,
-                parent,
-                rtype,
+                uuid: uuid.to_string(),
+                parent: parent.map(str::to_string),
+                rtype: rtype.to_string(),
                 kind,
                 text,
-                api_id: if v.get("type").and_then(Value::as_str) == Some("assistant") {
-                    api_id
-                } else {
-                    None
-                },
+                api_id: api_id.map(str::to_string),
                 block_index,
-                timestamp: parse_ts(&v),
+                timestamp,
                 pre_compact: false,
+                off_path: false,
                 line: line_no,
             });
         }
+    }
+
+    fn node(&mut self, uuid: &str) -> u32 {
+        let n = self.uuids.intern(uuid);
+        if n as usize == self.parent_of.len() {
+            self.parent_of.push(NONE);
+        }
+        n
     }
 
     /// The session as parsed so far: the active chain, title and metadata.
@@ -401,45 +514,74 @@ impl LineState {
             updated_at: self.updated_at,
             ..Default::default()
         };
-        let all = &self.all;
-        // Active chain: ancestors of the leaf (last record in file order),
-        // plus tool_result siblings hanging off an ancestor.
-        let Some(leaf) = all.last().map(|r| r.uuid.as_str()) else {
+        // Active chain: the path (records of the leaf's ancestors, the leaf
+        // being the last record in file order, and tool_result siblings
+        // hanging off them), plus the other blocks of the path's API
+        // messages and their results, off the path.
+        let Some(leaf) = self.links.last() else {
             out.title = self.custom_title.clone();
             return out;
         };
-        let parent_of: HashMap<&str, Option<&str>> = all
-            .iter()
-            .map(|r| (r.uuid.as_str(), r.parent.as_deref()))
-            .collect();
-        let mut ancestors: HashSet<&str> = HashSet::new();
-        let mut cur = Some(leaf);
-        while let Some(u) = cur {
-            if !ancestors.insert(u) {
-                break; // cycle guard
-            }
-            cur = parent_of.get(u).copied().flatten();
+        let mut on_chain = vec![false; self.parent_of.len()];
+        let mut cur = leaf.node;
+        // A uuid seen twice ends the walk (cycle guard).
+        while cur != NONE && !on_chain[cur as usize] {
+            on_chain[cur as usize] = true;
+            cur = self.parent_of[cur as usize];
         }
-        // Block indexes: if the writer didn't record apiBlockIndex, number
-        // the records of each API message in order (over all records).
-        let mut seen_per_msg: HashMap<&str, u32> = HashMap::new();
-        let mut chain: Vec<ChainRecord> = Vec::new();
-        for r in all {
-            let mut block_index = r.block_index;
-            if let Some(id) = &r.api_id {
-                let n = seen_per_msg.entry(id.as_str()).or_insert(0);
-                if block_index.is_none() {
-                    block_index = Some(*n);
-                }
-                *n += 1;
+        // Parallel tool calls: Claude Code chains the tool_use blocks of one
+        // API message (block n+1's parent is block n) and parents each
+        // result on its own tool_use. While the results come in, the newest
+        // one's ancestors stop at its own tool_use, so the later blocks
+        // would drop out of the view until their results arrive. So they
+        // are shown, with their results, off the path: they never become
+        // resume points or turn boundaries. They are added record by record
+        // (a record that only shares a block's uuid stays out) and once per
+        // uuid (a block written again later doesn't land in a later turn).
+        let mut message_on_chain = vec![false; self.blocks_per_message.len()];
+        for l in &self.links {
+            if l.message != NONE && on_chain[l.node as usize] {
+                message_on_chain[l.message as usize] = true;
             }
-            let keep = ancestors.contains(r.uuid.as_str())
-                || (matches!(r.kind, RecKind::ToolResult { .. })
-                    && r.parent.as_deref().is_some_and(|p| ancestors.contains(p)));
-            if keep {
+        }
+        let other_block = |l: &Link| {
+            l.message != NONE && message_on_chain[l.message as usize] && !on_chain[l.node as usize]
+        };
+        let mut off_path_block = vec![false; on_chain.len()];
+        for l in &self.links {
+            if other_block(l) {
+                off_path_block[l.node as usize] = true;
+            }
+        }
+        let result_of = |r: &ChainRecord, l: &Link, nodes: &[bool]| {
+            matches!(r.kind, RecKind::ToolResult { .. })
+                && l.parent != NONE
+                && nodes[l.parent as usize]
+        };
+        // Per record: Some(off_path) if kept.
+        let mut shown_off_path = vec![false; on_chain.len()];
+        let place: Vec<Option<bool>> = self
+            .all
+            .iter()
+            .zip(&self.links)
+            .map(|(r, l)| {
+                if on_chain[l.node as usize] || result_of(r, l, &on_chain) {
+                    Some(false)
+                } else if (other_block(l) || result_of(r, l, &off_path_block))
+                    && !std::mem::replace(&mut shown_off_path[l.node as usize], true)
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut chain = Vec::with_capacity(place.iter().flatten().count());
+        for (r, place) in self.all.iter().zip(place) {
+            if let Some(off_path) = place {
                 let mut r = r.clone();
-                r.block_index = block_index;
                 r.pre_compact = self.last_compact_line.is_some_and(|l| r.line < l);
+                r.off_path = off_path;
                 chain.push(r);
             }
         }
@@ -447,9 +589,7 @@ impl LineState {
             chain
                 .iter()
                 .find(|r| r.kind == RecKind::UserPrompt)
-                .map(|r| {
-                    truncate_chars(&r.text.split_whitespace().collect::<Vec<_>>().join(" "), 90)
-                })
+                .map(|r| prompt_title(&r.text))
         });
         out.chain = chain;
         out
@@ -516,7 +656,13 @@ impl ParsedSession {
             return Ok(ForkPoint::AfterRunningTurn);
         }
         let end = next_boundary.unwrap_or(self.chain.len());
-        self.chain[i..end]
+        // From the turn's start: a passage off the path is no resume point
+        // itself, and may come after the turn's last one.
+        let start = self.chain[..=i]
+            .iter()
+            .rposition(|r| r.is_turn_boundary())
+            .unwrap_or(0);
+        self.chain[start..end]
             .iter()
             .rev()
             .find(|r| r.is_indexable())
@@ -797,6 +943,179 @@ mod tests {
         assert_eq!(after.first().unwrap().uuid, "u2");
         assert_eq!(after.first().unwrap().turn, 0);
         assert!(p.messages_after(Some("missing")).is_none());
+    }
+
+    #[test]
+    fn parallel_tool_calls_only_ever_extend_the_view() {
+        use serde_json::json;
+        let rec = |rtype: &str, uuid: &str, parent: &str, message: Value| {
+            json!({"type": rtype, "uuid": uuid, "parentUuid": parent, "sessionId": "s", "message": message})
+                .to_string()
+        };
+        let tool_use = |uuid: &str, parent: &str, id: &str| {
+            let input = json!({"command": format!("echo {id}")});
+            let block = json!({"type": "tool_use", "id": id, "name": "Bash", "input": input});
+            rec(
+                "assistant",
+                uuid,
+                parent,
+                json!({"id": "m1", "content": [block]}),
+            )
+        };
+        let result = |uuid: &str, parent: &str, id: &str| {
+            let block = json!({"type": "tool_result", "tool_use_id": id, "content": "ok"});
+            rec("user", uuid, parent, json!({"content": [block]}))
+        };
+        // As Claude Code writes them: the tool_use blocks of one API message
+        // are chained, each result hangs off its own tool_use, and the turn
+        // goes on from the last result.
+        let records = [
+            json!({"type": "user", "uuid": "u1", "parentUuid": null, "message": {"content": "Run them"}}).to_string(),
+            rec("assistant", "think", "u1", json!({"id": "m1", "content": [{"type": "thinking", "thinking": "hm"}]})),
+            tool_use("t1", "think", "c1"),
+            tool_use("t2", "t1", "c2"),
+            tool_use("t3", "t2", "c3"),
+            result("r1", "t1", "c1"),
+            result("r2", "t2", "c2"),
+            json!({"type": "last-prompt", "lastPrompt": "Run them"}).to_string(),
+            result("r3", "t3", "c3"),
+            rec("attachment", "x", "r3", Value::Null),
+            rec("assistant", "a", "x", json!({"id": "m2", "content": [{"type": "text", "text": "All done."}]})),
+            json!({"type": "user", "uuid": "u2", "parentUuid": "a", "message": {"content": "Thanks"}}).to_string(),
+        ];
+        // Where a fork from the tip resumes after each record: the newest
+        // one, unless it has no uuid or is an attachment.
+        let tips = [
+            "u1", "think", "t1", "t2", "t3", "r1", "r2", "r2", "r3", "r3", "a", "u2",
+        ];
+        let mut st = LineState::default();
+        let mut prev: Vec<Message> = Vec::new();
+        for (i, (line, tip)) in records.iter().zip(tips).enumerate() {
+            st.feed(&format!("{line}\n"));
+            let p = st.finish();
+            let view = p.messages_after(None).unwrap();
+            assert!(view.starts_with(&prev), "record {i} changed the view");
+            prev = view;
+            assert_eq!(p.last_indexable().unwrap().uuid, tip, "record {i}");
+        }
+        // Once the first result is in, all three calls stay in view.
+        let mut st = LineState::default();
+        st.feed(&(records[..6].join("\n") + "\n"));
+        let p = st.finish();
+        assert_eq!(uuids(&p), ["u1", "think", "t1", "t2", "t3", "r1"]);
+        assert_eq!(p.fork_point("u1", false), Ok(ForkPoint::At("r1".into())));
+        assert_eq!(p.fork_point("u1", true), Ok(ForkPoint::AfterRunningTurn));
+        // The finished turn forks at its end, as before.
+        let p = ParsedSession::parse_str(&(records.join("\n") + "\n"));
+        assert_eq!(
+            uuids(&p),
+            [
+                "u1", "think", "t1", "t2", "t3", "r1", "r2", "r3", "x", "a", "u2"
+            ]
+        );
+        assert_eq!(p.fork_point("u1", false), Ok(ForkPoint::At("a".into())));
+        assert_eq!(p.fork_point("a", false), Ok(ForkPoint::At("a".into())));
+    }
+
+    #[test]
+    fn blocks_pulled_in_by_message_never_move_a_fork_point() {
+        let tool_use = |uuid: &str, parent: &str, id: &str| {
+            format!(
+                r#"{{"parentUuid":"{parent}","type":"assistant","uuid":"{uuid}","message":{{"id":"m1","content":[{{"type":"tool_use","id":"{id}","name":"Bash","input":{{"command":"ls"}}}}]}}}}"#
+            )
+        };
+        let result = |uuid: &str, parent: &str, id: &str| {
+            format!(
+                r#"{{"parentUuid":"{parent}","type":"user","uuid":"{uuid}","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"ok"}}]}}}}"#
+            )
+        };
+        let prompt = |uuid: &str, parent: Option<&str>, text: &str| {
+            let parent = parent.map_or("null".to_string(), |p| format!("\"{p}\""));
+            format!(
+                r#"{{"parentUuid":{parent},"type":"user","uuid":"{uuid}","message":{{"content":"{text}"}}}}"#
+            )
+        };
+        let reply = |uuid: &str, parent: &str, api: &str| {
+            format!(
+                r#"{{"parentUuid":"{parent}","type":"assistant","uuid":"{uuid}","message":{{"id":"{api}","content":[{{"type":"text","text":"reply"}}]}}}}"#
+            )
+        };
+        // Parallel tools whose results came back out of order, the turn
+        // going on from the first block's result; then a verbatim copy of
+        // the second block written in the next turn, and a prompt that
+        // shares its uuid with that block.
+        let records = [
+            prompt("u1", None, "Start"),
+            tool_use("t1", "u1", "c1"),
+            tool_use("t2", "t1", "c2"),
+            result("r2", "t2", "c2"),
+            result("r1", "t1", "c1"),
+            reply("a1", "r1", "m2"),
+            prompt("p2", Some("a1"), "Second"),
+            reply("a2", "p2", "m3"),
+            tool_use("t2", "t1", "c2"),
+            prompt("t2", Some("ghost"), "Not on the chain"),
+            prompt("p3", Some("a2"), "Third"),
+        ];
+        let p = ParsedSession::parse_str(&(records.join("\n") + "\n"));
+        // The other block and its result are shown, once.
+        assert_eq!(
+            uuids(&p),
+            ["u1", "t1", "t2", "r2", "r1", "a1", "p2", "a2", "p3"]
+        );
+        // Resume points stay on the path back from the tip.
+        assert_eq!(p.fork_point("p2", false), Ok(ForkPoint::At("a2".into())));
+        assert_eq!(p.fork_point("u1", false), Ok(ForkPoint::At("a1".into())));
+        assert_eq!(p.prompt_count(), 3);
+        assert_eq!(p.title.as_deref(), Some("Start"));
+        // While the results come in, the newest record stays the tip even
+        // when it isn't the last block's result.
+        let p = ParsedSession::parse_str(&(records[..5].join("\n") + "\n"));
+        assert_eq!(uuids(&p), ["u1", "t1", "t2", "r2", "r1"]);
+        assert_eq!(p.last_indexable().unwrap().uuid, "r1");
+        assert_eq!(p.fork_point("u1", false), Ok(ForkPoint::At("r1".into())));
+        // A text block off the path, after the turn's last resume point,
+        // forks at that resume point.
+        let p = ParsedSession::parse_str(
+            &([
+                prompt("u1", None, "Start"),
+                tool_use("t1", "u1", "c1"),
+                result("r1", "t1", "c1"),
+                reply("x", "t1", "m1"),
+                r#"{"parentUuid":"r1","type":"attachment","uuid":"h","attachment":{"type":"hook"}}"#
+                    .into(),
+            ]
+            .join("\n")
+                + "\n"),
+        );
+        assert_eq!(uuids(&p), ["u1", "t1", "r1", "x", "h"]);
+        assert_eq!(p.fork_point("x", false), Ok(ForkPoint::At("r1".into())));
+        assert_eq!(p.last_indexable().unwrap().uuid, "r1");
+    }
+
+    #[test]
+    fn records_without_uuid_count_only_for_time_and_title() {
+        let p = ParsedSession::parse_str(concat!(
+            r#"{"type":"user","uuid":"u1","parentUuid":null,"timestamp":"2026-11-30T10:00:00Z","message":{"content":"Hi"}}"#,
+            "\n",
+            r#"{"type":"api-request","sessionId":"s","timestamp":"2026-11-30T12:00:00+01:00","body":{"messages":[]}}"#,
+            "\n",
+            r#"{"type":"custom-title","customTitle":"Named","sessionId":"s"}"#,
+            "\n",
+            // Written type-first but with a uuid: still a record.
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"id":"m","content":[{"type":"text","text":"Yo"}]}}"#,
+            "\n",
+            // Escaped key spelling: a uuid all the same.
+            r#"{"type":"assistant","uuid":"a2","parentUuid":"a1","message":{"id":"m2","content":[{"type":"text","text":"Again"}]}}"#,
+            "\n",
+            // Invalid, so its timestamp doesn't count.
+            r#"{"type":"api-request","timestamp":"2027-01-01T00:00:00Z","x":"\udfed"}"#,
+            "\n",
+        ));
+        assert_eq!(uuids(&p), ["u1", "a1", "a2"]);
+        assert_eq!(p.title.as_deref(), Some("Named"));
+        // 2026-11-30T11:00:00Z, from the API request log.
+        assert_eq!(p.updated_at, 1796036400000);
     }
 
     #[test]

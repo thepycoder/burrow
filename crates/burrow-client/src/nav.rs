@@ -119,10 +119,10 @@ mod tests {
 
     fn model() -> Model {
         let mut m = Model::new();
-        m.threads.insert("root".into(), thread("root", None));
+        put(&mut m, thread("root", None));
         let mut a = child("a", "root", "m", 0, 1, "q");
         a.unread = true;
-        m.threads.insert("a".into(), a);
+        put(&mut m, a);
         m
     }
 

@@ -10,6 +10,9 @@
 //! * `--resume P --fork-session --resume-session-at U [--session-id N]`
 //!   copies P's chain up to and including U, uuids preserved, sessionId
 //!   rewritten; the new prompt's parent is U.
+//! * API message, request and tool use ids are never reused, also not by a
+//!   later process resuming the session: each holds a random per-process
+//!   tag and a counter (`msg_fake<session>_<tag>_<n>`).
 //! * Interrupt: partial assistant record + `[Request interrupted by user]`
 //!   user record; `result` = error_during_execution; the process stays alive.
 //! * `--permission-prompt-tool stdio`: `control_request` `can_use_tool`.
@@ -230,7 +233,11 @@ struct Session {
     /// Records to write before the first new record (fork copy).
     pending_copy: Vec<Value>,
     last_uuid: Option<String>,
+    /// API messages made by this process.
     msg_counter: u32,
+    /// Random, one per process: part of every API message, request and tool
+    /// id ([`Session::api_id`]).
+    process_tag: String,
     args: Args,
     /// User messages that arrived mid-turn.
     queued: VecDeque<Value>,
@@ -239,6 +246,17 @@ struct Session {
 }
 
 impl Session {
+    /// An id like the API's message (`msg`), request (`req`) and tool use
+    /// (`toolu`) ids, for this process's `n`th API message. Unique across
+    /// processes, as the real ones are: a resumed session runs in a new
+    /// process and must not reuse an id an earlier turn wrote (a reused
+    /// message id makes a client take a streamed block for one it already
+    /// has). A random tag rather than the pid, which can come round again.
+    fn api_id(&self, kind: &str, n: u32) -> String {
+        let session: String = self.id.chars().take(8).collect();
+        format!("{kind}_fake{session}_{}_{n}", self.process_tag)
+    }
+
     fn out(&self, mut v: Value) {
         if let Value::Object(m) = &mut v {
             m.entry("session_id").or_insert(json!(self.id));
@@ -484,7 +502,7 @@ impl Session {
             "content": [final_block], "stop_reason": null, "stop_sequence": null,
             "usage": {"input_tokens": 100, "output_tokens": 20, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
         });
-        rec["requestId"] = json!(format!("req_fake{}", self.msg_counter));
+        rec["requestId"] = json!(self.api_id("req", self.msg_counter));
         rec["apiBlockIndex"] = json!(index);
         let rec = self.write(rec);
         let mut ev = json!({"type": "assistant", "message": rec["message"], "parent_tool_use_id": null, "uuid": rec["uuid"], "timestamp": rec["timestamp"]});
@@ -498,11 +516,7 @@ impl Session {
 
     fn api_message(&mut self, blocks: Vec<Value>, chunk_delay: Duration, crash: bool) -> bool {
         self.msg_counter += 1;
-        let api_id = format!(
-            "msg_fake{}_{}",
-            self.id.chars().take(8).collect::<String>(),
-            self.msg_counter
-        );
+        let api_id = self.api_id("msg", self.msg_counter);
         if self.args.partial {
             self.out(json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": api_id, "type": "message", "role": "assistant", "model": self.model, "content": [], "usage": {"input_tokens": 100, "output_tokens": 1}}}, "parent_tool_use_id": null, "uuid": new_uuid()}));
         }
@@ -664,7 +678,7 @@ impl Session {
             })
         };
         if let Some((name, input)) = tool {
-            let tool_use_id = format!("toolu_fake{}", self.msg_counter + 1);
+            let tool_use_id = self.api_id("toolu", self.msg_counter + 1);
             blocks
                 .push(json!({"type": "tool_use", "id": tool_use_id, "name": name, "input": input}));
             if !self.api_message(std::mem::take(&mut blocks), chunk_delay, false) {
@@ -921,6 +935,7 @@ fn main() {
         pending_copy,
         last_uuid,
         msg_counter: 0,
+        process_tag: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
         args,
         queued: VecDeque::new(),
         stdin: rx,

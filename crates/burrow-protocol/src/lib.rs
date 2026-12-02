@@ -14,6 +14,19 @@
 //!   (re)connect the daemon always starts with a fresh [`ServerEvent::Snapshot`];
 //!   there is no replay log. Events a request causes are delivered before its
 //!   `Ack`.
+//! * A connection that reads too slowly to keep up with the daemon's events
+//!   is resynced instead of closed: it gets a fresh Snapshot mid-connection,
+//!   then the answers to the request being handled (if any), then a fresh
+//!   `Transcript` of every thread it has open, which stay open. Each thread
+//!   gets one: an `OpenThread` being answered gets that fresh copy as its
+//!   answer, and a `Hello` or `ListTrees` the fresh Snapshot. Of the
+//!   events it missed, only those no Snapshot holds follow (`TurnComplete`,
+//!   `BringBackReady`, `Error`); thread and settings updates and the
+//!   streaming of blocks (`Delta`, `MessageComplete`, `ToolEvent`) from
+//!   before it are left out, as for a new connection: a block still
+//!   streaming in a thread it has open comes whole with that thread's fresh
+//!   copy ([`ServerEvent::Streaming`]) and goes on from the next `Delta`.
+//!   Clients take that Snapshot as they take the first one.
 //!
 //! This crate is dependency-light (serde only) so it compiles for wasm.
 
@@ -93,8 +106,11 @@ pub struct Anchor {
     pub suffix: String,
     /// A checkpoint branch: forked at the end of a turn without a passage
     /// (`start == end == 0`, empty `quote`). `message_uuid` is a text record
-    /// of that turn. Several checkpoints may share one fork point, and they
-    /// never overlap passages.
+    /// of that turn; it is empty while a checkpoint at the end of a turn
+    /// that is still running (`ClientMsg::Checkpoint` with no `at`) waits
+    /// for it to end, and is set with `fork_at_uuid` then. Several
+    /// checkpoints may share one fork point, and they never overlap
+    /// passages.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkpoint: bool,
 }
@@ -272,6 +288,19 @@ pub enum DeltaKind {
     Thinking,
 }
 
+/// A block that is still streaming, with its text so far (see
+/// [`ServerEvent::Streaming`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamingBlock {
+    /// See [`live_id`].
+    pub live_id: String,
+    pub kind: DeltaKind,
+    pub text: String,
+    /// It finished streaming (`MessageComplete`); its record is on the way.
+    #[serde(default)]
+    pub done: bool,
+}
+
 // ---------------------------------------------------------------- permissions
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -422,8 +451,11 @@ pub struct ClientEnvelope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
-    /// Optional first message. `last_seq` is informational in v1 (the daemon
-    /// always answers with a fresh Snapshot).
+    /// Optional first message. `last_seq` is informational in v1. The
+    /// daemon answers with a fresh Snapshot, except when `html` asks for
+    /// what the connection already has (`html=1` on `/ws`, or an earlier
+    /// Hello): then with an `Ack` only, as its Snapshot is already out.
+    /// Clients that pass `html=1` may still send Hello, for older daemons.
     Hello {
         last_seq: Option<u64>,
         /// Send [`Message::html`] with every text message on this connection.
@@ -488,8 +520,10 @@ pub enum ClientMsg {
     },
     /// Checkpoint branch: fork `parent` at the end of a turn without
     /// highlighting anything, leaving the parent as it is. `at` is any text
-    /// message of that turn; `None` means the latest turn (if it is still
-    /// running, the fork starts when it ends). `text` is the first message.
+    /// message of that turn; `None` means the latest turn. A turn running
+    /// or about to run (a message was just sent, even if `claude` hasn't
+    /// recorded it yet) is the latest: the fork starts when it ends, from
+    /// its end. `text` is the first message.
     Checkpoint {
         parent: ThreadId,
         #[serde(default)]
@@ -598,6 +632,8 @@ pub struct ServerMsg {
 pub enum ServerEvent {
     /// Full state. `threads` holds every thread of every tree, flat; build
     /// trees from `tree_id`/`parent_id`. `active` is ids in display order.
+    /// Sent first on every connection, for `ListTrees` and most `Hello`s,
+    /// and to resync a connection that fell behind (see the module docs).
     Snapshot {
         protocol: u32,
         threads: Vec<Thread>,
@@ -630,6 +666,15 @@ pub enum ServerEvent {
         from: u32,
         messages: Vec<Message>,
     },
+    /// Right after the `Transcript` a connection opens a thread with (its
+    /// answer to `OpenThread`, or a resync's fresh copy), when blocks were
+    /// streaming as it was read: those blocks with their text so far, which
+    /// the `Delta`s after it continue. It replaces the thread's live blocks,
+    /// so a reply that streams across a reconnect is whole.
+    Streaming {
+        thread: ThreadId,
+        blocks: Vec<StreamingBlock>,
+    },
     /// Streaming text for a block that has no record yet.
     Delta {
         thread: ThreadId,
@@ -638,8 +683,9 @@ pub enum ServerEvent {
         kind: DeltaKind,
         text: String,
     },
-    /// A live block finished; its record will arrive via `MessagesAppended`
-    /// (matched by `api_id`/`block_index`).
+    /// A live block finished. Connections that have the thread open get its
+    /// record in a transcript event (`MessagesAppended`, `TranscriptTail`,
+    /// or `Transcript`), matched by `api_id`/`block_index`; others don't.
     MessageComplete {
         thread: ThreadId,
         live_id: String,

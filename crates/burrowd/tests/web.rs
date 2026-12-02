@@ -215,11 +215,17 @@ struct Client {
 
 impl Client {
     async fn connect(h: &Harness) -> Self {
-        let url = format!("ws://{}/ws?token={TOKEN}", h.addr);
+        Self::connect_with(h, "").await
+    }
+
+    /// Connects with `query` added to the URL; the first message must be
+    /// the Snapshot.
+    async fn connect_with(h: &Harness, query: &str) -> Self {
+        let url = format!("ws://{}/ws?token={TOKEN}{query}", h.addr);
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut c = Client { ws, next_req: 1 };
-        c.until(|e| matches!(e, ServerEvent::Snapshot { .. }).then_some(()))
-            .await;
+        let (first, _) = c.next().await;
+        assert!(matches!(first.event, ServerEvent::Snapshot { .. }));
         c
     }
 
@@ -235,17 +241,30 @@ impl Client {
         req
     }
 
-    /// Reads events until `f` picks one.
-    async fn until<T>(&mut self, mut f: impl FnMut(ServerEvent) -> Option<T>) -> T {
+    /// The next message, and whether it came compressed (a binary frame of
+    /// raw DEFLATE).
+    async fn next(&mut self) -> (ServerMsg, bool) {
         loop {
             let frame = tokio::time::timeout(Duration::from_secs(20), self.ws.next())
                 .await
                 .expect("timed out waiting for an event")
                 .expect("socket closed")
                 .unwrap();
-            if let Ws::Text(t) = frame
-                && let Some(v) = f(serde_json::from_str::<ServerMsg>(&t).unwrap().event)
-            {
+            match frame {
+                Ws::Text(t) => return (serde_json::from_str(&t).unwrap(), false),
+                Ws::Binary(b) => {
+                    let json = miniz_oxide::inflate::decompress_to_vec(&b).unwrap();
+                    return (serde_json::from_slice(&json).unwrap(), true);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Reads events until `f` picks one.
+    async fn until<T>(&mut self, mut f: impl FnMut(ServerEvent) -> Option<T>) -> T {
+        loop {
+            if let Some(v) = f(self.next().await.0.event) {
                 return v;
             }
         }
@@ -253,18 +272,24 @@ impl Client {
 
     /// Opens `thread` and returns its transcript.
     async fn open(&mut self, thread: &str) -> Vec<Message> {
+        match self.open_frame(thread).await.0 {
+            ServerEvent::Transcript { messages, .. } => messages,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Opens `thread`: its `Transcript`, and whether it came compressed.
+    async fn open_frame(&mut self, thread: &str) -> (ServerEvent, bool) {
         self.send(ClientMsg::OpenThread {
             thread: thread.into(),
         })
         .await;
-        self.until(|e| match e {
-            ServerEvent::Transcript {
-                thread: t,
-                messages,
-            } if t == thread => Some(messages),
-            _ => None,
-        })
-        .await
+        loop {
+            let (m, binary) = self.next().await;
+            if matches!(&m.event, ServerEvent::Transcript { thread: t, .. } if t == thread) {
+                return (m.event, binary);
+            }
+        }
     }
 
     /// The next messages appended to `thread` with an assistant text
@@ -378,6 +403,74 @@ async fn html_only_for_connections_that_ask() {
              <span data-s=\"14\"> &amp; more</span></p>"
         )));
     assert_html(&plain.appended(&thread, "Second").await, false);
+}
+
+/// `html=1` turns HTML on from the first frame, so a Hello asking for it
+/// only gets an Ack; `z=1` sends large messages compressed.
+#[tokio::test]
+async fn query_parameters_turn_on_html_and_compression() {
+    let h = Harness::start(None).await;
+    let mut plain = Client::connect(&h).await;
+    let mut zipped = Client::connect_with(&h, "&z=1").await;
+    let mut web = Client::connect_with(&h, "&html=1").await;
+    // The web client still sends Hello, for older daemons.
+    let req = web
+        .send(ClientMsg::Hello {
+            last_seq: None,
+            html: true,
+        })
+        .await;
+    web.until(|e| match e {
+        ServerEvent::Snapshot { .. } => panic!("a second Snapshot"),
+        ServerEvent::Ack { req: Some(r), .. } if r == req => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // A transcript well over COMPRESS_MIN_BYTES (the prompt alone is).
+    let filler = "Some context for the question. ".repeat(400);
+    assert!(filler.len() > burrow_protocol::COMPRESS_MIN_BYTES);
+    let req = plain
+        .send(ClientMsg::NewSession {
+            cwd: h.cwd.display().to_string(),
+            text: format!("{filler}[[reply:A *short* answer.]]"),
+            model: None,
+            effort: None,
+            permission_mode: Some("auto".into()),
+            ultracode: false,
+        })
+        .await;
+    let thread = plain
+        .until(|e| match e {
+            ServerEvent::Ack {
+                req: Some(r),
+                thread: Some(t),
+            } if r == req => Some(t),
+            _ => None,
+        })
+        .await;
+    plain
+        .until(|e| {
+            matches!(e, ServerEvent::TurnComplete { thread: t, .. } if t == thread).then_some(())
+        })
+        .await;
+
+    // Compressed, the same message; small ones stay text.
+    let (text, binary) = plain.open_frame(&thread).await;
+    assert!(!binary);
+    let (compressed, binary) = zipped.open_frame(&thread).await;
+    assert!(binary, "a large message on a z=1 connection");
+    assert_eq!(compressed, text);
+    zipped
+        .send(ClientMsg::CloseThread { thread: "-".into() })
+        .await;
+    let (ack, binary) = zipped.next().await;
+    assert!(matches!(ack.event, ServerEvent::Ack { .. }) && !binary);
+
+    // HTML from the first frame on.
+    let msgs = web.open(&thread).await;
+    assert!(msgs.iter().any(|m| m.markdown.contains("*short*")));
+    assert_html(&msgs, true);
 }
 
 /// A client whose WebSocket handshake failed asks /ws over plain HTTP: only

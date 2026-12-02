@@ -262,7 +262,7 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         let has_messages = s
             .model
             .transcript(f)
-            .is_some_and(|t| !t.messages.is_empty());
+            .is_some_and(|t| !t.messages().is_empty());
         if s.branch.is_none() && has_messages {
             let label = "Branch from here";
             let branch = if narrow {
@@ -388,10 +388,7 @@ fn mic(s: &State, t: &th::Theme) -> Option<El> {
         Dictation::Recording { secs, .. } => (
             Some(
                 status("dictation-timer")
-                    .child(
-                        super::dot(t.accent, 7.0)
-                            .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.35, 1.0)),
-                    )
+                    .child(super::dot(t.accent, 7.0).looping(super::RECORDING.spec()))
                     .child(
                         text(dictation::clock_label(*secs))
                             .font(ty::SMALL.features("'tnum' 1"))
@@ -405,7 +402,7 @@ fn mic(s: &State, t: &th::Theme) -> Option<El> {
                 .fill(t.accent)
                 .hover_fill(t.accent_hover)
                 .cursor(Cursor::Pointer)
-                .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.82, 1.0))
+                .looping(super::MIC.spec())
                 .child(icon(&icons::MIC, 17.0).color(t.on_accent))
                 .on_press_tx(toggle),
         ),
@@ -413,12 +410,7 @@ fn mic(s: &State, t: &th::Theme) -> Option<El> {
             Some(
                 status("dictation-busy")
                     .children((0..3).map(|i| {
-                        super::dot(t.text3, 5.0).looping(rune::LoopSpec::opacity(
-                            1.2,
-                            i as f64 * 0.2,
-                            0.2,
-                            1.0,
-                        ))
+                        super::dot(t.text3, 5.0).looping(super::WAITING.delayed(i as f32 * 0.2))
                     }))
                     .child(
                         text("Transcribing\u{2026}")

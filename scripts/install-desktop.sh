@@ -39,9 +39,10 @@ if [[ "${1:-}" != "--no-build" ]]; then
   (cd crates/burrow-ui && cargo build --release)
 fi
 
-# A running daemon keeps the old binary; restart it after the update.
+# A running daemon keeps the old binary; restart it after the update. (The
+# one on the configured address: not dev or test daemons on other ports.)
 was_running=false
-if pgrep -u "$(id -u)" -x burrowd >/dev/null; then
+if [[ "$(scripts/burrow --status)" == *"is listening"* ]]; then
   was_running=true
 fi
 

@@ -1,9 +1,11 @@
 //! SQLite store (SPEC §4). Holds only the tree: threads, anchors, colours,
 //! read state, settings. Transcript content stays in the backend's own store.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use burrow_adapter::SessionSummary;
+use burrow_adapter::claude::{CachedSummary, SummaryChanges};
 use burrow_protocol::{Anchor, Thread, ThreadState};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -45,6 +47,27 @@ CREATE TABLE IF NOT EXISTS anchor (
 -- `migrate`, after older databases gained the `checkpoint` column.
 
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+-- Claude Code's session list summaries, kept across restarts so unchanged
+-- session files aren't read again (burrow_adapter::claude::CachedSummary).
+-- A row is used only while its file has the same ino, size and mtime_ns
+-- (dev is kept, not compared: it can change across a reboot). u64 values
+-- are stored as their i64 bit pattern.
+CREATE TABLE IF NOT EXISTS session_summary (
+  path          TEXT PRIMARY KEY,
+  dev           INTEGER NOT NULL,
+  ino           INTEGER NOT NULL,
+  size          INTEGER NOT NULL,
+  mtime_ns      INTEGER NOT NULL,
+  session_id    TEXT NOT NULL,
+  cwd           TEXT NOT NULL,
+  title         TEXT NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  message_count INTEGER NOT NULL
+);
+
+-- The daemon's own bookkeeping (not user settings): summary_format.
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 "#;
 
 pub struct Store {
@@ -98,6 +121,25 @@ fn row_to_anchor(r: &rusqlite::Row) -> rusqlite::Result<(String, Anchor)> {
     ))
 }
 
+fn row_to_summary(r: &rusqlite::Row) -> rusqlite::Result<CachedSummary> {
+    let path = PathBuf::from(r.get::<_, String>("path")?);
+    Ok(CachedSummary {
+        dev: r.get::<_, i64>("dev")? as u64,
+        ino: r.get::<_, i64>("ino")? as u64,
+        size: r.get::<_, i64>("size")? as u64,
+        mtime_ns: r.get("mtime_ns")?,
+        summary: SessionSummary {
+            session_id: r.get("session_id")?,
+            cwd: r.get("cwd")?,
+            title: r.get("title")?,
+            updated_at: r.get("updated_at")?,
+            message_count: r.get::<_, i64>("message_count")? as u32,
+            path: path.clone(),
+        },
+        path,
+    })
+}
+
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     Ok(conn
         .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
@@ -121,10 +163,66 @@ fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
+                             model, effort, permission_mode, imported, created_at, updated_at, ultracode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+    )?
+    .execute(params![
+            t.id,
+            t.backend,
+            t.session_id,
+            t.cwd,
+            t.tree_id,
+            t.parent_id,
+            t.title,
+            t.color,
+            t.state.as_str(),
+            t.unread as i64,
+            t.model,
+            t.effort,
+            t.permission_mode,
+            t.imported as i64,
+            t.created_at,
+            t.updated_at,
+            t.ultracode as i64
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
+                           model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
+                           ultracode = ?11
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        t.id,
+        t.session_id,
+        t.title,
+        t.color,
+        t.state.as_str(),
+        t.unread as i64,
+        t.model,
+        t.effort,
+        t.permission_mode,
+        t.updated_at,
+        t.ultracode as i64
+    ])?;
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // With WAL, NORMAL syncs at checkpoints instead of at every commit:
+        // a power cut may lose the last commits (colours, read state; the
+        // mirror re-derives its rows) but never corrupts the database.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
@@ -148,54 +246,25 @@ impl Store {
     }
 
     pub fn insert_thread(&self, t: &Thread) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
-                                 model, effort, permission_mode, imported, created_at, updated_at, ultracode)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-            params![
-                t.id,
-                t.backend,
-                t.session_id,
-                t.cwd,
-                t.tree_id,
-                t.parent_id,
-                t.title,
-                t.color,
-                t.state.as_str(),
-                t.unread as i64,
-                t.model,
-                t.effort,
-                t.permission_mode,
-                t.imported as i64,
-                t.created_at,
-                t.updated_at,
-                t.ultracode as i64
-            ],
-        )?;
-        Ok(())
+        insert_thread(&self.conn, t)
     }
 
     /// Persists the mutable columns of a thread.
     pub fn update_thread(&self, t: &Thread) -> Result<()> {
-        self.conn.execute(
-            "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
-                               model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
-                               ultracode = ?11
-             WHERE id = ?1",
-            params![
-                t.id,
-                t.session_id,
-                t.title,
-                t.color,
-                t.state.as_str(),
-                t.unread as i64,
-                t.model,
-                t.effort,
-                t.permission_mode,
-                t.updated_at,
-                t.ultracode as i64
-            ],
-        )?;
+        update_thread(&self.conn, t)
+    }
+
+    /// Inserts `new` threads and updates `changed` ones in one transaction,
+    /// so a mirror sync costs one commit rather than one per thread.
+    pub fn save_threads(&mut self, new: &[Thread], changed: &[Thread]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for t in new {
+            insert_thread(&tx, t)?;
+        }
+        for t in changed {
+            update_thread(&tx, t)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -219,10 +288,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_fork_at(&self, child_id: &str, fork_at: &str) -> Result<()> {
+    /// Records where a fork that waited for its parent's turn starts: at
+    /// `fork_at`, anchored in `message_uuid` (picked only then for a
+    /// checkpoint at the end of the latest turn).
+    pub fn set_fork_point(&self, child_id: &str, message_uuid: &str, fork_at: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE anchor SET fork_at_uuid = ?2 WHERE child_id = ?1",
-            params![child_id, fork_at],
+            "UPDATE anchor SET message_uuid = ?2, fork_at_uuid = ?3 WHERE child_id = ?1",
+            params![child_id, message_uuid, fork_at],
         )?;
         Ok(())
     }
@@ -295,6 +367,78 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// The session summaries stored by earlier runs, to seed the adapter
+    /// with. When they were stored under another `format`
+    /// (`burrow_adapter::claude::SUMMARY_FORMAT`) they are deleted instead,
+    /// and none are returned.
+    pub fn load_summaries(&mut self, format: u32) -> Result<Vec<CachedSummary>> {
+        let tx = self.conn.transaction()?;
+        let stored: Option<i64> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'summary_format'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stored != Some(i64::from(format)) {
+            tx.execute("DELETE FROM session_summary", [])?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('summary_format', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [i64::from(format)],
+            )?;
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        let rows = tx
+            .prepare("SELECT * FROM session_summary")?
+            .query_map([], row_to_summary)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Applies what changed in the adapter's summary cache, in one
+    /// transaction: `changed` rows are written, `removed` ones deleted.
+    ///
+    /// Paths that aren't UTF-8 are left out (the column is TEXT): such a
+    /// session is just read again at the next start. Claude Code names
+    /// project dirs and session files in ASCII, so only an unusual config
+    /// dir can lead there.
+    pub fn apply_summary_changes(&mut self, changes: &SummaryChanges) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT OR REPLACE INTO session_summary
+                   (path, dev, ino, size, mtime_ns, session_id, cwd, title, updated_at, message_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for c in &changes.changed {
+                let Some(path) = c.path.to_str() else {
+                    continue;
+                };
+                let s = &c.summary;
+                upsert.execute(params![
+                    path,
+                    c.dev as i64,
+                    c.ino as i64,
+                    c.size as i64,
+                    c.mtime_ns,
+                    s.session_id,
+                    s.cwd,
+                    s.title,
+                    s.updated_at,
+                    i64::from(s.message_count)
+                ])?;
+            }
+            let mut delete = tx.prepare_cached("DELETE FROM session_summary WHERE path = ?1")?;
+            for path in changes.removed.iter().filter_map(|p| p.to_str()) {
+                delete.execute([path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -358,7 +502,7 @@ mod tests {
         s.insert_thread(&thread("root", None)).unwrap();
         s.insert_thread(&thread("c1", Some("root"))).unwrap();
         s.insert_anchor("c1", &anchor(0, 5)).unwrap();
-        s.set_fork_at("c1", "f1").unwrap();
+        s.set_fork_point("c1", "m1", "f1").unwrap();
         let mut root = thread("root", None);
         root.color = Some("red".into());
         root.state = ThreadState::Idle;
@@ -386,12 +530,27 @@ mod tests {
         s.insert_anchor("c2", &checkpoint()).unwrap();
         s.insert_thread(&thread("c3", Some("root"))).unwrap();
         s.insert_anchor("c3", &checkpoint()).unwrap();
+        // One at the end of a turn that is still running: its message is
+        // picked when the turn ends.
+        s.insert_thread(&thread("c4", Some("root"))).unwrap();
+        let waiting = Anchor {
+            message_uuid: String::new(),
+            ..checkpoint()
+        };
+        s.insert_anchor("c4", &waiting).unwrap();
+        s.set_fork_point("c4", "m2", "f2").unwrap();
         let all = s.load_threads().unwrap();
         assert!(
             all.iter()
                 .filter(|t| t.anchor.as_ref().is_some_and(|a| a.checkpoint))
                 .count()
-                == 2
+                == 3
+        );
+        let c4 = all.iter().find(|t| t.id == "c4").unwrap();
+        let a = c4.anchor.as_ref().unwrap();
+        assert_eq!(
+            (a.message_uuid.as_str(), a.fork_at_uuid.as_deref()),
+            ("m2", Some("f2"))
         );
     }
 
@@ -420,7 +579,15 @@ mod tests {
             )
             .unwrap();
         }
-        let s = Store::open(&path).unwrap();
+        let mut s = Store::open(&path).unwrap();
+        // The summary cache table is added too.
+        assert!(s.load_summaries(1).unwrap().is_empty());
+        let summary = cached("/p/x/a.jsonl", 1);
+        s.apply_summary_changes(&SummaryChanges {
+            changed: vec![summary.clone()],
+            removed: vec![],
+        })
+        .unwrap();
         s.insert_thread(&thread("root", None)).unwrap();
         for c in ["c1", "c2"] {
             s.insert_thread(&thread(c, Some("root"))).unwrap();
@@ -430,11 +597,146 @@ mod tests {
         uc.ultracode = true;
         s.insert_thread(&uc).unwrap();
         drop(s);
-        let s = Store::open(&path).unwrap(); // idempotent
+        let mut s = Store::open(&path).unwrap(); // idempotent
         let all = s.load_threads().unwrap();
         let get = |id: &str| all.iter().find(|t| t.id == id).unwrap();
         assert!(!get("old").ultracode, "existing threads default to off");
         assert!(get("uc").ultracode);
+        assert_eq!(s.load_summaries(1).unwrap(), [summary], "kept on reopen");
+    }
+
+    /// A summary with every field set, `n` making it distinct.
+    fn cached(path: &str, n: u64) -> CachedSummary {
+        CachedSummary {
+            path: path.into(),
+            // u64 values above i64::MAX survive as their bit pattern.
+            dev: u64::MAX - n,
+            ino: (1 << 63) + n,
+            size: 1_000 + n,
+            mtime_ns: -1_700_000_000_123_456_789 + n as i64,
+            summary: SessionSummary {
+                session_id: format!("s{n}"),
+                cwd: "/home/u/proj".into(),
+                title: format!("Title {n}: ünïcode ✓"),
+                updated_at: 1_700_000_000_000 + n as i64,
+                message_count: u32::MAX - n as u32,
+                path: path.into(),
+            },
+        }
+    }
+
+    fn sorted(mut v: Vec<CachedSummary>) -> Vec<CachedSummary> {
+        v.sort_by(|a, b| a.path.cmp(&b.path));
+        v
+    }
+
+    #[test]
+    fn summaries_round_trip() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert!(s.load_summaries(1).unwrap().is_empty());
+        let (a, b) = (cached("/p/x/a.jsonl", 1), cached("/p/x/b.jsonl", 2));
+        s.apply_summary_changes(&SummaryChanges {
+            changed: vec![a.clone(), b.clone()],
+            removed: vec!["/p/x/never-stored.jsonl".into()],
+        })
+        .unwrap();
+        assert_eq!(s.load_summaries(1).unwrap(), sorted(vec![a.clone(), b]));
+
+        // A changed file is overwritten, a removed one deleted.
+        let mut a2 = cached("/p/x/a.jsonl", 7);
+        a2.summary.title = "Grown".into();
+        s.apply_summary_changes(&SummaryChanges {
+            changed: vec![a2.clone()],
+            removed: vec!["/p/x/b.jsonl".into()],
+        })
+        .unwrap();
+        assert_eq!(s.load_summaries(1).unwrap(), [a2.clone()]);
+
+        // Paths that aren't UTF-8 are not stored.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/p/\xff/c.jsonl"));
+            let mut c = cached("/", 3);
+            c.path = odd.clone();
+            c.summary.path = odd.clone();
+            s.apply_summary_changes(&SummaryChanges {
+                changed: vec![c],
+                removed: vec![odd],
+            })
+            .unwrap();
+            assert_eq!(s.load_summaries(1).unwrap(), [a2]);
+        }
+    }
+
+    #[test]
+    fn summaries_of_another_format_are_dropped() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.load_summaries(1).unwrap();
+        let a = cached("/p/x/a.jsonl", 1);
+        s.apply_summary_changes(&SummaryChanges {
+            changed: vec![a.clone()],
+            removed: vec![],
+        })
+        .unwrap();
+        assert_eq!(s.load_summaries(1).unwrap(), std::slice::from_ref(&a));
+        assert!(s.load_summaries(2).unwrap().is_empty());
+        // Deleted, not just hidden: going back doesn't bring them back.
+        assert!(s.load_summaries(1).unwrap().is_empty());
+        s.apply_summary_changes(&SummaryChanges {
+            changed: vec![a.clone()],
+            removed: vec![],
+        })
+        .unwrap();
+        assert_eq!(s.load_summaries(1).unwrap(), [a]);
+    }
+
+    #[test]
+    fn applies_summary_changes_all_or_nothing() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.load_summaries(1).unwrap();
+        let (old, pinned) = (cached("/p/x/old.jsonl", 1), cached("/p/x/pinned.jsonl", 2));
+        s.apply_summary_changes(&SummaryChanges {
+            changed: vec![old.clone(), pinned.clone()],
+            removed: vec![],
+        })
+        .unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse BEFORE DELETE ON session_summary
+                 WHEN OLD.path = '/p/x/pinned.jsonl'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        // The new row is written and `old` deleted before the last delete
+        // fails: none of the batch is kept.
+        let failed = s.apply_summary_changes(&SummaryChanges {
+            changed: vec![cached("/p/x/new.jsonl", 3)],
+            removed: vec![old.path.clone(), pinned.path.clone()],
+        });
+        assert!(failed.is_err());
+        assert_eq!(s.load_summaries(1).unwrap(), [old, pinned]);
+    }
+
+    #[test]
+    fn saves_threads_all_or_nothing() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.insert_thread(&thread("old", None)).unwrap();
+        let mut renamed = thread("old", None);
+        renamed.title = Some("renamed".into());
+        s.save_threads(&[thread("a", None), thread("b", None)], &[renamed])
+            .unwrap();
+        // "a" exists: the whole batch fails, "c" included.
+        assert!(
+            s.save_threads(&[thread("c", None), thread("a", None)], &[])
+                .is_err()
+        );
+        let all = s.load_threads().unwrap();
+        let mut ids: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b", "old"]);
+        let old = all.iter().find(|t| t.id == "old").unwrap();
+        assert_eq!(old.title.as_deref(), Some("renamed"));
     }
 
     #[test]

@@ -165,6 +165,19 @@ fn click_at(rt: &mut Runtime<State>, x: f32, y: f32) {
     }
 }
 
+/// Adds or replaces a thread, as the daemon's `ThreadUpdated` does.
+fn put_thread(s: &mut State, t: burrow_protocol::Thread) {
+    s.model
+        .apply_event(&burrow_protocol::ServerEvent::ThreadUpdated { thread: t });
+}
+
+/// Changes a thread, as a `ThreadUpdated` from the daemon would.
+fn edit_thread(s: &mut State, id: &str, f: impl FnOnce(&mut burrow_protocol::Thread)) {
+    let mut t = s.model.thread(id).unwrap().clone();
+    f(&mut t);
+    put_thread(s, t);
+}
+
 #[test]
 fn clicking_a_highlight_opens_its_thread() {
     let mut rt = runtime();
@@ -243,7 +256,7 @@ fn ask_user_question_form_answers_with_updated_input() {
         is_question: true,
     });
     rt.update(move |s, _| {
-        s.model.threads.insert("root".into(), t);
+        put_thread(s, t);
     });
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
@@ -322,6 +335,38 @@ fn right_bar_follows_the_conversation_scroll() {
     assert!(
         c_bottom < c_top - 50.0,
         "the bar followed: later cards came into view ({c_top} -> {c_bottom})"
+    );
+}
+
+#[test]
+fn sending_a_message_shows_the_end_of_the_conversation() {
+    // Short window: the conversation doesn't fit.
+    let mut rt = runtime_sized((1280.0, 420.0));
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let prompt_y = |rt: &Runtime<State>| rt.find("md-m-prompt").map(|p| p.1).unwrap();
+    // Read at the top, then send.
+    rt.wheel(600.0, 200.0, 5000.0);
+    settle(&mut rt);
+    let at_top = prompt_y(&rt);
+    rt.update(|s, _| s.composer = rune::TextEdit::new("And the tests?"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    settle(&mut rt);
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SendMessage {
+            thread: "root".into(),
+            text: "And the tests?".into()
+        })
+    );
+    let after = prompt_y(&rt);
+    assert!(
+        after < at_top - 100.0,
+        "the view went to the end ({at_top} -> {after})"
     );
 }
 
@@ -454,7 +499,7 @@ fn plus_on_a_project_starts_a_session_in_its_folder() {
         t.id = "scratch".into();
         t.tree_id = "scratch".into();
         t.cwd = "/home/me/.config/Claude/scratch-workspaces/chat-1".into();
-        s.model.threads.insert(t.id.clone(), t);
+        put_thread(s, t);
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.find("project-scratch-chats").is_some());
@@ -584,7 +629,7 @@ fn ultracode_toggles_the_thread() {
         })
     );
     // The daemon echoes the thread with ultracode on; the pill turns it off.
-    rt.update(|s, _| s.model.threads.get_mut("root").unwrap().ultracode = true);
+    rt.update(|s, _| edit_thread(s, "root", |t| t.ultracode = true));
     rt.frame(1.0 / 60.0);
     click(&mut rt, "ultracode");
     assert_eq!(
@@ -632,7 +677,9 @@ fn ultracode_for_a_new_session() {
 fn composer_controls_fit_on_a_phone() {
     let mut rt = runtime_sized((380.0, 800.0));
     rt.update(|s, _| {
-        s.model.threads.get_mut("root").unwrap().state = burrow_protocol::ThreadState::Running;
+        edit_thread(s, "root", |t| {
+            t.state = burrow_protocol::ThreadState::Running
+        });
         s.attachments
             .push("/tmp/a-rather-long-file-name.txt".into());
     });
@@ -793,7 +840,7 @@ fn a_pending_branch_shows_its_parents_options() {
     click(&mut rt, "hl-c-read");
     assert_eq!(rt.state.focused(), Some("c-read"));
     rt.update(|s, _| {
-        s.model.threads.get_mut("root").unwrap().ultracode = true;
+        edit_thread(s, "root", |t| t.ultracode = true);
         s.branch = Some(burrow_ui::PendingBranch::Checkpoint {
             parent: "root".into(),
         });
@@ -886,10 +933,18 @@ fn dictate(rt: &mut Runtime<State>, audio: &[u8]) -> u64 {
     }
 }
 
-fn server(rt: &mut Runtime<State>, event: burrow_protocol::ServerEvent) {
+/// Feeds a daemon message the way the connection does; returns whether the
+/// UI asked to redraw for it.
+fn server(rt: &mut Runtime<State>, event: burrow_protocol::ServerEvent) -> bool {
     let msg = burrow_protocol::ServerMsg { seq: 99, event };
-    rt.update(move |s, tx| s.apply(&msg, tx));
+    let redraw = std::rc::Rc::new(std::cell::Cell::new(false));
+    let r = redraw.clone();
+    rt.update_if(move |s, tx| {
+        r.set(s.apply(&msg, tx));
+        r.get()
+    });
     rt.frame(1.0 / 60.0);
+    redraw.get()
 }
 
 #[test]
@@ -980,7 +1035,7 @@ fn an_error_ends_the_transcription() {
 fn snapshot(rt: &Runtime<State>) -> burrow_protocol::ServerEvent {
     burrow_protocol::ServerEvent::Snapshot {
         protocol: burrow_protocol::PROTOCOL_VERSION,
-        threads: rt.state.model.threads.values().cloned().collect(),
+        threads: rt.state.model.threads().cloned().collect(),
         active: vec![],
         settings: rt.state.model.settings.clone(),
         features: rt.state.model.features.clone(),
@@ -1019,6 +1074,23 @@ fn only_a_dropped_connection_that_carried_it_ends_a_transcription() {
     );
     assert_eq!(rt.state.composer.text, "queued words");
     assert!(matches!(rt.state.dictation, Dictation::Idle));
+}
+
+#[test]
+fn a_transcription_whose_answer_was_lost_unheard_ends() {
+    let (mut rt, audio) = dictation_runtime("unheard");
+    // Stopped while disconnected: it waits in the outbox.
+    rt.update(|s, _| s.disconnected());
+    dictate(&mut rt, &audio);
+    // The next connection carried it, but dropped before any of its
+    // messages were handled: its answer won't come.
+    rt.update(|s, _| {
+        s.answers_lost();
+        s.disconnected();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.dictation, Dictation::Idle));
+    assert!(rt.find("error-banner").is_some(), "the banner says why");
 }
 
 #[test]
@@ -1150,4 +1222,617 @@ fn the_recording_controls_fit_on_a_phone() {
     let input = rt.presented("composer-input").unwrap().0;
     assert!(input[2] > 100.0, "room left to read the draft: {input:?}");
     rt.update(|s, _| s.cancel_dictation());
+}
+
+// ---------------------------------------------------------------- open threads and cached views
+
+fn closed(rt: &Runtime<State>) -> Vec<String> {
+    sent(rt)
+        .into_iter()
+        .filter_map(|m| match m {
+            ClientMsg::CloseThread { thread } => Some(thread),
+            _ => None,
+        })
+        .collect()
+}
+
+fn open(rt: &mut Runtime<State>, thread: &str) {
+    let id = thread.to_string();
+    rt.update(move |s, tx| s.open(&id, tx));
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn threads_that_leave_the_screen_are_closed() {
+    let mut rt = runtime();
+    // A highlight opens its branch beside the root: both stay open.
+    click(&mut rt, "hl-c-read");
+    assert_eq!(rt.state.opened, ["c-read", "root"]);
+    assert!(closed(&rt).is_empty());
+    // Closing the split closes the root; its transcript is kept, unfollowed.
+    rt.update(|s, _| s.close_split());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("pane-root").is_none());
+    assert_eq!(closed(&rt), ["root"]);
+    let kept = rt.state.model.transcript("root").unwrap();
+    assert!(!kept.loaded && !kept.messages().is_empty());
+    // Going on: each thread left is closed, the last few are kept.
+    for t in ["c-done", "c-running", "c-needs"] {
+        open(&mut rt, t);
+    }
+    assert_eq!(closed(&rt), ["root", "c-read", "c-done", "c-running"]);
+    assert_eq!(rt.state.recent, ["c-running", "c-done", "c-read"]);
+    assert!(
+        rt.state.model.transcript("root").is_none(),
+        "the oldest transcript is forgotten"
+    );
+    // A transcript that arrives after its thread was left isn't held.
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcript {
+            thread: "c-error".into(),
+            messages: demo::messages(),
+        },
+    );
+    assert!(rt.state.model.transcript("c-error").is_none());
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcript {
+            thread: "c-done".into(),
+            messages: demo::messages(),
+        },
+    );
+    let kept = rt.state.model.transcript("c-done").unwrap();
+    assert!(!kept.loaded, "kept among the recent, but not followed");
+}
+
+#[test]
+fn streaming_elsewhere_redraws_nothing() {
+    use burrow_protocol::{DeltaKind, ServerEvent};
+    let delta = |thread: &str, live_id: &str| ServerEvent::Delta {
+        thread: thread.into(),
+        live_id: live_id.into(),
+        kind: DeltaKind::Text,
+        text: "Streaming along".into(),
+    };
+    let mut rt = runtime();
+    let commits = rt.stats.commits;
+    // Every client gets every thread's streaming; this one isn't on screen.
+    assert!(!server(&mut rt, delta("c-done", "msg_8#0")));
+    assert!(!server(
+        &mut rt,
+        ServerEvent::ToolEvent {
+            thread: "root".into(),
+            name: "Bash".into(),
+            summary: "ls".into(),
+            done: false,
+        }
+    ));
+    assert_eq!(rt.stats.commits, commits, "no view built");
+    // The focused thread's streaming shows.
+    assert!(server(&mut rt, delta("root", "msg_9#0")));
+    text_rect(&rt, "Streaming along");
+    // Opened mid-reply, the other thread shows what it streamed so far.
+    open(&mut rt, "c-done");
+    assert!(rt.find("live-msg_8#0").is_some());
+}
+
+#[test]
+fn going_back_shows_the_kept_transcript_at_once() {
+    let mut rt = runtime();
+    open(&mut rt, "c-done");
+    assert!(rt.find("md-m-reply").is_none());
+    open(&mut rt, "root");
+    assert!(
+        rt.find("md-m-reply").is_some(),
+        "drawn before the reload arrives"
+    );
+    assert!(sent(&rt).contains(&ClientMsg::OpenThread {
+        thread: "root".into()
+    }));
+    assert_eq!(rt.state.pending_scroll, Some(("root".into(), None)));
+    // The reload is followed again.
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcript {
+            thread: "root".into(),
+            messages: demo::messages(),
+        },
+    );
+    assert!(rt.state.model.transcript("root").unwrap().loaded);
+    assert!(rt.state.pending_scroll.is_none());
+}
+
+#[test]
+fn an_out_of_step_tail_reopens_the_thread_on_screen() {
+    let mut rt = runtime();
+    let opens = |rt: &Runtime<State>| {
+        sent(rt)
+            .iter()
+            .filter(|m| matches!(m, ClientMsg::OpenThread { thread } if thread == "root"))
+            .count()
+    };
+    let before = opens(&rt);
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::TranscriptTail {
+            thread: "root".into(),
+            from: 40,
+            messages: vec![],
+        },
+    );
+    assert_eq!(opens(&rt), before + 1);
+    assert!(rt.find("md-m-reply").is_some(), "still drawn meanwhile");
+}
+
+#[test]
+fn a_rewritten_record_is_drawn_again() {
+    let mut rt = runtime();
+    let mut reply = demo::messages()[1].clone();
+    reply.markdown = demo::REPLY.replace("Main aspects", "Key points");
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::MessagesAppended {
+            thread: "root".into(),
+            messages: vec![reply],
+        },
+    );
+    text_rect(&rt, "Key points");
+    assert!(
+        rt.elements().iter().all(|e| !e
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Main aspects"))),
+        "the old text is gone"
+    );
+}
+
+#[test]
+fn highlights_follow_their_threads() {
+    let mut rt = runtime();
+    let fill = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element {key:?}"))
+            .fill
+    };
+    // The running branch finishes: its highlight takes its colour, unread.
+    let running = fill(&rt, "hl-c-running");
+    assert!(rt.find("dot-c-running").is_none());
+    rt.update(|s, _| {
+        edit_thread(s, "c-running", |t| {
+            t.state = burrow_protocol::ThreadState::Idle;
+            t.color = Some("teal".into());
+            t.unread = true;
+        })
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_ne!(fill(&rt, "hl-c-running"), running);
+    assert!(rt.find("dot-c-running").is_some(), "done & unread dot");
+    // A new branch of the drawn reply gets its highlight.
+    rt.update(|s, _| {
+        let mut t = s.model.thread("c-read").unwrap().clone();
+        t.id = "c-new".into();
+        let a = t.anchor.as_mut().unwrap();
+        a.start = demo::REPLY.find("Overall").unwrap();
+        a.end = a.start + "Overall".len();
+        put_thread(s, t);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("hl-c-new").is_some());
+    // A new colour for a finished branch (nothing else about it changes).
+    let green = fill(&rt, "hl-c-read");
+    rt.update(|s, _| edit_thread(s, "c-read", |t| t.color = Some("blue".into())));
+    rt.frame(1.0 / 60.0);
+    let blue = fill(&rt, "hl-c-read");
+    assert_ne!(blue, green);
+    // A flash lights it up.
+    rt.update(|s, _| s.flash = Some(("c-read".into(), rune::time::now())));
+    rt.frame(1.0 / 60.0);
+    assert!(fill(&rt, "hl-c-read").a > blue.a);
+}
+
+#[test]
+fn the_left_bar_follows_threads() {
+    let mut rt = runtime();
+    // Nothing running: the bar's trees are reused from build to build.
+    rt.update(|s, _| {
+        for id in ["c-running", "c-cp-run"] {
+            edit_thread(s, id, |t| t.state = burrow_protocol::ThreadState::Idle);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    let in_bar = |rt: &Runtime<State>, needle: &str| {
+        rt.elements().iter().any(|e| {
+            e.path.contains("left-bar") && e.text.as_deref().is_some_and(|t| t.contains(needle))
+        })
+    };
+    let fill = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element {key:?}"))
+            .fill
+    };
+    rt.update(|s, _| edit_thread(s, "root", |t| t.title = Some("Renamed tree".into())));
+    rt.frame(1.0 / 60.0);
+    assert!(in_bar(&rt, "Renamed tree"));
+    // A subtree opened, the project closed and opened again.
+    assert!(rt.find("tree-c-done").is_none());
+    click(&mut rt, "toggle-root");
+    assert!(rt.find("tree-c-done").is_some());
+    click(&mut rt, "project-/home/me/project");
+    assert!(rt.find("tree-root").is_none());
+    click(&mut rt, "project-/home/me/project");
+    assert!(rt.find("tree-root").is_some());
+    // A second root joins the project, and takes the focus.
+    rt.update(|s, _| {
+        let mut t = s.model.thread("root").unwrap().clone();
+        t.id = "root-2".into();
+        t.tree_id = "root-2".into();
+        t.title = Some("Another session".into());
+        put_thread(s, t);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(in_bar(&rt, "Another session"));
+    let before = fill(&rt, "tree-root-2");
+    open(&mut rt, "root-2");
+    assert_ne!(fill(&rt, "tree-root-2"), before, "the focused row");
+    // The search list follows the filter.
+    rt.update(|s, _| s.tree_filter = rune::TextEdit::new("renamed"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-root").is_some() && rt.find("tree-root-2").is_none());
+    rt.update(|s, _| s.tree_filter = rune::TextEdit::new("another"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-root").is_none() && rt.find("tree-root-2").is_some());
+}
+
+#[test]
+fn a_running_highlight_pulses_in_steps() {
+    // The app's own runtime: its `poll` drives the pulse.
+    let mut rt = rune::App::new(burrow_ui::spec())
+        .init(|| {
+            let mut s = State::default();
+            demo::load(&mut s);
+            s
+        })
+        .headless_runtime(
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let alpha = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("hl-c-running"))
+            .unwrap()
+            .fill
+            .a
+    };
+    let a0 = alpha(&rt);
+    let commits = rt.stats.commits;
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let n = rt.stats.commits - commits;
+    assert!(
+        (5..=10).contains(&n),
+        "about 7.5 commits a second, not one per frame: {n}"
+    );
+    for _ in 0..24 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_ne!(alpha(&rt), a0, "the pulse moved");
+}
+
+#[test]
+fn the_theme_redraws_messages() {
+    let mut rt = runtime();
+    let color = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.text.as_deref().is_some_and(|t| t.contains("Overall")))
+            .unwrap()
+            .text_color
+    };
+    let dark = color(&rt);
+    set_setting(&mut rt, "theme", "light");
+    rt.frame(1.0 / 60.0);
+    assert_ne!(color(&rt), dark);
+}
+
+#[test]
+fn an_activity_follows_its_tool_results() {
+    use burrow_protocol::{MessageKind, Role, ServerEvent};
+    let mut rt = runtime();
+    let mut call = demo::messages()[1].clone();
+    call.uuid = "m-call".into();
+    call.kind = MessageKind::ToolUse {
+        tool_use_id: "tu-1".into(),
+        name: "Bash".into(),
+    };
+    call.markdown = "Bash: ls src".into();
+    let mut msgs = demo::messages();
+    msgs.push(call);
+    server(
+        &mut rt,
+        ServerEvent::Transcript {
+            thread: "root".into(),
+            messages: msgs,
+        },
+    );
+    text_rect(&rt, "Bash \u{00b7} ls src");
+    let mut result = demo::messages()[1].clone();
+    result.uuid = "m-result".into();
+    result.role = Role::User;
+    result.kind = MessageKind::ToolResult {
+        tool_use_id: "tu-1".into(),
+        is_error: false,
+    };
+    result.markdown = "lib.rs\nmain.rs".into();
+    server(
+        &mut rt,
+        ServerEvent::MessagesAppended {
+            thread: "root".into(),
+            messages: vec![result],
+        },
+    );
+    text_rect(&rt, "Used 1 tool \u{00b7} Bash");
+    // Opened, it shows the result.
+    click(&mut rt, "activity-m-call");
+    text_rect(&rt, "lib.rs main.rs");
+}
+
+#[test]
+fn the_reply_font_redraws_replies() {
+    let mut rt = runtime();
+    // Line height 24.5 in sans, 26 in serif, once the layout has settled.
+    let height = |rt: &mut Runtime<State>, font: &str| {
+        set_setting(rt, "reply_font", font);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        text_rect(rt, "Overall")[3]
+    };
+    let sans = height(&mut rt, "sans");
+    let serif = height(&mut rt, "serif");
+    assert!(serif > sans, "serif {serif}, sans {sans}");
+    assert_eq!(height(&mut rt, "sans"), sans);
+}
+
+#[test]
+fn a_prompt_shows_edit_as_soon_as_it_can_be_edited() {
+    let mut rt = runtime();
+    open(&mut rt, "c-read");
+    let mut msgs = demo::messages();
+    for m in &mut msgs {
+        m.uuid.push_str("-c");
+    }
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcript {
+            thread: "c-read".into(),
+            messages: msgs,
+        },
+    );
+    // A passage branch's first prompt is its question about the passage:
+    // no Edit.
+    assert!(rt.find("md-m-prompt-c").is_some());
+    assert!(rt.find("edit-m-prompt-c").is_none());
+    // The same prompt in a checkpoint branch can be edited; the message
+    // itself didn't change.
+    let checkpoint = |rt: &mut Runtime<State>, on: bool| {
+        rt.update(move |s, _| {
+            edit_thread(s, "c-read", |t| t.anchor.as_mut().unwrap().checkpoint = on)
+        });
+        rt.frame(1.0 / 60.0);
+    };
+    checkpoint(&mut rt, true);
+    assert!(rt.find("edit-m-prompt-c").is_some());
+    checkpoint(&mut rt, false);
+    assert!(rt.find("edit-m-prompt-c").is_none());
+}
+
+#[test]
+fn an_empty_snapshot_empties_the_search_results() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        for id in ["c-running", "c-cp-run"] {
+            edit_thread(s, id, |t| t.state = burrow_protocol::ThreadState::Idle);
+        }
+        s.tree_filter = rune::TextEdit::new("review");
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-root").is_some());
+    // A daemon with an empty store (a fresh data dir).
+    let empty = burrow_protocol::ServerEvent::Snapshot {
+        protocol: burrow_protocol::PROTOCOL_VERSION,
+        threads: vec![],
+        active: vec![],
+        settings: rt.state.model.settings.clone(),
+        features: vec![],
+    };
+    server(&mut rt, empty);
+    assert!(
+        rt.find("tree-root").is_none(),
+        "no row for a thread that is gone"
+    );
+}
+
+fn opens(rt: &Runtime<State>, thread: &str) -> usize {
+    sent(rt)
+        .iter()
+        .filter(|m| matches!(m, ClientMsg::OpenThread { thread: t } if t == thread))
+        .count()
+}
+
+#[test]
+fn a_thread_open_already_is_not_opened_again() {
+    use burrow_protocol::ServerEvent;
+    let mut rt = runtime();
+    // A branch opens beside the root, which is open and loaded already.
+    click(&mut rt, "hl-c-read");
+    assert_eq!((opens(&rt, "c-read"), opens(&rt, "root")), (1, 0));
+    // Its sibling: the root stays open.
+    let id = "c-done".to_string();
+    rt.update(move |s, tx| s.open_child(&id, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!((opens(&rt, "c-done"), opens(&rt, "root")), (1, 0));
+    // The thread on screen, shown again once loaded: nothing to send.
+    server(
+        &mut rt,
+        ServerEvent::Transcript {
+            thread: "c-done".into(),
+            messages: vec![],
+        },
+    );
+    let id = "c-done".to_string();
+    rt.update(move |s, tx| s.open_child(&id, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(opens(&rt, "c-done"), 1);
+    // A thread closed meanwhile is opened again.
+    open(&mut rt, "c-read");
+    open(&mut rt, "root");
+    assert_eq!(opens(&rt, "root"), 1);
+}
+
+#[test]
+fn what_is_on_screen_is_opened_once_per_connection() {
+    let mut rt = runtime();
+    // A Snapshot on the same connection (it fell behind) comes with fresh
+    // copies of the transcripts it has open: nothing to ask for.
+    let resync = snapshot(&rt);
+    server(&mut rt, resync);
+    assert_eq!(opens(&rt, "root"), 0);
+    // Moving on while disconnected: the next connection opens the thread.
+    rt.update(|s, _| s.disconnected());
+    open(&mut rt, "c-done");
+    assert_eq!(opens(&rt, "c-done"), 0);
+    let reconnected = snapshot(&rt);
+    server(&mut rt, reconnected);
+    assert_eq!((opens(&rt, "c-done"), opens(&rt, "root")), (1, 0));
+    assert_eq!(rt.state.opened, ["c-done"]);
+}
+
+/// The path of the topmost element under (x, y) that takes input.
+fn top_at(rt: &Runtime<State>, x: f32, y: f32) -> String {
+    rt.elements_at_with(x, y, rune::Pick::new().interactive(true))
+        .first()
+        .map(|p| p.path().to_string())
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_split_header_stays_clickable_over_the_parents_conversation() {
+    let mut rt = runtime();
+    // The root sits at its end (stick bottom), so its first messages are
+    // above the top of its conversation, where the split's header goes.
+    let (x, y) = rt.find("hl-c-read").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    // While the panes slide into place, the conversation passes under the
+    // header: its buttons stay on top, all over.
+    for f in 0..30 {
+        rt.frame(1.0 / 60.0);
+        for key in ["split-close", "split-open-parent"] {
+            let ([x, y, w, h], _) = rt.presented(key).unwrap();
+            for (px, py) in [
+                (x + w / 2.0, y + h / 2.0),
+                (x + 2.0, y + 2.0),
+                (x + w - 2.0, y + h - 2.0),
+            ] {
+                let top = top_at(&rt, px, py);
+                assert!(
+                    top.contains(key),
+                    "frame {f}: {top:?} takes the pointer at ({px}, {py}) over {key}"
+                );
+            }
+        }
+    }
+    // Right as the split opens, its close button closes it.
+    let mut rt = runtime();
+    click(&mut rt, "hl-c-read");
+    assert_eq!(rt.state.split_parent.as_deref(), Some("root"));
+    let (x, y) = rt.find("split-close").unwrap();
+    let ([_, top, _, _], _) = rt.presented("scroll-root").unwrap();
+    assert!(top < y, "the conversation is still under the header");
+    click_at(&mut rt, x, y);
+    assert_eq!(rt.state.split_parent, None, "the split closed");
+}
+
+/// A prompt's bubble (the Markdown's parent) and the bottom of its last
+/// block, as laid out in the focused pane.
+fn prompt_bubble(rt: &Runtime<State>, uuid: &str) -> ([f32; 4], f32) {
+    let els = rt.elements();
+    let md = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some(&format!("md-{uuid}")))
+        .unwrap_or_else(|| panic!("no Markdown for {uuid}"));
+    let parent = md.path.rsplit_once('/').unwrap().0;
+    let bubble = els.iter().find(|e| e.path == parent).unwrap();
+    let blocks = format!("{}/", md.path);
+    let last = els
+        .iter()
+        .filter(|e| {
+            e.path
+                .strip_prefix(&blocks)
+                .is_some_and(|b| !b.contains('/'))
+        })
+        .map(|e| e.rect[1] + e.rect[3])
+        .fold(f32::MIN, f32::max);
+    (bubble.rect, last)
+}
+
+#[test]
+fn a_prompt_bubble_holds_every_block_and_hugs_short_prompts() {
+    // Several blocks, one a paragraph that wraps in the bubble.
+    const LONG: &str = "Intro line.\n\n```rust\nfn x() -> u32 { 1 }\n```\n\nA closing paragraph after the code block, long enough to wrap onto a second line in the bubble when it is drawn at this width, and then some.\n\nLast line here.";
+    for size in [(1280.0, 800.0), (390.0, 800.0)] {
+        let mut rt = runtime_sized(size);
+        let mut msgs = demo::messages();
+        msgs[0].markdown = LONG.into();
+        let mut short = msgs[0].clone();
+        short.uuid = "m-short".into();
+        short.markdown = "Thanks!".into();
+        msgs.push(short);
+        server(
+            &mut rt,
+            burrow_protocol::ServerEvent::Transcript {
+                thread: "root".into(),
+                messages: msgs,
+            },
+        );
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let ([x, y, w, h], last) = prompt_bubble(&rt, "m-prompt");
+        // 11 px of padding under the last block, give or take rounding.
+        assert!(
+            y + h >= last + 10.5,
+            "{size:?}: the bubble ends at {} above its last block's end {last}",
+            y + h
+        );
+        assert!(w <= 620.0 && x + w <= size.0, "{size:?}: {w} wide at {x}");
+        // The Edit button comes under the bubble, not over its text.
+        let edit = rt.presented("edit-m-prompt").unwrap().0;
+        assert!(
+            edit[1] >= y + h,
+            "{size:?}: Edit at {} over the bubble",
+            edit[1]
+        );
+        // A short prompt's bubble fits its text, on the right.
+        let ([sx, _, sw, _], _) = prompt_bubble(&rt, "m-short");
+        assert!(sw < 120.0, "{size:?}: a one-word bubble is {sw} wide");
+        assert!(
+            (sx + sw - (x + w)).abs() < 0.5,
+            "{size:?}: both bubbles end on the right"
+        );
+    }
 }

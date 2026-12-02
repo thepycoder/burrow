@@ -88,8 +88,58 @@ fn url(base: &str, token: &str) -> String {
     format!("{}/?token={token}", base.trim_end_matches('/'))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Resolves on SIGTERM or SIGINT (Ctrl-C).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    let term = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("SIGTERM: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term => {}
+    }
+    tracing::info!("shutting down");
+}
+
+/// Most work runs in blocking tasks (parsing sessions, SQLite); the async
+/// side only shuffles events, so a few workers are plenty on any machine.
+const MAX_WORKERS: usize = 4;
+
+fn main() -> anyhow::Result<()> {
+    // First, while this is the only thread. glibc raises its mmap threshold
+    // to the size of the largest block freed (up to 32 MiB), and its trim
+    // threshold to twice that: once a whole session file has been read,
+    // later large buffers come from the heap, and the space they free stays
+    // with the process (about 30 MB measured). A fixed threshold keeps big
+    // buffers in their own mappings, which go back to the system when freed.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only changes allocator parameters; no other thread
+    // exists yet to allocate concurrently.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_WORKERS);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let data_dir = cli.data_dir.unwrap_or_else(config::default_data_dir);
     let cmd = cli.cmd.unwrap_or(Cmd::Serve {
@@ -151,7 +201,7 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!("claude {v}");
             }
             let token = file.token.clone();
-            burrowd::server::serve(daemon, file.token, listen, web_root, |addr| {
+            let on_bound = |addr| {
                 tracing::info!("listening on http://{addr}  (data: {})", data_dir.display());
                 if created {
                     eprintln!(
@@ -159,8 +209,9 @@ async fn main() -> anyhow::Result<()> {
                         url(&format!("http://{addr}"), &token)
                     );
                 }
-            })
-            .await
+            };
+            let stop = shutdown_signal();
+            burrowd::server::serve_until(daemon, file.token, listen, web_root, on_bound, stop).await
         }
         Cmd::Token { qr, rotate, host } => {
             let (mut file, _) = config::load_or_create(&data_dir)?;

@@ -1,7 +1,8 @@
-// The WebSocket to burrowd: the token, Hello{html} first, reconnecting with
-// backoff, numbered requests whose answers (Ack, Error, Uploaded,
-// Transcription) settle a promise, and checks that the socket still carries
-// anything (a phone or laptop that slept may keep a dead one open).
+// The WebSocket to burrowd: the token, HTML on from the first message,
+// large messages compressed, reconnecting with backoff, numbered requests
+// whose answers (Ack, Error, Uploaded, Transcription) settle a promise, and
+// checks that the socket still carries anything (a phone or laptop that
+// slept may keep a dead one open).
 
 import { store } from "./util.js";
 
@@ -12,9 +13,19 @@ const CONNECT_MS = 10000;
 const CHECK_MS = 5000;
 /** How often the socket is checked while the page is visible. */
 const HEARTBEAT_MS = 30000;
-/** A no-op the daemon acknowledges: it doesn't act on CloseThread, and no
- * thread has this id. */
+/** A no-op the daemon acknowledges: no thread has this id, and closing a
+ * thread that isn't open is harmless. */
 const PING = { type: "close_thread", thread: "-" };
+/** Whether this browser inflates raw DEFLATE (Chrome 103, Safari 16.4):
+ * only then does it ask for compressed messages. */
+const INFLATE = (() => {
+  try {
+    new DecompressionStream("deflate-raw");
+    return true;
+  } catch {
+    return false;
+  }
+})();
 let token = null;
 let ws = null;
 let req = 0;
@@ -40,9 +51,12 @@ function initToken() {
   token = t || store.get(KEY);
 }
 
-/** `handlers`: {event(msg, settled), status(state)}; `settled` says a
- * `request` took the message as its answer. State is "connecting",
- * "reconnecting", "open", "token" (none yet) or "refused". */
+/** `handlers`: {event(msg, settled, first), status(state)}; `settled` says
+ * a `request` took the message as its answer, `first` that it is the
+ * socket's first message (its Snapshot; a later Snapshot is the daemon
+ * catching up a connection that fell behind, and fresh copies of the
+ * transcripts it has open follow). State is "connecting", "reconnecting",
+ * "open", "token" (none yet) or "refused". */
 export function connect(h) {
   handlers = h;
   initToken();
@@ -81,10 +95,13 @@ function check() {
 }
 
 /** Requests in flight on a socket that is gone fail (`lost`: never
- * answered, perhaps not even received). */
-function failWaiting() {
-  for (const w of waiting.values()) w.reject({ message: "The connection was lost.", lost: true });
-  waiting.clear();
+ * answered, perhaps not even received): those numbered `reqs`, or all. */
+function failWaiting(reqs = [...waiting.keys()]) {
+  for (const r of reqs) {
+    const w = waiting.get(r);
+    waiting.delete(r);
+    w?.reject({ message: "The connection was lost.", lost: true });
+  }
 }
 
 /** Drops the current socket, if any, without reconnecting. */
@@ -104,8 +121,11 @@ function open() {
   if (!token) return handlers.status("token");
   handlers.status(retry ? "reconnecting" : "connecting");
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const query = `/ws?token=${encodeURIComponent(token)}`;
+  // html=1: messages carry their HTML from the first one (the Snapshot) on;
+  // z=1: large ones come compressed, in binary frames.
+  const query = `/ws?token=${encodeURIComponent(token)}&html=1${INFLATE ? "&z=1" : ""}`;
   const sock = new WebSocket(`${proto}://${location.host}${query}`);
+  sock.binaryType = "arraybuffer";
   ws = sock;
   let opened = false;
   // A handshake that hangs (the network went away) fails, and is retried.
@@ -114,27 +134,25 @@ function open() {
     opened = true;
     retry = 0;
     clearTimeout(stuck);
-    // First, so every message after it carries its HTML.
+    // For a daemon that doesn't read html=1. It answers with a second
+    // Snapshot, applied like the first; one that did read it just acks.
     sock.send(JSON.stringify({ type: "hello", last_seq: null, html: true }));
     for (const f of onOpen) f(true);
   };
-  // burrowd greets each socket with a Snapshot, then answers Hello with
-  // another: only that one is used, so a reconnect loads the open
-  // transcript once.
-  let greeted = false;
-  sock.onmessage = (e) => {
-    const m = JSON.parse(e.data);
-    if (!greeted) {
-      greeted = true;
-      if (m.type === "snapshot") return;
-    }
-    handlers.event(m, settle(m));
-  };
+  let first = true;
+  const take = inOrder((m) => {
+    deliver(sock, m, first);
+    first = false;
+  });
+  sock.onmessage = (e) => take(e.data);
   sock.onclose = () => {
     clearTimeout(stuck);
     if (ws !== sock) return;
     ws = null;
-    failWaiting();
+    // Answers that came before the close may still wait behind a
+    // compressed message being inflated: they settle their requests first.
+    const asked = [...waiting.keys()];
+    take.drained().then(() => failWaiting(asked));
     handlers.status("reconnecting");
     if (opened) return schedule();
     // Never opened. Over plain HTTP /ws answers 401 only for a wrong token;
@@ -148,6 +166,58 @@ function open() {
 function schedule() {
   const ms = Math.min(15000, 500 * 2 ** retry++) * (0.8 + Math.random() * 0.4);
   timer = setTimeout(open, ms);
+}
+
+/** Takes a socket's frames as they arrive (text, or an ArrayBuffer of
+ * compressed text) and hands their messages to `handle` in that order,
+ * null for one that doesn't decode. A compressed frame starts inflating at
+ * once; only its handling waits for the frames before it. */
+export function inOrder(handle) {
+  let last = Promise.resolve();
+  const take = (data) => {
+    const msg = typeof data === "string" ? parse(data) : inflate(data).then(parse, () => null);
+    // One message failing doesn't hold up the ones after it.
+    last = last.then(() => msg).then(handle).catch((err) => reportError(err));
+  };
+  /** Resolves once every frame taken so far is handled. */
+  take.drained = () => last;
+  return take;
+}
+
+/** A message's JSON, or null when it isn't JSON. */
+function parse(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** A binary frame's text: JSON compressed with raw DEFLATE (z=1). */
+function inflate(buf) {
+  return new Response(new Response(buf).body.pipeThrough(new DecompressionStream("deflate-raw"))).text();
+}
+
+/** The socket whose Snapshot was handled last. */
+let heard = null;
+
+/** Handles a message from `sock`; `first`: its first one. */
+function deliver(sock, m, first) {
+  // A socket that is closing or was replaced takes its last events with
+  // it: the next one starts over with a Snapshot. Its answers still count:
+  // the daemon took those requests. So do the thread and settings updates
+  // sent before them (a new session an Ack names), until that Snapshot,
+  // which holds them too, replaces them.
+  if (ws !== sock || sock.readyState !== WebSocket.OPEN) {
+    if (m && heard === sock && (m.type === "thread_updated" || m.type === "settings"))
+      handlers.event(m, false, false);
+    else if (m) settle(m);
+    return;
+  }
+  // Undecodable: whatever it said is lost, so start over.
+  if (!m) return sock.close();
+  if (first) heard = sock;
+  handlers.event(m, settle(m), first);
 }
 
 /** Settles the `request` that `m` answers; false when none waits. */

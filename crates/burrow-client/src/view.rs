@@ -2,6 +2,7 @@
 //! `0xRRGGBB` + alpha, positions are plain `f32`s.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use burrow_protocol::palette::{self, ERROR_DARK, ERROR_LIGHT, PENDING_DARK, PENDING_LIGHT};
 use burrow_protocol::{Thread, ThreadId, ThreadState};
@@ -10,7 +11,7 @@ use crate::Model;
 
 // ---------------------------------------------------------------- highlights (§6.3)
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HighlightKind {
     /// Muted grey, slow pulse.
     Running,
@@ -22,7 +23,7 @@ pub enum HighlightKind {
     Done,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HighlightStyle {
     pub kind: HighlightKind,
     /// Palette key once done.
@@ -115,7 +116,7 @@ pub fn thread_rgb(t: &Thread, dark: bool) -> Option<u32> {
         .map(|s| if dark { s.dark } else { s.light })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HighlightSpan {
     pub child_id: ThreadId,
     /// Byte offsets into the message's markdown.
@@ -263,11 +264,11 @@ pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget
     let t = model.thread(thread)?;
     let tr = model.transcript(thread)?;
     let i = tr.index_of(uuid)?;
-    let msg = &tr.messages[i];
+    let msg = &tr.messages()[i];
     if msg.role != Role::User || msg.kind != MessageKind::Text {
         return None;
     }
-    let before = tr.messages[..i]
+    let before = tr.messages()[..i]
         .iter()
         .rev()
         .find(|m| m.kind == MessageKind::Text && m.is_anchorable());
@@ -291,9 +292,12 @@ pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget
 
 /// What the conversation draws: messages, with runs of thinking and tool
 /// steps folded into one collapsible activity block (like Claude's apps).
+/// Items name messages by index, so a list can be kept while the
+/// transcript's revision holds.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Item<'a> {
-    Message(&'a burrow_protocol::Message),
+pub enum Item {
+    /// A text message or notice: its index among the transcript's messages.
+    Message(usize),
     Activity(Activity),
 }
 
@@ -301,6 +305,9 @@ pub enum Item<'a> {
 pub struct Activity {
     /// Stable key: the uuid of the first step's message.
     pub key: String,
+    /// The messages folded into it (indices). The activity is made from
+    /// these alone, so their revisions say when it changes.
+    pub messages: Range<usize>,
     pub steps: Vec<Step>,
 }
 
@@ -381,27 +388,41 @@ pub fn tool_name(raw: &str) -> (Option<String>, String) {
     (None, raw.to_string())
 }
 
-/// Whitespace collapsed to single spaces, cut at `max` characters.
+/// Whitespace collapsed to single spaces, cut at `max` characters (the
+/// first `max - 1` and an ellipsis). Stops reading once it has cut, so a
+/// long tool output costs no more than a short one.
 pub fn one_line(s: &str, max: usize) -> String {
-    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= max {
-        flat
-    } else {
-        let mut out: String = flat.chars().take(max.saturating_sub(1)).collect();
-        out.push('\u{2026}');
-        out
+    let mut out = String::new();
+    let mut len = 0;
+    let mut gap = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            gap = len > 0;
+            continue;
+        }
+        for c in gap.then_some(' ').into_iter().chain([c]) {
+            if len == max {
+                out.pop();
+                out.push('\u{2026}');
+                return out;
+            }
+            out.push(c);
+            len += 1;
+        }
+        gap = false;
     }
+    out
 }
 
-pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item<'_>> {
+pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item> {
     use burrow_protocol::MessageKind;
     let mut out: Vec<Item> = Vec::new();
     // tool_use_id of each step of the activity being built (None: thinking).
     let mut ids: Vec<Option<String>> = Vec::new();
-    for m in messages {
+    for (i, m) in messages.iter().enumerate() {
         let (step, id) = match &m.kind {
             MessageKind::Text | MessageKind::Notice => {
-                out.push(Item::Message(m));
+                out.push(Item::Message(i));
                 ids.clear();
                 continue;
             }
@@ -411,9 +432,10 @@ pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item<'_>> 
             } => {
                 // A result fills in its call: by id, else the last open call.
                 if let Some(Item::Activity(a)) = out.last_mut() {
+                    a.messages.end = i + 1;
                     let pos = ids
                         .iter()
-                        .position(|i| i.as_deref() == Some(tool_use_id.as_str()))
+                        .position(|id| id.as_deref() == Some(tool_use_id.as_str()))
                         .or_else(|| {
                             a.steps
                                 .iter()
@@ -452,11 +474,15 @@ pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item<'_>> 
             }
         };
         match out.last_mut() {
-            Some(Item::Activity(a)) => a.steps.push(step),
+            Some(Item::Activity(a)) => {
+                a.steps.push(step);
+                a.messages.end = i + 1;
+            }
             _ => {
                 ids.clear();
                 out.push(Item::Activity(Activity {
                     key: m.uuid.clone(),
+                    messages: i..i + 1,
                     steps: vec![step],
                 }));
             }
@@ -469,9 +495,9 @@ pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item<'_>> 
 // ---------------------------------------------------------------- left bar (§6.5)
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TreeNode {
-    pub thread: Thread,
-    pub children: Vec<TreeNode>,
+pub struct TreeNode<'a> {
+    pub thread: &'a Thread,
+    pub children: Vec<TreeNode<'a>>,
     /// Newest `updated_at` in this subtree.
     pub latest: i64,
     /// Something in this subtree (including itself) is running / needs input.
@@ -480,9 +506,9 @@ pub struct TreeNode {
     pub unread_descendants: usize,
 }
 
-fn build_node(model: &Model, t: &Thread) -> TreeNode {
+fn build_node<'a>(model: &'a Model, t: &'a Thread) -> TreeNode<'a> {
     let mut kids: Vec<&Thread> = model.children(&t.id).collect();
-    kids.sort_by_key(|k| (k.created_at, k.id.clone()));
+    kids.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     let children: Vec<TreeNode> = kids.into_iter().map(|k| build_node(model, k)).collect();
     let any_running = t.state == ThreadState::Running || children.iter().any(|c| c.any_running);
     let any_needs_input =
@@ -496,7 +522,7 @@ fn build_node(model: &Model, t: &Thread) -> TreeNode {
         .map(|c| c.latest)
         .fold(t.updated_at, i64::max);
     TreeNode {
-        thread: t.clone(),
+        thread: t,
         children,
         latest,
         any_running,
@@ -506,10 +532,9 @@ fn build_node(model: &Model, t: &Thread) -> TreeNode {
 }
 
 /// One entry per tree (root session), most recently active first.
-pub fn trees(model: &Model) -> Vec<TreeNode> {
+pub fn trees(model: &Model) -> Vec<TreeNode<'_>> {
     let mut nodes: Vec<TreeNode> = model
-        .threads
-        .values()
+        .threads()
         .filter(|t| t.is_root())
         .map(|r| build_node(model, r))
         .collect();
@@ -525,12 +550,12 @@ pub fn trees(model: &Model) -> Vec<TreeNode> {
 
 /// Trees grouped by working directory, like Claude Code's own session list.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Project {
+pub struct Project<'a> {
     pub cwd: String,
     /// Last path component (the folder name).
     pub name: String,
     /// Most recently active first.
-    pub trees: Vec<TreeNode>,
+    pub trees: Vec<TreeNode<'a>>,
     pub latest: i64,
     pub any_running: bool,
     pub any_needs_input: bool,
@@ -566,31 +591,37 @@ pub fn project_key(cwd: &str) -> String {
 /// Projects, most recently active first. The desktop app's folder-less
 /// chats are gathered in one "Scratch chats" group, and folders sharing a
 /// name are told apart by their parent folder.
-pub fn projects(model: &Model) -> Vec<Project> {
+pub fn projects(model: &Model) -> Vec<Project<'_>> {
     let mut out: Vec<Project> = Vec::new();
+    // Project key → its index in `out`.
+    let mut at: HashMap<String, usize> = HashMap::new();
     for tree in trees(model) {
         let unread = tree.unread_descendants + usize::from(tree.thread.is_done_unread());
         let key = project_key(&tree.thread.cwd);
-        match out.iter_mut().find(|p| p.cwd == key) {
-            Some(p) => {
+        match at.get(&key) {
+            Some(&i) => {
+                let p = &mut out[i];
                 p.any_running |= tree.any_running;
                 p.any_needs_input |= tree.any_needs_input;
                 p.unread += unread;
                 p.trees.push(tree);
             }
-            None => out.push(Project {
-                name: if key == SCRATCH_GROUP {
-                    "Scratch chats".to_string()
-                } else {
-                    folder_name(&key)
-                },
-                cwd: key,
-                latest: tree.latest,
-                any_running: tree.any_running,
-                any_needs_input: tree.any_needs_input,
-                unread,
-                trees: vec![tree],
-            }),
+            None => {
+                at.insert(key.clone(), out.len());
+                out.push(Project {
+                    name: if key == SCRATCH_GROUP {
+                        "Scratch chats".to_string()
+                    } else {
+                        folder_name(&key)
+                    },
+                    cwd: key,
+                    latest: tree.latest,
+                    any_running: tree.any_running,
+                    any_needs_input: tree.any_needs_input,
+                    unread,
+                    trees: vec![tree],
+                });
+            }
         }
     }
     // "work · real" and "work · dev" rather than two "work"s.
@@ -612,7 +643,7 @@ pub fn projects(model: &Model) -> Vec<Project> {
 
 /// Trees whose title, any branch's quote or question, or folder contains
 /// every word of `query` (case-insensitive), most recent first.
-pub fn search_trees(model: &Model, query: &str) -> Vec<TreeNode> {
+pub fn search_trees<'a>(model: &'a Model, query: &str) -> Vec<TreeNode<'a>> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
         return trees(model);
@@ -667,7 +698,7 @@ pub struct ActiveRow {
 
 /// Running, needs input, or done & unread — across all trees, newest first.
 pub fn active_rows(model: &Model) -> Vec<ActiveRow> {
-    let mut v: Vec<&Thread> = model.threads.values().filter(|t| t.is_active()).collect();
+    let mut v: Vec<&Thread> = model.threads().filter(|t| t.is_active()).collect();
     v.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     v.into_iter()
         .map(|t| {
@@ -770,11 +801,7 @@ pub fn unread_descendants(model: &Model, thread: &str) -> usize {
 
 /// `(n) Burrow`, n = done & unread threads.
 pub fn window_title(model: &Model) -> String {
-    let n = model
-        .threads
-        .values()
-        .filter(|t| t.is_done_unread())
-        .count();
+    let n = model.threads().filter(|t| t.is_done_unread()).count();
     if n == 0 {
         "Burrow".into()
     } else {
@@ -837,7 +864,7 @@ pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
 /// message of the turn its anchor message belongs to.
 fn checkpoint_after(tr: &crate::Transcript, a: &burrow_protocol::Anchor) -> Option<String> {
     let turn = tr.message(&a.message_uuid)?.turn;
-    tr.messages
+    tr.messages()
         .iter()
         .rev()
         .find(|m| m.turn == turn)
@@ -926,7 +953,7 @@ mod tests {
         c.unread = true;
         c.updated_at = 5;
         for t in [root, a, b, c] {
-            m.threads.insert(t.id.clone(), t);
+            put(&mut m, t);
         }
         m.apply_event(&ServerEvent::Transcript {
             thread: "root".into(),
@@ -992,10 +1019,19 @@ mod tests {
         ];
         let items = transcript_items(&msgs);
         assert_eq!(items.len(), 4);
+        assert_eq!(
+            (&items[0], &items[2]),
+            (&Item::Message(0), &Item::Message(6))
+        );
         let Item::Activity(a) = &items[1] else {
             panic!()
         };
         assert_eq!(a.key, "t1");
+        assert_eq!(
+            a.messages,
+            1..6,
+            "the thinking, the calls and their results"
+        );
         assert_eq!(a.tool_count(), 2);
         assert_eq!(
             a.steps[1],
@@ -1023,7 +1059,41 @@ mod tests {
             "a call without a result is still running"
         );
         assert_eq!(b.summary(), "Used 1 tool \u{00b7} Read");
+        assert_eq!(b.messages, 7..8);
         assert_eq!(tool_name("Bash"), (None, "Bash".to_string()));
+    }
+
+    #[test]
+    fn one_line_collapses_and_cuts() {
+        // What it does, written the plain way: flatten everything, then cut.
+        fn reference(s: &str, max: usize) -> String {
+            let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            if flat.chars().count() <= max {
+                flat
+            } else {
+                let mut out: String = flat.chars().take(max.saturating_sub(1)).collect();
+                out.push('\u{2026}');
+                out
+            }
+        }
+        let inputs = [
+            "",
+            "   ",
+            "abc",
+            "  leading and trailing  ",
+            "a\n\n  b\tc",
+            "abcd e",
+            "abcde",
+            "wörld ünïcode  façade",
+            "one two three four five six seven",
+        ];
+        for s in inputs {
+            for max in [0, 1, 2, 4, 5, 6, 10, 200, usize::MAX] {
+                assert_eq!(one_line(s, max), reference(s, max), "{s:?} cut at {max}");
+            }
+        }
+        let long = "word ".repeat(100_000);
+        assert_eq!(one_line(&long, 220), reference(&long, 220));
     }
 
     #[test]
@@ -1069,7 +1139,7 @@ mod tests {
         // A checkpoint branch's first prompt: another checkpoint of its parent.
         let mut k = child("k", "root", "a2", 0, 0, "");
         k.anchor.as_mut().unwrap().checkpoint = true;
-        m.threads.insert("k".into(), k);
+        put(&mut m, k);
         m.apply_event(&ServerEvent::Transcript {
             thread: "k".into(),
             messages: vec![text("kp", Role::User, "next?")],
@@ -1097,7 +1167,7 @@ mod tests {
         other.cwd = "/home/me/elsewhere/".into();
         other.title = Some("Plan the garden".into());
         other.updated_at = 100;
-        m.threads.insert("other".into(), other);
+        put(&mut m, other);
         let ps = projects(&m);
         assert_eq!(ps.len(), 2);
         assert_eq!(ps[0].name, "elsewhere", "most recent project first");
@@ -1110,7 +1180,7 @@ mod tests {
         let ids = |q: &str| -> Vec<String> {
             search_trees(&m, q)
                 .into_iter()
-                .map(|n| n.thread.id)
+                .map(|n| n.thread.id.clone())
                 .collect()
         };
         assert_eq!(ids("garden"), ["other"]);
@@ -1143,7 +1213,7 @@ mod tests {
             t.tree_id = id.into();
             t.cwd = cwd.into();
             t.updated_at = at;
-            m.threads.insert(id.into(), t);
+            put(&mut m, t);
         }
         let ps = projects(&m);
         let names: Vec<&str> = ps.iter().map(|p| p.name.as_str()).collect();
@@ -1173,7 +1243,7 @@ mod tests {
             k.anchor.as_mut().unwrap().checkpoint = true;
             k.question = Some(format!("direction {id}"));
             k.created_at = at;
-            m.threads.insert(id.into(), k);
+            put(&mut m, k);
         }
         let h = highlights(&m, "root");
         assert!(

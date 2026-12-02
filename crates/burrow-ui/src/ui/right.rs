@@ -75,9 +75,10 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .truncate(),
             );
         }
-        let mut bar = el().w(3.0).h(34.0).radius(1.5).fill(color);
+        // Decoration, like a dot: a running card's bar pulses on its own.
+        let mut bar = el().w(3.0).h(34.0).radius(1.5).fill(color).a11y_hidden();
         if card.style.kind == HighlightKind::Running {
-            bar = bar.looping(rune::LoopSpec::opacity(1.6, 0.0, 0.3, 1.0));
+            bar = bar.looping(super::CARD.spec());
         }
         cards = cards.child(
             row()

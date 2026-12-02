@@ -44,6 +44,10 @@ miniz_oxide = "0.8"
 # far fewer crates than an async client.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# mallopt, to fix glibc's mmap threshold (see main.rs).
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

@@ -17,11 +17,21 @@ pub mod selection;
 pub mod view;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use burrow_protocol::{
     BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode, ImportableProject, Message,
-    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, live_id, settings,
+    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, settings,
 };
+
+/// A new revision number. Revisions are unique across every transcript and
+/// model in the process, so a revision never names two different contents,
+/// even after a transcript is forgotten and loaded again: views can cache by
+/// revision alone.
+fn next_rev() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// A block still streaming (no record yet).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,29 +43,145 @@ pub struct LiveBlock {
     pub done: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+impl LiveBlock {
+    /// Whether `m` is this block's record: its `api_id` and `block_index`
+    /// make up the live id (see [`burrow_protocol::live_id`]).
+    fn is_record(&self, m: &Message) -> bool {
+        let Some((api_id, index)) = self.live_id.rsplit_once('#') else {
+            return false;
+        };
+        m.api_id.as_deref() == Some(api_id) && m.block_index.is_some_and(|b| index.parse() == Ok(b))
+    }
+}
+
+/// A thread's conversation as this client holds it. Only [`Model`] changes
+/// the messages, so their revisions and the uuid index stay in step.
+#[derive(Debug, Clone, Default)]
 pub struct Transcript {
-    pub messages: Vec<Message>,
-    /// Streaming blocks, drawn after `messages`.
+    messages: Vec<Message>,
+    /// Streaming blocks, drawn after the messages.
     pub live: Vec<LiveBlock>,
-    /// A full transcript has been received (OpenThread answered).
+    /// The transcript follows the daemon: OpenThread was answered with the
+    /// full transcript, and since then the thread hasn't been closed nor the
+    /// connection lost. `MessagesAppended` and `TranscriptTail` only apply
+    /// to a loaded transcript.
     pub loaded: bool,
+    /// Changes whenever the messages do (see [`next_rev`]).
+    rev: u64,
+    /// One per message: changes only when that message does.
+    revs: Vec<u64>,
+    /// uuid → index of the first message with that uuid.
+    index: HashMap<String, usize>,
 }
 
 impl Transcript {
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    /// Changes whenever the messages change, and is never reused: anything
+    /// derived from the messages alone can be cached by it.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// A revision per message, in message order. A message's revision
+    /// changes only when that message does (a full reload that brings it
+    /// back unchanged keeps it), so a view of one message can be reused
+    /// while its revision holds.
+    pub fn message_revs(&self) -> &[u64] {
+        &self.revs
+    }
+
     pub fn message(&self, uuid: &str) -> Option<&Message> {
-        self.messages.iter().find(|m| m.uuid == uuid)
+        self.index_of(uuid).map(|i| &self.messages[i])
     }
+
     pub fn index_of(&self, uuid: &str) -> Option<usize> {
-        self.messages.iter().position(|m| m.uuid == uuid)
+        self.index.get(uuid).copied()
     }
-    fn drop_arrived_live(&mut self) {
-        let arrived: Vec<String> = self
-            .messages
+
+    /// Replaces the messages from `from` on with `new`. Messages that come
+    /// back unchanged keep their revision.
+    fn splice(&mut self, from: usize, new: &[Message]) {
+        let revs: Vec<u64> = new
             .iter()
-            .filter_map(|m| Some(live_id(m.api_id.as_deref()?, m.block_index?)))
+            .map(|m| match self.index.get(&m.uuid) {
+                Some(&i) if self.messages[i] == *m => self.revs[i],
+                _ => next_rev(),
+            })
             .collect();
-        self.live.retain(|l| !arrived.contains(&l.live_id));
+        if from == 0 {
+            self.index.clear();
+        }
+        for (i, m) in self.messages.iter().enumerate().skip(from) {
+            if self.index.get(&m.uuid) == Some(&i) {
+                self.index.remove(&m.uuid);
+            }
+        }
+        self.messages.truncate(from);
+        self.revs.truncate(from);
+        for (m, rev) in new.iter().zip(revs) {
+            self.push(m.clone(), rev);
+        }
+        self.rev = next_rev();
+    }
+
+    /// Adds records, replacing those it already has (same uuid).
+    fn append(&mut self, new: &[Message]) {
+        let mut changed = false;
+        for m in new {
+            match self.index.get(&m.uuid) {
+                Some(&i) if self.messages[i] == *m => {}
+                Some(&i) => {
+                    self.messages[i] = m.clone();
+                    self.revs[i] = next_rev();
+                    changed = true;
+                }
+                None => {
+                    self.push(m.clone(), next_rev());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.rev = next_rev();
+        }
+    }
+
+    fn push(&mut self, m: Message, rev: u64) {
+        self.index
+            .entry(m.uuid.clone())
+            .or_insert(self.messages.len());
+        self.messages.push(m);
+        self.revs.push(rev);
+    }
+
+    /// Drops the live blocks whose records are among `arrived`. Only records
+    /// of the latest turn count (see [`Transcript::latest_turn`]).
+    fn drop_arrived_live(&mut self, arrived: &[Message]) {
+        if !self.live.is_empty() {
+            let turn = self.messages.last().map(|m| m.turn);
+            self.live.retain(|l| {
+                !arrived
+                    .iter()
+                    .rev()
+                    .take_while(|m| Some(m.turn) == turn)
+                    .any(|m| l.is_record(m))
+            });
+        }
+    }
+
+    /// The messages of the latest turn, the one a reply streams into. Api
+    /// ids are only matched against these: a session resumed by another
+    /// process can reuse an earlier turn's ids (fake-claude counts from 1 in
+    /// every process).
+    fn latest_turn(&self) -> impl Iterator<Item = &Message> {
+        let turn = self.messages.last().map(|m| m.turn);
+        self.messages
+            .iter()
+            .rev()
+            .take_while(move |m| Some(m.turn) == turn)
     }
 }
 
@@ -68,6 +194,10 @@ pub enum Cue {
     Failed(ThreadId),
     /// Flash this highlight (e.g. an overlapping selection was refused).
     Flash(ThreadId),
+    /// The transcript missed an update (a `TranscriptTail` past its end)
+    /// and stopped following the daemon: open the thread again if it is on
+    /// screen.
+    OutOfStep(ThreadId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,7 +210,13 @@ pub struct LastError {
 
 #[derive(Debug, Clone, Default)]
 pub struct Model {
-    pub threads: HashMap<ThreadId, Thread>,
+    /// Only [`Model::apply_event`] changes threads, so `children` and
+    /// `threads_rev` stay in step with them.
+    threads: HashMap<ThreadId, Thread>,
+    /// Ids of each thread's children, so finding them doesn't scan every thread.
+    children: HashMap<ThreadId, Vec<ThreadId>>,
+    /// Changes whenever a thread does (see [`Model::threads_rev`]).
+    threads_rev: u64,
     pub settings: Vec<(String, String)>,
     pub transcripts: HashMap<ThreadId, Transcript>,
     /// Bring-back chips waiting in a parent's composer.
@@ -103,6 +239,17 @@ impl Model {
 
     pub fn thread(&self, id: &str) -> Option<&Thread> {
         self.threads.get(id)
+    }
+
+    /// Every thread of every tree, in no particular order.
+    pub fn threads(&self) -> std::collections::hash_map::Values<'_, ThreadId, Thread> {
+        self.threads.values()
+    }
+
+    /// Changes whenever any thread changes, and is never reused: a view
+    /// drawn from threads alone (the left bar) can be cached by it.
+    pub fn threads_rev(&self) -> u64 {
+        self.threads_rev
     }
 
     /// Whether the daemon offers an optional capability (`burrow_protocol::features`).
@@ -151,10 +298,55 @@ impl Model {
     }
 
     /// Children of `id` (unordered).
-    pub fn children<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> + 'a {
-        self.threads
-            .values()
-            .filter(move |t| t.parent_id.as_deref() == Some(id))
+    pub fn children<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Thread> + 'a {
+        self.children
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| self.threads.get(c))
+    }
+
+    /// Stores a thread, keeping the children index in step; returns the
+    /// previous version.
+    fn put_thread(&mut self, t: Thread) -> Option<Thread> {
+        let parent = t.parent_id.clone();
+        let id = t.id.clone();
+        let prev = self.threads.insert(id.clone(), t);
+        let old_parent = prev.as_ref().and_then(|p| p.parent_id.clone());
+        if prev.is_none() || old_parent != parent {
+            if let Some(kids) = old_parent.and_then(|p| self.children.get_mut(&p)) {
+                kids.retain(|k| *k != id);
+            }
+            if let Some(p) = parent {
+                self.children.entry(p).or_default().push(id);
+            }
+        }
+        self.threads_rev = next_rev();
+        prev
+    }
+
+    /// Forgets the messages of a thread no longer on screen (it was closed),
+    /// to free memory. A reply still streaming keeps its live blocks, so the
+    /// thread can be opened again mid-reply.
+    pub fn forget_transcript(&mut self, id: &str) {
+        match self.transcripts.get_mut(id) {
+            Some(t) if !t.live.is_empty() => {
+                t.splice(0, &[]);
+                t.loaded = false;
+            }
+            Some(_) => {
+                self.transcripts.remove(id);
+            }
+            None => {}
+        }
+    }
+
+    /// The client sent `CloseThread`: the transcript, if kept, no longer
+    /// follows the daemon and is reloaded when the thread is opened again.
+    pub fn close_transcript(&mut self, id: &str) {
+        if let Some(t) = self.transcripts.get_mut(id) {
+            t.loaded = false;
+        }
     }
 
     /// Applies one daemon message. Returns cues for the UI.
@@ -176,17 +368,25 @@ impl Model {
                 self.protocol = *protocol;
                 self.features = features.clone();
                 self.connected = true;
-                self.threads = threads.iter().map(|t| (t.id.clone(), t.clone())).collect();
+                self.threads.clear();
+                self.children.clear();
+                // Even with no threads to put: the old ones are gone.
+                self.threads_rev = next_rev();
+                for t in threads {
+                    self.put_thread(t.clone());
+                }
                 self.settings = settings.clone();
                 // Transcripts may be stale after a reconnect: keep them for
-                // display but mark them for reloading.
+                // display but mark them for reloading. Those that only held
+                // a reply streaming are done with.
                 for t in self.transcripts.values_mut() {
                     t.loaded = false;
                     t.live.clear();
                 }
+                self.transcripts.retain(|_, t| !t.messages.is_empty());
             }
             ServerEvent::ThreadUpdated { thread } => {
-                let prev = self.threads.insert(thread.id.clone(), thread.clone());
+                let prev = self.put_thread(thread.clone());
                 let was = prev.as_ref().map(|p| p.state);
                 if was != Some(ThreadState::NeedsInput) && thread.state == ThreadState::NeedsInput {
                     cues.push(Cue::NeedsInput(thread.id.clone()));
@@ -194,37 +394,38 @@ impl Model {
             }
             ServerEvent::Transcript { thread, messages } => {
                 let t = self.transcripts.entry(thread.clone()).or_default();
-                t.messages = messages.clone();
+                t.splice(0, messages);
                 t.loaded = true;
-                t.drop_arrived_live();
+                t.drop_arrived_live(messages);
             }
+            // Appends only apply to a transcript that follows the daemon: one
+            // that was closed, or never opened, would end up with a few
+            // messages and gaps.
             ServerEvent::MessagesAppended { thread, messages } => {
-                let t = self.transcripts.entry(thread.clone()).or_default();
-                for m in messages {
-                    match t.messages.iter_mut().find(|x| x.uuid == m.uuid) {
-                        Some(x) => *x = m.clone(),
-                        None => t.messages.push(m.clone()),
-                    }
+                if let Some(t) = self.transcripts.get_mut(thread).filter(|t| t.loaded) {
+                    t.append(messages);
+                    t.drop_arrived_live(messages);
                 }
-                t.drop_arrived_live();
             }
             ServerEvent::TranscriptTail {
                 thread,
                 from,
                 messages,
             } => {
-                if let Some(t) = self.transcripts.get_mut(thread) {
+                if let Some(t) = self.transcripts.get_mut(thread).filter(|t| t.loaded) {
                     let from = *from as usize;
                     if from <= t.messages.len() {
-                        t.messages.truncate(from);
-                        t.messages.extend(messages.iter().cloned());
-                        t.drop_arrived_live();
+                        t.splice(from, messages);
+                        t.drop_arrived_live(messages);
                     } else {
-                        // Out of step: reload it on the next open.
                         t.loaded = false;
+                        cues.push(Cue::OutOfStep(thread.clone()));
                     }
                 }
             }
+            // Deltas reach every client, whether it holds the transcript or
+            // not: keeping them lets a thread opened mid-reply show the
+            // whole block so far.
             ServerEvent::Delta {
                 thread,
                 live_id,
@@ -234,13 +435,34 @@ impl Model {
                 let t = self.transcripts.entry(thread.clone()).or_default();
                 match t.live.iter_mut().find(|l| l.live_id == *live_id) {
                     Some(l) => l.text.push_str(text),
-                    None => t.live.push(LiveBlock {
-                        live_id: live_id.clone(),
-                        kind: *kind,
-                        text: text.clone(),
-                        done: false,
-                    }),
+                    None => {
+                        let l = LiveBlock {
+                            live_id: live_id.clone(),
+                            kind: *kind,
+                            text: text.clone(),
+                            done: false,
+                        };
+                        // Not for a late delta of a block whose record is in.
+                        if !t.latest_turn().any(|m| l.is_record(m)) {
+                            t.live.push(l);
+                        }
+                    }
                 }
+            }
+            // The blocks streaming when the transcript just opened was read,
+            // with their text so far: what this client held of them may lack
+            // their start (it connected mid-block).
+            ServerEvent::Streaming { thread, blocks } => {
+                let t = self.transcripts.entry(thread.clone()).or_default();
+                t.live = blocks
+                    .iter()
+                    .map(|b| LiveBlock {
+                        live_id: b.live_id.clone(),
+                        kind: b.kind,
+                        text: b.text.clone(),
+                        done: b.done,
+                    })
+                    .collect();
             }
             ServerEvent::MessageComplete { thread, live_id } => {
                 if let Some(l) = self
@@ -255,6 +477,10 @@ impl Model {
                 // The final records arrive before TurnComplete.
                 if let Some(t) = self.transcripts.get_mut(thread) {
                     t.live.clear();
+                    // The reply streaming was all this client held of it.
+                    if t.messages.is_empty() && !t.loaded {
+                        self.transcripts.remove(thread);
+                    }
                 }
                 cues.push(if *is_error {
                     Cue::Failed(thread.clone())
@@ -408,6 +634,11 @@ pub(crate) mod fixtures {
     pub fn ev(e: ServerEvent) -> ServerMsg {
         ServerMsg { seq: 1, event: e }
     }
+
+    /// Adds or replaces a thread, as the daemon's `ThreadUpdated` does.
+    pub fn put(m: &mut crate::Model, t: Thread) {
+        m.apply_event(&ServerEvent::ThreadUpdated { thread: t });
+    }
 }
 
 #[cfg(test)]
@@ -450,12 +681,318 @@ mod tests {
         }));
         let t = m.transcript("t").unwrap();
         assert!(t.live.is_empty(), "live block replaced by its record");
-        assert_eq!(t.messages.len(), 2);
+        assert_eq!(t.messages().len(), 2);
         let cues = m.apply(&ev(ServerEvent::TurnComplete {
             thread: "t".into(),
             is_error: false,
         }));
         assert_eq!(cues, vec![Cue::Finished("t".into())]);
+    }
+
+    fn record(uuid: &str, md: &str, api_id: &str) -> Message {
+        let mut m = text(uuid, Role::Assistant, md);
+        m.api_id = Some(api_id.into());
+        m.block_index = Some(0);
+        m
+    }
+
+    fn delta(thread: &str, live_id: &str, text: &str) -> ServerEvent {
+        ServerEvent::Delta {
+            thread: thread.into(),
+            live_id: live_id.into(),
+            kind: DeltaKind::Text,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn revisions_change_with_content_only() {
+        let mut m = Model::new();
+        let transcript = |messages: Vec<Message>| ServerEvent::Transcript {
+            thread: "t".into(),
+            messages,
+        };
+        m.apply_event(&transcript(vec![
+            text("u1", Role::User, "hi"),
+            text("a1", Role::Assistant, "hello"),
+        ]));
+        let t = m.transcript("t").unwrap();
+        let (rev, revs) = (t.rev(), t.message_revs().to_vec());
+        assert_eq!(revs.len(), 2);
+        assert_ne!(revs[0], revs[1]);
+
+        // The same record again changes nothing.
+        m.apply_event(&ServerEvent::MessagesAppended {
+            thread: "t".into(),
+            messages: vec![text("a1", Role::Assistant, "hello")],
+        });
+        let t = m.transcript("t").unwrap();
+        assert_eq!((t.rev(), t.message_revs()), (rev, &revs[..]));
+
+        // A rewritten record: only its own revision moves.
+        m.apply_event(&ServerEvent::MessagesAppended {
+            thread: "t".into(),
+            messages: vec![text("a1", Role::Assistant, "hello there")],
+        });
+        let t = m.transcript("t").unwrap();
+        assert_ne!(t.rev(), rev);
+        assert_eq!(t.message_revs()[0], revs[0]);
+        assert_ne!(t.message_revs()[1], revs[1]);
+        assert_eq!(t.message("a1").unwrap().markdown, "hello there");
+        let (rev, revs) = (t.rev(), t.message_revs().to_vec());
+
+        // A full reload keeps the revisions of what came back unchanged.
+        m.apply_event(&transcript(vec![
+            text("u1", Role::User, "hi"),
+            text("a1", Role::Assistant, "hello there"),
+            text("u2", Role::User, "and?"),
+        ]));
+        let t = m.transcript("t").unwrap();
+        assert_ne!(t.rev(), rev);
+        assert_eq!(t.message_revs()[..2], revs[..]);
+
+        // A tail from 1: a1 replaced by a different message, u2 kept.
+        m.apply_event(&ServerEvent::TranscriptTail {
+            thread: "t".into(),
+            from: 1,
+            messages: vec![
+                text("a2", Role::Assistant, "other"),
+                text("u2", Role::User, "and?"),
+            ],
+        });
+        let t = m.transcript("t").unwrap();
+        let uuids: Vec<&str> = t.messages().iter().map(|x| x.uuid.as_str()).collect();
+        assert_eq!(uuids, ["u1", "a2", "u2"]);
+        assert_eq!(
+            t.index_of("a1"),
+            None,
+            "a replaced message leaves the index"
+        );
+        assert_eq!((t.index_of("a2"), t.index_of("u2")), (Some(1), Some(2)));
+        assert_eq!(t.message_revs()[0], revs[0]);
+        assert!(!revs.contains(&t.message_revs()[1]));
+
+        // A transcript dropped and loaded again never reuses a revision.
+        let before = m.transcript("t").unwrap().rev();
+        m.forget_transcript("t");
+        assert!(m.transcript("t").is_none());
+        m.apply_event(&transcript(vec![text("u1", Role::User, "hi")]));
+        assert!(m.transcript("t").unwrap().rev() > before);
+    }
+
+    #[test]
+    fn only_a_followed_transcript_takes_appends() {
+        let mut m = Model::new();
+        let append = |thread: &str| ServerEvent::MessagesAppended {
+            thread: thread.into(),
+            messages: vec![text("x", Role::Assistant, "late")],
+        };
+        let tail = |thread: &str, from: u32| ServerEvent::TranscriptTail {
+            thread: thread.into(),
+            from,
+            messages: vec![text("y", Role::Assistant, "tail")],
+        };
+        // Never opened: nothing is created.
+        m.apply_event(&append("t"));
+        m.apply_event(&tail("t", 0));
+        assert!(m.transcript("t").is_none());
+
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "t".into(),
+            messages: vec![text("u1", Role::User, "hi")],
+        });
+        // Closed: kept for show, but no longer updated.
+        m.close_transcript("t");
+        m.apply_event(&append("t"));
+        let t = m.transcript("t").unwrap();
+        assert_eq!((t.messages().len(), t.loaded), (1, false));
+
+        // Opened again; a tail past the end leaves it out of step.
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "t".into(),
+            messages: vec![text("u1", Role::User, "hi")],
+        });
+        assert_eq!(
+            m.apply_event(&tail("t", 5)),
+            vec![Cue::OutOfStep("t".into())]
+        );
+        assert!(!m.transcript("t").unwrap().loaded);
+        assert!(
+            m.apply_event(&tail("t", 0)).is_empty(),
+            "one cue, then ignored"
+        );
+        assert_eq!(m.transcript("t").unwrap().messages()[0].uuid, "u1");
+    }
+
+    #[test]
+    fn a_thread_opened_mid_block_gets_the_block_so_far() {
+        let mut m = Model::new();
+        // Connected mid-block: only the words since.
+        m.apply_event(&delta("t", "msg_2#0", "across the reconnect"));
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "t".into(),
+            messages: vec![text("u1", Role::User, "hi")],
+        });
+        m.apply_event(&ServerEvent::Streaming {
+            thread: "t".into(),
+            blocks: vec![burrow_protocol::StreamingBlock {
+                live_id: "msg_2#0".into(),
+                kind: DeltaKind::Text,
+                text: "A reply streaming across the reconnect".into(),
+                done: false,
+            }],
+        });
+        m.apply_event(&delta("t", "msg_2#0", ", whole."));
+        let t = m.transcript("t").unwrap();
+        assert_eq!(t.live.len(), 1);
+        assert_eq!(
+            t.live[0].text,
+            "A reply streaming across the reconnect, whole."
+        );
+    }
+
+    #[test]
+    fn a_thread_opened_mid_reply_keeps_its_live_blocks() {
+        let mut m = Model::new();
+        // Deltas arrive for a thread this client doesn't hold.
+        m.apply_event(&delta("t", "msg_1#0", "First "));
+        m.apply_event(&ServerEvent::MessageComplete {
+            thread: "t".into(),
+            live_id: "msg_1#0".into(),
+        });
+        m.apply_event(&delta("t", "msg_2#0", "Still "));
+        m.apply_event(&delta("t", "msg_2#0", "going"));
+        // Leaving it (forget) keeps the streaming, which is all there is.
+        m.forget_transcript("t");
+        assert_eq!(m.transcript("t").unwrap().live.len(), 2);
+        // Opened: the finished block's record is in the transcript.
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "t".into(),
+            messages: vec![
+                text("u1", Role::User, "hi"),
+                record("a1", "First block", "msg_1"),
+            ],
+        });
+        let t = m.transcript("t").unwrap();
+        assert_eq!(t.live.len(), 1);
+        assert_eq!(t.live[0].text, "Still going", "the whole block so far");
+        // A late delta of a block whose record is in adds nothing.
+        m.apply_event(&delta("t", "msg_1#0", "more"));
+        assert_eq!(m.transcript("t").unwrap().live.len(), 1);
+
+        // Forgetting a transcript mid-reply keeps the reply.
+        m.forget_transcript("t");
+        let t = m.transcript("t").unwrap();
+        assert!(t.messages().is_empty() && !t.loaded);
+        assert_eq!(t.live[0].text, "Still going");
+        // The turn ends: nothing is left of it.
+        m.apply_event(&ServerEvent::TurnComplete {
+            thread: "t".into(),
+            is_error: false,
+        });
+        assert!(m.transcript("t").is_none());
+    }
+
+    #[test]
+    fn children_follow_their_threads() {
+        let mut m = Model::new();
+        let kids = |m: &Model, id: &str| {
+            let mut v: Vec<String> = m.children(id).map(|t| t.id.clone()).collect();
+            v.sort();
+            v
+        };
+        m.apply_event(&ServerEvent::Snapshot {
+            protocol: PROTOCOL_VERSION,
+            threads: vec![
+                thread("r", None),
+                thread("s", None),
+                thread("a", Some("r")),
+                thread("b", Some("r")),
+            ],
+            active: vec![],
+            settings: vec![],
+            features: vec![],
+        });
+        assert_eq!(kids(&m, "r"), ["a", "b"]);
+        let rev = m.threads_rev();
+        // An update in place doesn't list a child twice.
+        let mut a = thread("a", Some("r"));
+        a.title = Some("renamed".into());
+        put(&mut m, a);
+        assert_eq!(kids(&m, "r"), ["a", "b"]);
+        assert_ne!(m.threads_rev(), rev);
+        // Moved under another parent.
+        put(&mut m, thread("b", Some("s")));
+        assert_eq!(
+            (kids(&m, "r"), kids(&m, "s")),
+            (vec!["a".into()], vec!["b".into()])
+        );
+        // A new Snapshot starts over.
+        m.apply_event(&ServerEvent::Snapshot {
+            protocol: PROTOCOL_VERSION,
+            threads: vec![thread("r", None), thread("c", Some("r"))],
+            active: vec![],
+            settings: vec![],
+            features: vec![],
+        });
+        assert_eq!(kids(&m, "r"), ["c"]);
+        assert!(kids(&m, "s").is_empty());
+        assert_eq!(m.threads().count(), 2);
+        // An empty Snapshot (a fresh daemon) takes every thread away: views
+        // cached by the revision must not outlive them.
+        let rev = m.threads_rev();
+        m.apply_event(&ServerEvent::Snapshot {
+            protocol: PROTOCOL_VERSION,
+            threads: vec![],
+            active: vec![],
+            settings: vec![],
+            features: vec![],
+        });
+        assert_eq!(m.threads().count(), 0);
+        assert_ne!(m.threads_rev(), rev);
+    }
+
+    #[test]
+    fn a_reply_streams_even_when_its_ids_were_used_before() {
+        // A session resumed by another process may reuse the api ids of an
+        // earlier turn (fake-claude counts from 1 in every process).
+        let mut m = Model::new();
+        let turn = |mut x: Message, n: u32| {
+            x.turn = n;
+            x
+        };
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "t".into(),
+            messages: vec![
+                turn(text("u1", Role::User, "hi"), 0),
+                turn(record("a1", "Hello", "msg_1"), 0),
+                turn(text("u2", Role::User, "again"), 1),
+            ],
+        });
+        m.apply_event(&delta("t", "msg_1#0", "Hel"));
+        let t = m.transcript("t").unwrap();
+        assert_eq!(
+            t.live.len(),
+            1,
+            "the earlier turn's record isn't this block's"
+        );
+        // Nor does a reload mid-reply, which brings that record again.
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "t".into(),
+            messages: m.transcript("t").unwrap().messages().to_vec(),
+        });
+        m.apply_event(&delta("t", "msg_1#0", "lo again"));
+        let t = m.transcript("t").unwrap();
+        assert_eq!(t.live.len(), 1);
+        assert_eq!(t.live[0].text, "Hello again");
+        // Its own record ends it; a late delta then adds nothing.
+        m.apply_event(&ServerEvent::MessagesAppended {
+            thread: "t".into(),
+            messages: vec![turn(record("a2", "Hello again", "msg_1"), 1)],
+        });
+        assert!(m.transcript("t").unwrap().live.is_empty());
+        m.apply_event(&delta("t", "msg_1#0", "late"));
+        assert!(m.transcript("t").unwrap().live.is_empty());
     }
 
     #[test]

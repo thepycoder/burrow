@@ -238,6 +238,17 @@ impl State {
         }
     }
 
+    /// Frames queued before a connection may have gone out on it, but it
+    /// dropped before its messages were handled: a transcription waiting in
+    /// the outbox may have been among them, so its wait ends with that
+    /// connection (`dictation_disconnected`). One whose sending broke off
+    /// would go out again, but its answer can't be told from a lost one.
+    pub(crate) fn dictation_answer_lost(&mut self) {
+        if let Dictation::Transcribing { on_socket, .. } = &mut self.dictation {
+            *on_socket = true;
+        }
+    }
+
     /// The connection dropped: a transcription sent on it will never be
     /// answered, so the wait ends. One still in the outbox keeps waiting.
     pub(crate) fn dictation_disconnected(&mut self) {

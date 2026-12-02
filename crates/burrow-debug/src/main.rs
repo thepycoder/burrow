@@ -8,7 +8,7 @@
 //!   burrow-debug ultracode <thread> on               # ultracode for its next turns
 //!   burrow-debug upload ./photo.jpg                  # prints the path the daemon stored
 //!   burrow-debug transcribe ./note.wav               # dictation: prints the words
-//!   burrow-debug watch                               # every event, one per line
+//!   burrow-debug watch [<thread>...]                 # every event, one per line
 //!
 //! The token is read from `<data dir>/config.toml` unless `--token` is given.
 
@@ -134,8 +134,13 @@ enum Cmd {
         key: String,
         value: String,
     },
-    /// Print every event.
-    Watch,
+    /// Print every event. Transcript events (`transcript`,
+    /// `messages_appended`, `transcript_tail`) only come for the THREADs
+    /// given, which are opened first.
+    Watch {
+        #[arg(value_name = "THREAD")]
+        threads: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -315,7 +320,7 @@ fn print_transcript(model: &Model, thread: &str) {
         None => {}
     }
     let hl = view::highlights(model, thread);
-    for m in &tr.messages {
+    for m in tr.messages() {
         let mut text = m.markdown.clone();
         if let Some(spans) = hl.get(&m.uuid) {
             for s in spans.iter().rev() {
@@ -348,7 +353,7 @@ async fn main() -> Result<()> {
     let (ws, _) = tokio_tungstenite::connect_async(&url)
         .await
         .with_context(|| format!("connect to {}", cli.addr))?;
-    let echo = matches!(cli.cmd, Cmd::Watch);
+    let echo = matches!(cli.cmd, Cmd::Watch { .. });
     let mut c = Conn {
         ws,
         model: Model::new(),
@@ -416,7 +421,7 @@ async fn main() -> Result<()> {
             c.open(&thread).await?;
             let tr = c.model.transcript(&thread).cloned().unwrap_or_default();
             let (uuid, start) = tr
-                .messages
+                .messages()
                 .iter()
                 .filter(|m| {
                     m.is_anchorable()
@@ -445,7 +450,7 @@ async fn main() -> Result<()> {
                 Some(prefix) => Some(
                     c.model
                         .transcript(&thread)
-                        .and_then(|t| t.messages.iter().find(|m| m.uuid.starts_with(&prefix)))
+                        .and_then(|t| t.messages().iter().find(|m| m.uuid.starts_with(&prefix)))
                         .map(|m| m.uuid.clone())
                         .context("no message with that uuid prefix")?,
                 ),
@@ -624,9 +629,14 @@ async fn main() -> Result<()> {
         Cmd::Set { key, value } => {
             c.request(ClientMsg::SetSetting { key, value }).await?;
         }
-        Cmd::Watch => loop {
-            c.next().await?;
-        },
+        Cmd::Watch { threads } => {
+            for thread in threads {
+                c.send(ClientMsg::OpenThread { thread }).await?;
+            }
+            loop {
+                c.next().await?;
+            }
+        }
     }
     // Give the daemon a moment to flush before we hang up.
     let _ = tokio::time::timeout(Duration::from_millis(50), c.ws.close(None)).await;

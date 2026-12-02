@@ -6,19 +6,22 @@
 //! binary with the user's own login (SPEC §5.2, §12 policy).
 
 pub mod clean;
+mod fxhash;
 pub mod incremental;
 pub mod process;
+mod record;
 pub mod stream;
+mod summary;
 pub mod transcript;
+mod uuids;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::{AgentAdapter, BackendStatus, Launch, LiveSession, RunOpts, SessionSummary};
+pub use summary::{CachedSummary, SUMMARY_FORMAT, SummaryChanges};
 use transcript::ParsedSession;
 
 /// Oldest `claude` we accept. 2.1.x has `--fork-session` with
@@ -90,7 +93,8 @@ pub const SIGN_IN_PROBLEM: &str = "The Claude CLI isn't signed in, so Burrow can
 
 pub struct ClaudeAdapter {
     pub cfg: ClaudeConfig,
-    summary_cache: Mutex<HashMap<PathBuf, (SystemTime, u64, SessionSummary)>>,
+    /// Session list summaries, cached per file.
+    summaries: summary::Summaries,
     /// Parses session files incrementally (they only grow).
     reader: std::sync::Arc<incremental::IncrementalReader>,
 }
@@ -126,9 +130,19 @@ impl ClaudeAdapter {
         {
             cfg.bin = abs;
         }
+        // So is a relative config dir (`CLAUDE_CONFIG_DIR=claude`): children
+        // get it absolute, or they would write their sessions under their
+        // own cwd, where Burrow never looks. One from the environment is
+        // passed on explicitly then; an absolute one is inherited as is.
+        let relative_env = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .filter(|d| d.is_relative() && !d.as_os_str().is_empty());
+        if let Some(d) = cfg.config_dir.take().or(relative_env) {
+            cfg.config_dir = Some(std::path::absolute(&d).unwrap_or(d));
+        }
         Self {
             cfg,
-            summary_cache: Mutex::new(HashMap::new()),
+            summaries: Default::default(),
             reader: Default::default(),
         }
     }
@@ -274,7 +288,8 @@ impl ClaudeAdapter {
     }
 
     /// Every session in the projects dir, newest first (blocking: it reads
-    /// and parses files whose size or mtime changed since the last scan).
+    /// files that changed since the last scan, only their new lines when
+    /// they grew, and on up to 4 threads when there is a lot to read).
     /// Subagent transcripts (`<session>/subagents/*.jsonl`) are not sessions.
     pub fn scan_sessions(&self) -> Vec<SessionSummary> {
         let projects = self.projects_dir();
@@ -297,43 +312,34 @@ impl ClaudeAdapter {
                 }
             }
         }
-        let mut out: Vec<SessionSummary> = files.iter().filter_map(|p| self.summarize(p)).collect();
+        let mut out = self.summaries.scan(&files);
         out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         out
     }
 
-    fn summarize(&self, path: &Path) -> Option<SessionSummary> {
-        let meta = std::fs::metadata(path).ok()?;
-        let mtime = meta.modified().ok()?;
-        let size = meta.len();
-        if let Some((t, s, sum)) = self.summary_cache.lock().unwrap().get(path)
-            && *t == mtime
-            && *s == size
-        {
-            return Some(sum.clone());
-        }
-        let parsed = self.reader.parse(path).ok()?;
-        let sid = path.file_stem()?.to_string_lossy().into_owned();
-        let sum = SessionSummary {
-            session_id: sid,
-            cwd: parsed.cwd.clone().unwrap_or_default(),
-            title: parsed.title.clone().unwrap_or_else(|| "Untitled".into()),
-            updated_at: if parsed.updated_at > 0 {
-                parsed.updated_at
-            } else {
-                mtime
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0)
-            },
-            message_count: parsed.chain.iter().filter(|r| r.is_turn_boundary()).count() as u32,
-            path: path.to_path_buf(),
-        };
-        self.summary_cache
-            .lock()
-            .unwrap()
-            .insert(path.to_path_buf(), (mtime, size, sum.clone()));
-        Some(sum)
+    /// Preloads session summaries that an earlier run stored (from
+    /// [`Self::take_summary_changes`]), so a restart doesn't read every
+    /// session again. Call it before the first scan. An entry is used only
+    /// while its file still has the same inode, size and mtime, the rule
+    /// the in-memory cache uses too; otherwise the session is summarized
+    /// again (and reported as changed). The device number is not compared,
+    /// since it can change across a reboot (btrfs subvolumes, NFS, ZFS).
+    /// Only seed entries stored under the current [`SUMMARY_FORMAT`].
+    pub fn seed_summaries(&self, cached: impl IntoIterator<Item = CachedSummary>) {
+        self.summaries.seed(cached);
+    }
+
+    /// The summaries made, and the session files found gone, by scans since
+    /// the last call. A daemon that persists summaries calls this after each
+    /// scan, stores `changed` and deletes `removed`. Seeded entries that
+    /// were still valid are not reported.
+    ///
+    /// Changes are recorded only from the first call of this or
+    /// [`Self::seed_summaries`] on, so they don't pile up in an adapter
+    /// whose changes nobody takes. Without a seed, the first call reports
+    /// every summary made so far.
+    pub fn take_summary_changes(&self) -> SummaryChanges {
+        self.summaries.take_changes()
     }
 }
 

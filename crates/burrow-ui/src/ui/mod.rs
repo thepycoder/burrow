@@ -73,8 +73,103 @@ pub(crate) fn thread_color(t: &burrow_protocol::Thread, dark: bool) -> Color {
     }
 }
 
+/// A dot is decoration (screen readers skip it), which also lets Rune redraw
+/// a pulsing one on its own, without painting the window again.
 pub(crate) fn dot(c: Color, size: f32) -> El {
-    el().size(size, size).radius(size / 2.0).fill(c)
+    el().size(size, size)
+        .radius(size / 2.0)
+        .fill(c)
+        .a11y_hidden()
+}
+
+/// Frames per second of the pulses: a slow fade reads the same stepped, and
+/// a pulse then costs about a fifth of drawing at the display's rate.
+const PULSE_FPS: f32 = 12.0;
+
+/// A slow fade between `low` and full opacity, as (loop fraction, opacity)
+/// stops: `low` at the start and end of each period, full halfway, eased in
+/// and out (CSS `ease-in-out` at the quarter points).
+const fn fade(low: f32) -> [(f32, f32); 9] {
+    const fn at(low: f32, eased: f32) -> f32 {
+        low + (1.0 - low) * eased
+    }
+    [
+        (0.0, low),
+        (0.125, at(low, 0.129)),
+        (0.25, at(low, 0.5)),
+        (0.375, at(low, 0.871)),
+        (0.5, 1.0),
+        (0.625, at(low, 0.871)),
+        (0.75, at(low, 0.5)),
+        (0.875, at(low, 0.129)),
+        (1.0, low),
+    ]
+}
+
+/// A pulsing opacity: its period (seconds) and fade.
+pub(crate) struct Pulse {
+    period: f32,
+    stops: &'static [(f32, f32)],
+}
+
+/// Running markers and dots in the bars.
+pub(crate) const MARKER: Pulse = Pulse {
+    period: 1.6,
+    stops: &fade(0.25),
+};
+/// The waiting dots (a reply about to start, a transcription).
+pub(crate) const WAITING: Pulse = Pulse {
+    period: 1.2,
+    stops: &fade(0.2),
+};
+/// "Thinking…" while a thinking block streams.
+pub(crate) const THINKING: Pulse = Pulse {
+    period: 1.6,
+    stops: &fade(0.45),
+};
+/// The label of an activity whose tool is running.
+pub(crate) const ACTIVITY: Pulse = Pulse {
+    period: 1.6,
+    stops: &fade(0.5),
+};
+/// "running…" under an open activity's running step.
+pub(crate) const STEP: Pulse = Pulse {
+    period: 1.4,
+    stops: &fade(0.4),
+};
+/// A running branch's card in the right bar.
+pub(crate) const CARD: Pulse = Pulse {
+    period: 1.6,
+    stops: &fade(0.3),
+};
+/// The recording dot while dictating.
+pub(crate) const RECORDING: Pulse = Pulse {
+    period: 1.6,
+    stops: &fade(0.35),
+};
+/// The mic button while dictating.
+pub(crate) const MIC: Pulse = Pulse {
+    period: 1.6,
+    stops: &fade(0.82),
+};
+
+impl Pulse {
+    pub(crate) fn spec(&self) -> rune::LoopSpec {
+        self.delayed(0.0)
+    }
+
+    /// Lagging `delay` seconds behind pulses of the same period (they all
+    /// follow the wall clock, so they stay in step). Reduced motion holds
+    /// the faded pose, as Rune's eased opacity loops did.
+    pub(crate) fn delayed(&self, delay: f32) -> rune::LoopSpec {
+        rune::LoopSpec::cycle(rune::Cycle {
+            period: self.period,
+            phase: delay / self.period,
+            stops: self.stops,
+            still: self.stops[0].1,
+            fps: PULSE_FPS,
+        })
+    }
 }
 
 /// A state marker: pulsing dot (running), ring (needs input), red dot
@@ -82,7 +177,7 @@ pub(crate) fn dot(c: Color, size: f32) -> El {
 pub(crate) fn marker(t: &burrow_protocol::Thread, dark: bool, size: f32) -> El {
     let c = thread_color(t, dark);
     match t.state {
-        ThreadState::Running => dot(c, size).looping(rune::LoopSpec::opacity(1.6, 0.0, 0.25, 1.0)),
+        ThreadState::Running => dot(c, size).looping(MARKER.spec()),
         ThreadState::NeedsInput => el()
             .size(size, size)
             .radius(size / 2.0)

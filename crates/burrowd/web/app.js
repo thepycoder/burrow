@@ -38,29 +38,49 @@ A.enterSends = () => matchMedia("(hover: hover) and (pointer: fine)").matches;
 
 const dirty = new Set();
 let frame = 0;
+/** Streamed words alone are drawn at most every LIVE_MS (about 15-20 times
+ * a second with the frame's wait): a phone needn't lay out every word. */
+const LIVE_MS = 50;
+/** When the conversation was last drawn, and the wait for the next
+ * live-only frame. */
+let liveAt = -LIVE_MS;
+let later = 0;
 /** Scroll to do once the focused transcript is drawn: {id, hl} (hl: a
- * child to centre and flash; none: the latest message). */
+ * child to centre and flash; none: the latest message), or {id, restore}
+ * (a kept pane reloaded: where it was left). */
 let pendingScroll = null;
 
 /** Marks parts for the next frame: conv, live, top, composer, drawer,
  * sheet. */
 function invalidate(...parts) {
   for (const p of parts) dirty.add(p);
-  frame ||= requestAnimationFrame(flush);
+  if (frame) return;
+  const wait = parts.every((p) => p === "live") ? liveAt + LIVE_MS - performance.now() : 0;
+  if (wait > 0) {
+    later ||= setTimeout(() => {
+      later = 0;
+      frame ||= requestAnimationFrame(flush);
+    }, wait);
+    return;
+  }
+  clearTimeout(later);
+  later = 0;
+  frame = requestAnimationFrame(flush);
 }
 A.invalidate = invalidate;
 
 function flush() {
   frame = 0;
-  const stick = conv.atBottom();
   if (S.focus && !S.newRoot && (dirty.has("conv") || dirty.has("live"))) {
     if (dirty.has("conv")) conv.render(S.focus);
     else conv.renderLive(S.focus);
+    liveAt = performance.now();
     if (pendingScroll?.id === S.focus && S.transcripts.get(S.focus)?.loaded) {
-      if (!pendingScroll.hl || !conv.scrollToChild(pendingScroll.hl)) conv.toBottom();
+      if (pendingScroll.restore) conv.restore(pendingScroll.restore);
+      else if (!pendingScroll.hl || !conv.scrollToChild(pendingScroll.hl)) conv.toBottom();
       pendingScroll = null;
-      placed();
-    } else if (stick) conv.toBottom();
+      conv.placed();
+    }
   }
   if (!S.focus && !S.newRoot && dirty.has("conv")) conv.clear(empty());
   if (dirty.has("top")) renderTop();
@@ -88,16 +108,6 @@ function empty() {
   );
 }
 
-// The view stays on the latest message while the composer or the
-// on-screen keyboard changes its height.
-let pinned = true;
-conv.el.addEventListener("scroll", () => (pinned = conv.atBottom()), { passive: true });
-new ResizeObserver(() => pinned && conv.toBottom()).observe(conv.el);
-/** After placing the view (at a highlight, or where it was): the scroll
- * event saying so comes a frame later, and a composer of another height
- * resizing the view before that must not send it to the bottom. */
-const placed = () => (pinned = conv.atBottom());
-
 /** The next frame shows the latest message (after sending one). */
 A.toLatest = () => {
   pendingScroll = { id: S.focus };
@@ -105,7 +115,8 @@ A.toLatest = () => {
 
 // -- events
 
-function onEvent(m, settled) {
+function onEvent(m, settled, first) {
+  const was = m.type === "thread_updated" ? S.threads.get(m.thread.id) : null;
   const cues = apply(m);
   const focused = m.thread === S.focus;
   switch (m.type) {
@@ -113,14 +124,24 @@ function onEvent(m, settled) {
       S.connected = true;
       status("open");
       applySettings();
-      reopen();
+      // A later Snapshot on the same socket (the daemon catching up a
+      // connection that fell behind) is followed by fresh copies of the
+      // transcripts it has open: asking again would load them twice.
+      if (first) {
+        // The requests of the socket before are gone with it.
+        for (const tr of S.transcripts.values()) tr.opening = false;
+        reopen();
+      } else markRead();
       invalidate(...ALL);
       break;
     case "thread_updated": {
       const t = m.thread;
       if (t.id === S.focus) markRead();
       const near = t.id === S.focus || t.parent_id === S.focus || t.id === S.branch?.parent;
-      invalidate("top", "drawer", ...(near ? ["conv", "composer"] : []));
+      invalidate("top", "drawer", ...(near ? ["composer"] : []));
+      // The focused thread, a child (its highlight) or the parent (the pin).
+      const drawn = near || t.id === S.threads.get(S.focus)?.parent_id;
+      if (drawn && conv.redraws(was, t)) invalidate("conv");
       break;
     }
     case "transcript":
@@ -134,6 +155,7 @@ function onEvent(m, settled) {
       if (focused) invalidate("conv", "composer");
       break;
     case "delta":
+    case "streaming":
     case "message_complete":
       if (focused) invalidate("live");
       break;
@@ -151,19 +173,30 @@ function onEvent(m, settled) {
     case "error":
       // A request's own error is reported by whoever sent it.
       if (!settled && m.code !== "overlap") showError(m.message);
+      // An open that failed: the next show asks again.
+      for (const tr of S.transcripts.values()) if (m.req != null && tr.opening === m.req) tr.opening = false;
       break;
   }
   for (const [kind, id] of cues) {
     if (kind === "flash") conv.flash(id);
     // Bring the permission or question card into view.
     if (kind === "needs_input" && id === S.focus) pendingScroll = { id };
+    if (kind === "reload" && conv.paneOf(id)) load(id);
   }
+}
+
+/** Asks for `id`'s transcript, unless it is on its way already (going
+ * A → B → A while A loads): it is read and sent whole each time. `opening`
+ * holds the request's number until the transcript (or an error) answers. */
+function load(id) {
+  const tr = transcript(id);
+  if (!tr.opening) tr.opening = send({ type: "open_thread", thread: id });
 }
 
 /** After a (re)connect: what was on screen is loaded again. */
 function reopen() {
   if (S.focus) {
-    send({ type: "open_thread", thread: S.focus });
+    load(S.focus);
     markRead();
     return;
   }
@@ -232,13 +265,15 @@ function show(id, { hl = null, mode = "push" } = {}) {
   const p = conv.show(id);
   // Drawn at once, "Loading…" until the transcript arrives.
   const tr = transcript(id);
-  if (!tr.loaded) send({ type: "open_thread", thread: id });
+  if (!tr.loaded) load(id);
   markRead();
   conv.render(id);
-  if (hl || p.scroll == null || !tr.loaded) pendingScroll = { id, hl };
+  if (hl || p.scroll == null) pendingScroll = { id, hl };
   else {
-    conv.el.scrollTop = p.scroll;
-    placed();
+    conv.restore(p);
+    // Reloading (a Snapshot came since: a reconnect), it keeps the place
+    // it was left at, not the end.
+    if (!tr.loaded) pendingScroll = { id, restore: p };
   }
   invalidate(...ALL);
 }

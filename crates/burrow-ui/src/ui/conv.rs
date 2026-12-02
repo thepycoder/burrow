@@ -75,9 +75,16 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             .map(|t| view::label(t, 6))
             .unwrap_or_default();
         let id = thread.to_string();
+        // When the split opens, the conversation below slides down from
+        // where it was (often scrolled, so its messages fill the space this
+        // row takes) while this row appears in place. Painted over the
+        // conversation, on its own background, the row keeps its clicks
+        // and stays readable while they overlap.
         pane = pane.child(
             row()
                 .w_full()
+                .paint_order(1)
+                .fill(t.bg)
                 .gap(6.0)
                 .padding(8.0)
                 .center_y()
@@ -93,10 +100,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                     link("Open", "split-open-parent", dark)
                         .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open(&id, tx)),
                 )
-                .child(
-                    link("\u{2715}", "split-close", dark)
-                        .on_press(|s: &mut State| s.split_parent = None),
-                ),
+                .child(link("\u{2715}", "split-close", dark).on_press(State::close_split)),
         );
     }
     let ckey = conv_key(thread);
@@ -172,13 +176,22 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         .filter(|x| x.state == ThreadState::Error)
         .and_then(|x| x.error.clone());
     if let Some(tr) = tr {
-        for item in view::transcript_items(&tr.messages) {
+        let revs = tr.message_revs();
+        for item in s.items(tr).iter() {
             match item {
                 view::Item::Activity(a) => {
                     let open = s.open_activity.contains(&a.key);
-                    conv = conv.child(activity(&a, open, &t));
+                    // An activity is made from the messages it folds alone,
+                    // so their revisions say when it changes.
+                    let version = (open, dark, &revs[a.messages.clone()]);
+                    conv = conv.child(rune::memo(
+                        format!("act-{thread}-{}", a.key),
+                        version,
+                        || activity(a, open, &t),
+                    ));
                 }
-                view::Item::Message(m) => {
+                view::Item::Message(i) => {
+                    let m = &tr.messages()[*i];
                     if m.kind == MessageKind::Notice
                         && error_text
                             .as_deref()
@@ -192,7 +205,42 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                     } else {
                         &reply_md
                     };
-                    conv = conv.child(message(s, thread, m, spans, md, &t));
+                    let editing = s
+                        .editing
+                        .as_ref()
+                        .is_some_and(|(th_, u)| th_ == thread && *u == m.uuid);
+                    conv = conv.child(if editing {
+                        // The editor follows its field as it is typed in.
+                        message(s, thread, m, spans, md, &t)
+                    } else {
+                        // Built again only when something it shows changes.
+                        // The version lists everything `message` reads: the
+                        // message (its revision), its highlights, which of
+                        // them flash, the pulse step if one is running,
+                        // whether a prompt is hovered and can be edited, the
+                        // theme and the reply font. Its handlers capture
+                        // only ids.
+                        let user = m.role == Role::User;
+                        let version = (
+                            revs[*i],
+                            spans,
+                            spans
+                                .iter()
+                                .map(|h| flashing(s, &h.child_id))
+                                .collect::<Vec<_>>(),
+                            spans
+                                .iter()
+                                .any(|h| h.style.paint(dark).pulse)
+                                .then_some(s.pulse.to_bits()),
+                            user && s.hover_msg.as_deref() == Some(m.uuid.as_str()),
+                            user && view::edit_target(&s.model, thread, &m.uuid).is_some(),
+                            dark,
+                            serif,
+                        );
+                        rune::memo(format!("msg-{thread}-{}", m.uuid), version, || {
+                            message(s, thread, m, spans, md, &t)
+                        })
+                    });
                     if let Some(kids) = checkpoints.get(&m.uuid) {
                         conv = conv.child(checkpoint_row(s, &m.uuid, kids, dark));
                     }
@@ -217,7 +265,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                                 text("Thinking\u{2026}")
                                     .font(ty::UI)
                                     .color(t.text_secondary)
-                                    .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.45, 1.0)),
+                                    .looping(super::THINKING.spec()),
                             ),
                     )
                     .child(text(tail).font(ty::SMALL).color(t.text3).wrap().px(22.0))
@@ -230,7 +278,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             };
             conv = conv.child(body.key(format!("live-{}", l.live_id)));
         }
-        if tr.messages.is_empty() && tr.live.is_empty() {
+        if tr.messages().is_empty() && tr.live.is_empty() {
             let note = if !tr.loaded {
                 "Loading\u{2026}"
             } else if th.is_some_and(|t| t.state == ThreadState::Running) {
@@ -258,9 +306,9 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             conv = conv.child(error_block(e, &t));
         }
         if th.state == ThreadState::Running && tr.is_some_and(|t| t.live.is_empty()) {
-            conv = conv.child(row().gap(5.0).padding(4.0).children((0..3).map(|i| {
-                dot(t.text3, 6.0).looping(rune::LoopSpec::opacity(1.2, i as f64 * 0.2, 0.2, 1.0))
-            })));
+            conv = conv.child(row().gap(5.0).padding(4.0).children(
+                (0..3).map(|i| dot(t.text3, 6.0).looping(super::WAITING.delayed(i as f32 * 0.2))),
+            ));
         }
     }
     // Unread dots at the end of done & unread highlights (SPEC §6.3).
@@ -370,23 +418,33 @@ fn message(
             {
                 return editor(s, thread, &m.uuid, t);
             }
-            let md = Markdown::new(m.markdown.clone())
+            let mut md = Markdown::new(m.markdown.clone())
                 .selectable(true)
-                .highlights(items)
-                .on_link_tx(open_link)
-                .render(md_style)
-                .key(md_key(&m.uuid));
+                .highlights(items);
+            // A link handler turns off rune-kit's render cache: only where
+            // there can be a link.
+            if may_link(&m.markdown) {
+                md = md.on_link_tx(open_link);
+            }
+            let md = md.render(md_style).key(md_key(&m.uuid));
             let bubble = if m.role == Role::User {
                 // Prompts sit in a soft bubble on the right, like Claude's apps.
+                // It sits in a row, which settles its width first and its
+                // height for that width. As the column's own child
+                // (items_end), its height came out for unwrapped text and
+                // max_w then narrowed it: a paragraph that wrapped ran out
+                // of the bubble.
                 let mut c = col().w_full().gap(4.0).items_end().child(
-                    el().padding(11.0)
-                        .px(15.0)
-                        .radius(16.0)
-                        .fill(t.raised)
-                        .max_w(620.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .child(md),
+                    row().w_full().justify_end().child(
+                        el().padding(11.0)
+                            .px(15.0)
+                            .radius(16.0)
+                            .fill(t.raised)
+                            .max_w(620.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .child(md),
+                    ),
                 );
                 // Edit shows under the pointer; the row keeps its height so
                 // nothing jumps.
@@ -453,6 +511,15 @@ fn message(
 /// Links in messages open in the browser.
 fn open_link(_s: &mut State, url: &str, tx: &mut Tx) {
     let _ = tx.open_url(url);
+}
+
+/// Whether Markdown source can hold a link: an inline link or image
+/// (`](`), a reference definition (`]:`), an autolink or HTML (`<`), or a
+/// bare URL rune-kit links (`://`, `www.`). Errs towards yes.
+fn may_link(md: &str) -> bool {
+    ["](", "]:", "<", "://", "www."]
+        .iter()
+        .any(|p| md.contains(p))
 }
 
 /// Editing a sent prompt in place. Sending makes a new branch from the turn
@@ -555,7 +622,7 @@ fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
         .shrink()
         .min_w(0.0);
     if running.is_some() {
-        label = label.looping(rune::LoopSpec::opacity(1.6, 0.0, 0.5, 1.0));
+        label = label.looping(super::ACTIVITY.spec());
     }
     head = head.child(label).child(
         icon(
@@ -647,7 +714,7 @@ fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
                             None => text("running\u{2026}")
                                 .font(ty::SMALL)
                                 .color(t.accent)
-                                .looping(rune::LoopSpec::opacity(1.4, 0.0, 0.4, 1.0)),
+                                .looping(super::STEP.spec()),
                         })
                     }
                 });

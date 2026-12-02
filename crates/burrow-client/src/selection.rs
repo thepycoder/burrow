@@ -164,9 +164,8 @@ mod tests {
 
     fn model() -> Model {
         let mut m = Model::new();
-        m.threads.insert("root".into(), thread("root", None));
-        m.threads
-            .insert("a".into(), child("a", "root", "m1", 6, 11, "brave"));
+        put(&mut m, thread("root", None));
+        put(&mut m, child("a", "root", "m1", 6, 11, "brave"));
         let mut thinking = text("m2", Role::Assistant, "hmm");
         thinking.unanchorable = Some(Unanchorable::NotText);
         m.apply_event(&ServerEvent::Transcript {
