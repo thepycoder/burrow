@@ -59,6 +59,12 @@ pub enum AgentEvent {
         model: Option<String>,
         permission_mode: Option<String>,
     },
+    /// A later `system/init`: a turn starts. One the agent starts by
+    /// itself (a background task ended) arrives while no turn runs.
+    TurnStarted,
+    /// A background task event (`system/task_*`, `background_tasks_changed`;
+    /// see [`claude::tasks`]), as sent.
+    Task(serde_json::Value),
     MessageStart {
         api_id: String,
     },

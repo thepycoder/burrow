@@ -103,6 +103,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         ultracode: r.get::<_, i64>("ultracode").unwrap_or(0) != 0,
         archived: r.get::<_, i64>("archived").unwrap_or(0) != 0,
         queued: Vec::new(),
+        tasks: Vec::new(),
     })
 }
 
@@ -481,6 +482,7 @@ mod tests {
             ultracode: false,
             archived: false,
             queued: Vec::new(),
+            tasks: Vec::new(),
         }
     }
 

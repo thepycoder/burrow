@@ -51,8 +51,8 @@ impl StreamParser {
         // only needs the top-level conversation.
         let sub = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
-            "system" => {
-                if s(&v, "subtype").as_deref() == Some("init") && !self.saw_init {
+            "system" => match s(&v, "subtype").as_deref() {
+                Some("init") if !self.saw_init => {
                     self.saw_init = true;
                     if let Some(id) = s(&v, "session_id") {
                         out.events.push(AgentEvent::SessionIdAssigned {
@@ -62,7 +62,18 @@ impl StreamParser {
                         });
                     }
                 }
-            }
+                // Every turn starts with one; the first is the process's
+                // first turn, which Burrow always starts.
+                Some("init") => out.events.push(AgentEvent::TurnStarted),
+                Some(
+                    "task_started"
+                    | "task_progress"
+                    | "task_updated"
+                    | "task_notification"
+                    | "background_tasks_changed",
+                ) => out.events.push(AgentEvent::Task(v)),
+                _ => {}
+            },
             "stream_event" if !sub => {
                 self.stream_event(v.get("event").unwrap_or(&Value::Null), &mut out)
             }
@@ -396,14 +407,30 @@ mod tests {
     }
 
     #[test]
-    fn ignores_subagent_stream_and_second_init() {
+    fn ignores_subagent_stream_and_a_later_init_starts_a_turn() {
         let ev = parse_all(&[
             r#"{"type":"system","subtype":"init","session_id":"S1"}"#,
             r#"{"type":"system","subtype":"init","session_id":"S2"}"#,
             r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}},"parent_tool_use_id":"toolu_9"}"#,
             r#"{"type":"assistant","message":{"content":[]},"parent_tool_use_id":"toolu_9"}"#,
         ]);
-        assert_eq!(ev.len(), 1);
+        assert!(
+            matches!(&ev[0], AgentEvent::SessionIdAssigned { session_id, .. } if session_id == "S1")
+        );
+        assert_eq!(ev[1..], [AgentEvent::TurnStarted]);
+    }
+
+    #[test]
+    fn task_events_pass_through() {
+        let lines = [
+            r#"{"type":"system","subtype":"task_started","task_id":"b1","task_type":"local_bash"}"#,
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
+            r#"{"type":"system","subtype":"task_summary","detail":null}"#,
+            r#"{"type":"system","subtype":"post_turn_summary"}"#,
+        ];
+        let ev = parse_all(&lines);
+        assert_eq!(ev.len(), 2);
+        assert!(matches!(&ev[0], AgentEvent::Task(v) if v["task_id"] == "b1"));
     }
 
     #[test]

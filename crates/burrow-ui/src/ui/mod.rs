@@ -18,6 +18,7 @@ mod left;
 mod menu;
 mod overlays;
 mod right;
+mod tasks;
 pub mod theme;
 
 use burrow_client::view::{self, HighlightStyle};

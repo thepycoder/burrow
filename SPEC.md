@@ -297,6 +297,10 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 
 Button in a child's header: "Bring back". Burrow asks the child (in a throwaway fork of it, so the child's own history isn't touched) for a concise summary of its findings. The parent opens at once (at the child's highlight), with a dismissible "Summarizing…" card above its composer. When the summary is ready it goes into the **parent's composer** as editable text ("From ⟨quote…⟩: summary") if the parent is still open; otherwise it waits there as a card (Insert, or dismiss). Nothing is sent automatically. Each branch has at most one card: asking again while a summary is being written waits for that one (the daemon runs one summary per branch at a time), and a newer summary replaces an older card. A dismissed card's summary is dropped when it arrives.
 
+### 6.8b Background tasks
+
+Claude Code runs subagents, background commands and workflow runs after its turn's reply, and reports them on stream-json as `system` events (`task_started`, `task_progress` with `workflow_progress`, `task_updated`, `task_notification`, `background_tasks_changed`). The daemon keeps each thread's tasks (`Thread::tasks`: running ones, and the last 20 finished; not stored) and both clients show them in a panel above the composer: a header with counts that folds the list (open while something runs), then per task its kind, name, elapsed time or how it ended, what it does now or its outcome, and for a workflow its phases with agents done/total, its running agents and what is up next. The tasks die with their `claude`, so the idle reaper doesn't stop a process while one runs. When a task ends, Claude Code starts a turn of its own to report it (a new `system/init`): the thread runs until that turn's `result`, so messages sent meanwhile wait in the queue.
+
 ### 6.9 Agent tree tools (MCP)
 
 `burrowd` exposes a small read-only MCP server (stdio or HTTP) that every Burrow-launched `claude` gets via `--mcp-config` *in addition to* the user's own servers:

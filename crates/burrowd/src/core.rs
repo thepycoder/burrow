@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
+use burrow_adapter::claude::tasks::{Change as TaskChange, TaskBook};
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig, SUMMARY_FORMAT};
 use burrow_adapter::copilot::{CopilotAdapter, CopilotConfig};
 use burrow_adapter::{
@@ -243,6 +244,12 @@ struct State {
     /// The settings as stored (defaults overlaid), so reading one (every
     /// watcher event asks whether to mirror) costs no SQL query.
     settings: Vec<(String, String)>,
+    /// Each thread's background tasks, as its processes report them
+    /// (listed on the thread: [`Thread::tasks`]).
+    tasks: HashMap<ThreadId, TaskBook>,
+    /// When each thread's task list last went out, and whether a progress
+    /// update waits to (see [`Daemon::tasks_changed`]).
+    task_sent: HashMap<ThreadId, (Instant, bool)>,
 }
 
 /// A fork waiting for its parent's turn to end.
@@ -518,6 +525,11 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct Daemon(Arc<Inner>);
+
+/// Least time between two task progress updates of a thread sent to
+/// clients (a workflow's agents report every tool call); starts and ends
+/// go out at once.
+const TASK_PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 /// Quiet period before a mirror sync runs after Claude Code writes a session.
 const MIRROR_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -1424,6 +1436,7 @@ impl Daemon {
             ultracode: ultracode && !copilot,
             archived: false,
             queued: Vec::new(),
+            tasks: Vec::new(),
         };
         let session_id = Some(t.session_id.clone()).filter(|s| !s.is_empty());
         self.insert_thread(t)?;
@@ -1807,6 +1820,7 @@ impl Daemon {
             ultracode: parent.ultracode,
             archived: false,
             queued: Vec::new(),
+            tasks: Vec::new(),
         };
         let child_session = child.session_id.clone();
         let prompt = proto::fork_prompt(quote, question);
@@ -1929,6 +1943,7 @@ impl Daemon {
             ultracode: parent.ultracode,
             archived: false,
             queued: Vec::new(),
+            tasks: Vec::new(),
         };
         let child_session = child.session_id.clone();
         match fork_at {
@@ -2318,6 +2333,10 @@ impl Daemon {
                     rewinding: None,
                 },
             );
+            st.tasks
+                .entry(id.to_string())
+                .or_default()
+                .started(generation);
             generation
         };
         let d = self.clone();
@@ -2683,6 +2702,18 @@ impl Daemon {
                     self.update(id, |t| t.session_id = session_id);
                 }
             }
+            AgentEvent::TurnStarted if current => self.turn_started(id),
+            AgentEvent::TurnStarted => {}
+            AgentEvent::Task(v) => {
+                let change = {
+                    let mut st = self.0.st.lock().unwrap();
+                    st.tasks
+                        .entry(id.to_string())
+                        .or_default()
+                        .apply(&v, now_ms())
+                };
+                self.tasks_changed(id, change);
+            }
             AgentEvent::TextDelta {
                 api_id,
                 index,
@@ -2783,6 +2814,14 @@ impl Daemon {
             AgentEvent::RewindAnswered { .. } => {}
             AgentEvent::Error { message } => tracing::warn!(thread = %id, "agent: {message}"),
             AgentEvent::Exited { code, stderr_tail } => {
+                // Its background tasks die with it, whoever stopped it.
+                let change = {
+                    let mut st = self.0.st.lock().unwrap();
+                    st.tasks
+                        .get_mut(id)
+                        .map_or(TaskChange::None, |b| b.process_gone(generation, now_ms()))
+                };
+                self.tasks_changed(id, change);
                 let was_current = {
                     let mut st = self.0.st.lock().unwrap();
                     if st.live.get(id).is_some_and(|l| l.generation == generation) {
@@ -2818,6 +2857,80 @@ impl Daemon {
                 }
             }
             AgentEvent::MessageStart { .. } | AgentEvent::BlockStart { .. } => {}
+        }
+    }
+
+    /// A turn the agent started by itself (a background task ended, and it
+    /// reports back): the thread runs until its `result`, so messages sent
+    /// meanwhile wait in the queue.
+    fn turn_started(&self, id: &str) {
+        let started = {
+            let mut st = self.0.st.lock().unwrap();
+            match st.live.get_mut(id) {
+                Some(l) if !l.turn_running => {
+                    l.turn_running = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if started {
+            self.update(id, |t| {
+                t.state = ThreadState::Running;
+                t.error = None;
+            });
+        }
+    }
+
+    /// Lists the thread's tasks anew after `change`: at once for a start or
+    /// an end, at most once a [`TASK_PROGRESS_EVERY`] for progress.
+    fn tasks_changed(&self, id: &str, change: TaskChange) {
+        if change == TaskChange::None {
+            return;
+        }
+        let wait = {
+            let mut st = self.0.st.lock().unwrap();
+            let now = Instant::now();
+            let (last, pending) = st
+                .task_sent
+                .get(id)
+                .copied()
+                .unwrap_or((now.checked_sub(TASK_PROGRESS_EVERY).unwrap_or(now), false));
+            let due = last + TASK_PROGRESS_EVERY;
+            if change == TaskChange::Progress && now < due {
+                st.task_sent.insert(id.to_string(), (last, true));
+                (!pending).then(|| due - now)
+            } else {
+                st.task_sent.insert(id.to_string(), (now, false));
+                self.send_tasks(&mut st, id);
+                None
+            }
+        };
+        if let Some(wait) = wait {
+            let weak = Arc::downgrade(&self.0);
+            let id = id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let Some(inner) = weak.upgrade() else { return };
+                let d = Daemon(inner);
+                let mut st = d.0.st.lock().unwrap();
+                if st.task_sent.get(&id).is_some_and(|(_, pending)| *pending) {
+                    st.task_sent.insert(id.clone(), (Instant::now(), false));
+                    d.send_tasks(&mut st, &id);
+                }
+            });
+        }
+    }
+
+    /// Puts the thread's task list on it and tells clients (under the
+    /// lock, so lists go out in order). Not stored, as the queue isn't.
+    fn send_tasks(&self, st: &mut State, id: &str) {
+        let list = st.tasks.get(id).map(TaskBook::list).unwrap_or_default();
+        if let Some(t) = st.threads.get_mut(id)
+            && t.tasks != list
+        {
+            t.tasks = list;
+            self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
         }
     }
 
@@ -2927,13 +3040,16 @@ impl Daemon {
                     let ids: Vec<ThreadId> = st
                         .live
                         .iter()
-                        .filter(|(_, l)| {
+                        .filter(|(k, l)| {
                             // Not while option answers decide what a held
-                            // message runs on.
+                            // message runs on, nor while background tasks
+                            // (commands, subagents, workflows) run: they
+                            // die with the process.
                             !l.turn_running
                                 && l.unanswered.is_empty()
                                 && l.rewinding.is_none()
                                 && l.last_activity.elapsed() >= timeout
+                                && !st.tasks.get(*k).is_some_and(TaskBook::any_running)
                         })
                         .map(|(k, _)| k.clone())
                         .collect();
@@ -3107,9 +3223,15 @@ impl Daemon {
             .or(t.question.clone());
         let change = {
             let mut st = self.0.st.lock().unwrap();
-            // Blocks whose record is in are done streaming.
+            // Blocks whose record is in are done streaming. So are blocks
+            // that ended before this read, once it brings new records: a
+            // block's record, if it has one, is written by then. Some never
+            // match one (Copilot's reasoning, its "Info:" lines).
+            let grew = st.views.get(id).is_none_or(|v| v.messages != msgs);
             if let Some(blocks) = st.streaming.get_mut(id) {
-                blocks.retain(|b| !msgs.iter().rev().any(|m| is_record_of(m, &b.live_id)));
+                blocks.retain(|b| {
+                    !(b.done && grew) && !msgs.iter().rev().any(|m| is_record_of(m, &b.live_id))
+                });
                 if blocks.is_empty() {
                     st.streaming.remove(id);
                 }
@@ -3384,6 +3506,7 @@ impl Daemon {
                             ultracode: false,
                             archived: false,
                             queued: Vec::new(),
+                            tasks: Vec::new(),
                         });
                     }
                     Some(id) => {
@@ -3595,6 +3718,7 @@ impl Daemon {
             ultracode: false,
             archived: false,
             queued: Vec::new(),
+            tasks: Vec::new(),
         })?;
         let _ = self.refresh(&id).await;
         Ok(id)
@@ -3923,6 +4047,7 @@ mod tests {
             ultracode: false,
             archived: false,
             queued: Vec::new(),
+            tasks: Vec::new(),
         }
     }
 
