@@ -67,6 +67,64 @@ fn demo_renders_every_highlight_and_card() {
     assert!(rt.find("up").is_none(), "root has no Up button");
 }
 
+/// Rune writes the list items a selection covers as Markdown (`- `, `1. `,
+/// `- [x] `); those selections must still map to the source and offer
+/// Branch / Explain this.
+#[test]
+fn selections_over_whole_list_items_offer_branch() {
+    let mut rt = runtime();
+    let doc = "Intro para.\n\n- Bullet one\n- Bullet two\n\n1. First numbered\n2. Second numbered\n\n- Outer item\n  - Inner item\n\n- [ ] Task open\n- [x] Task done\n\nEnd para.";
+    rt.update(|s, _| {
+        for t in s.model.transcripts.values_mut() {
+            for m in t.messages.iter_mut().filter(|m| m.uuid == "m-reply") {
+                m.markdown = doc.into();
+            }
+        }
+        // The demo's branches anchor in the old text: move them off it.
+        for t in s.model.threads.values_mut() {
+            if let Some(a) = t.anchor.as_mut().filter(|a| a.message_uuid == "m-reply") {
+                a.message_uuid = "elsewhere".into();
+            }
+        }
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    for (a, b, quote) in [
+        ("Bullet one", "Bullet one", "Bullet one"),
+        ("Bullet one", "Bullet two", "Bullet one\n- Bullet two"),
+        (
+            "First numbered",
+            "Second numbered",
+            "First numbered\n2. Second numbered",
+        ),
+        ("Outer item", "Inner item", "Outer item\n  - Inner item"),
+        ("Task open", "Task done", "Task open\n- [x] Task done"),
+    ] {
+        let ra = text_rect(&rt, a);
+        let rb = text_rect(&rt, b);
+        // From the start of one item's text to the end of another's: the
+        // whole items, markers and all.
+        drag(
+            &mut rt,
+            (ra[0] + 1.0, ra[1] + ra[3] / 2.0),
+            (rb[0] + rb[2] - 2.0, rb[1] + rb[3] / 2.0),
+        );
+        let sel = rt
+            .state
+            .selection
+            .clone()
+            .unwrap_or_else(|| panic!("no selection for {a}..{b}"));
+        assert_eq!(sel.quote, quote);
+        assert!(rt.find("branch-btn").is_some(), "Branch for {a}..{b}");
+        rt.pointer_down(5.0, 5.0);
+        rt.pointer_up(5.0, 5.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+}
+
 #[test]
 fn drag_selection_maps_to_source_and_offers_branch() {
     let mut rt = runtime();
