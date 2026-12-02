@@ -1309,6 +1309,10 @@ fn demo_scene(s: &mut State) {
 
 fn demo_split_scene(s: &mut State) {
     demo::load(s);
+    s.model.apply_event(&ServerEvent::Transcript {
+        thread: "c-done".into(),
+        messages: demo::branch_messages(),
+    });
     s.nav.focus = Some("c-done".into());
     s.split_parent = Some("root".into());
     s.opened = vec!["c-done".into(), "root".into()];

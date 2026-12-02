@@ -189,6 +189,17 @@ pub fn messages() -> Vec<Message> {
     ]
 }
 
+/// The orange branch's conversation (see `demo-split`).
+pub fn branch_messages() -> Vec<Message> {
+    let mut msgs = messages();
+    msgs[0].uuid = "b-prompt".into();
+    msgs[0].markdown = "How would a torn write happen here?".into();
+    msgs[0].is_fork_prompt = true;
+    msgs[1].uuid = "b-reply".into();
+    msgs[1].markdown = "A torn write happens when the CLI is killed mid-append: the last line of the JSONL file ends without a newline, and the next read sees half a record.\n\n- `serde_json` fails on that line and the parser stops, so every later record is lost.\n- A restart appends after the fragment, which glues two records together.\n\nThe fix is small: buffer until `\\n`, and skip (but log) a final line that doesn't parse.\n\n```rust\nlet Some(end) = buf.iter().position(|&b| b == b'\\n') else { return Ok(None) };\n```".into();
+    msgs
+}
+
 /// Loads the demo tree and focuses the root.
 pub fn load(s: &mut State) {
     let snapshot = ServerEvent::Snapshot {

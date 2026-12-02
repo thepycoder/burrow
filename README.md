@@ -1,17 +1,65 @@
 # Burrow
 
-Claude Code, but branching: read an agent's reply, select any passage, and fork a full new Claude Code session from that point, anchored to the highlight. Forks nest, run in the background, and stay reachable from the text that spawned them. Burrow mirrors Claude Code: every Claude Code session (CLI or desktop app) shows up in Burrow, grouped by project, and stays in sync, so you can switch between the two at any moment. You can also branch from the end of a reply without highlighting anything (a *checkpoint*), to try several directions from a good overview while keeping it as it is. Burrow drives the unmodified `claude` binary with your own login and setup; every thread is a real Claude Code session.
+**Claude Code, but branching.** Read an agent's reply, select any passage, and fork a full new Claude Code session from that point, anchored to the highlight. Forks nest, run in the background, and stay one click away from the text that spawned them.
 
-Threads can also run on the **GitHub Copilot CLI** instead (its models, your Copilot sign-in): pick Claude or Copilot per new session, or set the default in Settings. See [docs/COPILOT.md](docs/COPILOT.md).
+Burrow drives the unmodified `claude` binary with your own login and setup, so every thread is a real Claude Code session: same tools, same `CLAUDE.md`, same MCP servers, resumable with `claude --resume`.
 
-- Design: [SPEC.md](SPEC.md)
-- Where the build stands and what's next: [HANDOFF.md](HANDOFF.md)
-- Hardware/login checks still to run: [M0-CHECKLIST.md](M0-CHECKLIST.md)
-- The earlier opencode-plugin spike: [archive/opencode-plugin-spike/](archive/opencode-plugin-spike/)
+![Burrow on the desktop: a review with highlighted passages, each one a branch](docs/screenshots/desktop-highlights.png)
 
-Workspace: `burrow-protocol` (wire types), `burrow-adapter` (Claude Code and Copilot drivers, session parsers), `burrowd` (daemon), `burrow-client` (UI-agnostic model), `burrow-debug` (CLI client), `fake-claude` (test double), and `crates/burrow-ui` (Rune app, separate workspace).
+## Why
 
-## Install with a desktop launcher (Linux)
+A good agent reply raises several questions at once. In a linear chat you ask them one by one, and each answer pushes the original further up and fills the context with tangents. In Burrow each question gets its own session, forked from exactly the passage it is about. The parent stays clean, the branches run in parallel, and you can see at a glance which ones are running, waiting on you, or done.
+
+## Features
+
+- **Branch from a highlight.** Select text in any reply, ask your question, and a forked session starts from that turn with the passage quoted. The passage stays highlighted in the parent, coloured by the branch's state.
+- **Checkpoints.** Branch from the end of a reply without selecting anything, to try several directions from a good overview while keeping it as it is.
+- **Split view.** Open a branch beside its parent, follow the breadcrumb, or go **Up** to where it came from.
+- **Bring back.** A branch summarizes its findings into the parent's composer as an editable chip. Nothing is sent, and the branch's own history is untouched.
+- **Mirrors Claude Code.** Every Claude Code session (CLI or desktop app) shows up in Burrow, grouped by project, and stays in sync live. Switch between the two at any moment.
+- **GitHub Copilot CLI too.** Run any new session on Copilot instead (its models, your Copilot sign-in); branching works the same. See [docs/COPILOT.md](docs/COPILOT.md).
+- **Background work.** Branches keep running after you close the window; a tray icon shows the daemon is up. Claude's background commands and subagent workflows get their own panel.
+- **Phone client.** The daemon serves a light web client, so you can read, branch and reply from your phone over Tailscale.
+- **Voice dictation** on desktop and phone, through any OpenAI-compatible speech-to-text API.
+- **The usual agent controls:** permission prompts and modes, model and effort per thread, edit a sent prompt in place, queued replies, images and pasted screenshots, archive.
+- **Tree-aware agents.** Each session gets `burrow_tree` and `burrow_read_thread` MCP tools, so an agent can read its sibling branches when you ask it to.
+- **Fast and local.** A Rust daemon with SQLite and a native GPU-rendered UI. Nothing leaves your machine beyond what the agent CLI itself sends (and dictation audio, if you set it up).
+
+<table>
+<tr>
+<td><img src="docs/screenshots/desktop-branch.png" alt="A branch open beside its parent"></td>
+<td><img src="docs/screenshots/desktop-tasks.png" alt="Background tasks panel"></td>
+</tr>
+<tr>
+<td align="center">A branch open beside its parent</td>
+<td align="center">Background commands and workflows</td>
+</tr>
+</table>
+
+### On the phone
+
+<table>
+<tr>
+<td><img src="docs/screenshots/phone-thread.png" width="200" alt="A reply with its branches highlighted"></td>
+<td><img src="docs/screenshots/phone-select.png" width="200" alt="Selecting a passage to branch from"></td>
+<td><img src="docs/screenshots/phone-branch.png" width="200" alt="Inside a branch"></td>
+<td><img src="docs/screenshots/phone-drawer.png" width="200" alt="Sessions grouped by project"></td>
+</tr>
+<tr>
+<td align="center">Highlights</td>
+<td align="center">Select to branch</td>
+<td align="center">Inside a branch</td>
+<td align="center">Sessions</td>
+</tr>
+</table>
+
+## Requirements
+
+- Linux (developed on KDE Plasma under Wayland; GNOME works, the tray icon needs the AppIndicator extension).
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and logged in, and/or the [GitHub Copilot CLI](docs/COPILOT.md).
+- A Rust toolchain (`rustup`; the UI pins its own version in `crates/burrow-ui/rust-toolchain.toml`).
+
+## Install (Linux, with a desktop launcher)
 
 Builds release binaries and installs `burrow`, `burrowd` and `burrow-ui` into `~/.local/bin`, plus an application-menu entry and icon:
 
@@ -55,6 +103,17 @@ api_key = "..."                    # or api_key_env = "MISTRAL_API_KEY"
 ```
 
 `burrowd doctor` shows which provider it found (never the key). Restart the daemon after changing it. On the desktop the mic needs `pw-record`, `parecord` or `arecord`; set `BURROW_RECORDER` (a command line with `{file}`) to use something else.
+
+## How it's built
+
+`burrowd` is a daemon that owns the session tree and drives one `claude -p` (or `copilot --acp`) process per active thread. The desktop app and the phone client are thin clients over its WebSocket API.
+
+Workspace: `burrow-protocol` (wire types), `burrow-adapter` (Claude Code and Copilot drivers, session parsers), `burrowd` (daemon), `burrow-client` (UI-agnostic model), `burrow-debug` (CLI client), `fake-claude` (test double), and `crates/burrow-ui` (Rune app, separate workspace).
+
+- Design: [SPEC.md](SPEC.md)
+- Where the build stands and what's next: [HANDOFF.md](HANDOFF.md)
+- Hardware/login checks still to run: [M0-CHECKLIST.md](M0-CHECKLIST.md)
+- The earlier opencode-plugin spike: [archive/opencode-plugin-spike/](archive/opencode-plugin-spike/)
 
 ## Development
 
