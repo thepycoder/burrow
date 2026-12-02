@@ -1,0 +1,644 @@
+// Burrow's phone client (SPEC §6.10): connects to the daemon that served
+// it, keeps the model, and wires navigation, the top bar, the Branch bar
+// and the overlays. Rendering is batched once per frame; the conversation
+// patches itself in place (conv.js).
+
+import * as composer from "./composer.js";
+import { connect, request, send, useToken } from "./conn.js";
+import * as conv from "./conv.js";
+import * as drawer from "./drawer.js";
+import { rangeToPassage } from "./marks.js";
+import {
+  A,
+  EXPLAIN_THIS,
+  S,
+  apply,
+  breadcrumb,
+  colorVar,
+  editTarget,
+  kids,
+  label,
+  setting,
+  transcript,
+  unreadBelow,
+  unreadTotal,
+} from "./model.js";
+import { folderName, h, icon, shellQuote, store, toast } from "./util.js";
+
+const $ = (id) => document.getElementById(id);
+const root = document.documentElement;
+root.dataset.theme = store.get("burrow.theme") || "dark";
+
+const wide = matchMedia("(min-width: 900px)");
+const lightPref = matchMedia("(prefers-color-scheme: light)");
+/** Enter sends where there is a keyboard; on touch it starts a new line. */
+A.enterSends = () => matchMedia("(hover: hover) and (pointer: fine)").matches;
+
+// -- rendering
+
+const dirty = new Set();
+let frame = 0;
+/** Scroll to do once the focused transcript is drawn: {id, hl} (hl: a
+ * child to centre and flash; none: the latest message). */
+let pendingScroll = null;
+
+/** Marks parts for the next frame: conv, live, top, composer, drawer,
+ * sheet. */
+function invalidate(...parts) {
+  for (const p of parts) dirty.add(p);
+  frame ||= requestAnimationFrame(flush);
+}
+A.invalidate = invalidate;
+
+function flush() {
+  frame = 0;
+  const stick = conv.atBottom();
+  if (S.focus && !S.newRoot && (dirty.has("conv") || dirty.has("live"))) {
+    if (dirty.has("conv")) conv.render(S.focus);
+    else conv.renderLive(S.focus);
+    if (pendingScroll?.id === S.focus && S.transcripts.get(S.focus)?.loaded) {
+      if (!pendingScroll.hl || !conv.scrollToChild(pendingScroll.hl)) conv.toBottom();
+      pendingScroll = null;
+      placed();
+    } else if (stick) conv.toBottom();
+  }
+  if (!S.focus && !S.newRoot && dirty.has("conv")) conv.clear(empty());
+  if (dirty.has("top")) renderTop();
+  if (dirty.has("composer")) composer.render();
+  if (dirty.has("drawer") && (wide.matches || $("drawer").classList.contains("open"))) drawer.render();
+  // Sheets follow the model, not every streamed word.
+  if (!$("sheet").hidden && (dirty.size > 1 || !dirty.has("live"))) sheetUpdate?.();
+  dirty.clear();
+  const n = unreadTotal();
+  document.title = n ? `(${n}) Burrow` : "Burrow";
+}
+
+const ALL = ["conv", "top", "composer", "drawer"];
+
+/** No thread yet: a way to start one. */
+function empty() {
+  return h(
+    "div.empty",
+    null,
+    h("img", { src: "icon.svg", alt: "", width: 64, height: 64 }),
+    h("h2", { text: "Burrow" }),
+    h("p", { text: S.connected ? "Start a session, or pick one from the list." : "Connecting to burrowd…" }),
+    S.connected &&
+      h("button.btn.primary", { type: "button", onclick: () => A.sheet("New session", drawer.newSessionSheet) }, icon("plus"), "New session"),
+  );
+}
+
+// The view stays on the latest message while the composer or the
+// on-screen keyboard changes its height.
+let pinned = true;
+conv.el.addEventListener("scroll", () => (pinned = conv.atBottom()), { passive: true });
+new ResizeObserver(() => pinned && conv.toBottom()).observe(conv.el);
+/** After placing the view (at a highlight, or where it was): the scroll
+ * event saying so comes a frame later, and a composer of another height
+ * resizing the view before that must not send it to the bottom. */
+const placed = () => (pinned = conv.atBottom());
+
+/** The next frame shows the latest message (after sending one). */
+A.toLatest = () => {
+  pendingScroll = { id: S.focus };
+};
+
+// -- events
+
+function onEvent(m, settled) {
+  const cues = apply(m);
+  const focused = m.thread === S.focus;
+  switch (m.type) {
+    case "snapshot":
+      S.connected = true;
+      status("open");
+      applySettings();
+      reopen();
+      invalidate(...ALL);
+      break;
+    case "thread_updated": {
+      const t = m.thread;
+      if (t.id === S.focus) markRead();
+      const near = t.id === S.focus || t.parent_id === S.focus || t.id === S.branch?.parent;
+      invalidate("top", "drawer", ...(near ? ["conv", "composer"] : []));
+      break;
+    }
+    case "transcript":
+      // Only threads with a pane keep their transcript.
+      if (!conv.paneOf(m.thread)) S.transcripts.delete(m.thread);
+      else if (focused) invalidate("conv", "composer");
+      break;
+    case "messages_appended":
+    case "turn_complete":
+      if (focused) invalidate("conv", "composer");
+      break;
+    case "delta":
+    case "message_complete":
+      if (focused) invalidate("live");
+      break;
+    case "bring_back_ready":
+      toast(m.parent === S.focus ? "The summary is in the composer." : "Bring back: the summary waits in the parent's composer.");
+      invalidate("composer");
+      break;
+    case "settings":
+      applySettings();
+      invalidate(...ALL);
+      break;
+    case "importable":
+      invalidate("sheet");
+      break;
+    case "error":
+      // A request's own error is reported by whoever sent it.
+      if (!settled && m.code !== "overlap") showError(m.message);
+      break;
+  }
+  for (const [kind, id] of cues) {
+    if (kind === "flash") conv.flash(id);
+    // Bring the permission or question card into view.
+    if (kind === "needs_input" && id === S.focus) pendingScroll = { id };
+  }
+}
+
+/** After a (re)connect: what was on screen is loaded again. */
+function reopen() {
+  if (S.focus) {
+    send({ type: "open_thread", thread: S.focus });
+    markRead();
+    return;
+  }
+  const t = history.state?.t;
+  if (t && S.threads.has(t)) return show(t, { mode: "none", hl: history.state.hl });
+  if (S.newRoot) return;
+  const first = [...S.threads.values()]
+    .filter((x) => x.parent_id == null)
+    .sort((a, b) => b.updated_at - a.updated_at)[0];
+  if (first) show(first.id, { mode: "replace" });
+  else invalidate(...ALL);
+}
+
+function markRead() {
+  const t = S.threads.get(S.focus);
+  if (t?.unread && document.visibilityState === "visible") send({ type: "mark_read", thread: t.id });
+}
+document.addEventListener("visibilitychange", markRead);
+
+function applySettings() {
+  const s = setting("theme");
+  const light = s === "light" || (s === "system" && lightPref.matches);
+  root.dataset.theme = light ? "light" : "dark";
+  store.set("burrow.theme", root.dataset.theme);
+  document.querySelector('meta[name="theme-color"]').content = light ? "#f0eee9" : "#1d1c1a";
+  document.body.classList.toggle("serif", setting("reply_font") === "serif");
+}
+lightPref.addEventListener("change", applySettings);
+
+A.setSetting = (key, value) => {
+  send({ type: "set_setting", key, value });
+  S.settings.set(key, value);
+  applySettings();
+  invalidate(...ALL);
+};
+
+function showError(msg) {
+  $("banner-text").textContent = msg;
+  $("banner").hidden = false;
+}
+A.showError = showError;
+
+// -- navigation
+
+/** History entries are {t: thread, hl?: child to show, nr?: new-session
+ * folder, ov?: an overlay}; Android's back walks them. */
+function go(state, mode) {
+  if (history.state?.ov) {
+    closeOverlays();
+    if (mode === "push") mode = "replace";
+  }
+  if (mode === "push") history.pushState(state, "");
+  else if (mode === "replace") history.replaceState(state, "");
+}
+
+/** Shows a thread: `hl` scrolls to that child's highlight with a flash;
+ * `mode` is how history records it (push, replace or none). */
+function show(id, { hl = null, mode = "push" } = {}) {
+  if (!S.threads.has(id)) return;
+  go(hl ? { t: id, hl } : { t: id }, mode);
+  if (S.branch && S.branch.parent !== id) S.branch = null;
+  S.focus = id;
+  S.newRoot = null;
+  S.editing = null;
+  setSelection(null);
+  const p = conv.show(id);
+  // Drawn at once, "Loading…" until the transcript arrives.
+  const tr = transcript(id);
+  if (!tr.loaded) send({ type: "open_thread", thread: id });
+  markRead();
+  conv.render(id);
+  if (hl || p.scroll == null || !tr.loaded) pendingScroll = { id, hl };
+  else {
+    conv.el.scrollTop = p.scroll;
+    placed();
+  }
+  invalidate(...ALL);
+}
+
+A.open = (id) => show(id);
+
+/** A highlight or checkpoint chip: the child, with back returning to this
+ * passage (SPEC §6.10). */
+function openChild(child) {
+  if (!S.threads.has(child)) return;
+  if (S.focus) history.replaceState({ t: S.focus, hl: child }, "");
+  show(child);
+}
+
+/** Active rows open the parent at the highlight, not the branch (§6.5). */
+A.openFromActive = (id) => {
+  const t = S.threads.get(id);
+  if (t?.parent_id) show(t.parent_id, { hl: id });
+  else show(id);
+};
+
+A.up = () => {
+  const t = S.threads.get(S.focus);
+  if (t?.parent_id) show(t.parent_id, { hl: t.id });
+};
+
+/** Writing the first message of a new session in `cwd`; `mode` as for
+ * `show`. */
+A.newRoot = (cwd, mode = "push") => {
+  go({ t: S.focus, nr: cwd }, mode);
+  S.newRoot = cwd;
+  S.newOpts = { model: null, effort: null, ultracode: false };
+  S.branch = null;
+  setSelection(null);
+  conv.clear(
+    h(
+      "div.empty",
+      null,
+      h("img", { src: "icon.svg", alt: "", width: 56, height: 56 }),
+      h("h2", { text: `New session in ${folderName(cwd)}` }),
+      h("p", { text: cwd }),
+      h("p.note", { text: "Claude Code runs in this folder with your usual settings, CLAUDE.md, skills and MCP servers." }),
+    ),
+  );
+  invalidate(...ALL);
+  composer.focus();
+};
+
+addEventListener("popstate", (e) => {
+  const st = e.state || {};
+  closeOverlays();
+  if (st.ov) history.replaceState({ ...st, ov: undefined }, "");
+  if (st.nr) {
+    if (S.newRoot !== st.nr) A.newRoot(st.nr, "none");
+    return;
+  }
+  const leftNew = S.newRoot != null;
+  S.newRoot = null;
+  if (st.t && (st.t !== S.focus || leftNew)) show(st.t, { hl: st.hl, mode: "none" });
+  else invalidate(...ALL);
+});
+
+/** What happens once a request from the composer is answered: open the new
+ * session, or go back to the parent at the new highlight (setting "Return
+ * to parent after sending"), else into the branch. */
+A.afterSend = (kind, answer, failed) => {
+  answer.then(
+    (ack) => {
+      const id = ack.thread;
+      if (!id || !kind) return;
+      if (kind === "root") return show(id, { mode: "replace" });
+      const parent = S.threads.get(id)?.parent_id;
+      if (kind === "fork" && setting("return_to_parent") !== "false") {
+        if (parent === S.focus) {
+          pendingScroll = { id: parent, hl: id };
+          invalidate("conv");
+        } else if (parent) show(parent, { hl: id });
+      } else if (parent) openChild(id);
+      else show(id);
+    },
+    (err) => {
+      if (err.code === "overlap" && err.thread) conv.flash(err.thread);
+      else showError(err.message);
+      failed?.();
+    },
+  );
+};
+
+// -- editing
+
+A.editCancel = () => {
+  S.editing = null;
+  invalidate("conv");
+};
+
+/** An edited prompt goes out as a new branch from the turn before it (or
+ * a new session for a first prompt); the original stays. */
+A.editSend = (text) => {
+  const [thread, uuid] = S.editing || [];
+  const tgt = thread && editTarget(thread, uuid);
+  text = text.trim();
+  if (!tgt || !text) return;
+  const t = S.threads.get(thread);
+  const msg = tgt.cwd
+    ? {
+        type: "new_session",
+        cwd: tgt.cwd,
+        text,
+        model: t.model || "",
+        effort: t.effort || "",
+        permission_mode: t.permission_mode,
+        ultracode: !!t.ultracode,
+      }
+    : { type: "checkpoint", parent: tgt.parent, at: tgt.at, text };
+  S.editing = null;
+  invalidate("conv");
+  A.afterSend("edit", request(msg));
+};
+
+// -- selection → Branch
+
+let selTimer = 0;
+document.addEventListener("selectionchange", () => {
+  clearTimeout(selTimer);
+  selTimer = setTimeout(checkSelection, 200);
+});
+
+const WHY = {
+  pre_compact: "This text is from before the last /compact; Claude Code can't branch from there.",
+  mid_turn: "This message was sent mid-turn; branch from the reply after it.",
+  not_text: "Only prompts and replies can be branched from.",
+};
+
+/** A selection inside one message maps to a passage; one overlapping a
+ * highlight flashes it instead (D11). */
+function checkSelection() {
+  const sel = getSelection();
+  if (!sel.rangeCount || sel.isCollapsed || !S.focus || S.newRoot) return setSelection(null);
+  const r = sel.getRangeAt(0);
+  const start = r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentElement;
+  const md = start?.closest(".md[data-uuid]");
+  if (!md || !conv.el.contains(md)) return setSelection(null);
+  const msg = S.transcripts.get(S.focus)?.messages.find((m) => m.uuid === md.dataset.uuid);
+  if (!msg) return setSelection(null);
+  if (msg.unanchorable) return setSelection(null, WHY[msg.unanchorable]);
+  const p = rangeToPassage(r, md, msg.markdown);
+  if (!p) return setSelection(null);
+  const clash = kids(S.focus).find(
+    (c) => c.anchor && !c.anchor.checkpoint && c.anchor.message_uuid === p.uuid && p.start < c.anchor.end && c.anchor.start < p.end,
+  );
+  if (clash) {
+    conv.flash(clash.id);
+    return setSelection(null, "This passage already has a branch.");
+  }
+  setSelection({ parent: S.focus, ...p });
+}
+
+function setSelection(sel, hint) {
+  S.selection = sel;
+  const bar = $("selbar");
+  bar.hidden = !sel && !hint;
+  $("sel-hint").textContent = hint || "";
+  $("sel-hint").hidden = !hint;
+  for (const b of bar.querySelectorAll("button")) b.hidden = !sel;
+}
+
+$("selbar").addEventListener("pointerdown", (e) => e.preventDefault()); // keep the selection
+$("sel-branch").onclick = () => {
+  if (!S.selection) return;
+  S.branch = S.selection;
+  getSelection().removeAllRanges();
+  setSelection(null);
+  composer.render();
+  composer.focus();
+};
+$("sel-explain").onclick = () => {
+  if (!S.selection) return;
+  const msg = composer.forkMsg(S.selection, EXPLAIN_THIS);
+  getSelection().removeAllRanges();
+  setSelection(null);
+  A.afterSend("fork", request(msg));
+};
+
+// -- the conversation's controls
+
+conv.el.addEventListener("click", (e) => {
+  const t = e.target;
+  const edit = t.closest("[data-edit]");
+  if (edit) {
+    S.editing = [S.focus, edit.dataset.edit];
+    return invalidate("conv");
+  }
+  // A link opens; the rest of its highlight opens the branch.
+  if (t.closest("a[href]")) return;
+  const hit = t.closest("[data-child]");
+  // A tap that ends a selection is not a tap on the highlight.
+  if (hit && getSelection().isCollapsed) openChild(hit.dataset.child);
+});
+
+document.addEventListener("input", (e) => {
+  if (e.target.matches?.("textarea.grow, #input")) composer.grow(e.target);
+});
+
+// -- top bar
+
+function renderTop() {
+  const n = unreadTotal();
+  $("menu-badge").textContent = n ? String(n) : "";
+  $("menu-badge").hidden = !n;
+  const crumbs = $("crumbs");
+  const t = S.threads.get(S.focus);
+  $("up").hidden = $("more").hidden = true;
+  if (S.newRoot) {
+    crumbs.replaceChildren(
+      h("span.title", { text: `New session in ${folderName(S.newRoot)}` }),
+      h("button.btn.ghost", { type: "button", onclick: () => history.back() }, "Cancel"),
+    );
+    return;
+  }
+  if (!t) return crumbs.replaceChildren(h("span.title", { text: "Burrow" }));
+  const trail = breadcrumb(t.id);
+  const shown = wide.matches ? trail : trail.slice(-2);
+  crumbs.replaceChildren(
+    ...shown.flatMap((c, i) => {
+      const last = i === shown.length - 1;
+      const dot = c.color && h("i.dot.done");
+      dot?.style.setProperty("--hc", colorVar(c));
+      const crumb = last
+        ? h("span.title", null, dot, h("span", { text: label(c, 6) }))
+        : h("button.crumb", { type: "button", onclick: () => show(c.id) }, dot, h("span", { text: label(c, 3) }));
+      return i ? [icon("right"), crumb] : [crumb];
+    }),
+  );
+  $("more").hidden = false;
+  if (t.parent_id) {
+    const below = unreadBelow(t.id);
+    $("up").hidden = false;
+    $("up-count").textContent = below ? String(below) : "";
+  }
+}
+
+$("up").onclick = () => A.up();
+$("menu").onclick = openDrawer;
+$("more").onclick = () => A.sheet("This thread", threadMenu);
+$("banner-close").onclick = () => ($("banner").hidden = true);
+wide.addEventListener("change", () => {
+  closeOverlays();
+  invalidate(...ALL);
+});
+
+/** Rename, re-roll the colour, bring back, and continue in a terminal. */
+function threadMenu(body) {
+  const t = S.threads.get(S.focus);
+  if (!t) return;
+  const item = (glyph, text, onclick) => h("button.row.mi", { type: "button", onclick }, icon(glyph), h("span", { text }));
+  const close = (f) => () => {
+    dismiss();
+    f();
+  };
+  body.append(
+    item("pencil", "Rename", () => A.sheet("Rename", rename)),
+    t.color && item("refresh", "New colour", close(() => send({ type: "reroll_color", thread: t.id }))),
+    t.parent_id &&
+      item(
+        "back",
+        "Bring back a summary to the parent",
+        close(() => {
+          send({ type: "bring_back", thread: t.id });
+          toast("Asking the branch for a summary…");
+        }),
+      ),
+    t.session_id &&
+      item(
+        "terminal",
+        "Copy the claude --resume command",
+        close(() => copy(`cd ${shellQuote(t.cwd)} && claude --resume ${t.session_id}`)),
+      ),
+  );
+}
+
+function rename(body) {
+  const t = S.threads.get(S.focus);
+  const f = h("input.field", { type: "text", value: t?.title || "", "aria-label": "Title" });
+  const save = () => {
+    const title = f.value.trim();
+    if (title && t) send({ type: "set_title", thread: t.id, title });
+    dismiss();
+  };
+  f.addEventListener("keydown", (e) => e.key === "Enter" && save());
+  body.append(h("div.row", null, f, h("button.btn.primary", { type: "button", onclick: save }, "Save")));
+  requestAnimationFrame(() => f.select());
+}
+
+/** Clipboard, also over plain HTTP (no Clipboard API there); shows the
+ * text when neither works. */
+function copy(text) {
+  const legacy = () => {
+    const ta = h("textarea", { value: text, readonly: true });
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    toast(ok ? "Copied." : text);
+  };
+  if (navigator.clipboard && isSecureContext) navigator.clipboard.writeText(text).then(() => toast("Copied."), legacy);
+  else legacy();
+}
+
+// -- overlays
+
+let sheetUpdate = null;
+
+function openDrawer() {
+  if (wide.matches) return;
+  history.pushState({ ...history.state, ov: "drawer" }, "");
+  $("drawer").classList.add("open");
+  $("scrim").hidden = false;
+  drawer.render();
+  $("drawer").querySelector("button")?.focus({ preventScroll: true });
+}
+
+/** A bottom sheet; `build(body)` fills it and may return an update
+ * function, run on every frame with changes while it is open. */
+A.sheet = (title, build) => {
+  const st = { ...history.state, ov: "sheet" };
+  if (history.state?.ov) history.replaceState(st, "");
+  else history.pushState(st, "");
+  $("drawer").classList.remove("open");
+  $("sheet-title").textContent = title;
+  const body = $("sheet-body");
+  body.replaceChildren();
+  sheetUpdate = build(body) || null;
+  $("sheet").hidden = false;
+  $("scrim").hidden = false;
+  body.querySelector("input, button")?.focus({ preventScroll: true });
+};
+
+function closeOverlays() {
+  $("drawer").classList.remove("open");
+  $("sheet").hidden = true;
+  $("scrim").hidden = true;
+  sheetUpdate = null;
+}
+
+/** Closing an overlay from the page walks back over its history entry. */
+function dismiss() {
+  if (history.state?.ov) history.back();
+  else closeOverlays();
+}
+
+$("scrim").onclick = dismiss;
+$("sheet-close").onclick = dismiss;
+$("sheet").addEventListener("click", (e) => e.target === $("sheet") && dismiss());
+$("drawer-close").onclick = dismiss;
+$("new").onclick = () => A.sheet("New session", drawer.newSessionSheet);
+$("settings").onclick = () => A.sheet("Settings", drawer.settingsSheet);
+$("filter").addEventListener("input", (e) => {
+  S.filter = e.target.value;
+  drawer.render();
+});
+addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!$("sheet").hidden || $("drawer").classList.contains("open")) dismiss();
+  else if (S.branch) {
+    S.branch = null;
+    composer.render();
+  }
+});
+
+// -- connection
+
+/** Connection state: a calm line while reconnecting, the token screen
+ * when there is no token or the daemon refused it. */
+function status(s) {
+  S.connected = s === "open";
+  const line = $("conn");
+  line.hidden = s === "open" || s === "token" || s === "refused";
+  line.textContent = s === "connecting" ? "Connecting…" : "Reconnecting…";
+  const screen = $("token");
+  screen.hidden = s !== "token" && s !== "refused";
+  $("token-why").textContent =
+    s === "refused"
+      ? "burrowd refused this token. Paste the link `burrowd token` prints, or just its token."
+      : "Paste the link `burrowd token` prints (or scan `burrowd token --qr`), or just its token.";
+  if (!screen.hidden) $("token-input").focus();
+}
+
+$("token-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const v = $("token-input").value;
+  if (v.trim()) useToken(v);
+});
+
+// Visual viewport: the composer stays above the on-screen keyboard where
+// the browser doesn't resize the layout for it (iOS). Not while zoomed in.
+const vv = visualViewport;
+vv?.addEventListener("resize", () => {
+  if (Math.abs(vv.scale - 1) < 0.01) root.style.setProperty("--app-h", `${vv.height}px`);
+});
+
+for (const el of document.querySelectorAll("[data-i]")) el.prepend(icon(el.dataset.i));
+composer.init();
+invalidate(...ALL);
+connect({ event: onEvent, status });

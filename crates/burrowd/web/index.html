@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#1d1c1a">
+<meta name="color-scheme" content="dark light">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Burrow">
+<title>Burrow</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="palette.css">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<div id="app">
+  <aside id="drawer" aria-label="Sessions">
+    <div class="d-head">
+      <img src="icon.svg" alt="" width="26" height="26">
+      <strong>Burrow</strong>
+      <button id="drawer-close" class="ib" type="button" aria-label="Close" data-i="close"></button>
+    </div>
+    <button id="new" class="row d-new" type="button"><span class="plus" data-i="plus"></span>New session</button>
+    <label class="search"><span data-i="search"></span><input id="filter" type="search" placeholder="Search sessions" aria-label="Filter sessions" autocomplete="off"></label>
+    <nav id="dlist" aria-label="Sessions"></nav>
+    <div class="d-foot"><button id="settings" class="btn ghost" type="button" data-i="sliders">Settings</button></div>
+  </aside>
+  <main id="main">
+    <header id="top">
+      <button id="menu" class="ib" type="button" aria-label="Sessions" data-i="menu"><span id="menu-badge" class="badge" hidden></span></button>
+      <div id="crumbs"></div>
+      <button id="up" class="btn" type="button" aria-label="Up to the parent" hidden data-i="up">Up<span id="up-count" class="count"></span></button>
+      <button id="more" class="ib" type="button" aria-label="Thread actions" hidden data-i="more"></button>
+    </header>
+    <p id="conn" role="status" hidden>Connecting…</p>
+    <div id="banner" role="alert" hidden><span data-i="warning"></span><span id="banner-text"></span><button id="banner-close" class="ib" type="button" aria-label="Dismiss" data-i="close"></button></div>
+    <div id="conv"></div>
+    <footer id="composer" hidden>
+      <div id="selbar" hidden>
+        <span id="sel-hint"></span>
+        <button id="sel-branch" class="btn primary" type="button" data-i="branch">Branch</button>
+        <button id="sel-explain" class="btn" type="button" data-i="spark">Explain this</button>
+      </div>
+      <div id="dict" hidden><i class="rec-dot"></i><span id="dict-label"></span><button id="dict-cancel" class="ib sm" type="button" aria-label="Cancel dictation" data-i="close"></button></div>
+      <div class="card">
+        <div id="cbanner"></div>
+        <div id="cchips"></div>
+        <div id="cfiles"></div>
+        <div class="in">
+          <button id="attach" class="ib" type="button" aria-label="Attach files" data-i="clip" hidden></button>
+          <textarea id="input" rows="1" aria-label="Message" placeholder="Reply…"></textarea>
+          <button id="mic" class="ib" type="button" aria-label="Dictate" data-i="mic" hidden></button>
+        </div>
+        <div class="ctl">
+          <button id="modelpill" class="pill" type="button" aria-label="Model and effort" data-i="spark"><span id="modelpill-label"></span></button>
+          <button id="ultra" class="pill" type="button" role="switch" aria-checked="false" aria-label="Ultracode" title="Ultracode: Claude orchestrates multi-agent workflows" data-i="agents"><span class="wide-only">Ultracode</span></button>
+          <span class="grow"></span>
+          <button id="cpbtn" class="ib" type="button" aria-label="Branch from here" title="Branch from here: a new branch from the end of this conversation" data-i="branch" hidden></button>
+          <button id="stop" class="ib" type="button" aria-label="Stop" data-i="stop" hidden></button>
+          <button id="send" class="send" type="button" aria-label="Send" data-i="send" disabled></button>
+        </div>
+      </div>
+      <input id="files" type="file" multiple hidden>
+      <input id="audiofile" type="file" accept="audio/*" capture hidden>
+    </footer>
+  </main>
+</div>
+<div id="scrim" hidden></div>
+<div id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden>
+  <div class="sheet-card">
+    <div class="sheet-head"><h2 id="sheet-title"></h2><button id="sheet-close" class="ib" type="button" aria-label="Close" data-i="close"></button></div>
+    <div id="sheet-body"></div>
+  </div>
+</div>
+<div id="token" hidden>
+  <form id="token-form" class="token-card">
+    <img src="icon.svg" alt="" width="64" height="64">
+    <h1>Connect to burrowd</h1>
+    <p id="token-why"></p>
+    <input id="token-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Token or link" placeholder="http://…/?token=…">
+    <button class="btn primary" type="submit">Connect</button>
+  </form>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

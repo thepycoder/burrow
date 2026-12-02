@@ -46,7 +46,9 @@ enum Cmd {
         /// Generate a new token (invalidates connected clients).
         #[arg(long)]
         rotate: bool,
-        /// Host to put in the URL (e.g. your Tailscale name).
+        /// Host to put in the URL (e.g. your Tailscale IP; the listen port is
+        /// added unless it has one), or a whole base URL such as
+        /// https://<machine>.<tailnet>.ts.net behind `tailscale serve`.
         #[arg(long)]
         host: Option<String>,
     },
@@ -64,8 +66,26 @@ enum Cmd {
     },
 }
 
-fn url(host_port: &str, token: &str) -> String {
-    format!("http://{host_port}/?token={token}")
+/// `host` with `port` added unless it already names one (`100.1.2.3:7878`,
+/// `[::1]:7878`); a bare IPv6 address gets its brackets.
+fn host_port(host: &str, port: &str) -> String {
+    if host.parse::<std::net::SocketAddr>().is_ok() {
+        return host.to_string();
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("[{host}]:{port}");
+    }
+    match host.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            host.to_string()
+        }
+        _ => format!("{host}:{port}"),
+    }
+}
+
+/// The link that opens the phone client: `base` is `scheme://host[:port]`.
+fn url(base: &str, token: &str) -> String {
+    format!("{}/?token={token}", base.trim_end_matches('/'))
 }
 
 #[tokio::main]
@@ -136,7 +156,7 @@ async fn main() -> anyhow::Result<()> {
                 if created {
                     eprintln!(
                         "\nFirst run. Open the UI with:\n  {}\n",
-                        url(&addr.to_string(), &token)
+                        url(&format!("http://{addr}"), &token)
                     );
                 }
             })
@@ -148,11 +168,14 @@ async fn main() -> anyhow::Result<()> {
                 file.token = config::new_token();
                 config::save(&data_dir, &file)?;
             }
-            let hp = match host {
-                Some(h) => format!("{h}:{}", file.listen.rsplit(':').next().unwrap_or("7878")),
-                None => file.listen.clone(),
+            let port = file.listen.rsplit(':').next().unwrap_or("7878");
+            let base = match host {
+                // Behind a proxy such as `tailscale serve`: its URL as given.
+                Some(h) if h.contains("://") => h,
+                Some(h) => format!("http://{}", host_port(&h, port)),
+                None => format!("http://{}", file.listen),
             };
-            let u = url(&hp, &file.token);
+            let u = url(&base, &file.token);
             println!("token: {}\nurl:   {u}", file.token);
             if qr {
                 println!("{}", config::qr(&u));
@@ -204,5 +227,25 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::Mcp { .. } => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn host_port_adds_the_port_only_when_missing() {
+        use super::host_port;
+        assert_eq!(host_port("100.1.2.3", "7878"), "100.1.2.3:7878");
+        assert_eq!(host_port("100.1.2.3:7995", "7878"), "100.1.2.3:7995");
+        assert_eq!(
+            host_port("box.tail1234.ts.net", "7878"),
+            "box.tail1234.ts.net:7878"
+        );
+        assert_eq!(host_port("box:9000", "7878"), "box:9000");
+        assert_eq!(host_port("fd7a:115c::1", "7878"), "[fd7a:115c::1]:7878");
+        assert_eq!(
+            host_port("[fd7a:115c::1]:9000", "7878"),
+            "[fd7a:115c::1]:9000"
+        );
     }
 }

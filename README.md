@@ -25,9 +25,25 @@ burrow --stop
 
 Its log is `~/.local/state/burrow/burrowd.log`. Run the install script again after pulling to update. `--uninstall` removes the binaries and the launcher but keeps your threads in `~/.local/share/burrow`.
 
+## Use it from your phone
+
+`burrowd` serves a light web client at `/`. The simplest secure setup is Tailscale: put the daemon behind `tailscale serve`, which gives it an HTTPS address on your tailnet (the phone's microphone only works over HTTPS):
+
+```bash
+tailscale serve --bg 7878
+```
+
+Then print the link for that address and scan the QR code with your phone:
+
+```bash
+burrowd token --qr --host https://<machine>.<tailnet>.ts.net
+```
+
+The page keeps the token, so after the first visit you can add it to the home screen. Without Tailscale, `burrowd serve --listen <ip>:7878` and `burrowd token --qr --host <ip>` work too, over plain http (dictation then falls back to the phone's recorder app).
+
 ## Voice dictation
 
-The mic in the composer records speech and types the words at the caret. The daemon sends the recording to a speech-to-text API: OpenAI's `gpt-4o-mini-transcribe` when `OPENAI_API_KEY` is set in its environment, otherwise Mistral's `voxtral-mini-latest` with `MISTRAL_API_KEY`. When the launcher starts the daemon without those variables, put the provider in `~/.local/share/burrow/config.toml` instead:
+The mic in the composer (desktop and phone) records speech and types the words at the caret. The daemon sends the recording to a speech-to-text API: OpenAI's `gpt-4o-mini-transcribe` when `OPENAI_API_KEY` is set in its environment, otherwise Mistral's `voxtral-mini-latest` with `MISTRAL_API_KEY`. When the launcher starts the daemon without those variables, put the provider in `~/.local/share/burrow/config.toml` instead:
 
 ```toml
 [dictation]

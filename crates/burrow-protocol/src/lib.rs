@@ -215,6 +215,13 @@ pub struct Message {
     /// `markdown` (the UI pins the quote above the conversation instead).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_fork_prompt: bool,
+    /// `markdown` rendered to HTML, for text messages on connections that
+    /// asked for it in [`ClientMsg::Hello`] (the web client); `None`
+    /// otherwise. Every text run
+    /// carries its source byte offsets (see `burrowd::html`), so a DOM
+    /// selection maps back to `markdown` offsets exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
 }
 
 impl Message {
@@ -389,6 +396,9 @@ pub enum ClientMsg {
     /// always answers with a fresh Snapshot).
     Hello {
         last_seq: Option<u64>,
+        /// Send [`Message::html`] with every text message on this connection.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        html: bool,
     },
     /// Re-send the Snapshot.
     ListTrees,
@@ -719,6 +729,7 @@ mod tests {
             unanchorable: Some(Unanchorable::NotText),
             timestamp: None,
             is_fork_prompt: false,
+            html: None,
         };
         let v = serde_json::to_value(&m).unwrap();
         assert_eq!(v["kind"], "tool_use");

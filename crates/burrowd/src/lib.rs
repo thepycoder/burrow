@@ -1,14 +1,17 @@
 //! burrowd: the Burrow daemon (SPEC §3). See `core` for the thread manager,
 //! `server` for the WebSocket API, `mcp` for the agent-facing tree tools,
 //! `uploads` for files sent by clients that don't share the daemon's disk,
-//! `dictation` for the speech-to-text API behind the dictation button.
+//! `dictation` for the speech-to-text API behind the dictation button, `web`
+//! and `html` for the phone client.
 
 pub mod config;
 pub mod core;
 pub mod dictation;
+pub mod html;
 pub mod mcp;
 pub mod server;
 pub mod store;
 pub mod uploads;
+pub mod web;
 
 pub use crate::core::{Daemon, DaemonConfig};

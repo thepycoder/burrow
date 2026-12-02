@@ -615,6 +615,7 @@ impl ParsedSession {
                 unanchorable,
                 timestamp: r.timestamp,
                 is_fork_prompt: false,
+                html: None,
             });
         }
         out

@@ -1,0 +1,494 @@
+// The composer, the same in every thread (SPEC §6.2 step 3): a message, a
+// branch's first question, a checkpoint branch or a new session. Attach
+// uploads files to the daemon; the mic records (or uses the phone's own
+// recorder) and has the daemon transcribe.
+
+import { buffered, isOpen, request, send, whenOpen } from "./conn.js";
+import {
+  A,
+  EFFORTS,
+  FAMILIES,
+  MAX_AUDIO_BYTES,
+  MAX_UPLOAD_BYTES,
+  MODELS,
+  S,
+  effortLabel,
+  hasFeature,
+  isBusy,
+  modelLabel,
+  setting,
+} from "./model.js";
+import { base64, decode, h, icon, memo, store, toast, utf8, words } from "./util.js";
+
+const $ = (id) => document.getElementById(id);
+const input = $("input");
+const files = $("files");
+const audio = $("audiofile");
+/** Uploads run one at a time: one file's base64 in memory at once. */
+let uploads = Promise.resolve();
+/** The mic: state idle, starting (asking for the microphone), rec or busy
+ * (transcribing); `gen` tells a cancelled or replaced recording's late
+ * callbacks apart. */
+const dict = { state: "idle", rec: null, t0: 0, gen: 0 };
+
+export function init() {
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && A.enterSends()) {
+      e.preventDefault();
+      submit();
+    }
+  });
+  input.addEventListener("input", sendState);
+  $("send").onclick = submit;
+  $("stop").onclick = () => send({ type: "interrupt", thread: S.focus });
+  $("cpbtn").onclick = () => {
+    S.branch = { parent: S.focus, checkpoint: true };
+    focus();
+    render();
+  };
+  $("attach").onclick = () => files.click();
+  files.onchange = () => {
+    addFiles(files.files);
+    files.value = "";
+  };
+  $("modelpill").onclick = () => A.sheet("Model and effort", modelSheet);
+  $("ultra").onclick = toggleUltracode;
+  $("mic").onclick = mic;
+  $("dict-cancel").onclick = cancelDictation;
+  audio.onchange = () => {
+    const f = audio.files[0];
+    audio.value = "";
+    if (f) transcribe(f, ++dict.gen);
+  };
+}
+
+export function focus() {
+  input.focus({ preventScroll: true });
+}
+
+/** The thread whose model, effort and ultracode the composer shows: a
+ * pending branch's parent (the branch inherits them) or the focused one. */
+const optionsThread = () => S.threads.get(S.branch?.parent ?? S.focus);
+
+/** Model, effort and ultracode as the composer shows them. */
+function options() {
+  if (S.newRoot) {
+    const o = S.newOpts;
+    return {
+      model: o.model ?? setting("default_model"),
+      effort: o.effort ?? setting("default_effort"),
+      ultracode: o.ultracode,
+    };
+  }
+  const t = optionsThread();
+  return { model: t?.model, effort: t?.effort, ultracode: !!t?.ultracode };
+}
+
+export function render() {
+  const t = S.threads.get(S.focus);
+  const shown = !!(S.newRoot || t);
+  $("composer").hidden = !shown;
+  if (!shown) return;
+  // What the message will start, with Cancel.
+  const b = S.branch;
+  $("cbanner").replaceChildren(
+    ...(b
+      ? [
+          h(
+            "div.banner",
+            null,
+            icon("branch"),
+            h("span", {
+              text: b.checkpoint
+                ? "New branch from the end of this conversation — this thread stays as it is"
+                : `Branch from “${words(b.quote, 12)}”`,
+            }),
+            h("button.btn.ghost", { type: "button", onclick: cancelBranch }, "Cancel"),
+          ),
+        ]
+      : []),
+  );
+  renderChips();
+  renderFiles();
+  input.placeholder = b
+    ? "Ask about this…"
+    : S.newRoot
+      ? "What should Claude work on?"
+      : isBusy(t)
+        ? "Reply… (sent when the current turn ends)"
+        : "Reply…";
+  const o = options();
+  const eff = effortLabel(o.effort);
+  $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "");
+  $("ultra").setAttribute("aria-checked", String(o.ultracode));
+  const tr = S.transcripts.get(S.focus);
+  $("cpbtn").hidden = !!(b || S.newRoot || !tr?.messages.length);
+  $("stop").hidden = !!S.newRoot || !isBusy(t);
+  sendState();
+  $("attach").hidden = !hasFeature("upload");
+  $("mic").hidden = !hasFeature("dictation");
+  renderDictation();
+  grow(input);
+}
+
+/** Send is on with something to send and no upload in flight. */
+function sendState() {
+  const uploading = S.attachments.some((a) => a.state === "up");
+  const ready = S.attachments.some((a) => a.path);
+  $("send").disabled = uploading || !(input.value.trim() || ready);
+}
+
+/** Auto-growing textarea, up to 40% of the screen. */
+export function grow(ta) {
+  ta.style.height = "auto";
+  ta.style.height = `${Math.min(ta.scrollHeight + 2, innerHeight * 0.4)}px`;
+}
+
+function cancelBranch() {
+  S.branch = null;
+  render();
+}
+
+/** Bring-back summaries waiting in this thread's composer (SPEC §6.8); a
+ * new session has none. */
+function renderChips() {
+  const list = (!S.newRoot && S.chips.get(S.focus)) || [];
+  $("cchips").replaceChildren(
+    ...list.map((c, i) => {
+      const text = `From “${c.quote_excerpt}”: ${c.summary}`;
+      const drop = () => {
+        list.splice(i, 1);
+        render();
+      };
+      const chip = h(
+        "div.bchip",
+        null,
+        h("span", { text: words(text, 24) }),
+        h("button.btn.ghost", { type: "button", onclick: () => (insertText(text, "\n\n"), drop()) }, "Insert"),
+        h("button.ib.sm", { type: "button", "aria-label": "Dismiss", onclick: drop }, icon("close")),
+      );
+      chip.style.setProperty("--hc", c.color ? `var(--c-${c.color})` : "var(--sep)");
+      return chip;
+    }),
+  );
+}
+
+function renderFiles() {
+  $("cfiles").replaceChildren(
+    ...S.attachments.map((a) => {
+      const state =
+        a.state === "err" ? a.error : a.state === "up" ? (a.progress < 1 ? `${Math.round(a.progress * 100)}%` : "…") : "";
+      return h(
+        `div.file.${a.state}`,
+        { title: a.path || a.name },
+        icon(a.state === "err" ? "warning" : "file"),
+        h("span", { text: a.name }),
+        state && h("small", { text: state }),
+        h("button.ib.sm", { type: "button", "aria-label": `Remove ${a.name}`, onclick: () => removeFile(a) }, icon("close")),
+      );
+    }),
+  );
+}
+
+function removeFile(a) {
+  S.attachments = S.attachments.filter((x) => x !== a);
+  render();
+}
+
+function addFiles(list) {
+  for (const f of list) {
+    const a = { name: f.name, state: "up", progress: 0, path: null, error: "" };
+    if (f.size > MAX_UPLOAD_BYTES) Object.assign(a, { state: "err", error: "over 32 MB" });
+    else uploads = uploads.then(() => upload(a, f));
+    S.attachments.push(a);
+  }
+  render();
+}
+
+/** Sends one file as Upload; progress is what has left the socket. */
+async function upload(a, f) {
+  if (!S.attachments.includes(a)) return;
+  let tick = 0;
+  try {
+    const data = await base64(f);
+    const answer = request({ type: "upload", name: f.name, data });
+    const total = buffered();
+    tick = setInterval(() => {
+      a.progress = total ? 1 - buffered() / total : 1;
+      renderFiles();
+    }, 200);
+    a.path = (await answer).path;
+    a.state = "done";
+  } catch (e) {
+    Object.assign(a, { state: "err", error: e.message || "failed" });
+  }
+  clearInterval(tick);
+  render();
+}
+
+/** The Fork request for a passage (selection::fork_request); prefix and
+ * suffix are ~32 characters of context. */
+export function forkMsg(b, text) {
+  const md = S.transcripts.get(b.parent)?.messages.find((m) => m.uuid === b.uuid)?.markdown || "";
+  const bytes = utf8.encode(md);
+  // 160 bytes hold at least 40 characters, so the 32 kept are whole.
+  const prefix = Array.from(decode(bytes.subarray(Math.max(0, b.start - 160), b.start))).slice(-32).join("");
+  const suffix = Array.from(decode(bytes.subarray(b.end, b.end + 160))).slice(0, 32).join("");
+  return { type: "fork", parent: b.parent, message_uuid: b.uuid, start: b.start, end: b.end, quote: b.quote, prefix, suffix, text };
+}
+
+/** Send: a new session, a branch's first message, or a reply. Uploaded
+ * files are listed as the desktop lists attached paths. */
+export function submit() {
+  let text = input.value.trim();
+  if (S.attachments.some((a) => a.state === "up")) return toast("Waiting for the uploads to finish…");
+  const paths = S.attachments.filter((a) => a.path).map((a) => a.path);
+  if (!text && !paths.length) return;
+  if (!isOpen()) return toast("Not connected — your message is kept.");
+  if (paths.length) {
+    text ||= "Please look at the attached files.";
+    text += `\n\nAttached files (read them with your tools):${paths.map((p) => `\n- ${p}`).join("")}`;
+  }
+  let msg;
+  let kind = null;
+  if (S.newRoot) {
+    const o = S.newOpts;
+    msg = { type: "new_session", cwd: S.newRoot, text, model: o.model ?? undefined, effort: o.effort ?? undefined, ultracode: o.ultracode };
+    kind = "root";
+  } else if (S.branch) {
+    msg = S.branch.checkpoint ? { type: "checkpoint", parent: S.branch.parent, text } : forkMsg(S.branch, text);
+    kind = "fork";
+  } else msg = { type: "send_message", thread: S.focus, text };
+  // Put back if the daemon doesn't take it, so a retry sends the same.
+  const kept = { text: input.value, attachments: S.attachments, branch: S.branch };
+  const tr = !kind && S.transcripts.get(S.focus);
+  if (tr) {
+    tr.sent = text;
+    tr.queued = isBusy(S.threads.get(S.focus));
+    A.toLatest();
+  }
+  input.value = "";
+  S.attachments = [];
+  S.branch = null;
+  A.afterSend(kind, request(msg), () => {
+    if (tr) tr.sent = null;
+    if (!input.value) {
+      input.value = kept.text;
+      if (!S.attachments.length) S.attachments = kept.attachments;
+      if (!S.branch && S.focus === kept.branch?.parent) S.branch = kept.branch;
+    }
+    A.invalidate("live", "composer");
+  });
+  A.invalidate("live", "composer");
+}
+
+/** Puts text at the caret, spaced from its neighbours (`sep` before it
+ * when there is text already, e.g. a blank line for a summary). */
+function insertText(text, sep = " ") {
+  text = text.trim();
+  if (!text) return;
+  const s = input.selectionStart ?? input.value.length;
+  const e = input.selectionEnd ?? s;
+  const before = input.value.slice(0, s);
+  const after = input.value.slice(e);
+  const pre = before && !/\s$/.test(before) ? sep : "";
+  const post = after && !/^\s/.test(after) ? " " : "";
+  input.setRangeText(pre + text + post, s, e, "end");
+  render();
+}
+
+function toggleUltracode() {
+  if (S.newRoot) S.newOpts.ultracode = !S.newOpts.ultracode;
+  else {
+    const t = optionsThread();
+    if (!t) return;
+    t.ultracode = !t.ultracode; // the daemon's ThreadUpdated confirms it
+    send({ type: "set_ultracode", thread: t.id, on: t.ultracode });
+  }
+  render();
+}
+
+// -- model sheet
+
+export const choice = (label, on, onclick, aria) =>
+  h("button.choice", { type: "button", "aria-pressed": String(!!on), "aria-label": aria, onclick }, label);
+
+/** Claude Code's default, then per family "Latest" (its alias) and the
+ * exact versions (view::MODELS); `pick(id | null)`. */
+export function modelRows(cur, pick) {
+  cur = cur || "";
+  const rows = [h("div.chs", null, choice("Claude Code's default", !cur, () => pick(null)))];
+  for (const [fam, alias] of FAMILIES) {
+    const versions = MODELS.filter((m) => m[1] === fam).map((m) => choice(m[2], cur === m[0], () => pick(m[0]), `${fam} ${m[2]}`));
+    rows.push(
+      h(
+        "div.chrow",
+        null,
+        h("span.cap", { text: fam }),
+        h("div.chs", null, choice("Latest", cur.toLowerCase() === alias, () => pick(alias), `${fam} (latest)`), versions),
+      ),
+    );
+  }
+  return rows;
+}
+
+export function effortRow(cur, pick) {
+  return h(
+    "div.chs",
+    null,
+    choice("Default", !cur, () => pick(null)),
+    EFFORTS.map(([v, l]) => choice(l, cur === v, () => pick(v))),
+  );
+}
+
+/** The model and effort sheet: applies to the composer's thread from its
+ * next turn (branches inherit it), or to the new session. */
+function modelSheet(body) {
+  const update = memo(() => JSON.stringify([options(), S.newRoot]), () => {
+    const o = options();
+    const set = (key, type) => (v) => {
+      if (S.newRoot) S.newOpts[key] = v ?? "";
+      else {
+        const t = optionsThread();
+        if (!t) return;
+        t[key] = v; // the daemon's ThreadUpdated confirms it
+        send({ type, thread: t.id, [key]: v });
+      }
+      update();
+      render();
+    };
+    body.replaceChildren(
+      ...modelRows(o.model, set("model", "set_model")),
+      h("h3", { text: "Effort" }),
+      effortRow(o.effort, set("effort", "set_effort")),
+      h("p.note", {
+        text: S.newRoot
+          ? "For this new session."
+          : "Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage.",
+      }),
+    );
+  });
+  update();
+  return update;
+}
+
+// -- dictation
+
+/** In-page recording needs a secure context (HTTPS or localhost); without
+ * one, the phone's own recorder makes a file instead. */
+const canRecord = () => isSecureContext && !!navigator.mediaDevices?.getUserMedia && "MediaRecorder" in window;
+
+function mic() {
+  if (dict.state === "rec") return dict.rec.stop();
+  if (dict.state !== "idle") return;
+  if (canRecord()) return record();
+  if (!store.get("burrow.mic-note")) {
+    store.set("burrow.mic-note", "1");
+    toast("Recording in the page needs HTTPS (tailscale serve); using your phone's recorder.");
+  }
+  audio.click();
+}
+
+/** One recording at a time: taps while the browser asks for the
+ * microphone do nothing, and a recording cancelled meanwhile never starts. */
+async function record() {
+  const gen = ++dict.gen;
+  dict.state = "starting";
+  renderDictation();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    if (gen === dict.gen) idle();
+    return toast(`No microphone: ${e.message}`);
+  }
+  const release = () => {
+    for (const tr of stream.getTracks()) tr.stop();
+  };
+  if (gen !== dict.gen) return release();
+  let rec;
+  try {
+    const opus = "audio/webm;codecs=opus";
+    rec = new MediaRecorder(stream, MediaRecorder.isTypeSupported(opus) ? { mimeType: opus } : undefined);
+    rec.start(1000);
+  } catch (e) {
+    release();
+    idle();
+    return toast(`Can't record: ${e.message}`);
+  }
+  const chunks = [];
+  rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+  // A forgotten microphone stops at two minutes.
+  const t0 = Date.now();
+  const tick = setInterval(() => {
+    if (Date.now() - t0 >= 120000) rec.stop();
+    renderDictation();
+  }, 250);
+  rec.onstop = () => {
+    release();
+    clearInterval(tick);
+    if (gen === dict.gen) transcribe(new Blob(chunks, { type: rec.mimeType }), gen);
+  };
+  Object.assign(dict, { state: "rec", rec, t0 });
+  renderDictation();
+}
+
+/** How long a finished recording waits for a dropped connection to come
+ * back (the phone was in the background) before it is given up. */
+const RECONNECT_WAIT_MS = 30000;
+
+async function transcribe(blob, gen) {
+  if (blob.size > MAX_AUDIO_BYTES) {
+    idle();
+    return toast("That recording is too long to transcribe.");
+  }
+  dict.state = "busy";
+  renderDictation();
+  try {
+    const msg = { type: "transcribe", audio: await base64(blob), mime: blob.type || undefined };
+    // A socket that drops on the way gets one more go once it is back.
+    let r;
+    for (let tries = 2; !r; ) {
+      renderDictation();
+      if (!(await whenOpen(RECONNECT_WAIT_MS))) throw { message: "Not connected to burrowd; the recording was not sent." };
+      if (gen !== dict.gen) return;
+      renderDictation();
+      r = await request(msg).catch((e) => {
+        if (!e.lost || !--tries) throw e;
+      });
+    }
+    if (gen === dict.gen) insertText(r.text);
+  } catch (e) {
+    if (gen === dict.gen) toast(e.message || "Transcription failed.");
+  }
+  if (gen === dict.gen) idle();
+}
+
+function idle() {
+  dict.state = "idle";
+  dict.rec = null;
+  renderDictation();
+}
+
+function cancelDictation() {
+  dict.gen++;
+  if (dict.state === "rec") dict.rec.stop();
+  idle();
+}
+
+function renderDictation() {
+  const on = dict.state !== "idle";
+  $("dict").hidden = !on;
+  $("mic").classList.toggle("rec", dict.state === "rec");
+  $("mic").setAttribute("aria-label", dict.state === "rec" ? "Stop and transcribe" : "Dictate");
+  if (!on) return;
+  const s = Math.floor((Date.now() - dict.t0) / 1000);
+  $("dict-label").textContent =
+    dict.state === "rec"
+      ? `Recording ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`
+      : dict.state === "starting"
+        ? "Starting the microphone…"
+        : isOpen()
+          ? "Transcribing…"
+          : "Waiting for burrowd…";
+}

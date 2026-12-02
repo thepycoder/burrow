@@ -1,17 +1,21 @@
 //! HTTP + WebSocket front end (axum).
 //!
-//! * `GET /ws?token=…` — the protocol (SPEC §8). The token is required.
+//! * `GET /ws?token=…` — the protocol (SPEC §8). The token is required; a
+//!   plain GET (no upgrade) answers 401 for a wrong one, so a client whose
+//!   handshake failed can tell a refused token from a network problem.
 //! * `GET /healthz` — liveness.
-//! * everything else — the web build of the UI (`--web-root`), if configured.
+//! * everything else — the embedded phone client (`crate::web`), or the
+//!   directory given with `--web-root` (e.g. the Rune wasm build) instead.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use axum::Router;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use burrow_protocol::{
     ClientEnvelope, ClientMsg, ErrorCode, MAX_UPLOAD_BYTES, ServerEvent, ServerMsg,
@@ -57,23 +61,23 @@ pub fn router(daemon: Daemon, token: String, web_root: Option<PathBuf>) -> Route
         .with_state(state);
     match web_root {
         Some(dir) => r.fallback_service(tower_http::services::ServeDir::new(dir)),
-        None => r.fallback(get(|| async {
-            Html(
-                "<!doctype html><title>burrowd</title><p>burrowd is running. The web UI is not built; \
-                 see HANDOFF.md (<code>burrowd serve --web-root target/web</code>).</p>",
-            )
-        })),
+        None => r.fallback(get(crate::web::asset)),
     }
 }
 
 async fn ws_handler(
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     Query(q): Query<WsQuery>,
     State(s): State<AppState>,
 ) -> Response {
+    // The token before the upgrade, so a plain GET can check it.
     if !token_ok(q.token.as_deref(), &s.token) {
         return (StatusCode::UNAUTHORIZED, "bad or missing token").into_response();
     }
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(not_websocket) => return not_websocket.into_response(),
+    };
     ws.max_message_size(WS_MAX_MESSAGE)
         .max_frame_size(WS_MAX_MESSAGE)
         .on_upgrade(move |socket| connection(socket, s.daemon))
@@ -86,14 +90,19 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
     // `seq` is stamped per connection at send time, so it is strictly
     // increasing for every client regardless of which task produced an event.
     let mut seq: u64 = 0;
-    let mut frame = |ev: ServerEvent| {
+    // Set by `Hello { html: true }`: messages carry rendered HTML.
+    let mut html = false;
+    let mut frame = |mut ev: ServerEvent, html: bool| {
+        if html {
+            crate::html::annotate(&mut ev);
+        }
         seq += 1;
         serde_json::to_string(&ServerMsg { seq, event: ev }).map(|s| WsMessage::Text(s.into()))
     };
     // Answers to slow requests (dictation, uploads), which run off this loop
     // so events keep flowing meanwhile.
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<ServerEvent>();
-    if let Ok(m) = frame(daemon.snapshot())
+    if let Ok(m) = frame(daemon.snapshot(), html)
         && tx.send(m).await.is_err()
     {
         return;
@@ -105,7 +114,7 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
             message,
             thread: None,
         };
-        if let Ok(m) = frame(ev)
+        if let Ok(m) = frame(ev, html)
             && tx.send(m).await.is_err()
         {
             return;
@@ -143,7 +152,12 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
                         });
                         continue;
                     }
-                    Ok(env) => daemon.handle(env).await,
+                    Ok(env) => {
+                        if let ClientMsg::Hello { html: true, .. } = env.msg {
+                            html = true;
+                        }
+                        daemon.handle(env).await
+                    }
                     Err(e) => vec![ServerEvent::Error {
                         req: None,
                         code: ErrorCode::BadRequest,
@@ -168,14 +182,14 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
                 }
                 out.extend(replies);
                 for ev in out {
-                    match frame(ev) {
+                    match frame(ev, html) {
                         Ok(m) => if tx.send(m).await.is_err() { return },
                         Err(e) => tracing::error!("serialize: {e}"),
                     }
                 }
             }
             Some(ev) = direct_rx.recv() => {
-                match frame(ev) {
+                match frame(ev, html) {
                     Ok(m) => if tx.send(m).await.is_err() { break },
                     Err(e) => tracing::error!("serialize: {e}"),
                 }
@@ -187,7 +201,7 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
                     Err(RecvError::Lagged(_)) => daemon.snapshot(),
                     Err(RecvError::Closed) => break,
                 };
-                match frame(ev) {
+                match frame(ev, html) {
                     Ok(m) => if tx.send(m).await.is_err() { break },
                     Err(e) => tracing::error!("serialize: {e}"),
                 }

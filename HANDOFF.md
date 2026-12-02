@@ -9,8 +9,9 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 - **Mirroring Claude Code (new, D14).** Every Claude Code session shows in Burrow as a tree, grouped by project, and stays in sync (new sessions, titles, recency, and open transcripts live), so switching between Claude Code and Burrow is instant. On the laptop: 227 sessions (~700 MB) mirror in ~3 s on first start; the daemon stays at ~37 MB of memory.
 - **Look and feel (new).** A warm, layered theme (`ui/theme.rs`): darker sidebars, lighter cards and inputs, soft text tones, one orange accent from the app icon for primary actions. An icon set (`ui/icons.rs`), serif replies (setting), a Claude-style composer with attachments and a model picker, and tool calls folded into collapsible activity blocks.
 - **Checkpoint branches (new, D13).** Fork from the end of a turn without a highlight, keeping the parent as it is. This works in the protocol, store, daemon, debug client and UI.
-- **Voice dictation (new).** A mic in the desktop composer. The daemon sends the recording to an OpenAI-compatible speech-to-text API (OpenAI or Mistral by default). See "Dictation" below.
-- **M3:** the MCP tree tools are done. The web transport is written but not yet compiled for wasm: the laptop has no `wasm32` target (see M0-CHECKLIST 5b).
+- **Phone web client (new).** `burrowd` serves a small HTML/CSS/JS client at `/` (no framework, no build step, ~131 KB, ~43 KB gzipped), with Markdown rendered to HTML on the daemon so selections map to exact source offsets. See "Phone web client" below.
+- **Voice dictation (new).** A mic in the desktop composer and in the phone client. The daemon sends the recording to an OpenAI-compatible speech-to-text API (OpenAI or Mistral by default). See "Dictation" below.
+- **M3:** the MCP tree tools are done. The Rune web transport is written but not compiled for wasm (no `wasm32` target on the laptop); the phone client above makes it optional.
 - **M0:** checks 1–5 (desktop) and 6a passed on the laptop. 6b (whether Burrow sessions show in `claude --resume` and the desktop app) and 5b (phone) need you.
 
 ![v1 demo scene](docs/screenshots/v1-demo-dark.png)
@@ -22,7 +23,7 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 | `burrow-protocol` | Wire types (SPEC §8), the colour palette and assignment rules (§6.4), and the fork-prompt format (§5.4). serde only, so it builds for wasm. | 11 |
 | `burrow-adapter` | `AgentAdapter` trait plus the Claude implementation: the `claude -p` stream-json driver (start, resume, fork, permissions over stdio, interrupt), a JSONL transcript parser, and the fork-point rules of §5.3. | 20 unit + 3 live |
 | `fake-claude` | Test double for the CLI, modelled on observed 2.1.333 behaviour. Prompt directives `[[long]] [[slow]] [[tool:CMD]] [[question]] [[thinking]] [[reply:…]] [[error]] [[crash]]`. | via others |
-| `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, dictation (`src/dictation.rs`), `burrowd mcp`, `doctor`, `token --qr`. | 25 unit + 22 integration (+1 real-claude) |
+| `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, the phone client (`web/`, `src/web.rs`, `src/html.rs`), dictation (`src/dictation.rs`), `burrowd mcp`, `doctor`, `token --qr`. | 33 unit + 28 integration (+1 real-claude) |
 | `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 30 |
 | `burrow-debug` | Terminal client: `tree`, `new`, `send`, `show`, `fork`, `checkpoint`, `allow`/`deny`, `bring-back`, `import`, `watch`, `upload`, `transcribe`, … | manual e2e |
 | `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`; it also builds with Arch's system Rust 1.100). Native window, web transport (`src/web.rs`, wasm only), synthesized cue sound (`src/chime.rs`), dictation recorder (`src/dictation.rs`). | 5 unit + 36 headless |
@@ -40,7 +41,7 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 cargo test
 ```
 
-Runs everything except the UI: about 115 tests, about 15 s, using fake-claude. Two of them are the real-`claude` smoke tests, which skip unless `BURROW_REAL_CLAUDE` is set.
+Runs everything except the UI: about 130 tests, about 15 s, using fake-claude. Two of them are the real-`claude` smoke tests, which skip unless `BURROW_REAL_CLAUDE` is set.
 
 Cargo 1.9x moved test binaries out of `target/<profile>/deps/`; `burrow_adapter::testing::fake_claude_bin` now asks cargo for the fake-claude path (`--message-format=json`) instead of guessing it.
 
@@ -106,7 +107,7 @@ Or by hand:
 cargo run -p burrowd -- serve
 ```
 
-This uses your `claude` and `~/.claude`, and prints the token on first run. `burrowd token --qr` shows the token as a QR code for the phone.
+This uses your `claude` and `~/.claude`, and prints the token on first run. `burrowd token --qr` shows the link as a QR code for the phone (see "Phone web client").
 
 ## How the backend behaves (things the UI relies on)
 
@@ -158,6 +159,13 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
 - **Features.** `Snapshot.features` lists what this daemon offers: `upload` always, `dictation` when a speech-to-text provider was found at start. Clients hide the matching buttons otherwise.
 - **Slow requests** (`Upload`, `Transcribe`) run in their own task per connection and answer through it, so events keep flowing meanwhile.
 
+**Phone web client.** Without `--web-root`, `burrowd` serves the embedded client from `crates/burrowd/web/` (`src/web.rs`; files are `include_bytes!`, so rebuild burrowd after editing them, and add new modules to `FILES`). Assets carry a weak ETag, `no-cache` and gzip (compressed once, on first request). `/palette.css` is generated from `burrow_protocol::palette` (`--c-<colour key>`, plus `--c-pending` and `--c-error`). The page needs no token; the WebSocket does. A plain `GET /ws` answers 401 for a wrong token, so the client can tell a refused token from a network problem.
+- Modules: `app.js` (navigation, history, top bar, Branch bar, sheets, render flush), `model.js` (the burrow_client reducer and the view.rs derivations, **mirrored by hand**: update it when `view::transcript_items`, `edit_target`, `projects`, `active_rows`, `label` or `MODELS` change), `conn.js` (socket, backoff, heartbeat, `request()`), `conv.js` (panes, keyed reconciliation, live blocks, cards), `marks.js` (DOM position ↔ byte offset, highlight painting), `composer.js` (composer, model sheet, uploads, dictation), `drawer.js`, `util.js`.
+- Fast iteration: put symlinks to `web/*` and a copy of `/palette.css` in a folder and run `burrowd serve --web-root <folder>`.
+- Not done on the phone: the Import browser (mirroring covers it), split panes and the right bar on wide screens, sound cues, a service worker. Not yet tried on a real phone or iOS.
+
+**Rendered HTML (`Message.html`).** A client that sends `Hello { html: true }` (first, before `OpenThread`) gets `Message.html` on text messages in `Transcript` and `MessagesAppended` (`src/html.rs`, the module docs hold the full contract). It uses the same pulldown-cmark options as `burrow_client::locate`. Every text node sits in `<span data-s="S">` (its text is exactly the source bytes from `S`) or, when the text differs from the source (entities, breaks, escaped pipes), an atomic `<span data-s="S" data-e="E">`. Spans never nest and run in source order, so a DOM selection maps to byte offsets without any alignment. Only safe tags are produced; links keep `http(s)`/`mailto` only and images become links. Streaming `Delta` text has no HTML; the record that replaces it does.
+
 **Dictation.** `Transcribe { audio (base64), mime? }` → `Transcription { req, text }`, to the requester only. `src/dictation.rs` posts the audio to `<url>/audio/transcriptions` (OpenAI-compatible multipart, `response_format=json`, `language` from the `dictation_language` setting when set) with ureq + rustls in `spawn_blocking`; 60 s overall, 10 s to connect. At most `MAX_AUDIO_BYTES` (24 MiB). The provider comes from, per field, `[dictation]` in config.toml, then `BURROW_STT_URL` / `BURROW_STT_MODEL` / `BURROW_STT_API_KEY`, then `OPENAI_API_KEY` (gpt-4o-mini-transcribe) or `MISTRAL_API_KEY` (voxtral-mini-latest). Only `burrowd serve` reads the environment, so test daemons never pick up a developer's key. A key is never logged, and never sent over plain http to another machine. `burrowd doctor` prints the resolved provider. Measured: a 13 s clip took about 2 s with gpt-4o-mini-transcribe.
 
 ## Deviations from SPEC
@@ -165,8 +173,8 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
 - `anchor.fork_at_uuid` is nullable (§4 says NOT NULL): it is null while a fork waits for its parent's turn.
 - `Thread` on the wire carries derived fields: `anchor`, `question`, `last_answer_line`, `pending`, `error`. They save the UI a transcript read for cards and rows.
 - Protocol additions:
-  - client: `CloseThread`, `SetTitle`, `Hello`, `SetModel`, `SetEffort`, `SetUltracode`, `Upload`, `Transcribe`;
-  - server: `MessagesAppended`, `TurnComplete`, `Importable`, `Settings`, `Ack`, `Uploaded`, `Transcription`; `Snapshot.features`;
+  - client: `CloseThread`, `SetTitle`, `Hello` (with `html`), `SetModel`, `SetEffort`, `SetUltracode`, `Upload`, `Transcribe`;
+  - server: `MessagesAppended`, `TurnComplete`, `Importable`, `Settings`, `Ack`, `Uploaded`, `Transcription`; `Snapshot.features`; `Message.html`;
   - `Error` carries `code` and `thread`.
 - `seq` is per connection, not global. There is no replay in v1, so a global sequence bought nothing and was racy.
 - No `CLAUDE_CODE_ENTRYPOINT` is set by default; records say `sdk-cli`. Whether the sessions list in `claude --resume` is M0-CHECKLIST 6b. `BURROW_CLAUDE_ENTRYPOINT` overrides it.
@@ -218,8 +226,8 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
 
 **Still open:**
 
-1. **Web build.** `src/web.rs` (WebSocket transport, token from `?token=`, reconnect with backoff) is written but not compiled: the laptop's system Rust has no `wasm32` target (`sudo pacman -S rust-wasm`), and `wasm-bindgen-cli` 0.2.130 is needed (M0-CHECKLIST 5b).
-2. **Mobile polish (§6.10):** long-press selection handles and swipe-back are untested; the drawer and full-screen children work.
+1. **Rune web build.** `src/web.rs` (WebSocket transport, token from `?token=`, reconnect with backoff) is written but not compiled: the laptop's system Rust has no `wasm32` target (`sudo pacman -S rust-wasm`), and `wasm-bindgen-cli` 0.2.130 is needed (M0-CHECKLIST 5b). The phone uses the embedded web client instead.
+2. **Mobile:** the phone web client was tested in Chromium with touch emulation only. Long-press selection handles, the recorder fallback and the keyboard on a real Android phone, and iOS (it needs a PNG touch icon), are untested.
 3. **A11y polish:** controls have roles and labels; Rune's debug-build warnings were not audited.
 4. **Sound on the web:** `chime.rs` is native only.
 5. **Mirroring gaps.**

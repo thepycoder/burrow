@@ -173,6 +173,7 @@ pub fn messages() -> Vec<Message> {
         unanchorable: None,
         timestamp: None,
         is_fork_prompt: false,
+        html: None,
     };
     vec![
         msg(

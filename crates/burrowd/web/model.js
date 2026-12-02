@@ -1,0 +1,466 @@
+// The client model: `apply` folds daemon events into `S` (a port of
+// burrow_client::Model), and the functions below derive what the views draw
+// (burrow_client::view). No DOM here.
+
+import { oneLine, words } from "./util.js";
+
+export const EXPLAIN_THIS =
+  "Explain this passage in more depth, in the context of the conversation so far.";
+export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+export const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
+
+/** [id, family, version], newest first per family (view::MODELS). */
+export const MODELS = [
+  ["claude-fable-5-2", "Fable", "5.2"],
+  ["claude-fable-5-1", "Fable", "5.1"],
+  ["claude-fable-5", "Fable", "5"],
+  ["claude-opus-5-5", "Opus", "5.5"],
+  ["claude-opus-5", "Opus", "5"],
+  ["claude-opus-4-8", "Opus", "4.8"],
+  ["claude-opus-4-7", "Opus", "4.7"],
+  ["claude-opus-4-6", "Opus", "4.6"],
+  ["claude-sonnet-5-5", "Sonnet", "5.5"],
+  ["claude-sonnet-5", "Sonnet", "5"],
+  ["claude-sonnet-4-6", "Sonnet", "4.6"],
+  ["claude-haiku-5-5", "Haiku", "5.5"],
+  ["claude-haiku-4-5", "Haiku", "4.5"],
+];
+/** Families and Claude Code's alias for each one's latest model. */
+export const FAMILIES = [
+  ["Fable", "fable"],
+  ["Opus", "opus"],
+  ["Sonnet", "sonnet"],
+  ["Haiku", "haiku"],
+];
+export const EFFORTS = [
+  ["low", "Low"],
+  ["medium", "Medium"],
+  ["high", "High"],
+  ["xhigh", "Extra high"],
+  ["max", "Max"],
+];
+
+/** Everything the client knows: daemon state, then UI state. */
+export const S = {
+  threads: new Map(),
+  settings: new Map(),
+  features: [],
+  /** thread → {messages, loaded, sent, queued}; only for threads with a
+   * pane (the conversation keeps a few). `sent` is a prompt sent from here
+   * whose record hasn't arrived yet; `queued` while it waits for the turn
+   * that was running when it was sent. */
+  transcripts: new Map(),
+  /** thread → streaming blocks [{id, kind, text, done}], for every thread
+   * (one opened mid-reply shows the whole block), until their records
+   * arrive or the turn ends. */
+  live: new Map(),
+  /** parent → bring-back chips waiting in its composer. */
+  chips: new Map(),
+  importable: null,
+  /** Bumped on every thread change (memoises `kids`). */
+  ver: 0,
+  connected: false,
+
+  focus: null,
+  /** A branch waiting for its first message: {parent, uuid, start, end,
+   * quote} for a passage, {parent, checkpoint: true} for a checkpoint. */
+  branch: null,
+  /** A new session being written: its folder, and the options picked
+   * (model/effort null: the Settings defaults). */
+  newRoot: null,
+  newOpts: { model: null, effort: null, ultracode: false },
+  /** The validated selection under the Branch bar. */
+  selection: null,
+  /** [thread, uuid] of the prompt being edited. */
+  editing: null,
+  attachments: [],
+  openActivity: new Set(),
+  expanded: new Set(),
+  openProjects: new Set(),
+  closedProjects: new Set(),
+  allProjects: new Set(),
+  filter: "",
+};
+
+/** Actions app.js registers, so modules can navigate without import cycles. */
+export const A = {};
+
+/** A setting's value; the Snapshot carries every one, defaults included. */
+export const setting = (k) => S.settings.get(k) ?? "";
+export const hasFeature = (f) => S.features.includes(f);
+
+/** `id`'s transcript entry, made (empty, not loaded) when missing. */
+export function transcript(id) {
+  let t = S.transcripts.get(id);
+  if (!t) S.transcripts.set(id, (t = { messages: [], loaded: false }));
+  return t;
+}
+
+/** `id`'s streaming blocks. */
+export const liveOf = (id) => S.live.get(id) || [];
+
+/** Live blocks whose record is among `messages` are dropped. */
+function dropArrived(id, messages) {
+  const live = S.live.get(id);
+  if (!live) return;
+  const arrived = new Set();
+  for (const m of messages) if (m.api_id != null) arrived.add(`${m.api_id}#${m.block_index}`);
+  const left = live.filter((l) => !arrived.has(l.id));
+  if (left.length) S.live.set(id, left);
+  else S.live.delete(id);
+}
+
+/** Applies one daemon event; returns cues ([kind, thread]) for the UI. */
+export function apply(ev) {
+  const cues = [];
+  const tr = S.transcripts.get(ev.thread);
+  switch (ev.type) {
+    case "snapshot":
+      S.features = ev.features || [];
+      S.threads = new Map(ev.threads.map((t) => [t.id, t]));
+      S.settings = new Map(ev.settings);
+      S.ver++;
+      // Kept for display, reloaded on the next OpenThread.
+      for (const t of S.transcripts.values()) t.loaded = false;
+      S.live.clear();
+      break;
+    case "thread_updated": {
+      const prev = S.threads.get(ev.thread.id);
+      S.threads.set(ev.thread.id, ev.thread);
+      S.ver++;
+      if (prev?.state !== "needs_input" && ev.thread.state === "needs_input")
+        cues.push(["needs_input", ev.thread.id]);
+      break;
+    }
+    case "transcript": {
+      const t = transcript(ev.thread);
+      t.messages = ev.messages;
+      t.loaded = true;
+      if (t.messages.some((m) => m.role === "user" && m.markdown === t.sent)) t.sent = null;
+      dropArrived(ev.thread, ev.messages);
+      break;
+    }
+    case "messages_appended":
+      dropArrived(ev.thread, ev.messages);
+      if (!tr) break;
+      for (const m of ev.messages) {
+        const i = tr.messages.findLastIndex((x) => x.uuid === m.uuid);
+        if (i >= 0) tr.messages[i] = m;
+        else tr.messages.push(m);
+        if (m.role === "user" && m.kind === "text") tr.sent = null;
+      }
+      break;
+    case "delta": {
+      const live = liveOf(ev.thread);
+      const l = live.find((x) => x.id === ev.live_id);
+      if (l) l.text += ev.text;
+      else S.live.set(ev.thread, [...live, { id: ev.live_id, kind: ev.kind, text: ev.text, done: false }]);
+      break;
+    }
+    case "message_complete": {
+      const l = liveOf(ev.thread).find((x) => x.id === ev.live_id);
+      if (l) l.done = true;
+      break;
+    }
+    case "turn_complete":
+      S.live.delete(ev.thread);
+      if (tr) tr.queued = false;
+      cues.push([ev.is_error ? "failed" : "finished", ev.thread]);
+      break;
+    case "bring_back_ready": {
+      const list = S.chips.get(ev.parent) || [];
+      list.push(ev.chip);
+      S.chips.set(ev.parent, list);
+      break;
+    }
+    case "importable":
+      S.importable = ev.projects;
+      break;
+    case "settings":
+      S.settings = new Map(ev.settings);
+      break;
+    case "error":
+      if (ev.code === "overlap" && ev.thread) cues.push(["flash", ev.thread]);
+      break;
+  }
+  return cues;
+}
+
+// -- threads
+
+let kidsVer = -1;
+let kidsMap = new Map();
+/** Children of `id`, from an index rebuilt once per thread change. */
+export function kids(id) {
+  if (kidsVer !== S.ver) {
+    kidsMap = new Map();
+    for (const t of S.threads.values()) {
+      if (t.parent_id == null) continue;
+      const v = kidsMap.get(t.parent_id);
+      if (v) v.push(t);
+      else kidsMap.set(t.parent_id, [t]);
+    }
+    kidsVer = S.ver;
+  }
+  return kidsMap.get(id) || [];
+}
+
+export const isBusy = (t) => t?.state === "running" || t?.state === "needs_input";
+export const doneUnread = (t) => t.unread && t.state === "idle";
+
+/** Highlight state (SPEC §6.3): running, needs, error or done. An idle
+ * thread that never finished (no colour yet) still looks pending. */
+export function hlKind(t) {
+  if (t.state === "needs_input") return "needs";
+  if (t.state === "error") return "error";
+  return t.state === "idle" && t.color ? "done" : "running";
+}
+
+/** A thread's colour as CSS: its identity once done, else its state's. */
+export function colorVar(t) {
+  if (t.state === "idle" && t.color) return `var(--c-${t.color})`;
+  return t.state === "error" ? "var(--c-error)" : "var(--c-pending)";
+}
+
+/** Passage highlights in `thread`'s transcript: uuid → [{child, start,
+ * end, t}] sorted by start (view::highlights). */
+export function highlights(thread) {
+  const out = new Map();
+  for (const c of kids(thread)) {
+    const a = c.anchor;
+    if (!a || a.checkpoint) continue;
+    const v = out.get(a.message_uuid) || [];
+    v.push({ child: c.id, start: a.start, end: a.end, t: c });
+    out.set(a.message_uuid, v);
+  }
+  for (const v of out.values()) v.sort((x, y) => x.start - y.start);
+  return out;
+}
+
+/** How a thread is named: a branch by its quote, a checkpoint branch by its
+ * question, a root by its title (view::label). */
+export function label(t, n) {
+  const a = t?.anchor;
+  if (a?.checkpoint) return `⑂ ${words(t.question || t.title || "checkpoint", n)}`;
+  if (a) return `“${words(a.quote, n)}”`;
+  return t?.title ? words(t.title, n + 1) : "Untitled";
+}
+
+const byCreation = (a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1);
+
+/** The message after which a checkpoint's branch point is drawn: the last
+ * message of its anchor's turn. */
+function checkpointAfter(tr, a) {
+  const turn = tr.messages.find((m) => m.uuid === a.message_uuid)?.turn;
+  if (turn == null) return null;
+  return tr.messages.findLast((m) => m.turn === turn)?.uuid ?? null;
+}
+
+/** Checkpoint branches of `thread` by the message they follow ("" when it
+ * isn't loaded), each group in creation order (view::checkpoints). */
+export function checkpoints(thread) {
+  const tr = S.transcripts.get(thread);
+  const out = new Map();
+  for (const k of kids(thread).filter((c) => c.anchor?.checkpoint).sort(byCreation)) {
+    const after = (tr && checkpointAfter(tr, k.anchor)) || "";
+    const v = out.get(after) || [];
+    v.push(k);
+    out.set(after, v);
+  }
+  return out;
+}
+
+/** Where editing user message `uuid` branches from (view::edit_target):
+ * {parent, at} for a checkpoint, {cwd} for a new session, or null. */
+export function editTarget(thread, uuid) {
+  const t = S.threads.get(thread);
+  const msgs = S.transcripts.get(thread)?.messages || [];
+  const i = msgs.findIndex((m) => m.uuid === uuid);
+  if (!t || i < 0 || msgs[i].role !== "user" || msgs[i].kind !== "text") return null;
+  const prev = msgs
+    .slice(0, i)
+    .findLast((m) => m.kind === "text" && m.unanchorable == null);
+  if (prev) return { parent: thread, at: prev.uuid };
+  if (t.anchor?.checkpoint) return { parent: t.anchor.parent_id, at: t.anchor.message_uuid };
+  return t.anchor ? null : { cwd: t.cwd };
+}
+
+// -- transcript items
+
+function toolName(raw) {
+  const m = /^mcp__(.+?)__(.+)$/.exec(raw);
+  return m ? [m[1], m[2]] : [null, raw];
+}
+
+/** Messages, with runs of thinking and tool steps folded into one activity
+ * ({key, steps}) each (view::transcript_items). A step is {text} for
+ * thinking or {tool, server, detail, result: [preview, isError] | null}. */
+export function items(messages) {
+  const out = [];
+  let ids = [];
+  for (const m of messages) {
+    const last = out[out.length - 1];
+    if (m.kind === "text" || m.kind === "notice") {
+      out.push({ m });
+      ids = [];
+      continue;
+    }
+    if (m.kind === "tool_result") {
+      if (!last?.steps) continue;
+      let p = ids.indexOf(m.tool_use_id);
+      if (p < 0) p = last.steps.findLastIndex((s) => s.tool && !s.result);
+      const s = last.steps[p];
+      if (s?.tool) s.result = [oneLine(m.markdown, 220), m.is_error];
+      continue;
+    }
+    let step;
+    let id = null;
+    if (m.kind === "thinking") step = { text: m.markdown };
+    else {
+      const [server, tool] = toolName(m.name);
+      let d = m.markdown;
+      if (d.startsWith(m.name)) d = d.slice(m.name.length).replace(/^:/, "");
+      step = { tool, server, detail: d.trim(), result: null };
+      id = m.tool_use_id;
+    }
+    if (last?.steps) last.steps.push(step);
+    else {
+      ids = [];
+      out.push({ key: m.uuid, steps: [step] });
+    }
+    ids.push(id);
+  }
+  return out;
+}
+
+/** "Used 4 tools · kagi_search, navigate" (Activity::summary). */
+export function activitySummary(a) {
+  const names = [...new Set(a.steps.filter((s) => s.tool).map((s) => s.tool))];
+  const n = a.steps.filter((s) => s.tool).length;
+  if (!n) return "Thought";
+  const verb = a.steps.some((s) => !s.tool) ? "Thought, used" : "Used";
+  const more = names.length > 3 ? ", …" : "";
+  return `${verb} ${n === 1 ? "1 tool" : `${n} tools`} · ${names.slice(0, 3).join(", ")}${more}`;
+}
+
+/** The tool call still waiting for its result, if any. */
+export const runningStep = (a) => a.steps.findLast((s) => s.tool && !s.result);
+
+// -- left bar (§6.5)
+
+function node(t) {
+  const ch = kids(t.id).slice().sort(byCreation).map(node);
+  return {
+    t,
+    ch,
+    latest: ch.reduce((m, c) => Math.max(m, c.latest), t.updated_at),
+    running: t.state === "running" || ch.some((c) => c.running),
+    needs: t.state === "needs_input" || ch.some((c) => c.needs),
+    unread: ch.reduce((n, c) => n + c.unread + (doneUnread(c.t) ? 1 : 0), 0),
+  };
+}
+
+/** One entry per tree, most recently active first (view::trees). */
+export function trees() {
+  const roots = [...S.threads.values()].filter((t) => t.parent_id == null).map(node);
+  return roots.sort(
+    (a, b) =>
+      b.latest - a.latest || b.t.created_at - a.t.created_at || (b.t.id < a.t.id ? -1 : 1),
+  );
+}
+
+export const SCRATCH = "scratch-chats";
+/** The project a working directory is listed under: the Claude desktop
+ * app's folder-less chats share one group. */
+export const projectKey = (cwd) => (cwd.includes("/scratch-workspaces/") ? SCRATCH : cwd);
+
+/** Trees grouped by folder, most recent first; folders sharing a name show
+ * their parent folder (view::projects). */
+export function projects() {
+  const out = [];
+  const byKey = new Map();
+  for (const tree of trees()) {
+    const key = projectKey(tree.t.cwd);
+    const unread = tree.unread + (doneUnread(tree.t) ? 1 : 0);
+    let p = byKey.get(key);
+    if (!p) {
+      const name = key === SCRATCH ? "Scratch chats" : key.replace(/\/+$/, "").split("/").pop() || key;
+      p = { cwd: key, name, trees: [], running: false, needs: false, unread: 0 };
+      byKey.set(key, p);
+      out.push(p);
+    }
+    p.trees.push(tree);
+    p.running ||= tree.running;
+    p.needs ||= tree.needs;
+    p.unread += unread;
+  }
+  const count = new Map();
+  for (const p of out) count.set(p.name, (count.get(p.name) || 0) + 1);
+  for (const p of out) {
+    if (p.cwd !== SCRATCH && count.get(p.name) > 1) {
+      const parts = p.cwd.replace(/\/+$/, "").split("/");
+      p.name = `${p.name} · ${parts[parts.length - 2] || "/"}`;
+    }
+  }
+  return out;
+}
+
+/** Trees whose title, branch quotes and questions, or folder hold every
+ * word of `query` (view::search_trees). */
+export function searchTrees(query) {
+  const ws = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const hay = (n) =>
+    [n.t.title, n.t.question, n.t.anchor?.quote].filter(Boolean).join("\n").toLowerCase() +
+    "\n" +
+    n.ch.map(hay).join("\n");
+  return trees().filter((n) => {
+    const s = `${n.t.cwd.toLowerCase()}\n${hay(n)}`;
+    return ws.every((w) => s.includes(w));
+  });
+}
+
+/** Running, needs input, or done & unread, across all trees, newest first. */
+export function activeRows() {
+  return [...S.threads.values()]
+    .filter((t) => isBusy(t) || t.unread)
+    .sort((a, b) => b.updated_at - a.updated_at)
+    .map((t) => ({
+      t,
+      label: t.anchor && !t.anchor.checkpoint ? words(t.anchor.quote, 6) : t.anchor ? label(t, 6) : t.title || "",
+      tree: S.threads.get(t.tree_id)?.title || "Untitled",
+    }));
+}
+
+// -- navigation cues (§6.7)
+
+/** Root → … → `id`. */
+export function breadcrumb(id) {
+  const out = [];
+  for (let t = S.threads.get(id); t && out.length < 256; t = S.threads.get(t.parent_id)) out.unshift(t);
+  return out;
+}
+
+/** Done & unread threads below `id` (the Up badge). */
+export const unreadBelow = (id) =>
+  kids(id).reduce((n, c) => n + (doneUnread(c) ? 1 : 0) + unreadBelow(c.id), 0);
+
+/** Done & unread threads anywhere: "(n) Burrow". */
+export function unreadTotal() {
+  let n = 0;
+  for (const t of S.threads.values()) if (doneUnread(t)) n++;
+  return n;
+}
+
+// -- models
+
+/** "Opus 5.5", "Opus (latest)", "Default model" (view::model_label). */
+export function modelLabel(id) {
+  id = (id || "").trim();
+  if (!id) return "Default model";
+  const m = MODELS.find((x) => x[0] === id);
+  if (m) return `${m[1]} ${m[2]}`;
+  const f = FAMILIES.find((x) => x[1] === id.toLowerCase());
+  return f ? `${f[0]} (latest)` : id;
+}
+
+export const effortLabel = (e) => EFFORTS.find((x) => x[0] === e)?.[1] ?? null;

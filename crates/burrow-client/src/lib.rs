@@ -384,6 +384,7 @@ pub(crate) mod fixtures {
             unanchorable: None,
             timestamp: None,
             is_fork_prompt: false,
+            html: None,
         }
     }
 

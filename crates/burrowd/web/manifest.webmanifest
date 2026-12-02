@@ -1,0 +1,10 @@
+{
+  "name": "Burrow",
+  "short_name": "Burrow",
+  "description": "Claude Code, but branching",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1d1c1a",
+  "theme_color": "#1d1c1a",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

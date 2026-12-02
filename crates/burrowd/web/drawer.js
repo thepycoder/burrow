@@ -1,0 +1,264 @@
+// The sessions drawer (SPEC §6.5): Active, a filter, projects with their
+// trees; and the New session and Settings sheets it opens. A permanent left
+// column on wide screens.
+
+import { forgetToken, send } from "./conn.js";
+import { effortRow, modelRows, choice } from "./composer.js";
+import {
+  A,
+  S,
+  SCRATCH,
+  activeRows,
+  colorVar,
+  doneUnread,
+  hasFeature,
+  hlKind,
+  label,
+  projectKey,
+  projects,
+  searchTrees,
+  setting,
+} from "./model.js";
+import { ago, folderName, h, icon, memo } from "./util.js";
+
+const list = document.getElementById("dlist");
+/** Trees shown per open project before "Show all". */
+const PROJECT_TREES = 8;
+
+/** A state marker: identity colour once done, a pulse while running, a
+ * ring while it needs input, red on error. */
+function marker(t, kind = hlKind(t)) {
+  const d = h(`i.dot.${kind}`);
+  d.style.setProperty("--hc", colorVar(t));
+  return d;
+}
+
+const badge = (n) => n > 0 && h("span.badge", { text: String(n), "aria-label": `${n} unread` });
+const section = (text) => h("h3.sec", { text });
+
+export function render() {
+  const out = [];
+  const q = S.filter.trim();
+  // A search shows only its matches.
+  const active = q ? [] : activeRows();
+  if (active.length) out.push(section("Active"));
+  for (const r of active) {
+    out.push(
+      h(
+        "button.row.arow",
+        // SPEC §6.5: opens the parent at the highlight, not the branch.
+        { type: "button", onclick: () => A.openFromActive(r.t.id) },
+        marker(r.t),
+        // A branch says which tree it is in; a session, its folder.
+        h("span.two", null, h("span", { text: r.label || "Untitled" }), h("small", { text: r.t.parent_id ? r.tree : folderName(r.t.cwd) })),
+      ),
+    );
+  }
+  if (q) {
+    const found = searchTrees(q);
+    out.push(section(`Matches (${found.length})`));
+    if (!found.length) out.push(h("p.note", { text: "No session matches." }));
+    for (const n of found.slice(0, 60)) out.push(tree(n, 0, folderName(n.t.cwd)));
+  } else {
+    out.push(section("Projects"));
+    const ps = projects();
+    if (!ps.length) out.push(h("p.note", { text: "No sessions yet." }));
+    const focusKey = S.threads.get(S.focus) && projectKey(S.threads.get(S.focus).cwd);
+    for (const p of ps) {
+      const open = S.openProjects.has(p.cwd) || (p.cwd === focusKey && !S.closedProjects.has(p.cwd));
+      out.push(project(p, open));
+      if (!open) continue;
+      const all = S.allProjects.has(p.cwd);
+      for (const n of all ? p.trees : p.trees.slice(0, PROJECT_TREES)) out.push(tree(n, 1));
+      if (p.trees.length > PROJECT_TREES)
+        out.push(
+          h(
+            "button.more",
+            {
+              type: "button",
+              onclick: () => {
+                if (!S.allProjects.delete(p.cwd)) S.allProjects.add(p.cwd);
+                render();
+              },
+            },
+            all ? "Show fewer" : `Show all ${p.trees.length}`,
+          ),
+        );
+    }
+  }
+  list.replaceChildren(...out.flat(Infinity));
+}
+
+function project(p, open) {
+  const toggle = () => {
+    if (open) {
+      S.openProjects.delete(p.cwd);
+      S.closedProjects.add(p.cwd);
+    } else {
+      S.openProjects.add(p.cwd);
+      S.closedProjects.delete(p.cwd);
+    }
+    render();
+  };
+  const status = !open && (p.needs ? h("i.dot.needs") : p.running ? h("i.dot.running") : null);
+  return h(
+    "div.prow",
+    null,
+    h(
+      "button.row",
+      { type: "button", "aria-expanded": String(open), title: p.cwd === SCRATCH ? "" : p.cwd, onclick: toggle },
+      icon(open ? "down" : "right"),
+      icon("folder"),
+      h("span.grow", { text: p.name }),
+      status,
+      !open && badge(p.unread),
+      h("small", { text: String(p.trees.length) }),
+    ),
+    // Scratch chats share no folder to start in.
+    p.cwd !== SCRATCH &&
+      h("button.ib.sm", { type: "button", "aria-label": `New session in ${p.name}`, onclick: () => A.newRoot(p.cwd) }, icon("plus")),
+  );
+}
+
+/** A tree entry and, when disclosed, its branches. A collapsed entry sums
+ * its subtree up: a pulse if anything runs, a ring if anything needs input,
+ * and how many branches are done and unread. */
+function tree(n, depth, sub) {
+  const t = n.t;
+  const open = S.expanded.has(t.id);
+  const kind = !open && n.needs ? "needs" : !open && n.running ? "running" : t.color || t.state !== "idle" ? undefined : "none";
+  const row = h(
+    "div.trow" + (S.focus === t.id ? ".on" : "") + (doneUnread(t) ? ".unread" : ""),
+    null,
+    n.ch.length
+      ? h(
+          "button.ib.sm",
+          {
+            type: "button",
+            "aria-label": open ? "Collapse" : "Expand",
+            "aria-expanded": String(open),
+            onclick: () => {
+              if (!S.expanded.delete(t.id)) S.expanded.add(t.id);
+              render();
+            },
+          },
+          icon(open ? "down" : "right"),
+        )
+      : h("span.sp"),
+    h(
+      "button.row",
+      { type: "button", onclick: () => A.open(t.id) },
+      marker(t, kind),
+      h(
+        "span.two",
+        null,
+        h(depth ? "span" : "span.b", { text: label(t, depth ? 5 : 6) }),
+        sub && h("small", { text: sub }),
+      ),
+      !open && badge(n.unread + (depth === 0 && doneUnread(t) ? 1 : 0)),
+    ),
+  );
+  row.style.setProperty("--d", depth);
+  return open ? [row, ...n.ch.map((c) => tree(c, depth + 1))] : row;
+}
+
+// -- sheets
+
+/** New session: a typed folder, or one of Claude Code's recent ones. */
+export function newSessionSheet(body) {
+  send({ type: "list_importable" });
+  const path = h("input.field", { type: "text", placeholder: "/path/to/project", "aria-label": "Working directory", autocapitalize: "off", spellcheck: "false" });
+  const go = () => path.value.trim() && A.newRoot(path.value.trim());
+  path.addEventListener("keydown", (e) => e.key === "Enter" && go());
+  const recent = h("div.dirs");
+  body.append(
+    h("p.note", { text: "Claude Code runs there with your settings, CLAUDE.md, skills and MCP servers." }),
+    h("div.row", null, path, h("button.btn.primary", { type: "button", onclick: go }, "Start")),
+    h("h3", { text: "Recent folders" }),
+    recent,
+  );
+  const update = memo(() => S.importable, () => {
+    if (!S.importable) return recent.replaceChildren(h("p.note", { text: "Loading…" }));
+    const dirs = S.importable.slice().sort((a, b) => b.updated_at - a.updated_at).slice(0, 30);
+    recent.replaceChildren(
+      ...dirs.map((p) =>
+        h(
+          "button.row.dir",
+          { type: "button", onclick: () => A.newRoot(p.cwd) },
+          icon("folder"),
+          h("span.two", null, h("span.b", { text: folderName(p.cwd) }), h("small", { text: p.cwd })),
+          h("small", { text: ago(p.updated_at) }),
+        ),
+      ),
+    );
+  });
+  update();
+  return update;
+}
+
+/** A setting as a row of choices; sent at once. */
+function choices(name, key, opts, note) {
+  return h(
+    "div.set",
+    null,
+    h("div.two", null, h("span", { text: name }), note && h("small", { text: note })),
+    h(
+      "div.chs",
+      null,
+      opts.map(([v, l]) => choice(l, setting(key) === v, () => A.setSetting(key, v))),
+    ),
+  );
+}
+
+const ON_OFF = [
+  ["true", "On"],
+  ["false", "Off"],
+];
+
+export function settingsSheet(body) {
+  const update = memo(() => JSON.stringify([...S.settings, ...S.features]), () => {
+    const pick = (key) => (v) => A.setSetting(key, v ?? "");
+    const rows = [
+      choices("Theme", "theme", [
+        ["dark", "Dark"],
+        ["light", "Light"],
+        ["system", "System"],
+      ]),
+      choices("Reply font", "reply_font", [
+        ["sans", "Sans"],
+        ["serif", "Serif"],
+      ]),
+      choices("Return to parent after sending", "return_to_parent", ON_OFF, "After a branch's first message, go back to its highlight and keep reading."),
+      choices("Show all Claude Code sessions", "mirror_sessions", ON_OFF),
+      h("div.set", null, h("span", { text: "Model for new sessions" }), ...modelRows(setting("default_model"), pick("default_model"))),
+      h("div.set", null, h("span", { text: "Effort for new sessions" }), effortRow(setting("default_effort"), pick("default_effort"))),
+      hasFeature("dictation") &&
+        choices(
+          "Dictation language",
+          "dictation_language",
+          [
+            ["", "Detect"],
+            ["en", "English"],
+            ["nl", "Dutch"],
+            ["fr", "French"],
+            ["de", "German"],
+            ["es", "Spanish"],
+          ],
+          "What you speak to the microphone. Naming it helps short clips.",
+        ),
+      h(
+        "div.set",
+        null,
+        h("div.two", null, h("span", { text: "This device" }), h("small", { text: "The token is kept in this browser." })),
+        h("div.chs", null, h("button.btn", { type: "button", onclick: forgetToken }, "Forget the token")),
+      ),
+      !isSecureContext &&
+        h("p.note", {
+          text: "Over plain HTTP the microphone can't record in the page. `tailscale serve --bg 7878` gives this page HTTPS.",
+        }),
+    ];
+    body.replaceChildren(...rows.filter(Boolean));
+  });
+  update();
+  return update;
+}
