@@ -61,7 +61,7 @@ enum Cmd {
         /// Run the session in ultracode (multi-agent workflow) mode.
         #[arg(long)]
         ultracode: bool,
-        /// `claude` or `copilot`; default: the daemon's `default_backend`.
+        /// `claude`, `copilot` or `codex`; default: the daemon's `default_backend`.
         #[arg(long)]
         backend: Option<String>,
     },
@@ -139,7 +139,7 @@ enum Cmd {
     Importable,
     Import {
         session_id: String,
-        /// `claude` or `copilot`.
+        /// `claude`, `copilot` or `codex`.
         #[arg(long, default_value = "claude")]
         backend: String,
     },

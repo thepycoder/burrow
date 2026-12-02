@@ -55,6 +55,8 @@ toml = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tempfile = "3"
 base64 = "0.22"
+# Codex compresses old session files.
+zstd = { version = "0.13", default-features = false }
 
 # Measured on burrowd's startup scan: 6–9% fewer cycles and a 16% smaller
 # binary than the default release profile, for a slower release build.

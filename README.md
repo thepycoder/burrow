@@ -18,6 +18,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 - **Bring back.** A branch summarizes its findings into the parent's composer as an editable chip. Nothing is sent, and the branch's own history is untouched.
 - **Mirrors Claude Code.** Every Claude Code session (CLI or desktop app) shows up in Burrow, grouped by project, and stays in sync live. Switch between the two at any moment.
 - **GitHub Copilot CLI too.** Run any new session on Copilot instead (its models, your Copilot sign-in); branching works the same. See [docs/COPILOT.md](docs/COPILOT.md).
+- **And Codex.** Or run it on OpenAI's Codex CLI (its models, your ChatGPT or API sign-in), with branching, editing in place and mirroring of your Codex sessions. See [docs/CODEX.md](docs/CODEX.md).
 - **Background work.** Branches keep running after you close the window; a tray icon shows the daemon is up. Claude's background commands and subagent workflows get their own panel.
 - **Phone client.** The daemon serves a light web client, so you can read, branch and reply from your phone over Tailscale.
 - **Voice dictation** on desktop and phone, through any OpenAI-compatible speech-to-text API.
@@ -56,7 +57,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 ## Requirements
 
 - Linux (developed on KDE Plasma under Wayland; GNOME works, the tray icon needs the AppIndicator extension).
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and logged in, and/or the [GitHub Copilot CLI](docs/COPILOT.md).
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and logged in, and/or the [GitHub Copilot CLI](docs/COPILOT.md) or the [Codex CLI](docs/CODEX.md).
 - A Rust toolchain (`rustup`; the UI pins its own version in `crates/burrow-ui/rust-toolchain.toml`).
 
 ## Install (Linux, with a desktop launcher)
@@ -106,9 +107,9 @@ api_key = "..."                    # or api_key_env = "MISTRAL_API_KEY"
 
 ## How it's built
 
-`burrowd` is a daemon that owns the session tree and drives one `claude -p` (or `copilot --acp`) process per active thread. The desktop app and the phone client are thin clients over its WebSocket API.
+`burrowd` is a daemon that owns the session tree and drives one `claude -p` (or `copilot --acp`, or `codex app-server`) process per active thread. The desktop app and the phone client are thin clients over its WebSocket API.
 
-Workspace: `burrow-protocol` (wire types), `burrow-adapter` (Claude Code and Copilot drivers, session parsers), `burrowd` (daemon), `burrow-client` (UI-agnostic model), `burrow-debug` (CLI client), `fake-claude` (test double), and `crates/burrow-ui` (Rune app, separate workspace).
+Workspace: `burrow-protocol` (wire types), `burrow-adapter` (Claude Code, Copilot and Codex drivers, session parsers), `burrowd` (daemon), `burrow-client` (UI-agnostic model), `burrow-debug` (CLI client), `fake-claude` (test double), and `crates/burrow-ui` (Rune app, separate workspace).
 
 - Design: [SPEC.md](SPEC.md)
 - Where the build stands and what's next: [HANDOFF.md](HANDOFF.md)
@@ -123,7 +124,7 @@ Run the daemon, adapter, protocol and client-model tests (they use fake-claude):
 cargo test
 ```
 
-Check the `claude` and `copilot` installs (version, flags, sign-in):
+Check the `claude`, `copilot` and `codex` installs (version, flags, sign-in):
 
 ```bash
 cargo run -p burrowd -- doctor

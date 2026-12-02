@@ -370,9 +370,9 @@ async fn new_root(c: &mut Client, h: &Harness, text: &str, mode: &str) -> String
     .await
 }
 
-/// Sessions name their agent: an unknown one is refused, and Copilot only
-/// runs when the daemon has that backend (test daemons don't). The
-/// snapshot then offers no Copilot.
+/// Sessions name their agent: an unknown one is refused, and Copilot and
+/// Codex only run when the daemon has that backend (test daemons don't).
+/// The snapshot then offers neither.
 #[tokio::test]
 async fn backends_are_checked() {
     let h = Harness::new().await;
@@ -387,16 +387,18 @@ async fn backends_are_checked() {
         ultracode: false,
         backend: Some(backend.into()),
     };
-    match c.request(new("codex")).await {
+    match c.request(new("gemini")).await {
         ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
         other => panic!("expected an error, got {other:?}"),
     }
-    match c.request(new("copilot")).await {
-        ServerEvent::Error { code, message, .. } => {
-            assert_eq!(code, ErrorCode::Backend);
-            assert!(message.contains("Copilot"), "{message}");
+    for (backend, name) in [("copilot", "Copilot"), ("codex", "Codex")] {
+        match c.request(new(backend)).await {
+            ServerEvent::Error { code, message, .. } => {
+                assert_eq!(code, ErrorCode::Backend);
+                assert!(message.contains(name), "{message}");
+            }
+            other => panic!("expected an error, got {other:?}"),
         }
-        other => panic!("expected an error, got {other:?}"),
     }
     let id = c.ack_thread(new("claude")).await;
     let t = h.daemon.thread(&id).unwrap();
@@ -405,7 +407,7 @@ async fn backends_are_checked() {
     let ServerEvent::Snapshot { features, .. } = h.daemon.snapshot() else {
         panic!()
     };
-    assert!(!features.iter().any(|f| f == "copilot"));
+    assert!(!features.iter().any(|f| f == "copilot" || f == "codex"));
 }
 
 #[tokio::test]

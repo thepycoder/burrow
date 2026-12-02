@@ -1461,6 +1461,123 @@ fn a_new_session_can_run_on_copilot() {
 }
 
 #[test]
+fn a_new_session_can_run_on_codex() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+    rt.update(|s, _| {
+        for f in [
+            burrow_protocol::features::COPILOT,
+            burrow_protocol::features::CODEX,
+        ] {
+            s.model.features.push(f.into());
+        }
+    });
+    set_setting(&mut rt, "codex_default_model", "gpt-6.1-sol");
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    settle(&mut rt);
+    // The pill goes through every agent the daemon offers, and back.
+    click(&mut rt, "backend");
+    assert_eq!(rt.state.new_backend.as_deref(), Some("copilot"));
+    settle(&mut rt);
+    click(&mut rt, "backend");
+    assert_eq!(rt.state.new_backend.as_deref(), Some("codex"));
+    settle(&mut rt);
+    text_rect(&rt, "What should Codex work on?");
+    assert!(rt.find("ultracode").is_none(), "ultracode is Claude Code's");
+    click(&mut rt, "model");
+    assert!(
+        chosen(&rt, "model-gpt-6.1-sol"),
+        "Codex's default model from Settings"
+    );
+    assert!(rt.find("model-claude-opus-5-5").is_none(), "no Claude ids");
+    assert!(
+        rt.find("model-claude-haiku-5.5").is_none(),
+        "no Copilot ids"
+    );
+    click(&mut rt, "model-gpt-6-luna");
+    // Codex's efforts go one beyond Claude Code's.
+    click(&mut rt, "effort-ultra");
+    rt.update(|s, _| s.composer = rune::TextEdit::new("hi"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    match sent(&rt).last() {
+        Some(ClientMsg::NewSession {
+            backend,
+            model,
+            effort,
+            ultracode,
+            ..
+        }) => {
+            assert_eq!(backend.as_deref(), Some("codex"));
+            assert_eq!(model.as_deref(), Some("gpt-6-luna"));
+            assert_eq!(effort.as_deref(), Some("ultra"));
+            assert!(!ultracode);
+        }
+        other => panic!("expected a new session, got {other:?}"),
+    }
+    // Back to Claude Code after the last agent; no Ultra there.
+    rt.update(|s, tx| s.begin_new_root("/home/me/c".into(), tx));
+    rt.update(|s, _| s.new_backend = Some("codex".into()));
+    settle(&mut rt);
+    click(&mut rt, "backend");
+    assert_eq!(rt.state.new_backend.as_deref(), Some("claude"));
+    settle(&mut rt);
+    click(&mut rt, "model");
+    assert!(rt.find("effort-max").is_some());
+    assert!(rt.find("effort-ultra").is_none());
+}
+
+#[test]
+fn settings_offer_codexs_rows() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    click(&mut rt, "settings");
+    assert!(
+        rt.find("set-codex_permission_mode-auto-review").is_none(),
+        "no Codex rows without the Codex backend"
+    );
+    assert!(rt.find("set-default_backend-codex").is_none());
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::CODEX.into())
+    });
+    set_setting(&mut rt, "codex_permission_mode", "inherit");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    // Codex alone: the agent choice offers it, without Copilot.
+    assert!(rt.find("set-default_backend-codex").is_some());
+    assert!(rt.find("set-default_backend-copilot").is_none());
+    assert!(rt.find("set-copilot_permission_mode-inherit").is_none());
+    text_rect(&rt, "Claude Code permissions");
+    text_rect(&rt, "Show all Claude Code and Codex sessions");
+    assert!(chosen(&rt, "set-codex_permission_mode-inherit"));
+    for mode in ["read-only", "ask", "auto", "full-access"] {
+        assert!(
+            rt.find(&format!("set-codex_permission_mode-{mode}"))
+                .is_some()
+        );
+    }
+    scroll_to(&mut rt, "set-codex_permission_mode-auto-review");
+    click(&mut rt, "set-codex_permission_mode-auto-review");
+    assert!(sent(&rt).contains(&ClientMsg::SetSetting {
+        key: "codex_permission_mode".into(),
+        value: "auto-review".into(),
+    }));
+    scroll_to(&mut rt, "set-codex_default_model-gpt-6-luna");
+    assert!(chosen(&rt, "set-codex_default_model-default"));
+    click(&mut rt, "set-codex_default_model-gpt-6-luna");
+    assert!(sent(&rt).contains(&ClientMsg::SetSetting {
+        key: "codex_default_model".into(),
+        value: "gpt-6-luna".into(),
+    }));
+}
+
+#[test]
 fn settings_offer_each_agents_permission_modes() {
     let mut rt = runtime_sized((1280.0, 1000.0));
     click(&mut rt, "settings");

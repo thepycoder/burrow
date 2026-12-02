@@ -6,20 +6,25 @@
 import { buffered, isOpen, request, send, whenOpen } from "./conn.js";
 import {
   A,
-  EFFORTS,
   FAMILIES,
   MAX_AUDIO_BYTES,
   MAX_UPLOAD_BYTES,
   MODELS,
   S,
+  backendLabel,
+  backendShortLabel,
   effortLabel,
+  effortsOf,
   hasFeature,
   isBusy,
   label,
   modelLabel,
+  modelSetting,
   setting,
-  copilotGroups,
+  modelGroups,
   defaultBackend,
+  nextBackend,
+  offeredBackends,
 } from "./model.js";
 import { renderTasks } from "./tasks.js";
 import { base64, decode, folderName, h, icon, memo, store, toast, utf8, words } from "./util.js";
@@ -89,9 +94,9 @@ function options() {
     const backend = o.backend ?? defaultBackend();
     return {
       backend,
-      model: o.model ?? setting(backend === "copilot" ? "copilot_default_model" : "default_model"),
+      model: o.model ?? setting(modelSetting(backend)),
       effort: o.effort ?? setting("default_effort"),
-      ultracode: o.ultracode && backend !== "copilot",
+      ultracode: o.ultracode && backend === "claude",
     };
   }
   const t = optionsThread();
@@ -129,7 +134,7 @@ export function render() {
   input.placeholder = b
     ? "Ask about this…"
     : S.newRoot
-      ? `What should ${options().backend === "copilot" ? "Copilot" : "Claude"} work on?`
+      ? `What should ${backendShortLabel(options().backend)} work on?`
       : isBusy(t)
         ? "Queue a reply… (sent when the current turn ends)"
         : "Reply…";
@@ -138,9 +143,10 @@ export function render() {
   $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "");
   $("ultra").setAttribute("aria-checked", String(o.ultracode));
   // Ultracode is a Claude Code mode; a new session picks its agent.
-  $("ultra").hidden = o.backend === "copilot";
-  $("backendpill").hidden = !(S.newRoot && hasFeature("copilot"));
-  $("backendpill-label").textContent = o.backend === "copilot" ? "Copilot" : "Claude";
+  $("ultra").hidden = o.backend !== "claude";
+  $("backendpill").hidden = !(S.newRoot && offeredBackends().length > 1);
+  $("backendpill-label").textContent = backendShortLabel(o.backend);
+  $("backendpill").title = `Runs on ${backendLabel(o.backend)}; click to switch agents`;
   const tr = S.transcripts.get(S.focus);
   $("cpbtn").hidden = !!(b || S.newRoot || !tr?.messages.length);
   $("stop").hidden = !!S.newRoot || !isBusy(t);
@@ -393,7 +399,7 @@ export function submit() {
       text,
       model: o.model ?? undefined,
       effort: o.effort ?? undefined,
-      ultracode: o.ultracode && backend !== "copilot",
+      ultracode: o.ultracode && backend === "claude",
       backend,
     };
     kind = "root";
@@ -452,11 +458,12 @@ function insertText(text, sep = " ") {
   render();
 }
 
-/** New session: Claude Code ↔ GitHub Copilot. Their models differ, so a
- * model picked for one is dropped. */
+/** New session: the next agent the daemon offers (Claude Code → GitHub
+ * Copilot → Codex). Their models differ, so a model picked for one is
+ * dropped. */
 function toggleBackend() {
   if (!S.newRoot) return;
-  S.newOpts.backend = options().backend === "copilot" ? "claude" : "copilot";
+  S.newOpts.backend = nextBackend(options().backend);
   S.newOpts.model = null;
   S.newOpts.ultracode = false;
   render();
@@ -479,20 +486,26 @@ export const choice = (label, on, onclick, aria) =>
   h("button.choice", { type: "button", "aria-pressed": String(!!on), "aria-label": aria, onclick }, label);
 
 /** Claude Code's default, then per family "Latest" (its alias) and the
- * exact versions (view::MODELS); for `copilot`, Copilot's default and its
- * models by maker. `pick(id | null)`. */
-export function modelRows(cur, pick, copilot = false) {
+ * exact versions (view::MODELS); for Copilot or Codex, the agent's default
+ * and its models (by maker, for Copilot). `pick(id | null)`. */
+export function modelRows(cur, pick, backend = "claude") {
   cur = cur || "";
-  if (copilot) {
-    return copilotGroups().map(([cap, items]) => {
+  if (backend !== "claude") {
+    const dflt = () => choice(`${backendShortLabel(backend)}'s default`, !cur, () => pick(null));
+    let placed = false;
+    const rows = modelGroups(backend).map(([cap, items]) => {
       const chs = items.map(([id, short, label]) => choice(short, cur === id, () => pick(id), label));
       if (!cap) {
         // No empty caption column: as Claude Code's default below.
-        chs.unshift(choice("Copilot's default", !cur, () => pick(null)));
+        chs.unshift(dflt());
+        placed = true;
         return h("div.chs", null, chs);
       }
       return h("div.chrow", null, h("span.cap", { text: cap }), h("div.chs", null, chs));
     });
+    // No uncaptioned row (Codex's): the default gets one of its own.
+    if (!placed) rows.unshift(h("div.chs", null, dflt()));
+    return rows;
   }
   const rows = [h("div.chs", null, choice("Claude Code's default", !cur, () => pick(null)))];
   for (const [fam, alias] of FAMILIES) {
@@ -509,12 +522,13 @@ export function modelRows(cur, pick, copilot = false) {
   return rows;
 }
 
-export function effortRow(cur, pick) {
+/** "Default" and the effort levels `backend` takes (backends::efforts). */
+export function effortRow(cur, pick, backend = "claude") {
   return h(
     "div.chs",
     null,
     choice("Default", !cur, () => pick(null)),
-    EFFORTS.map(([v, l]) => choice(l, cur === v, () => pick(v))),
+    effortsOf(backend).map(([v, l]) => choice(l, cur === v, () => pick(v))),
   );
 }
 
@@ -535,9 +549,9 @@ function modelSheet(body) {
       render();
     };
     body.replaceChildren(
-      ...modelRows(o.model, set("model", "set_model"), o.backend === "copilot"),
+      ...modelRows(o.model, set("model", "set_model"), o.backend),
       h("h3", { text: "Effort" }),
-      effortRow(o.effort, set("effort", "set_effort")),
+      effortRow(o.effort, set("effort", "set_effort"), o.backend),
       h("p.note", {
         text: S.newRoot
           ? "For this new session."

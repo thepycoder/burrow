@@ -1,7 +1,8 @@
 //! Read-only MCP server over stdio (SPEC §6.9): `burrowd mcp --thread <id>`.
 //!
-//! Every Burrow-launched agent (`claude` via `--mcp-config`, `copilot` as an
-//! ACP `mcpServers` entry) gets it, in addition to
+//! Every Burrow-launched agent (`claude` via `--mcp-config`, `copilot` via
+//! `--additional-mcp-config`, `codex` as a `-c mcp_servers.burrow`
+//! override) gets it, in addition to
 //! the user's own servers. Tools:
 //! * `burrow_tree()` — this thread's tree: ids, parent, quote, title, state, colour.
 //! * `burrow_read_thread(id, max_chars?)` — a thread's transcript as text.
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use burrow_adapter::AgentAdapter;
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig};
+use burrow_adapter::codex::{CodexAdapter, CodexConfig};
 use burrow_adapter::copilot::{CopilotAdapter, CopilotConfig};
 use burrow_protocol::{MessageKind, Role, Thread};
 use serde_json::{Value, json};
@@ -27,6 +29,7 @@ pub struct McpServer {
     db_path: PathBuf,
     adapter: ClaudeAdapter,
     copilot: CopilotAdapter,
+    codex: CodexAdapter,
 }
 
 const DEFAULT_MAX_CHARS: usize = 20_000;
@@ -37,6 +40,7 @@ impl McpServer {
         data_dir: &Path,
         claude_config_dir: Option<PathBuf>,
         copilot_home: Option<PathBuf>,
+        codex_home: Option<PathBuf>,
     ) -> Self {
         let cfg = ClaudeConfig {
             config_dir: claude_config_dir,
@@ -49,6 +53,10 @@ impl McpServer {
             copilot: CopilotAdapter::new(CopilotConfig {
                 home: copilot_home,
                 ..CopilotConfig::default()
+            }),
+            codex: CodexAdapter::new(CodexConfig {
+                home: codex_home,
+                ..CodexConfig::default()
             }),
         }
     }
@@ -127,6 +135,7 @@ impl McpServer {
         }
         let agent: &dyn AgentAdapter = match t.backend.as_str() {
             burrow_protocol::backends::COPILOT => &self.copilot,
+            burrow_protocol::backends::CODEX => &self.codex,
             _ => &self.adapter,
         };
         let parsed = agent

@@ -14,8 +14,10 @@ import {
   archivedRows,
   colorVar,
   doneUnread,
+  backendLabel,
   hasFeature,
   hlKind,
+  offeredBackends,
   label,
   projectKey,
   projects,
@@ -266,10 +268,18 @@ const IDLE_TIMEOUTS = [
   ["3600", "1 h"],
 ];
 
+/** "A", "A and B", "A, B and C" of the names that aren't false. */
+function listed(names) {
+  const n = names.filter(Boolean);
+  return n.length > 1 ? `${n.slice(0, -1).join(", ")} and ${n.at(-1)}` : n.join("");
+}
+
 export function settingsSheet(body) {
   const update = memo(() => JSON.stringify([...S.settings, ...S.features]), () => {
     const pick = (key) => (v) => A.setSetting(key, v ?? "");
     const copilot = hasFeature("copilot");
+    const codex = hasFeature("codex");
+    const others = copilot || codex;
     // Grouped like the desktop Settings page. Font, Open branches and Sound
     // are desktop-only: the phone uses the system font, always opens a
     // branch full screen and plays no chime.
@@ -301,19 +311,16 @@ export function settingsSheet(body) {
           "What you speak to the microphone. Naming it helps short clips.",
         ),
       section("New sessions"),
-      copilot &&
+      others &&
         choices(
           "Agent",
           "default_backend",
-          [
-            ["claude", "Claude Code"],
-            ["copilot", "GitHub Copilot"],
-          ],
+          offeredBackends().map((b) => [b, backendLabel(b)]),
           "Branches always run on their parent's agent.",
         ),
       // Each agent has its own permission modes, beside its model.
       choices(
-        copilot ? "Claude Code permissions" : "Permission mode",
+        others ? "Claude Code permissions" : "Permission mode",
         "default_permission_mode",
         PERMISSION_MODES.claude,
         "Branches inherit their parent's mode.",
@@ -321,7 +328,7 @@ export function settingsSheet(body) {
       h(
         "div.set",
         null,
-        h("span", { text: copilot ? "Claude model" : "Model" }),
+        h("span", { text: others ? "Claude model" : "Model" }),
         ...modelRows(setting("default_model"), pick("default_model")),
       ),
       // Copilot's two settings: how it works, and what it may do without
@@ -347,11 +354,25 @@ export function settingsSheet(body) {
           "div.set",
           null,
           h("span", { text: "Copilot model" }),
-          ...modelRows(setting("copilot_default_model"), pick("copilot_default_model"), true),
+          ...modelRows(setting("copilot_default_model"), pick("copilot_default_model"), "copilot"),
+        ),
+      codex &&
+        choices(
+          "Codex permissions",
+          "codex_permission_mode",
+          PERMISSION_MODES.codex,
+          "Codex's default follows your ~/.codex/config.toml. Workspace edits the project and asks before going outside it; Auto-review lets Codex's reviewer model answer its requests; Full access runs without a sandbox.",
+        ),
+      codex &&
+        h(
+          "div.set",
+          null,
+          h("span", { text: "Codex model" }),
+          ...modelRows(setting("codex_default_model"), pick("codex_default_model"), "codex"),
         ),
       h("div.set", null, h("span", { text: "Effort" }), effortRow(setting("default_effort"), pick("default_effort"))),
       section("System"),
-      choices(copilot ? "Show all Claude Code and Copilot sessions" : "Show all Claude Code sessions", "mirror_sessions", ON_OFF),
+      choices(`Show all ${listed(["Claude Code", copilot && "Copilot", codex && "Codex"])} sessions`, "mirror_sessions", ON_OFF),
       choices("Stop idle Claude processes after", "idle_timeout_secs", IDLE_TIMEOUTS, "They resume on the next message."),
       h(
         "div.set",

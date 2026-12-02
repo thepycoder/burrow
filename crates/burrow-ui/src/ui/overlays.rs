@@ -3,6 +3,7 @@
 //! Import (§6.5) and Settings (§7).
 
 use super::theme::{self as th, ty};
+use burrow_client::view;
 use burrow_protocol::{ClientMsg, ImportableProject, backends, features, settings};
 use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
@@ -473,6 +474,8 @@ fn settings_page(s: &State, dark: bool) -> El {
         }
     };
     let copilot = m.has_feature(features::COPILOT);
+    let codex = m.has_feature(features::CODEX);
+    let other_agents = copilot || codex;
     let row = |label: &str, note: &str, options: &[(&str, &str)], key: &'static str| {
         setting_row(label, note, options, key, m.setting(key), dark, narrow)
     };
@@ -535,17 +538,27 @@ fn settings_page(s: &State, dark: bool) -> El {
     ];
 
     let mut new_sessions = vec![settings_section("New sessions", dark)];
-    if copilot {
-        new_sessions.push(row(
-            "Agent",
-            "Branches always run on their parent's agent. GitHub Copilot uses your Copilot sign-in and models.",
-            &[("claude", "Claude Code"), ("copilot", "GitHub Copilot")],
-            settings::DEFAULT_BACKEND,
-        ));
+    if other_agents {
+        let agents: Vec<(&str, &str)> = view::offered_backends(m)
+            .into_iter()
+            .map(|b| (b, backends::label(b)))
+            .collect();
+        let note = match (copilot, codex) {
+            (true, true) => {
+                "Branches always run on their parent's agent. GitHub Copilot and Codex use your own sign-ins and models."
+            }
+            (true, false) => {
+                "Branches always run on their parent's agent. GitHub Copilot uses your Copilot sign-in and models."
+            }
+            _ => {
+                "Branches always run on their parent's agent. Codex uses your Codex sign-in and models."
+            }
+        };
+        new_sessions.push(row("Agent", note, &agents, settings::DEFAULT_BACKEND));
     }
     // Each agent has its own permission modes, beside its model.
     new_sessions.push(row(
-        if copilot {
+        if other_agents {
             "Claude Code permissions"
         } else {
             "Permission mode"
@@ -555,13 +568,17 @@ fn settings_page(s: &State, dark: bool) -> El {
         settings::DEFAULT_PERMISSION_MODE,
     ));
     new_sessions.push(setting(
-        if copilot { "Claude model" } else { "Model" },
+        if other_agents {
+            "Claude model"
+        } else {
+            "Model"
+        },
         "Change it per thread from the composer; branches inherit their parent's.",
         model_rows(
             Some(model),
             "set-default_model-",
             dark,
-            false,
+            backends::CLAUDE,
             false,
             pick(settings::DEFAULT_MODEL),
         ),
@@ -595,9 +612,31 @@ fn settings_page(s: &State, dark: bool) -> El {
                 Some(m.setting(settings::COPILOT_DEFAULT_MODEL)),
                 "set-copilot_default_model-",
                 dark,
-                true,
+                backends::COPILOT,
                 false,
                 pick(settings::COPILOT_DEFAULT_MODEL),
+            ),
+            dark,
+            narrow,
+        ));
+    }
+    if codex {
+        new_sessions.push(row(
+            "Codex permissions",
+            "Codex's default follows your ~/.codex/config.toml. Workspace edits the project and asks before going outside it; Auto-review lets Codex's reviewer model answer its requests; Full access runs without a sandbox. Branches inherit their parent's.",
+            backends::permission_modes(backends::CODEX),
+            settings::CODEX_PERMISSION_MODE,
+        ));
+        new_sessions.push(setting(
+            "Codex model",
+            "Which models you can use depends on your ChatGPT plan or API key.",
+            model_rows(
+                Some(m.setting(settings::CODEX_DEFAULT_MODEL)),
+                "set-codex_default_model-",
+                dark,
+                backends::CODEX,
+                false,
+                pick(settings::CODEX_DEFAULT_MODEL),
             ),
             dark,
             narrow,
@@ -611,6 +650,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             Some(effort),
             "set-default_effort-",
             dark,
+            backends::CLAUDE,
             pick(settings::DEFAULT_EFFORT),
         )],
         dark,
@@ -620,10 +660,11 @@ fn settings_page(s: &State, dark: bool) -> El {
     let system = vec![
         settings_section("System", dark),
         row(
-            if copilot {
-                "Show all Claude Code and Copilot sessions"
-            } else {
-                "Show all Claude Code sessions"
+            match (copilot, codex) {
+                (true, true) => "Show all Claude Code, Copilot and Codex sessions",
+                (true, false) => "Show all Claude Code and Copilot sessions",
+                (false, true) => "Show all Claude Code and Codex sessions",
+                (false, false) => "Show all Claude Code sessions",
             },
             "Every session appears here, grouped by project, and stays in sync as you use it elsewhere.",
             &on_off,

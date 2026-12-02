@@ -1,5 +1,5 @@
 //! Data directory and `config.toml` (listen address, access token, and the
-//! optional `[dictation]` and `[copilot]` sections).
+//! optional `[dictation]`, `[copilot]` and `[codex]` sections).
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,9 @@ pub struct FileConfig {
     /// The GitHub Copilot backend. Absent: on, with `copilot` found on PATH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copilot: Option<CopilotSection>,
+    /// The Codex backend. Absent: on, with `codex` found on PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexSection>,
 }
 
 /// `[copilot]` in `config.toml`: where the daemon finds the GitHub Copilot
@@ -32,6 +35,17 @@ pub struct CopilotSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// The `copilot` binary; `BURROW_COPILOT_BIN` and `--copilot-bin` win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<PathBuf>,
+}
+
+/// `[codex]` in `config.toml`: where the daemon finds the Codex CLI, or
+/// `enabled = false` to turn the backend off (as `[copilot]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// The `codex` binary; `BURROW_CODEX_BIN` and `--codex-bin` win.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<PathBuf>,
 }
@@ -146,6 +160,7 @@ pub fn load_or_create(data_dir: &Path) -> Result<(FileConfig, bool)> {
         listen: default_listen(),
         dictation: None,
         copilot: None,
+        codex: None,
     };
     save(data_dir, &cfg)?;
     Ok((cfg, true))
@@ -198,6 +213,14 @@ mod tests {
         let plain: FileConfig = toml::from_str("token = \"t\"\n").unwrap();
         assert!(plain.copilot.is_none());
         assert!(!toml::to_string(&plain).unwrap().contains("copilot"));
+        let cfg: FileConfig =
+            toml::from_str("token = \"t\"\n\n[codex]\nenabled = false\nbin = \"/opt/codex\"\n")
+                .unwrap();
+        let c = cfg.codex.clone().unwrap();
+        assert_eq!(c.enabled, Some(false));
+        assert_eq!(c.bin.as_deref(), Some(Path::new("/opt/codex")));
+        assert!(plain.codex.is_none());
+        assert!(!toml::to_string(&plain).unwrap().contains("codex"));
     }
 
     #[test]

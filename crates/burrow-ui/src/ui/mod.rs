@@ -247,10 +247,11 @@ fn choice_row(caption: Option<&str>, choices: Vec<El>, dark: bool) -> El {
         .child(choices)
 }
 
-/// The models on offer: Claude Code's default, then one row per family with
-/// "Latest" (the family's alias, which follows new releases) and its exact
-/// versions (newest first); for `copilot`, Copilot's default and its models
-/// by maker. The composer's picker and Settings show the same list; `pick`
+/// The models on offer for `backend`: Claude Code's default, then one row
+/// per family with "Latest" (the family's alias, which follows new
+/// releases) and its exact versions (newest first); for Copilot or Codex,
+/// the agent's default and its models (by maker, for Copilot). The
+/// composer's picker and Settings show the same list; `pick`
 /// makes the handler for a model id or alias (None: the default). Keys are
 /// `{prefix}{id}`, `{prefix}{alias}` and `{prefix}default`. With `align`,
 /// the uncaptioned row (the default) lines up with the captioned ones (the
@@ -259,16 +260,16 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
     current: Option<&str>,
     prefix: &str,
     dark: bool,
-    copilot: bool,
+    backend: &str,
     align: bool,
     pick: impl Fn(Option<&'static str>) -> H,
 ) -> Vec<El> {
     let current = current.unwrap_or("");
     let caption = |c: &'static str| (align || !c.is_empty()).then_some(c);
-    if copilot {
+    if !view::is_claude(backend) {
         let mut default = Some(
             choice(
-                "Copilot's default",
+                &format!("{}'s default", backends::short_label(backend)),
                 format!("{prefix}default"),
                 current.is_empty(),
                 dark,
@@ -276,7 +277,7 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
             .on_press(pick(None)),
         );
         let mut rows = Vec::new();
-        for (caption_text, items) in view::copilot_model_groups() {
+        for (caption_text, items) in view::model_groups(backend) {
             let mut choices: Vec<El> = items
                 .into_iter()
                 .map(|(id, short, full)| {
@@ -291,6 +292,10 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
                 choices.insert(0, d);
             }
             rows.push(choice_row(caption(caption_text), choices, dark));
+        }
+        // No uncaptioned row (Codex's): the default gets one of its own.
+        if let Some(d) = default {
+            rows.insert(0, choice_row(caption(""), vec![d], dark));
         }
         return rows;
     }
@@ -330,13 +335,14 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
     rows
 }
 
-/// "Default" and the effort levels Claude Code accepts, after `caption`
+/// "Default" and the effort levels `backend` accepts, after `caption`
 /// (`None`: none); keyed like [`model_rows`].
 pub(crate) fn effort_row<H: Fn(&mut State) + 'static>(
     caption: Option<&str>,
     current: Option<&str>,
     prefix: &str,
     dark: bool,
+    backend: &str,
     pick: impl Fn(Option<&'static str>) -> H,
 ) -> El {
     let current = current.unwrap_or("");
@@ -349,7 +355,7 @@ pub(crate) fn effort_row<H: Fn(&mut State) + 'static>(
         )
         .on_press(pick(None)),
     ];
-    for (value, name) in view::EFFORTS {
+    for (value, name) in view::efforts(backend) {
         choices.push(
             choice(name, format!("{prefix}{value}"), current == *value, dark)
                 .on_press(pick(Some(value))),
@@ -483,11 +489,10 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
                     .gap(12.0)
                     .child(icon(&icons::LOGO, 56.0))
                     .child(
-                        text(if view::is_copilot(&s.new_session_backend()) {
-                            "What should Copilot work on?"
-                        } else {
-                            "What should Claude work on?"
-                        })
+                        text(format!(
+                            "What should {} work on?",
+                            backends::short_label(&s.new_session_backend())
+                        ))
                         .font(ty::TITLE)
                         .color(t.text),
                     )
@@ -690,8 +695,8 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             ),
         );
     }
-    // Jump to the same session in a terminal: `claude --resume` or
-    // `copilot --resume` (SPEC §5.5).
+    // Jump to the same session in a terminal: `claude --resume`,
+    // `copilot --resume` or `codex resume` (SPEC §5.5).
     if let Some(th) = th.filter(|t| !t.session_id.is_empty())
         && !narrow
     {

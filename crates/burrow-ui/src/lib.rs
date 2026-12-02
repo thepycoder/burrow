@@ -768,7 +768,7 @@ impl State {
                 model: model.clone(),
                 effort: effort.clone(),
                 permission_mode: None,
-                ultracode: ultracode && !burrow_client::view::is_copilot(&backend),
+                ultracode: ultracode && burrow_client::view::is_claude(&backend),
                 backend: Some(backend),
             });
             self.pending_nav.push((r, AfterAck::NewRoot));
@@ -1126,15 +1126,11 @@ impl State {
             .unwrap_or_else(|| burrow_client::view::default_backend(&self.model).to_string())
     }
 
-    /// Backend pill of a new session: Claude Code ↔ GitHub Copilot. Their
-    /// models differ, so a model picked for one is dropped.
+    /// Backend pill of a new session: the next agent the daemon offers
+    /// (Claude Code → GitHub Copilot → Codex). Their models differ, so a
+    /// model picked for one is dropped.
     pub fn toggle_new_backend(&mut self) {
-        use burrow_protocol::backends;
-        let next = if burrow_client::view::is_copilot(&self.new_session_backend()) {
-            backends::CLAUDE
-        } else {
-            backends::COPILOT
-        };
+        let next = burrow_client::view::next_backend(&self.model, &self.new_session_backend());
         self.new_backend = Some(next.to_string());
         self.new_model = None;
         self.new_ultracode = false;
@@ -1348,12 +1344,16 @@ fn demo_bringing_scene(s: &mut State) {
     });
 }
 
-/// The Settings page, with the Copilot backend on (all of its settings).
+/// The Settings page, with the Copilot and Codex backends on (all of
+/// their settings).
 fn demo_settings_scene(s: &mut State) {
     demo::load(s);
     s.model
         .features
         .push(burrow_protocol::features::COPILOT.into());
+    s.model
+        .features
+        .push(burrow_protocol::features::CODEX.into());
     // As the daemon sends them.
     burrow_protocol::settings::normalize(&mut s.model.settings);
     s.overlay = Some(Overlay::Settings);

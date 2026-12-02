@@ -59,6 +59,15 @@ Threads can run on the GitHub Copilot CLI instead of Claude Code (SPEC D15). Eve
 - Protocol: `NewSession.backend`, `features::COPILOT`, settings `default_backend` and `copilot_default_model`, `backends::{label, resume_command}`.
 - UIs: a Claude/Copilot pill on a new session's composer, Copilot's models in the pickers (`view::COPILOT_MODELS`, mirrored in `web/model.js`), Settings rows, no Ultracode for Copilot threads, `copilot --resume` in "copy resume command".
 
+## Codex backend (2026-12-02)
+
+Threads can also run on OpenAI's Codex CLI (SPEC D17). Everything is in [docs/CODEX.md](docs/CODEX.md): setup, how each Burrow feature maps onto `codex app-server`, the rollout format, the limits, and the tests (`BURROW_REAL_CODEX=1` runs the adapter against the real CLI).
+
+- Adapter: `burrow-adapter/src/codex/` (`app_server.rs` driver, `rollout.rs` parser, `mod.rs` store index, `history_base` joins and launch). Forks, edits in place and bring-back's throwaway fork are Codex's own `thread/fork` (`lastTurnId`, `ephemeral`) and `thread/revert`.
+- Daemon: `DaemonConfig::codex` is `None` except in `burrowd serve` (`--codex-bin`, `--no-codex`, `[codex]` in config.toml). `backends::{can_rewind, assigns_session_ids, efforts, model_setting}` replace the Claude/Copilot special cases; `EditMessage` works on Codex threads.
+- Protocol: `features::CODEX`, `backends::CODEX`, settings `codex_default_model` and `codex_permission_mode`.
+- UIs: the composer's agent pill steps through the agents the daemon offers, Codex's models in the pickers (`view::CODEX_MODELS`, mirrored in `web/model.js`), the Ultra effort for Codex threads, Settings rows, `codex resume` in "copy resume command".
+
 ## Layout
 
 | Crate | What | Tests |

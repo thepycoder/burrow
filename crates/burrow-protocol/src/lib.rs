@@ -130,7 +130,7 @@ impl Anchor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: ThreadId,
-    /// Which agent runs it: [`backends::CLAUDE`] or [`backends::COPILOT`].
+    /// Which agent runs it: one of [`backends::ALL`].
     pub backend: String,
     /// Backend session id. Empty until the backend has assigned one.
     pub session_id: SessionId,
@@ -444,7 +444,10 @@ pub mod features {
     pub const UPLOAD: &str = "upload";
     /// GitHub Copilot is available as a backend: offer the choice.
     pub const COPILOT: &str = "copilot";
-    /// The daemon accepts `EditMessage` for Claude Code threads.
+    /// OpenAI Codex is available as a backend: offer the choice.
+    pub const CODEX: &str = "codex";
+    /// The daemon accepts `EditMessage` for threads whose agent can rewind
+    /// (Claude Code, Codex: see `backends::can_rewind`).
     pub const EDIT_IN_PLACE: &str = "edit_in_place";
 }
 
@@ -454,13 +457,26 @@ pub mod backends {
     pub const CLAUDE: &str = "claude";
     /// GitHub Copilot CLI (`copilot --acp`).
     pub const COPILOT: &str = "copilot";
-    pub const ALL: &[&str] = &[CLAUDE, COPILOT];
+    /// OpenAI Codex CLI (`codex app-server`).
+    pub const CODEX: &str = "codex";
+    pub const ALL: &[&str] = &[CLAUDE, COPILOT, CODEX];
 
     /// The agent's name, for the UI.
     pub fn label(backend: &str) -> &'static str {
         match backend {
             COPILOT => "GitHub Copilot",
+            CODEX => "Codex",
             _ => "Claude Code",
+        }
+    }
+
+    /// The agent's short name, for pills and prompts ("What should Codex
+    /// work on?").
+    pub fn short_label(backend: &str) -> &'static str {
+        match backend {
+            COPILOT => "Copilot",
+            CODEX => "Codex",
+            _ => "Claude",
         }
     }
 
@@ -468,7 +484,44 @@ pub mod backends {
     pub fn resume_command(backend: &str, session_id: &str) -> String {
         match backend {
             COPILOT => format!("copilot --resume {session_id}"),
+            CODEX => format!("codex resume {session_id}"),
             _ => format!("claude --resume {session_id}"),
+        }
+    }
+
+    /// Whether the agent can rewind a conversation in its session, so a
+    /// sent prompt can be edited in place (`ClientMsg::EditMessage`).
+    pub fn can_rewind(backend: &str) -> bool {
+        matches!(backend, CLAUDE | CODEX)
+    }
+
+    /// Whether the agent picks a new session's id itself (it reaches the
+    /// daemon once the session is open); Claude Code takes one from Burrow.
+    pub fn assigns_session_ids(backend: &str) -> bool {
+        matches!(backend, COPILOT | CODEX)
+    }
+
+    /// The reasoning efforts a session on `backend` takes, as (value,
+    /// label). Codex adds `ultra` to Claude Code's five.
+    pub fn efforts(backend: &str) -> &'static [(&'static str, &'static str)] {
+        const CLAUDE_EFFORTS: &[(&str, &str)] = &[
+            ("low", "Low"),
+            ("medium", "Medium"),
+            ("high", "High"),
+            ("xhigh", "Extra high"),
+            ("max", "Max"),
+        ];
+        const CODEX_EFFORTS: &[(&str, &str)] = &[
+            ("low", "Low"),
+            ("medium", "Medium"),
+            ("high", "High"),
+            ("xhigh", "Extra high"),
+            ("max", "Max"),
+            ("ultra", "Ultra"),
+        ];
+        match backend {
+            CODEX => CODEX_EFFORTS,
+            _ => CLAUDE_EFFORTS,
         }
     }
 
@@ -485,6 +538,16 @@ pub mod backends {
                 ("manual", "Ask"),
                 ("assisted", "Assisted"),
                 ("allow-all", "Allow all"),
+            ],
+            // Codex's sandbox and approval policy presets, plus its
+            // auto-review (a reviewer model answers the requests).
+            CODEX => &[
+                ("inherit", "Codex's default"),
+                ("read-only", "Read only"),
+                ("ask", "Ask"),
+                ("auto", "Workspace"),
+                ("auto-review", "Auto-review"),
+                ("full-access", "Full access"),
             ],
             _ => &[
                 ("inherit", "Claude's default"),
@@ -535,10 +598,20 @@ pub mod backends {
         }
     }
 
+    /// The setting holding `backend`'s default model for new sessions.
+    pub fn model_setting(backend: &str) -> &'static str {
+        match backend {
+            COPILOT => super::settings::COPILOT_DEFAULT_MODEL,
+            CODEX => super::settings::CODEX_DEFAULT_MODEL,
+            _ => super::settings::DEFAULT_MODEL,
+        }
+    }
+
     /// The setting holding `backend`'s permission mode for new sessions.
     pub fn permission_setting(backend: &str) -> &'static str {
         match backend {
             COPILOT => super::settings::COPILOT_PERMISSION_MODE,
+            CODEX => super::settings::CODEX_PERMISSION_MODE,
             _ => super::settings::DEFAULT_PERMISSION_MODE,
         }
     }
@@ -556,7 +629,7 @@ pub mod settings {
     pub const THEME: &str = "theme"; // "dark" | "light" | "system"
     pub const DEFAULT_MODEL: &str = "default_model"; // "" = claude's default
     /// The agent new sessions run on.
-    pub const DEFAULT_BACKEND: &str = "default_backend"; // "claude" | "copilot"
+    pub const DEFAULT_BACKEND: &str = "default_backend"; // "claude" | "copilot" | "codex"
     /// `default_model` for new Copilot sessions.
     pub const COPILOT_DEFAULT_MODEL: &str = "copilot_default_model"; // "" = Copilot's default
     /// `default_permission_mode` for new Copilot sessions: one of
@@ -565,6 +638,11 @@ pub mod settings {
     /// Copilot's agent mode for new sessions: one of
     /// `backends::COPILOT_AGENT_MODES` ("" until chosen: see [`normalize`]).
     pub const COPILOT_AGENT_MODE: &str = "copilot_agent_mode";
+    /// `default_model` for new Codex sessions.
+    pub const CODEX_DEFAULT_MODEL: &str = "codex_default_model"; // "" = Codex's default
+    /// `default_permission_mode` for new Codex sessions: one of
+    /// `backends::permission_modes("codex")`.
+    pub const CODEX_PERMISSION_MODE: &str = "codex_permission_mode"; // "inherit" | mode
     pub const DEFAULT_EFFORT: &str = "default_effort"; // "" = claude's default
     /// Font for Claude's replies in the UI.
     pub const REPLY_FONT: &str = "reply_font"; // "sans" | "serif"
@@ -589,6 +667,8 @@ pub mod settings {
             (COPILOT_DEFAULT_MODEL, ""),
             (COPILOT_PERMISSION_MODE, "inherit"),
             (COPILOT_AGENT_MODE, ""),
+            (CODEX_DEFAULT_MODEL, ""),
+            (CODEX_PERMISSION_MODE, "inherit"),
             (MIRROR_SESSIONS, "true"),
             (REPLY_FONT, "sans"),
             (UI_FONT, "noto"),
@@ -710,7 +790,7 @@ pub enum ClientMsg {
         /// Run the session in ultracode (see [`ClientMsg::SetUltracode`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ultracode: bool,
-        /// [`backends::CLAUDE`] or [`backends::COPILOT`]; missing: the
+        /// One of [`backends::ALL`]; missing: the
         /// `default_backend` setting.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backend: Option<String>,

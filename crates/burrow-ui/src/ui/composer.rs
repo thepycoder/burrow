@@ -6,7 +6,7 @@
 //! here, Stop and Send.
 
 use burrow_client::view;
-use burrow_protocol::{ClientMsg, QueuedMessage, backends, features, settings};
+use burrow_protocol::{ClientMsg, QueuedMessage, backends, settings};
 use rune::{Cursor, El, Tx, col, el, icon, row, text, text_input};
 
 use super::theme::{self as th, ty};
@@ -279,13 +279,17 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
 
     let thread = focus.and_then(|f| s.model.thread(f));
     let busy = thread.is_some_and(|t| t.state.is_busy());
+    let new_prompt;
     let placeholder = match (&s.branch, &s.new_root, busy) {
         _ if s.drop_hover => "Drop to attach the files",
         (Some(_), _, _) => "Ask about this\u{2026}",
-        (None, Some(_), _) if view::is_copilot(&s.new_session_backend()) => {
-            "What should Copilot work on?"
+        (None, Some(_), _) => {
+            new_prompt = format!(
+                "What should {} work on?",
+                backends::short_label(&s.new_session_backend())
+            );
+            new_prompt.as_str()
         }
-        (None, Some(_), _) => "What should Claude work on?",
         (None, None, true) => "Queue a reply\u{2026} (sent when the current turn ends)",
         (None, None, false) => "Reply\u{2026}",
     };
@@ -321,17 +325,11 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         Some(th_) => th_.backend.clone(),
         None => s.new_session_backend(),
     };
-    let copilot = view::is_copilot(&backend);
     let (model, effort) = match options_thread {
         Some(th_) => (th_.model.clone(), th_.effort.clone()),
         None => (
             s.new_model.clone().or_else(|| {
-                let key = if copilot {
-                    settings::COPILOT_DEFAULT_MODEL
-                } else {
-                    settings::DEFAULT_MODEL
-                };
-                let m = s.model.setting(key);
+                let m = s.model.setting(backends::model_setting(&backend));
                 (!m.is_empty()).then(|| m.to_string())
             }),
             s.new_effort.clone().or_else(|| {
@@ -345,15 +343,15 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
             options,
             model.as_deref(),
             effort.as_deref(),
-            copilot,
+            &backend,
             dark,
         ));
     }
 
     let mut controls = row().w_full().gap(4.0).center_y();
     // A new session picks its agent when the daemon offers more than one.
-    if options_thread.is_none() && s.model.has_feature(features::COPILOT) {
-        let label = if copilot { "Copilot" } else { "Claude" };
+    if options_thread.is_none() && view::offered_backends(&s.model).len() > 1 {
+        let label = backends::short_label(&backend);
         controls = controls.child(
             th::pill(label, Some(&icons::AGENTS), "backend", &t)
                 .help(format!(
@@ -400,7 +398,7 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         ),
     };
     // Ultracode is a Claude Code mode.
-    if !copilot {
+    if view::is_claude(&backend) {
         controls = controls.child(ultracode_pill(ultracode, help, narrow, &t));
     }
     controls = controls.child(el().grow(1.0));
@@ -633,7 +631,7 @@ fn model_menu(
     focus: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
-    copilot: bool,
+    backend: &str,
     dark: bool,
 ) -> El {
     let t = th::theme(dark);
@@ -684,8 +682,8 @@ fn model_menu(
                         .on_press(|s: &mut State| s.model_menu = false),
                 ),
         )
-        .children(model_rows(model, "model-", dark, copilot, true, set_model));
-    let efforts = effort_row(Some("Effort"), effort, "effort-", dark, set_effort);
+        .children(model_rows(model, "model-", dark, backend, true, set_model));
+    let efforts = effort_row(Some("Effort"), effort, "effort-", dark, backend, set_effort);
     panel
         .child(el().h(1.0).w_full().fill(t.separator))
         .child(efforts)

@@ -1,11 +1,13 @@
-//! Backend adapters (SPEC §5): [`claude::ClaudeAdapter`] (Claude Code) and
-//! [`copilot::CopilotAdapter`] (GitHub Copilot CLI over ACP).
+//! Backend adapters (SPEC §5): [`claude::ClaudeAdapter`] (Claude Code),
+//! [`copilot::CopilotAdapter`] (GitHub Copilot CLI over ACP) and
+//! [`codex::CodexAdapter`] (Codex CLI's app-server).
 //!
 //! An adapter knows how to list/read sessions in the backend's own store and
 //! how to run a live session (start, resume, fork) as a child process.
 //! Transcript content is never copied into Burrow's DB (D6).
 
 pub mod claude;
+pub mod codex;
 pub mod copilot;
 pub mod testing;
 pub mod tool_summary;

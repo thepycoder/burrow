@@ -251,10 +251,47 @@ pub const COPILOT_MODELS: &[(&str, &str)] = &[
     ("mai-code-2-flash", "MAI Code 2 Flash"),
 ];
 
+/// Models Codex offers, as (id, label): the ids its `turn/start` takes,
+/// in the order Codex CLI 0.172's `model/list` gave them (its default
+/// first). Which ones an account may use depends on its plan.
+pub const CODEX_MODELS: &[(&str, &str)] = &[
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
+    ("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ("gpt-6.1-sol", "GPT-6.1 Sol"),
+    ("gpt-6-astra", "GPT-6 Astra"),
+    ("gpt-6-sol", "GPT-6 Sol"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+    ("gpt-5.6-luna", "GPT-5.6 Luna"),
+];
+
 /// Whether `backend` (a thread's, or the `default_backend` setting) is
 /// GitHub Copilot.
 pub fn is_copilot(backend: &str) -> bool {
     backend == burrow_protocol::backends::COPILOT
+}
+
+/// Whether `backend` is Codex.
+pub fn is_codex(backend: &str) -> bool {
+    backend == burrow_protocol::backends::CODEX
+}
+
+/// Whether `backend` is Claude Code (any other name is too: threads from
+/// before backends had one).
+pub fn is_claude(backend: &str) -> bool {
+    !is_copilot(backend) && !is_codex(backend)
+}
+
+/// The models a picker offers for `backend` other than Claude Code (whose
+/// picker is by family): `None` for Claude.
+pub fn agent_models(backend: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    if is_copilot(backend) {
+        Some(COPILOT_MODELS)
+    } else if is_codex(backend) {
+        Some(CODEX_MODELS)
+    } else {
+        None
+    }
 }
 
 /// One row of [`copilot_model_groups`]: its caption, and (id, short name,
@@ -287,15 +324,66 @@ pub fn copilot_model_groups() -> Vec<ModelGroup> {
     out
 }
 
+/// [`CODEX_MODELS`] for a picker, in [`copilot_model_groups`]'s shape:
+/// one row of GPT models.
+pub fn codex_model_groups() -> Vec<ModelGroup> {
+    let items = CODEX_MODELS
+        .iter()
+        .map(|(id, label)| {
+            (
+                *id,
+                label.strip_prefix("GPT-").unwrap_or(label).to_string(),
+                *label,
+            )
+        })
+        .collect();
+    vec![("GPT", items)]
+}
+
+/// The model rows of a picker for `backend` (Copilot or Codex); empty for
+/// Claude Code.
+pub fn model_groups(backend: &str) -> Vec<ModelGroup> {
+    if is_copilot(backend) {
+        copilot_model_groups()
+    } else if is_codex(backend) {
+        codex_model_groups()
+    } else {
+        Vec::new()
+    }
+}
+
+/// The backends the daemon runs new sessions on, in the order the
+/// composer's pill cycles through them: Claude Code always, the others
+/// when the daemon lists their feature.
+pub fn offered_backends(m: &Model) -> Vec<&'static str> {
+    use burrow_protocol::{backends, features};
+    let mut out = vec![backends::CLAUDE];
+    if m.has_feature(features::COPILOT) {
+        out.push(backends::COPILOT);
+    }
+    if m.has_feature(features::CODEX) {
+        out.push(backends::CODEX);
+    }
+    out
+}
+
+/// The backend after `current` in [`offered_backends`] (the pill's next
+/// step), back to the first after the last.
+pub fn next_backend(m: &Model, current: &str) -> &'static str {
+    let all = offered_backends(m);
+    let i = all.iter().position(|b| *b == current);
+    all[i.map_or(0, |i| (i + 1) % all.len())]
+}
+
 /// The backend a new session gets: the `default_backend` setting, when the
 /// daemon offers it.
 pub fn default_backend(m: &Model) -> &'static str {
-    use burrow_protocol::{backends, features, settings};
-    if m.has_feature(features::COPILOT) && is_copilot(m.setting(settings::DEFAULT_BACKEND)) {
-        backends::COPILOT
-    } else {
-        backends::CLAUDE
-    }
+    use burrow_protocol::{backends, settings};
+    let want = m.setting(settings::DEFAULT_BACKEND);
+    offered_backends(m)
+        .into_iter()
+        .find(|b| *b == want)
+        .unwrap_or(backends::CLAUDE)
 }
 
 /// "Opus 5.5", "Opus (latest)" for the bare alias, "Default model" for none.
@@ -307,7 +395,11 @@ pub fn model_label(id: Option<&str>) -> String {
     if let Some(c) = MODELS.iter().find(|c| c.id == id) {
         return format!("{} {}", c.family, c.version);
     }
-    if let Some((_, label)) = COPILOT_MODELS.iter().find(|(m, _)| *m == id) {
+    if let Some((_, label)) = COPILOT_MODELS
+        .iter()
+        .chain(CODEX_MODELS)
+        .find(|(m, _)| *m == id)
+    {
         return label.to_string();
     }
     if let Some((f, _)) = MODEL_FAMILIES
@@ -319,9 +411,18 @@ pub fn model_label(id: Option<&str>) -> String {
     id.to_string()
 }
 
+/// The effort levels a session on `backend` takes: Claude Code's
+/// [`EFFORTS`], and Codex's `ultra` beyond them.
+pub fn efforts(backend: &str) -> &'static [(&'static str, &'static str)] {
+    burrow_protocol::backends::efforts(backend)
+}
+
 pub fn effort_label(effort: Option<&str>) -> Option<&'static str> {
     let e = effort?;
-    EFFORTS.iter().find(|(v, _)| *v == e).map(|(_, l)| *l)
+    efforts(burrow_protocol::backends::CODEX)
+        .iter()
+        .find(|(v, _)| *v == e)
+        .map(|(_, l)| *l)
 }
 
 // ---------------------------------------------------------------- editing a message
@@ -342,8 +443,9 @@ pub enum EditTarget {
 
 /// How editing user message `uuid` of `thread` would go, or `None` when it
 /// can't (not a prompt; a passage branch's question, which is tied to its
-/// highlight). In place unless the thread's agent can't rewind (Copilot, or
-/// a daemon without `features::EDIT_IN_PLACE`), the message is a branch's
+/// highlight). In place unless the thread's agent can't rewind (Copilot:
+/// see `backends::can_rewind`; or a daemon without
+/// `features::EDIT_IN_PLACE`), the message is a branch's
 /// first prompt, or a branch starts in the part the edit would replace
 /// ([`edit_would_cut_branches`]).
 pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget> {
@@ -363,7 +465,7 @@ pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget
         .iter()
         .rev()
         .find(|m| m.kind == MessageKind::Text && m.is_anchorable());
-    let in_place = t.backend == backends::CLAUDE
+    let in_place = backends::can_rewind(&t.backend)
         && model.has_feature(features::EDIT_IN_PLACE)
         && (before.is_some() || t.anchor.is_none())
         && !edit_would_cut_branches(model, thread, uuid);
@@ -1300,7 +1402,43 @@ mod tests {
         m.features.push(burrow_protocol::features::COPILOT.into());
         assert_eq!(default_backend(&m), "copilot");
         assert_eq!(effort_label(Some("xhigh")), Some("Extra high"));
+        assert_eq!(effort_label(Some("ultra")), Some("Ultra"));
         assert_eq!(effort_label(None), None);
+        assert!(efforts("claude").iter().all(|(e, _)| *e != "ultra"));
+        assert_eq!(efforts("codex").last(), Some(&("ultra", "Ultra")));
+        assert_eq!(model_label(Some("gpt-6-luna")), "GPT-6 Luna");
+        assert_eq!(model_label(Some("gpt-5.6-luna")), "GPT-5.6 Luna");
+        let codex = model_groups("codex");
+        assert_eq!(codex.len(), 1);
+        assert_eq!(codex[0].1.len(), CODEX_MODELS.len());
+        assert_eq!(
+            codex[0].1[0],
+            ("gpt-6.2-sol", "6.2 Sol".into(), "GPT-6.2 Sol")
+        );
+        assert!(model_groups("claude").is_empty());
+        assert_eq!(agent_models("codex"), Some(CODEX_MODELS));
+        assert_eq!(agent_models("claude"), None);
+        assert!(is_claude("claude") && is_claude("") && !is_claude("codex"));
+        // Codex follows the setting once the daemon has it; the pill cycles
+        // through what it offers.
+        m.settings.push((
+            burrow_protocol::settings::DEFAULT_BACKEND.into(),
+            "codex".into(),
+        ));
+        m.settings
+            .retain(|(k, v)| k != burrow_protocol::settings::DEFAULT_BACKEND || v == "codex");
+        assert_eq!(default_backend(&m), "claude");
+        assert_eq!(offered_backends(&m), ["claude", "copilot"]);
+        assert_eq!(next_backend(&m, "copilot"), "claude");
+        m.features.push(burrow_protocol::features::CODEX.into());
+        assert_eq!(default_backend(&m), "codex");
+        assert_eq!(next_backend(&m, "claude"), "copilot");
+        assert_eq!(next_backend(&m, "copilot"), "codex");
+        assert_eq!(next_backend(&m, "codex"), "claude");
+        m.features
+            .retain(|f| f != burrow_protocol::features::COPILOT);
+        assert_eq!(next_backend(&m, "claude"), "codex");
+        assert_eq!(next_backend(&m, "copilot"), "claude");
         for (f, alias) in MODEL_FAMILIES {
             assert!(MODELS.iter().any(|m| m.family == *f));
             assert_eq!(model_label(Some(alias)), format!("{f} (latest)"));
@@ -1383,6 +1521,20 @@ mod tests {
                 at: "ca1".into()
             })
         );
+        // Codex can (`thread/revert`).
+        let mut x = m.thread("root").unwrap().clone();
+        x.id = "cdx".into();
+        x.backend = burrow_protocol::backends::CODEX.into();
+        put(&mut m, x);
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "cdx".into(),
+            messages: vec![
+                text("xp1", Role::User, "first"),
+                text("xa1", Role::Assistant, "one"),
+                text("xp2", Role::User, "second"),
+            ],
+        });
+        assert_eq!(edit_target(&m, "cdx", "xp2"), Some(EditTarget::InPlace));
     }
 
     #[test]

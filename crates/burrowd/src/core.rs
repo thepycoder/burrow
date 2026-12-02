@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Context;
 use burrow_adapter::claude::tasks::{Change as TaskChange, TaskBook};
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig, SUMMARY_FORMAT};
+use burrow_adapter::codex::{CodexAdapter, CodexConfig};
 use burrow_adapter::copilot::{CopilotAdapter, CopilotConfig};
 use burrow_adapter::{
     AgentAdapter, AgentEvent, ForkError, ForkPoint, Launch, PermissionAnswer, Prompt, PromptImage,
@@ -46,6 +47,9 @@ pub struct DaemonConfig {
     /// The GitHub Copilot backend; `None` turns it off. `burrowd serve`
     /// turns it on; nothing else does, so tests never touch ~/.copilot.
     pub copilot: Option<CopilotConfig>,
+    /// The Codex backend; `None` turns it off. Like Copilot's, only
+    /// `burrowd serve` turns it on, so tests never touch ~/.codex.
+    pub codex: Option<CodexConfig>,
     /// Executable for the tree MCP server (`<exe> mcp --thread <id> ...`).
     /// `None` disables `--mcp-config`.
     pub mcp_command: Option<PathBuf>,
@@ -69,6 +73,7 @@ impl DaemonConfig {
             data_dir,
             claude: ClaudeConfig::default(),
             copilot: None,
+            codex: None,
             mcp_command: None,
             watch_sessions: true,
             mirror_sessions: true,
@@ -502,6 +507,7 @@ struct Inner {
     cfg: DaemonConfig,
     adapter: Arc<ClaudeAdapter>,
     copilot: Option<Arc<CopilotAdapter>>,
+    codex: Option<Arc<CodexAdapter>>,
     /// Absolute `<data dir>/uploads`, readable by every session (`--add-dir`).
     uploads: PathBuf,
     /// One client for every dictation, so its connection is reused.
@@ -552,6 +558,8 @@ fn is_auth_failure(message: &str) -> bool {
         "authentication required",
         "not authenticated",
         "copilot login",
+        "codex login",
+        "401 unauthorized",
     ]
     .iter()
     .any(|k| m.contains(k))
@@ -753,12 +761,14 @@ impl Daemon {
             .copilot
             .clone()
             .map(|c| Arc::new(CopilotAdapter::new(c)));
+        let codex = cfg.codex.clone().map(|c| Arc::new(CodexAdapter::new(c)));
         let dictation = cfg.dictation.clone().map(|p| Arc::new(Dictation::new(p)));
         let settings = store.settings()?;
         let d = Daemon(Arc::new(Inner {
             cfg,
             adapter,
             copilot,
+            codex,
             uploads,
             dictation,
             store: Mutex::new(store),
@@ -806,6 +816,12 @@ impl Daemon {
         {
             tracing::info!("not watching Copilot sessions: {e:#}");
         }
+        if d.0.cfg.watch_sessions
+            && let Some(c) = d.0.codex.clone()
+            && let Err(e) = d.start_codex_watcher(&c)
+        {
+            tracing::info!("not watching Codex sessions: {e:#}");
+        }
         if d.mirroring() {
             let d2 = d.clone();
             tokio::spawn(async move {
@@ -828,6 +844,21 @@ impl Daemon {
         self.0.copilot.clone()
     }
 
+    /// The Codex adapter, when that backend is on.
+    pub fn codex(&self) -> Option<Arc<CodexAdapter>> {
+        self.0.codex.clone()
+    }
+
+    /// Whether this daemon runs threads on `backend`.
+    fn has_backend(&self, backend: &str) -> bool {
+        match backend {
+            backends::CLAUDE => true,
+            backends::COPILOT => self.0.copilot.is_some(),
+            backends::CODEX => self.0.codex.is_some(),
+            _ => false,
+        }
+    }
+
     /// The adapter that runs threads of `backend`.
     fn agent(&self, backend: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
         match backend {
@@ -836,6 +867,10 @@ impl Daemon {
                 Some(c) => Ok(c.clone()),
                 None => anyhow::bail!("the GitHub Copilot backend is off in this burrowd"),
             },
+            backends::CODEX => match &self.0.codex {
+                Some(c) => Ok(c.clone()),
+                None => anyhow::bail!("the Codex backend is off in this burrowd"),
+            },
             other => anyhow::bail!("unknown backend {other}"),
         }
     }
@@ -843,7 +878,7 @@ impl Daemon {
     /// The backend new sessions get unless they ask for one.
     fn default_backend(&self) -> String {
         match self.setting(settings::DEFAULT_BACKEND).as_str() {
-            backends::COPILOT if self.0.copilot.is_some() => backends::COPILOT.into(),
+            b @ (backends::COPILOT | backends::CODEX) if self.has_backend(b) => b.into(),
             _ => backends::CLAUDE.into(),
         }
     }
@@ -948,6 +983,9 @@ impl Daemon {
         }
         if self.0.copilot.is_some() {
             features.push(proto::features::COPILOT.to_string());
+        }
+        if self.0.codex.is_some() {
+            features.push(proto::features::CODEX.to_string());
         }
         features
     }
@@ -1378,11 +1416,13 @@ impl Daemon {
             }
             None => self.default_backend(),
         };
-        let copilot = backend == backends::COPILOT;
-        if copilot && self.0.copilot.is_none() {
+        if !self.has_backend(&backend) {
             return Err(ApiError::new(
                 ErrorCode::Backend,
-                "the GitHub Copilot backend is off in this burrowd",
+                format!(
+                    "the {} backend is off in this burrowd",
+                    backends::label(&backend)
+                ),
             ));
         }
         let cwd_path = Path::new(cwd);
@@ -1397,19 +1437,12 @@ impl Daemon {
         let prompt = build_prompt(text, attachments).await?;
         let id = ulid::Ulid::new().to_string();
         let now = now_ms();
-        let model = self.option_or_setting(
-            model,
-            if copilot {
-                settings::COPILOT_DEFAULT_MODEL
-            } else {
-                settings::DEFAULT_MODEL
-            },
-        );
+        let model = self.option_or_setting(model, backends::model_setting(&backend));
         let t = Thread {
             id: id.clone(),
             backend: backend.clone(),
-            // Copilot assigns the id of a new session itself.
-            session_id: if copilot {
+            // Copilot and Codex assign the id of a new session themselves.
+            session_id: if backends::assigns_session_ids(&backend) {
                 String::new()
             } else {
                 uuid::Uuid::new_v4().to_string()
@@ -1433,7 +1466,7 @@ impl Daemon {
             pending: None,
             error: None,
             // A Claude Code mode.
-            ultracode: ultracode && !copilot,
+            ultracode: ultracode && backend == backends::CLAUDE,
             archived: false,
             queued: Vec::new(),
             tasks: Vec::new(),
@@ -1510,10 +1543,13 @@ impl Daemon {
         let t = self
             .thread(id)
             .ok_or_else(|| ApiError::not_found("thread"))?;
-        if t.backend != backends::CLAUDE {
+        if !backends::can_rewind(&t.backend) {
             return Err(ApiError::new(
                 ErrorCode::BadRequest,
-                "only Claude Code threads can be edited in place",
+                format!(
+                    "{} can't rewind a conversation, so its prompts can't be edited in place",
+                    backends::label(&t.backend)
+                ),
             ));
         }
         if text.trim().is_empty() {
@@ -2282,6 +2318,9 @@ impl Daemon {
         if let Some(h) = self.0.cfg.copilot.as_ref().and_then(|c| c.home.as_ref()) {
             args.extend(["--copilot-home".into(), h.display().to_string()]);
         }
+        if let Some(h) = self.0.cfg.codex.as_ref().and_then(|c| c.home.as_ref()) {
+            args.extend(["--codex-home".into(), h.display().to_string()]);
+        }
         let cfg = serde_json::json!({
             "mcpServers": { "burrow": { "type": "stdio", "command": cmd, "args": args } }
         });
@@ -2311,7 +2350,7 @@ impl Daemon {
             .agent(&t.backend)?
             .launch(Path::new(&t.cwd), launch, opts)
             .await?;
-        // An id the agent picked (a new Copilot session): known now, before
+        // An id the agent picked (a new Copilot or Codex session): known now, before
         // anything reads the thread's transcript or mirrors its session.
         if !live.session_id.is_empty() && live.session_id != t.session_id {
             self.update(id, |t| t.session_id = live.session_id.clone());
@@ -2384,14 +2423,17 @@ impl Daemon {
     }
 
     /// Sets the effort for a thread's next turns, like [`Self::set_model`].
-    /// Only Claude Code's levels are accepted: a live `claude` takes any
-    /// string silently.
+    /// Only the agent's own levels are accepted (`backends::efforts`): a
+    /// live `claude` takes any string silently.
     pub fn set_effort(&self, id: &str, effort: Option<String>) -> ApiResult<()> {
         let effort = effort
             .map(|e| e.trim().to_string())
             .filter(|e| !e.is_empty());
+        let backend = self.thread(id).map(|t| t.backend).unwrap_or_default();
         if let Some(e) = &effort
-            && !["low", "medium", "high", "xhigh", "max"].contains(&e.as_str())
+            && !backends::efforts(&backend)
+                .iter()
+                .any(|(v, _)| *v == e.as_str())
         {
             return Err(ApiError::new(
                 ErrorCode::BadRequest,
@@ -2609,13 +2651,10 @@ impl Daemon {
         if !is_auth_failure(message) {
             return message.to_string();
         }
-        let copilot = self
-            .thread(id)
-            .is_some_and(|t| t.backend == backends::COPILOT);
-        let hint = if copilot {
-            burrow_adapter::copilot::SIGN_IN_PROBLEM
-        } else {
-            burrow_adapter::claude::SIGN_IN_PROBLEM
+        let hint = match self.thread(id).map(|t| t.backend).as_deref() {
+            Some(backends::COPILOT) => burrow_adapter::copilot::SIGN_IN_PROBLEM,
+            Some(backends::CODEX) => burrow_adapter::codex::SIGN_IN_PROBLEM,
+            _ => burrow_adapter::claude::SIGN_IN_PROBLEM,
         }
         .to_string();
         {
@@ -2832,8 +2871,9 @@ impl Daemon {
                     }
                 };
                 if was_current && self.thread(id).is_some_and(|t| t.state.is_busy()) {
-                    let agent = match self.thread(id).map(|t| t.backend) {
-                        Some(b) if b == backends::COPILOT => "copilot",
+                    let agent = match self.thread(id).map(|t| t.backend).as_deref() {
+                        Some(backends::COPILOT) => "copilot",
+                        Some(backends::CODEX) => "codex",
                         _ => "claude",
                     };
                     let mut msg = format!("{agent} exited unexpectedly (code {code:?})");
@@ -3397,6 +3437,74 @@ impl Daemon {
         Ok(())
     }
 
+    /// Watches Codex's session store, as [`Self::start_watcher`] does Claude
+    /// Code's projects: a rollout written (or a new generation of one, after
+    /// a revert) refreshes the threads that show its session, and a new
+    /// rollout or a changed `session_index.jsonl` (thread names) schedules a
+    /// mirror sync.
+    fn start_codex_watcher(&self, c: &Arc<CodexAdapter>) -> anyhow::Result<()> {
+        use notify::event::{AccessKind, AccessMode, EventKind};
+        use notify::{RecursiveMode, Watcher};
+        let dir = c.sessions_dir();
+        if !dir.is_dir() {
+            anyhow::bail!("{} does not exist", dir.display());
+        }
+        let index = c.session_index_path();
+        let (tx, mut rx) = mpsc::unbounded_channel::<PathBuf>();
+        let index_w = index.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                let Ok(ev) = res else { return };
+                match ev.kind {
+                    EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
+                    EventKind::Access(_) => return,
+                    _ => {}
+                }
+                for p in ev.paths {
+                    let rollout = p
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("rollout-"));
+                    if rollout || p == index_w {
+                        let _ = tx.send(p);
+                    }
+                }
+            })?;
+        watcher.watch(&dir, RecursiveMode::Recursive)?;
+        if let Some(home) = index.parent() {
+            // Thread names: only that file of the folder matters.
+            let _ = watcher.watch(home, RecursiveMode::NonRecursive);
+        }
+        self.0.watchers.lock().unwrap().push(watcher);
+        let weak = Arc::downgrade(&self.0);
+        let c = c.clone();
+        tokio::spawn(async move {
+            while let Some(path) = rx.recv().await {
+                let Some(inner) = weak.upgrade() else { return };
+                let d = Daemon(inner);
+                if let Some(sid) = c.session_of_path(&path) {
+                    let ids: Vec<ThreadId> = {
+                        let st = d.0.st.lock().unwrap();
+                        st.threads
+                            .values()
+                            .filter(|t| t.backend == backends::CODEX && t.session_id == sid)
+                            .filter(|t| {
+                                !is_mirrored(t)
+                                    || st.views.contains_key(&t.id)
+                                    || st.opening.contains_key(&t.id)
+                            })
+                            .map(|t| t.id.clone())
+                            .collect()
+                    };
+                    for id in ids {
+                        d.schedule_refresh(&id);
+                    }
+                }
+                d.schedule_sync();
+            }
+        });
+        Ok(())
+    }
+
     // ------------------------------------------------------------ mirror
 
     fn mirroring(&self) -> bool {
@@ -3425,7 +3533,8 @@ impl Daemon {
         });
     }
 
-    /// Mirrors Claude Code's (and, with that backend on, Copilot's) session
+    /// Mirrors Claude Code's (and, with those backends on, Copilot's and
+    /// Codex's) session
     /// lists: every session with at least one prompt becomes a tree, and
     /// mirrored roots follow the agent's title (`/rename`, the desktop
     /// app's titles) and recency. Sessions Burrow started are already
@@ -3610,7 +3719,7 @@ impl Daemon {
         Ok(scan.await?)
     }
 
-    /// Scan both enabled backends while retaining Claude's persisted summary cache.
+    /// Scan every enabled backend while retaining Claude's persisted summary cache.
     async fn scan_backends(&self) -> anyhow::Result<Vec<(&'static str, SessionSummary)>> {
         let mut sessions: Vec<_> = self
             .scan_sessions()
@@ -3624,6 +3733,14 @@ impl Daemon {
                     .await?
                     .into_iter()
                     .map(|s| (backends::COPILOT, s)),
+            );
+        }
+        if let Some(codex) = self.0.codex.as_ref().map(|c| c.store()) {
+            sessions.extend(
+                tokio::task::spawn_blocking(move || codex.scan_sessions())
+                    .await?
+                    .into_iter()
+                    .map(|s| (backends::CODEX, s)),
             );
         }
         Ok(sessions)
@@ -4198,6 +4315,10 @@ mod tests {
             home: Some(tmp.path().join("copilot")),
             ..Default::default()
         });
+        cfg.codex = Some(CodexConfig {
+            home: Some(tmp.path().join("codex")),
+            ..Default::default()
+        });
         cfg.watch_sessions = false;
         let sid = "0d212036-3690-49d0-9bff-0be9a147847b";
         let cwd = "/work/project";
@@ -4217,12 +4338,29 @@ mod tests {
             "data": {"content": "Copilot prompt", "delivery": "idle"}
         });
         std::fs::write(dir.join("events.jsonl"), format!("{start}\n{prompt}\n")).unwrap();
+        let codex = CodexAdapter::new(cfg.codex.clone().unwrap());
+        let day = codex.sessions_dir().join("2026/12/02");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join(format!("rollout-2026-12-02T21-10-23-{sid}.jsonl")),
+            format!(
+                "{{\"timestamp\":\"2026-12-02T20:10:23.000Z\",\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid}\",\"cwd\":\"{cwd}\",\"history_mode\":\"paginated\"}}}}\n\
+                 {{\"timestamp\":\"2026-12-02T20:10:24.000Z\",\"ordinal\":1,\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t1\"}}}}\n\
+                 {{\"timestamp\":\"2026-12-02T20:10:25.000Z\",\"ordinal\":2,\"type\":\"event_msg\",\"payload\":{{\"type\":\"item_completed\",\"turn_id\":\"t1\",\"item\":{{\"type\":\"UserMessage\",\"id\":\"u1\",\"content\":[{{\"type\":\"text\",\"text\":\"Codex prompt\"}}]}}}}}}\n"
+            ),
+        )
+        .unwrap();
         let d = Daemon::start(cfg).await.unwrap();
         d.sync_sessions().await.unwrap();
         d.sync_sessions().await.unwrap();
 
         let threads = d.snapshot_threads();
-        assert_eq!(threads.len(), 2);
+        assert_eq!(threads.len(), 3);
+        let codex = threads
+            .iter()
+            .find(|t| t.backend == backends::CODEX)
+            .unwrap();
+        assert_eq!(codex.title.as_deref(), Some("Codex prompt"));
         let claude = threads
             .iter()
             .find(|t| t.backend == backends::CLAUDE)
@@ -4234,8 +4372,8 @@ mod tests {
         assert_ne!(claude.id, copilot.id);
         let projects = d.list_importable().await.unwrap();
         let sessions = &projects.iter().find(|p| p.cwd == cwd).unwrap().sessions;
-        assert_eq!(sessions.len(), 2);
-        for thread in [claude, copilot] {
+        assert_eq!(sessions.len(), 3);
+        for thread in [claude, copilot, codex] {
             let item = sessions
                 .iter()
                 .find(|s| s.backend == thread.backend)
@@ -4250,6 +4388,7 @@ mod tests {
             Some(SESSION_GONE)
         );
         assert_eq!(d.thread(&copilot.id).unwrap().state, ThreadState::Idle);
+        assert_eq!(d.thread(&codex.id).unwrap().state, ThreadState::Idle);
     }
 
     type Ws = tokio_tungstenite::WebSocketStream<
@@ -4531,6 +4670,14 @@ mod tests {
         let asked = d.default_permission_mode(Some("plan+manual".into()), backends::COPILOT);
         assert_eq!(asked.as_deref(), Some("plan+manual"));
         assert_eq!(d.default_permission_mode(None, backends::CLAUDE), None);
+        // Codex has a setting of its own, of one value.
+        assert_eq!(d.default_permission_mode(None, backends::CODEX), None);
+        set(&d, settings::CODEX_PERMISSION_MODE, "auto-review");
+        assert_eq!(
+            d.default_permission_mode(None, backends::CODEX).as_deref(),
+            Some("auto-review")
+        );
+        assert_eq!(copilot().as_deref(), Some("autopilot+inherit"));
         // What the six-way setting stored before the split.
         let tmp = tempfile::tempdir().unwrap();
         let d = quiet_daemon(tmp.path()).await;

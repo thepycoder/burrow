@@ -125,6 +125,46 @@ test("an edit rewrites in place unless a branch starts further down (view::edit_
   assert.deepEqual(editTarget("r", "p2"), { parent: "r", at: "a1" });
   snapshot([{ ...root, backend: "copilot" }, kid], ["edit_in_place"]);
   assert.deepEqual(editTarget("r", "p2"), { parent: "r", at: "a1" });
+  // Codex rewinds (`thread/revert`).
+  snapshot([{ ...root, backend: "codex" }, kid], ["edit_in_place"]);
+  assert.deepEqual(editTarget("r", "p2"), { inPlace: true });
+});
+
+test("Codex is a third agent: pill order, defaults, labels and modes (view::offered_backends)", async () => {
+  const m = await import("../model.js");
+  const snapshot = (features, settings = []) => apply({ type: "snapshot", threads: [], settings, features });
+  snapshot([], [["default_backend", "codex"]]);
+  assert.deepEqual(m.offeredBackends(), ["claude"]);
+  assert.equal(m.defaultBackend(), "claude", "only an agent the daemon offers");
+  assert.equal(m.nextBackend("claude"), "claude");
+  snapshot(["copilot", "codex"], [["default_backend", "codex"]]);
+  assert.equal(m.defaultBackend(), "codex");
+  assert.deepEqual(["claude", "copilot", "codex"].map(m.nextBackend), ["copilot", "codex", "claude"]);
+  snapshot(["codex"]);
+  assert.equal(m.nextBackend("claude"), "codex");
+  assert.equal(m.nextBackend("copilot"), "claude");
+  assert.equal(m.backendLabel("codex"), "Codex");
+  assert.equal(m.backendShortLabel("codex"), "Codex");
+  assert.equal(m.backendShortLabel("claude"), "Claude");
+  assert.equal(m.resumeCommand({ backend: "codex", session_id: "s1" }), "codex resume s1");
+  assert.equal(m.resumeCommand({ backend: "copilot", session_id: "s1" }), "copilot --resume s1");
+  assert.equal(m.modelSetting("codex"), "codex_default_model");
+  assert.equal(m.modelLabel("gpt-6-luna"), "GPT-6 Luna");
+  assert.equal(m.modelLabel("gpt-5.6-luna"), "GPT-5.6 Luna");
+  assert.deepEqual(m.codexGroups()[0][1][0], ["gpt-6.2-sol", "6.2 Sol", "GPT-6.2 Sol"]);
+  assert.equal(m.modelGroups("codex")[0][1].length, m.CODEX_MODELS.length);
+  assert.deepEqual(m.modelGroups("claude"), []);
+  // Codex's efforts go one beyond Claude Code's.
+  assert.deepEqual(m.effortsOf("codex").at(-1), ["ultra", "Ultra"]);
+  assert.ok(!m.effortsOf("claude").some(([e]) => e === "ultra"));
+  assert.equal(m.effortLabel("ultra"), "Ultra");
+  assert.deepEqual(
+    m.PERMISSION_MODES.codex.map(([v]) => v),
+    ["inherit", "read-only", "ask", "auto", "auto-review", "full-access"],
+  );
+  assert.equal(m.canRewind("codex"), true);
+  assert.equal(m.canRewind("copilot"), false);
+  snapshot([]);
 });
 
 test("a prompt the daemon queued leaves the end of the transcript for the queue", () => {

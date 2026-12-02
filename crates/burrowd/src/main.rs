@@ -46,6 +46,13 @@ enum Cmd {
         /// mirroring of ~/.copilot).
         #[arg(long)]
         no_copilot: bool,
+        /// `codex` binary (OpenAI Codex CLI). Default: `codex` on PATH.
+        #[arg(long, env = "BURROW_CODEX_BIN")]
+        codex_bin: Option<PathBuf>,
+        /// Turn the Codex backend off (no Codex sessions, no mirroring of
+        /// ~/.codex).
+        #[arg(long)]
+        no_codex: bool,
         /// Don't give sessions the burrow_tree MCP tools.
         #[arg(long)]
         no_mcp: bool,
@@ -68,13 +75,15 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Check the `claude` and `copilot` installations (version, flags,
-    /// sign-in) and dictation.
+    /// Check the `claude`, `copilot` and `codex` installations (version,
+    /// flags, sign-in) and dictation.
     Doctor {
         #[arg(long, env = "BURROW_CLAUDE_BIN")]
         claude_bin: Option<PathBuf>,
         #[arg(long, env = "BURROW_COPILOT_BIN")]
         copilot_bin: Option<PathBuf>,
+        #[arg(long, env = "BURROW_CODEX_BIN")]
+        codex_bin: Option<PathBuf>,
     },
     /// MCP server for one thread (spawned by the agent via its MCP config).
     Mcp {
@@ -84,6 +93,8 @@ enum Cmd {
         claude_config_dir: Option<PathBuf>,
         #[arg(long)]
         copilot_home: Option<PathBuf>,
+        #[arg(long)]
+        codex_home: Option<PathBuf>,
     },
 }
 
@@ -169,6 +180,8 @@ async fn run() -> anyhow::Result<()> {
         claude_bin: None,
         copilot_bin: None,
         no_copilot: false,
+        codex_bin: None,
+        no_codex: false,
         no_mcp: false,
         #[cfg(target_os = "linux")]
         tray: false,
@@ -178,11 +191,17 @@ async fn run() -> anyhow::Result<()> {
         thread,
         claude_config_dir,
         copilot_home,
+        codex_home,
     } = cmd
     {
         // stdout is the MCP channel: no logging there.
-        let server =
-            burrowd::mcp::McpServer::new(thread, &data_dir, claude_config_dir, copilot_home);
+        let server = burrowd::mcp::McpServer::new(
+            thread,
+            &data_dir,
+            claude_config_dir,
+            copilot_home,
+            codex_home,
+        );
         return server.run_stdio().await;
     }
 
@@ -201,6 +220,8 @@ async fn run() -> anyhow::Result<()> {
             claude_bin,
             copilot_bin,
             no_copilot,
+            codex_bin,
+            no_codex,
             no_mcp,
             #[cfg(target_os = "linux")]
             tray,
@@ -224,6 +245,15 @@ async fn run() -> anyhow::Result<()> {
                     c.bin = b;
                 }
                 cfg.copilot = Some(c);
+            }
+            let section = file.codex.clone().unwrap_or_default();
+            if !no_codex && section.enabled != Some(false) {
+                let mut c = burrow_adapter::codex::CodexConfig::default();
+                // The flag (or BURROW_CODEX_BIN), then config.toml, then PATH.
+                if let Some(b) = codex_bin.or(section.bin) {
+                    c.bin = b;
+                }
+                cfg.codex = Some(c);
             }
             if !no_mcp {
                 cfg.mcp_command = std::env::current_exe().ok();
@@ -288,6 +318,7 @@ async fn run() -> anyhow::Result<()> {
         Cmd::Doctor {
             claude_bin,
             copilot_bin,
+            codex_bin,
         } => {
             let mut cc = burrow_adapter::claude::ClaudeConfig::default();
             if let Some(b) = claude_bin {
@@ -342,6 +373,33 @@ async fn run() -> anyhow::Result<()> {
             println!("copilot sessions : {}", c.sessions_dir().display());
             for p in &cs.problems {
                 println!("copilot note   : {p}");
+            }
+            // Codex too.
+            let mut xc = burrow_adapter::codex::CodexConfig::default();
+            let section = config::load(&data_dir)
+                .ok()
+                .flatten()
+                .and_then(|f| f.codex)
+                .unwrap_or_default();
+            if let Some(b) = codex_bin.or(section.bin) {
+                xc.bin = b;
+            }
+            let x = burrow_adapter::codex::CodexAdapter::new(xc);
+            let xs = x.check().await;
+            println!(
+                "codex          : {} ({})",
+                xs.version.as_deref().unwrap_or("not found"),
+                x.cfg.bin.display()
+            );
+            println!(
+                "codex signed in: {}",
+                xs.logged_in
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            println!("codex sessions : {}", x.sessions_dir().display());
+            for p in &xs.problems {
+                println!("codex note     : {p}");
             }
             // Optional: never a problem, so it doesn't change the verdict.
             let file = config::load(&data_dir).unwrap_or_else(|e| {
