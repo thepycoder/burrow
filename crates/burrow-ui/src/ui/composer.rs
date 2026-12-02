@@ -1,8 +1,9 @@
 //! The composer: identical in every thread (SPEC §6.2 step 3), whether it
 //! sends a message, a branch's first question, a checkpoint branch's first
-//! message or a new session's first prompt. A rounded card: attach and the
-//! input on top (files can also be dropped anywhere over the conversation),
-//! then the model picker, Ultracode, Branch from here, Stop and Send.
+//! message or a new session's first prompt. A rounded card: attach, the
+//! input and the dictation mic on top (files can also be dropped anywhere
+//! over the conversation), then the model picker, Ultracode, Branch from
+//! here, Stop and Send.
 
 use burrow_client::view;
 use burrow_protocol::{ClientMsg, settings};
@@ -169,7 +170,7 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         (None, None, false) => "Reply\u{2026}",
     };
     // The paperclip sits in the input row, left of the text, where the eye
-    // already is when writing.
+    // already is when writing; the mic ends it, above Send.
     card = card.child(
         row()
             .w_full()
@@ -187,7 +188,8 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
                     .px(4.0)
                     .on_edit(|s: &mut State| &mut s.composer)
                     .on_submit(|s: &mut State, tx: &mut Tx| s.submit(tx)),
-            ),
+            )
+            .children(mic(s, &t)),
     );
 
     // Model, effort and ultracode: those of the composer's thread (a
@@ -302,11 +304,10 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         .items_center()
         .child(card);
     if !narrow {
-        c = c.child(
-            text("Enter to send \u{00b7} Shift+Enter for a new line \u{00b7} select any text to branch from it")
-                .font(ty::SMALL)
-                .color(t.text3),
-        );
+        let hint = recording_hint(s).unwrap_or_else(|| {
+            "Enter to send \u{00b7} Shift+Enter for a new line \u{00b7} select any text to branch from it".into()
+        });
+        c = c.child(text(hint).font(ty::SMALL).color(t.text3));
     }
     c
 }
@@ -333,6 +334,126 @@ fn attach_button(t: &th::Theme) -> Option<El> {
 /// The web build has no local paths to attach (phones will upload instead).
 #[cfg(target_arch = "wasm32")]
 fn attach_button(_t: &th::Theme) -> Option<El> {
+    None
+}
+
+/// The dictation mic at the end of the input row (`crate::dictation`).
+/// Recording, it turns accent and pulses beside the elapsed time and a
+/// cancel; while the daemon transcribes, "Transcribing…" takes the time's
+/// place and the mic rests.
+#[cfg(not(target_arch = "wasm32"))]
+fn mic(s: &State, t: &th::Theme) -> Option<El> {
+    use crate::dictation::{self, Dictation};
+    if !s.can_dictate() {
+        return None;
+    }
+    let shortcut = dictation::SHORTCUT.label();
+    let cancel = el()
+        .key("dictation-cancel")
+        .size(22.0, 22.0)
+        .radius(999.0)
+        .center()
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label("Cancel dictation")
+        .help("Cancel (Esc)")
+        .child(icon(&icons::CLOSE, 12.0).color(t.text_secondary))
+        .on_press(|s: &mut State| s.cancel_dictation());
+    let status = |key: &'static str| {
+        row()
+            .key(key)
+            .h(30.0)
+            .gap(6.0)
+            .pl(10.0)
+            .pr(4.0)
+            .radius(999.0)
+            .center_y()
+            .fill(t.raised)
+    };
+    let button = el()
+        .key("dictate")
+        .size(30.0, 30.0)
+        .radius(8.0)
+        .center()
+        .role("button");
+    let toggle = |s: &mut State, tx: &mut Tx| s.toggle_dictation(tx);
+    let (status, button) = match &s.dictation {
+        Dictation::Idle => (
+            None,
+            th::icon_button(&icons::MIC, "Dictate", "dictate", t)
+                .help(format!("Dictate ({shortcut})"))
+                .on_press_tx(toggle),
+        ),
+        Dictation::Recording { secs, .. } => (
+            Some(
+                status("dictation-timer")
+                    .child(
+                        super::dot(t.accent, 7.0)
+                            .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.35, 1.0)),
+                    )
+                    .child(
+                        text(dictation::clock_label(*secs))
+                            .font(ty::SMALL.features("'tnum' 1"))
+                            .color(t.text),
+                    )
+                    .child(cancel),
+            ),
+            button
+                .label("Stop and transcribe")
+                .help(format!("Stop and transcribe ({shortcut})"))
+                .fill(t.accent)
+                .hover_fill(t.accent_hover)
+                .cursor(Cursor::Pointer)
+                .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.82, 1.0))
+                .child(icon(&icons::MIC, 17.0).color(t.on_accent))
+                .on_press_tx(toggle),
+        ),
+        Dictation::Transcribing { .. } => (
+            Some(
+                status("dictation-busy")
+                    .children((0..3).map(|i| {
+                        super::dot(t.text3, 5.0).looping(rune::LoopSpec::opacity(
+                            1.2,
+                            i as f64 * 0.2,
+                            0.2,
+                            1.0,
+                        ))
+                    }))
+                    .child(
+                        text("Transcribing\u{2026}")
+                            .font(ty::SMALL)
+                            .color(t.text_secondary),
+                    )
+                    .child(cancel),
+            ),
+            button
+                .label("Transcribing")
+                .child(icon(&icons::MIC, 17.0).color(t.text3)),
+        ),
+    };
+    Some(row().gap(4.0).center_y().children(status).child(button))
+}
+
+/// While recording, the hint line says how to finish.
+#[cfg(not(target_arch = "wasm32"))]
+fn recording_hint(s: &State) -> Option<String> {
+    matches!(s.dictation, crate::dictation::Dictation::Recording { .. }).then(|| {
+        format!(
+            "Recording \u{00b7} the mic or {} to transcribe \u{00b7} Esc to cancel",
+            crate::dictation::SHORTCUT.label()
+        )
+    })
+}
+
+/// No recorder on the web build (the browser client records itself).
+#[cfg(target_arch = "wasm32")]
+fn mic(_s: &State, _t: &th::Theme) -> Option<El> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn recording_hint(_s: &State) -> Option<String> {
     None
 }
 

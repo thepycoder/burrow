@@ -13,6 +13,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod chime;
 pub mod demo;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dictation;
 mod ui;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -146,6 +148,13 @@ pub struct State {
     pub narrow: Cell<bool>,
     #[cfg(not(target_arch = "wasm32"))]
     pub chime: chime::Chime,
+    /// Dictation's recorder program, found at startup (`setup`); None hides
+    /// the mic.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub recorder: Option<dictation::Recorder>,
+    /// The mic button's phase.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub dictation: dictation::Dictation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +219,10 @@ impl Default for State {
             narrow: Cell::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             chime: chime::Chime::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            recorder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            dictation: dictation::Dictation::Idle,
         }
     }
 }
@@ -232,6 +245,13 @@ impl State {
             None => self.outbox.push(json),
         }
         req
+    }
+
+    /// The connection to burrowd dropped (it reconnects by itself).
+    pub fn disconnected(&mut self) {
+        self.model.disconnected();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.dictation_disconnected();
     }
 
     /// Attaches a connection; anything queued before goes out first.
@@ -372,6 +392,8 @@ impl State {
             }
             _ => {}
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.dictation_reply(&msg.event, tx);
         // A thread finishing while it's on screen has been seen.
         if let ServerEvent::ThreadUpdated { thread } = &msg.event
             && thread.unread
@@ -641,9 +663,12 @@ fn c_kind(model: &Model, id: &str) -> CueKind {
     }
 }
 
-/// Animation clock: pulses running highlights and ends flashes. Runs only
-/// while something on screen is animating.
+/// Animation clock: pulses running highlights, ends flashes and ticks the
+/// dictation timer. Runs only while something on screen is animating.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut changed = s.tick_dictation(now, tx);
+    #[cfg(target_arch = "wasm32")]
     let mut changed = false;
     if let Some((_, at)) = &s.flash {
         let age = rune::time::now().duration_since(*at);
@@ -679,10 +704,35 @@ fn demo_split_scene(s: &mut State) {
     s.split_parent = Some("root".into());
 }
 
+/// The composer while dictating (native; elsewhere the plain demo).
+fn demo_dictation_scene(s: &mut State) {
+    demo::load(s);
+    #[cfg(not(target_arch = "wasm32"))]
+    dictation::demo(s);
+}
+
+/// Startup work kept out of `State::default`, so headless tests start
+/// without it: finding a recorder for dictation (unless a scene set one).
+fn setup(s: &mut State, _wake: rune::Waker) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.recorder.is_none() {
+        s.recorder = dictation::Recorder::detect();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = s;
+}
+
 pub fn spec() -> AppSpec<State> {
     AppSpec {
-        scenes: &[("demo", demo_scene), ("demo-split", demo_split_scene)],
+        scenes: &[
+            ("demo", demo_scene),
+            ("demo-split", demo_split_scene),
+            ("demo-dictation", demo_dictation_scene),
+        ],
+        setup: Some(setup),
         poll: Some(poll),
+        #[cfg(not(target_arch = "wasm32"))]
+        on_key: Some(dictation::on_key),
         min_size: Some((360.0, 480.0)),
         families: ("Noto Sans, Inter", "ui-monospace"),
         ..AppSpec::new("Burrow", (1280.0, 800.0), State::default, view)

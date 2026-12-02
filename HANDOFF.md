@@ -1,4 +1,4 @@
-# Handoff: state of the build (2026-12-01, laptop session)
+# Handoff: state of the build (2026-12-02, laptop session)
 
 The first version (M0–M2, plus M3's MCP tools and web transport) is feature-complete on the desktop. A cloud session built the backend and a UI skeleton; a laptop session (with a screen and a Claude login) finished the UI, ran the M0 checks that needed hardware, and added checkpoint branches (SPEC D13, §6.2b). Read [SPEC.md](SPEC.md) first, then [M0-CHECKLIST.md](M0-CHECKLIST.md) for what is still open, and [docs/RUNE-NOTES.md](docs/RUNE-NOTES.md) when touching the UI.
 
@@ -9,6 +9,7 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 - **Mirroring Claude Code (new, D14).** Every Claude Code session shows in Burrow as a tree, grouped by project, and stays in sync (new sessions, titles, recency, and open transcripts live), so switching between Claude Code and Burrow is instant. On the laptop: 227 sessions (~700 MB) mirror in ~3 s on first start; the daemon stays at ~37 MB of memory.
 - **Look and feel (new).** A warm, layered theme (`ui/theme.rs`): darker sidebars, lighter cards and inputs, soft text tones, one orange accent from the app icon for primary actions. An icon set (`ui/icons.rs`), serif replies (setting), a Claude-style composer with attachments and a model picker, and tool calls folded into collapsible activity blocks.
 - **Checkpoint branches (new, D13).** Fork from the end of a turn without a highlight, keeping the parent as it is. This works in the protocol, store, daemon, debug client and UI.
+- **Voice dictation (new).** A mic in the desktop composer. The daemon sends the recording to an OpenAI-compatible speech-to-text API (OpenAI or Mistral by default). See "Dictation" below.
 - **M3:** the MCP tree tools are done. The web transport is written but not yet compiled for wasm: the laptop has no `wasm32` target (see M0-CHECKLIST 5b).
 - **M0:** checks 1–5 (desktop) and 6a passed on the laptop. 6b (whether Burrow sessions show in `claude --resume` and the desktop app) and 5b (phone) need you.
 
@@ -21,10 +22,10 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 | `burrow-protocol` | Wire types (SPEC §8), the colour palette and assignment rules (§6.4), and the fork-prompt format (§5.4). serde only, so it builds for wasm. | 11 |
 | `burrow-adapter` | `AgentAdapter` trait plus the Claude implementation: the `claude -p` stream-json driver (start, resume, fork, permissions over stdio, interrupt), a JSONL transcript parser, and the fork-point rules of §5.3. | 20 unit + 3 live |
 | `fake-claude` | Test double for the CLI, modelled on observed 2.1.333 behaviour. Prompt directives `[[long]] [[slow]] [[tool:CMD]] [[question]] [[thinking]] [[reply:…]] [[error]] [[crash]]`. | via others |
-| `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, `burrowd mcp`, `doctor`, `token --qr`. | 7 unit + 13 integration (+1 real-claude) |
+| `burrowd` | Daemon. SQLite tree store (with an idempotent migration), thread manager, WebSocket API, dictation (`src/dictation.rs`), `burrowd mcp`, `doctor`, `token --qr`. | 25 unit + 22 integration (+1 real-claude) |
 | `burrow-client` | UI-agnostic model and logic (details below). No I/O; builds for wasm. | 30 |
-| `burrow-debug` | Terminal client: `tree`, `new`, `send`, `show`, `fork`, `checkpoint`, `allow`/`deny`, `bring-back`, `import`, `watch`, … | manual e2e |
-| `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`; it also builds with Arch's system Rust 1.100). Native window, web transport (`src/web.rs`, wasm only), synthesized cue sound (`src/chime.rs`). | 1 unit + 14 headless |
+| `burrow-debug` | Terminal client: `tree`, `new`, `send`, `show`, `fork`, `checkpoint`, `allow`/`deny`, `bring-back`, `import`, `watch`, `upload`, `transcribe`, … | manual e2e |
+| `burrow-ui` | Rune app, in **its own workspace** (Rune pins Rust 1.99.1 and needs `[patch.crates-io]`; it also builds with Arch's system Rust 1.100). Native window, web transport (`src/web.rs`, wasm only), synthesized cue sound (`src/chime.rs`), dictation recorder (`src/dictation.rs`). | 5 unit + 36 headless |
 | `tools/mock-anthropic` | Messages API mock for driving the real `claude` without a login. | — |
 
 `burrow-client` covers:
@@ -39,7 +40,7 @@ The first version (M0–M2, plus M3's MCP tools and web transport) is feature-co
 cargo test
 ```
 
-Runs everything except the UI: 78 tests, about 10 s, using fake-claude. Two of them are the real-`claude` smoke tests, which skip unless `BURROW_REAL_CLAUDE` is set.
+Runs everything except the UI: about 115 tests, about 15 s, using fake-claude. Two of them are the real-`claude` smoke tests, which skip unless `BURROW_REAL_CLAUDE` is set.
 
 Cargo 1.9x moved test binaries out of `target/<profile>/deps/`; `burrow_adapter::testing::fake_claude_bin` now asks cargo for the fake-claude path (`--message-format=json`) instead of guessing it.
 
@@ -47,7 +48,7 @@ Cargo 1.9x moved test binaries out of `target/<profile>/deps/`; `burrow_adapter:
 cd crates/burrow-ui && cargo test
 ```
 
-Runs the headless Rune tests: selection → Fork, overlap flash, highlight click → open, checkpoint from the composer, checkpoint chips, the AskUserQuestion form, tree disclosure, the phone layout, and right-bar scroll sync. No GPU needed.
+Runs the headless Rune tests: selection → Fork, overlap flash, highlight click → open, checkpoint from the composer, checkpoint chips, the AskUserQuestion form, tree disclosure, the phone layout, right-bar scroll sync, and the dictation mic (with a fake recorder). No GPU needed.
 
 ```bash
 cargo clippy --workspace --all-targets
@@ -154,14 +155,18 @@ This uses your `claude` and `~/.claude`, and prints the token on first run. `bur
   - Every spawned `claude` gets `--add-dir <data_dir>/uploads`, so it reads uploads without a permission prompt. Folders older than 30 days are deleted at start.
   - `/ws` accepts messages up to about 46.7 MiB (`WS_MAX_MESSAGE`). A larger one closes the connection, so clients check `MAX_UPLOAD_BYTES` first.
 - **Watching.** The daemon watches `~/.claude/projects`, so sessions continued in `claude --resume` refresh live.
+- **Features.** `Snapshot.features` lists what this daemon offers: `upload` always, `dictation` when a speech-to-text provider was found at start. Clients hide the matching buttons otherwise.
+- **Slow requests** (`Upload`, `Transcribe`) run in their own task per connection and answer through it, so events keep flowing meanwhile.
+
+**Dictation.** `Transcribe { audio (base64), mime? }` → `Transcription { req, text }`, to the requester only. `src/dictation.rs` posts the audio to `<url>/audio/transcriptions` (OpenAI-compatible multipart, `response_format=json`, `language` from the `dictation_language` setting when set) with ureq + rustls in `spawn_blocking`; 60 s overall, 10 s to connect. At most `MAX_AUDIO_BYTES` (24 MiB). The provider comes from, per field, `[dictation]` in config.toml, then `BURROW_STT_URL` / `BURROW_STT_MODEL` / `BURROW_STT_API_KEY`, then `OPENAI_API_KEY` (gpt-4o-mini-transcribe) or `MISTRAL_API_KEY` (voxtral-mini-latest). Only `burrowd serve` reads the environment, so test daemons never pick up a developer's key. A key is never logged, and never sent over plain http to another machine. `burrowd doctor` prints the resolved provider. Measured: a 13 s clip took about 2 s with gpt-4o-mini-transcribe.
 
 ## Deviations from SPEC
 
 - `anchor.fork_at_uuid` is nullable (§4 says NOT NULL): it is null while a fork waits for its parent's turn.
 - `Thread` on the wire carries derived fields: `anchor`, `question`, `last_answer_line`, `pending`, `error`. They save the UI a transcript read for cards and rows.
 - Protocol additions:
-  - client: `CloseThread`, `SetTitle`, `Hello`, `SetModel`, `SetEffort`, `SetUltracode`, `Upload`;
-  - server: `MessagesAppended`, `TurnComplete`, `Importable`, `Settings`, `Ack`, `Uploaded`;
+  - client: `CloseThread`, `SetTitle`, `Hello`, `SetModel`, `SetEffort`, `SetUltracode`, `Upload`, `Transcribe`;
+  - server: `MessagesAppended`, `TurnComplete`, `Importable`, `Settings`, `Ack`, `Uploaded`, `Transcription`; `Snapshot.features`;
   - `Error` carries `code` and `thread`.
 - `seq` is per connection, not global. There is no replay in v1, so a global sequence bought nothing and was racy.
 - No `CLAUDE_CODE_ENTRYPOINT` is set by default; records say `sdk-cli`. Whether the sessions list in `claude --resume` is M0-CHECKLIST 6b. `BURROW_CLAUDE_ENTRYPOINT` overrides it.
@@ -207,6 +212,7 @@ Code: `crates/burrow-ui/src/` — `lib.rs` (state, navigation, cues, the animati
 - "Copy resume command" in the header copies `cd <cwd> && claude --resume <id>`, to continue the same session in a terminal.
 - Phone layout below 760 pt: no right bar, left bar as a drawer, highlights open children full screen [§6.10].
 - Error banner for daemon errors; failed turns show their error under the conversation.
+- Dictation mic at the end of the input row, shown when the daemon lists `dictation` and a recorder is found (`BURROW_RECORDER`, a command line with `{file}`, else pw-record, parecord or arecord, as 16 kHz mono WAV). Click or Ctrl+Shift+Space to start and stop, × or Escape to cancel, 2-minute cap. The words go in at the caret. Recordings go to a fresh 0600 file in `$XDG_RUNTIME_DIR` and are deleted after sending. Settings has a "Dictation language" row and the phone setup note. Screenshot scene: `demo-dictation`.
 
 **Bugs fixed on the way:** every scroll container was an `el()` (a row), so its child was stretched to the viewport height and the conversation could never scroll. Scroll containers are columns now.
 

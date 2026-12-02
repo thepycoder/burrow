@@ -13,10 +13,13 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use burrow_protocol::{ClientEnvelope, ErrorCode, MAX_UPLOAD_BYTES, ServerEvent, ServerMsg};
+use burrow_protocol::{
+    ClientEnvelope, ClientMsg, ErrorCode, MAX_UPLOAD_BYTES, ServerEvent, ServerMsg,
+};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::mpsc;
 
 use crate::core::Daemon;
 
@@ -87,6 +90,9 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
         seq += 1;
         serde_json::to_string(&ServerMsg { seq, event: ev }).map(|s| WsMessage::Text(s.into()))
     };
+    // Answers to slow requests (dictation, uploads), which run off this loop
+    // so events keep flowing meanwhile.
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<ServerEvent>();
     if let Ok(m) = frame(daemon.snapshot())
         && tx.send(m).await.is_err()
     {
@@ -128,6 +134,15 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
                 let parsed = serde_json::from_str::<ClientEnvelope>(text.as_str());
                 drop(text);
                 let replies = match parsed {
+                    Ok(env) if is_slow(&env.msg) => {
+                        let (d, direct) = (daemon.clone(), direct_tx.clone());
+                        tokio::spawn(async move {
+                            for ev in d.handle(env).await {
+                                let _ = direct.send(ev);
+                            }
+                        });
+                        continue;
+                    }
                     Ok(env) => daemon.handle(env).await,
                     Err(e) => vec![ServerEvent::Error {
                         req: None,
@@ -159,6 +174,12 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
                     }
                 }
             }
+            Some(ev) = direct_rx.recv() => {
+                match frame(ev) {
+                    Ok(m) => if tx.send(m).await.is_err() { break },
+                    Err(e) => tracing::error!("serialize: {e}"),
+                }
+            }
             ev = bus.recv() => {
                 let ev = match ev {
                     Ok(m) => m.event,
@@ -173,6 +194,13 @@ async fn connection(socket: WebSocket, daemon: Daemon) {
             }
         }
     }
+}
+
+/// Requests that may take seconds (a speech-to-text call, writing a large
+/// upload): handled in their own task, answered through the connection's
+/// direct channel.
+fn is_slow(msg: &ClientMsg) -> bool {
+    matches!(msg, ClientMsg::Transcribe { .. } | ClientMsg::Upload { .. })
 }
 
 /// Binds and serves until the future is dropped. Returns the bound address

@@ -32,7 +32,8 @@ fn main() {
     // Wayland app_id / X11 WM_CLASS: matches burrow.desktop, so the desktop
     // shows the launcher's name and icon for the window.
     rune::set_app_id("burrow");
-    let app = rune::App::new(burrow_ui::spec());
+    // A recording in progress stops with the app (and its file goes).
+    let app = rune::App::new(burrow_ui::spec()).on_quit(|s, _| s.cancel_dictation());
     let handle = app.handle();
     let app = if demo {
         app.init(|| {

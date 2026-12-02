@@ -32,16 +32,19 @@ pub fn spawn(addr: String, token: String, app: AppHandle<State>) {
         .spawn(move || {
             let mut backoff = Duration::from_millis(250);
             loop {
-                match run(&addr, &token, &app, &out_rx) {
-                    Ok(()) => backoff = Duration::from_millis(250),
-                    Err(e) => {
-                        let msg = format!("burrowd at {addr}: {e} — retrying");
-                        app.update(move |s, _| {
-                            s.model.disconnected();
-                            s.status = msg;
-                        });
+                let why = match run(&addr, &token, &app, &out_rx) {
+                    Ok(()) => {
+                        backoff = Duration::from_millis(250);
+                        None
                     }
-                }
+                    Err(e) => Some(format!("burrowd at {addr}: {e} — retrying")),
+                };
+                app.update(move |s, _| {
+                    s.disconnected();
+                    if let Some(why) = why {
+                        s.status = why;
+                    }
+                });
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(5));
             }

@@ -295,6 +295,16 @@ impl BringBackChip {
     }
 }
 
+// ---------------------------------------------------------------- features
+
+pub mod features {
+    //! Optional capabilities the daemon lists in `Snapshot::features`.
+    /// Speech to text is configured: offer a dictation button.
+    pub const DICTATION: &str = "dictation";
+    /// The daemon accepts `Upload`.
+    pub const UPLOAD: &str = "upload";
+}
+
 // ---------------------------------------------------------------- settings
 
 pub mod settings {
@@ -313,6 +323,8 @@ pub mod settings {
     pub const UI_FONT: &str = "ui_font"; // "noto" | "inter"
     /// Show every Claude Code session as a tree and keep them in sync.
     pub const MIRROR_SESSIONS: &str = "mirror_sessions"; // "true" | "false"
+    /// Language spoken when dictating: an ISO-639-1 code, "" = detect.
+    pub const DICTATION_LANGUAGE: &str = "dictation_language";
 
     pub fn defaults() -> Vec<(&'static str, &'static str)> {
         vec![
@@ -327,6 +339,7 @@ pub mod settings {
             (MIRROR_SESSIONS, "true"),
             (REPLY_FONT, "sans"),
             (UI_FONT, "noto"),
+            (DICTATION_LANGUAGE, ""),
         ]
     }
 }
@@ -494,6 +507,16 @@ pub enum ClientMsg {
         thread: ThreadId,
         on: bool,
     },
+    /// Speech to text for the composer's dictation button. `audio` is a
+    /// recording in standard base64 (WAV, WebM/Opus, Ogg, MP3, M4A, FLAC...),
+    /// at most [`MAX_AUDIO_BYTES`] decoded; `mime` is its type when the client
+    /// knows it. Answered with [`ServerEvent::Transcription`] (requester only).
+    /// Only offered when the Snapshot lists [`features::DICTATION`].
+    Transcribe {
+        audio: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
+    },
     /// Uploads a file (from a client that doesn't share the daemon's disk,
     /// e.g. a phone). `data` is the file's bytes in standard base64, at most
     /// [`MAX_UPLOAD_BYTES`] once decoded. The daemon stores it and answers with
@@ -505,6 +528,9 @@ pub enum ClientMsg {
         data: String,
     },
 }
+
+/// Largest recording [`ClientMsg::Transcribe`] accepts, in bytes (decoded).
+pub const MAX_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 
 /// Largest file [`ClientMsg::Upload`] accepts, in bytes (decoded). Clients
 /// check it before sending: the daemon answers a slightly larger file with
@@ -532,6 +558,9 @@ pub enum ServerEvent {
         threads: Vec<Thread>,
         active: Vec<ThreadId>,
         settings: Vec<(String, String)>,
+        /// Optional daemon capabilities, see [`features`].
+        #[serde(default)]
+        features: Vec<String>,
     },
     ThreadUpdated {
         thread: Thread,
@@ -585,6 +614,11 @@ pub enum ServerEvent {
     },
     Settings {
         settings: Vec<(String, String)>,
+    },
+    /// Answer to [`ClientMsg::Transcribe`]: the words, ready to insert.
+    Transcription {
+        req: Option<u64>,
+        text: String,
     },
     /// Answer to [`ClientMsg::Upload`]: where the daemon stored the file
     /// (an absolute path on the daemon's machine).

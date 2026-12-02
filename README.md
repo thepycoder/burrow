@@ -25,6 +25,19 @@ burrow --stop
 
 Its log is `~/.local/state/burrow/burrowd.log`. Run the install script again after pulling to update. `--uninstall` removes the binaries and the launcher but keeps your threads in `~/.local/share/burrow`.
 
+## Voice dictation
+
+The mic in the composer records speech and types the words at the caret. The daemon sends the recording to a speech-to-text API: OpenAI's `gpt-4o-mini-transcribe` when `OPENAI_API_KEY` is set in its environment, otherwise Mistral's `voxtral-mini-latest` with `MISTRAL_API_KEY`. When the launcher starts the daemon without those variables, put the provider in `~/.local/share/burrow/config.toml` instead:
+
+```toml
+[dictation]
+url = "https://api.mistral.ai/v1"  # any OpenAI-compatible base URL
+model = "voxtral-mini-latest"
+api_key = "..."                    # or api_key_env = "MISTRAL_API_KEY"
+```
+
+`burrowd doctor` shows which provider it found (never the key). Restart the daemon after changing it. On the desktop the mic needs `pw-record`, `parecord` or `arecord`; set `BURROW_RECORDER` (a command line with `{file}`) to use something else.
+
 ## Development
 
 Run the daemon, adapter, protocol and client-model tests (they use fake-claude):

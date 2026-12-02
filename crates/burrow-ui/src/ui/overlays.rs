@@ -550,6 +550,22 @@ fn settings_page(s: &State, dark: bool) -> El {
             dark,
         ))
         .child(setting_row(
+            "Dictation language",
+            "What you speak to the microphone button. Detect works for most; naming it helps short clips.",
+            &[
+                ("", "Detect"),
+                ("en", "English"),
+                ("nl", "Dutch"),
+                ("fr", "French"),
+                ("de", "German"),
+                ("es", "Spanish"),
+            ],
+            settings::DICTATION_LANGUAGE,
+            m.setting(settings::DICTATION_LANGUAGE),
+            dark,
+            narrow,
+        ))
+        .child(setting_row(
             "Stop idle Claude processes after",
             "They resume on the next message.",
             &[("60", "1 min"), ("300", "5 min"), ("900", "15 min"), ("3600", "1 h")],
@@ -559,7 +575,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             narrow,
         ))
         .child(
-            text("Phone: run `burrowd serve --listen <tailscale-ip>:7878 --web-root target/web` and `burrowd token --qr`, then open the address on the phone.")
+            text("Phone: burrowd serves the phone UI itself. Reach it over Tailscale with HTTPS (the microphone needs it): run `tailscale serve --bg 7878`, then `burrowd token --qr --host https://<machine>.<tailnet>.ts.net` and open the link on the phone.")
                 .font(ty::SMALL)
                 .color(t.text_secondary)
                 .wrap(),

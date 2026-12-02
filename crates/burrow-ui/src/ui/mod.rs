@@ -261,6 +261,12 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
         main = main.child(right::bar(s, cx, dark));
     }
     let mut root = el().key("root").w_full().h_full().child(main);
+    // Dictation's keys, even while typing in the composer (the window's
+    // `on_key` takes them when nothing has focus).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        root = root.on_key_preview(crate::dictation::on_key);
+    }
     if narrow && s.drawer {
         root = root.child(drawer(s, dark, touch));
     }

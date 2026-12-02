@@ -521,6 +521,7 @@ dependencies = [
 name = "burrow-ui"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "burrow-client",
  "burrow-protocol",
  "dirs",

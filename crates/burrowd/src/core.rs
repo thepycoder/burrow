@@ -23,6 +23,7 @@ use burrow_protocol::{
 };
 use tokio::sync::{broadcast, mpsc};
 
+use crate::dictation::{self, Dictation};
 use crate::store::Store;
 use crate::uploads::{self, UploadError};
 
@@ -47,6 +48,11 @@ pub struct DaemonConfig {
     pub mirror_sessions: bool,
     /// How often the idle reaper runs.
     pub reap_interval: Duration,
+    /// Speech-to-text API for `Transcribe`; `None` turns dictation off.
+    /// `burrowd serve` fills it from config.toml and the environment
+    /// (`dictation::from_env`); nothing else reads the environment, so tests
+    /// never pick up a developer's API keys.
+    pub dictation: Option<dictation::Provider>,
 }
 
 impl DaemonConfig {
@@ -58,6 +64,7 @@ impl DaemonConfig {
             watch_sessions: true,
             mirror_sessions: true,
             reap_interval: Duration::from_secs(15),
+            dictation: None,
         }
     }
 }
@@ -213,6 +220,8 @@ struct Inner {
     adapter: Arc<ClaudeAdapter>,
     /// Absolute `<data dir>/uploads`, readable by every session (`--add-dir`).
     uploads: PathBuf,
+    /// One client for every dictation, so its connection is reused.
+    dictation: Option<Arc<Dictation>>,
     store: Mutex<Store>,
     st: Mutex<State>,
     bus: broadcast::Sender<ServerMsg>,
@@ -327,10 +336,12 @@ impl Daemon {
         }
         let (bus, _) = broadcast::channel(4096);
         let adapter = Arc::new(ClaudeAdapter::new(cfg.claude.clone()));
+        let dictation = cfg.dictation.clone().map(|p| Arc::new(Dictation::new(p)));
         let d = Daemon(Arc::new(Inner {
             cfg,
             adapter,
             uploads,
+            dictation,
             store: Mutex::new(store),
             st: Mutex::new(State {
                 threads: threads.into_iter().map(|t| (t.id.clone(), t)).collect(),
@@ -438,7 +449,38 @@ impl Daemon {
             threads,
             active,
             settings: self.0.store.lock().unwrap().settings().unwrap_or_default(),
+            features: self.features(),
         }
+    }
+
+    /// Optional capabilities clients may offer (`burrow_protocol::features`).
+    fn features(&self) -> Vec<String> {
+        let mut features = vec![proto::features::UPLOAD.to_string()];
+        if self.0.dictation.is_some() {
+            features.push(proto::features::DICTATION.to_string());
+        }
+        features
+    }
+
+    /// Speech to text for the dictation button: `audio` is a base64
+    /// recording, sent to the configured API in the `dictation_language`
+    /// setting's language. Decoding and the call (up to a minute) run off the
+    /// async executor.
+    pub async fn transcribe(&self, audio: String, mime: Option<String>) -> ApiResult<String> {
+        let stt = self.0.dictation.clone().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::Backend,
+                "dictation is not set up on this daemon (see `burrowd doctor`)",
+            )
+        })?;
+        let language = self.setting(settings::DICTATION_LANGUAGE);
+        tokio::task::spawn_blocking(move || stt.transcribe(audio, mime.as_deref(), &language))
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("dictation: {e}")))?
+            .map_err(|e| match e {
+                dictation::Failure::BadRequest(m) => ApiError::new(ErrorCode::BadRequest, m),
+                dictation::Failure::Backend(m) => ApiError::new(ErrorCode::Backend, m),
+            })
     }
 
     /// Mutates a thread, persists it, broadcasts `ThreadUpdated`.
@@ -557,6 +599,10 @@ impl Daemon {
                 self.set_ultracode(&thread, on).map(|_| vec![ack(None)])
             }
             ClientMsg::BringBack { thread } => self.bring_back(&thread).map(|_| vec![ack(None)]),
+            ClientMsg::Transcribe { audio, mime } => self
+                .transcribe(audio, mime)
+                .await
+                .map(|text| vec![ServerEvent::Transcription { req, text }]),
             ClientMsg::Upload { name, data } => self.upload(&name, data).await.map(|path| {
                 vec![ServerEvent::Uploaded {
                     req,

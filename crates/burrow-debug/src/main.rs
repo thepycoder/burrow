@@ -7,6 +7,7 @@
 //!   burrow-debug send <thread> "follow-up"
 //!   burrow-debug ultracode <thread> on               # ultracode for its next turns
 //!   burrow-debug upload ./photo.jpg                  # prints the path the daemon stored
+//!   burrow-debug transcribe ./note.wav               # dictation: prints the words
 //!   burrow-debug watch                               # every event, one per line
 //!
 //! The token is read from `<data dir>/config.toml` unless `--token` is given.
@@ -17,7 +18,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use burrow_client::{Model, Requests, selection, view};
-use burrow_protocol::{ClientMsg, MAX_UPLOAD_BYTES, MessageKind, Role, ServerEvent, ServerMsg};
+use burrow_protocol::{
+    ClientMsg, MAX_AUDIO_BYTES, MAX_UPLOAD_BYTES, MessageKind, Role, ServerEvent, ServerMsg,
+    features,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as Ws;
@@ -113,6 +117,14 @@ enum Cmd {
     Upload {
         file: PathBuf,
     },
+    /// Transcribe a recording with the daemon's dictation; prints the words,
+    /// and how long it took on stderr.
+    Transcribe {
+        file: PathBuf,
+        /// MIME type, e.g. audio/webm (default: the daemon reads the bytes).
+        #[arg(long)]
+        mime: Option<String>,
+    },
     Importable,
     Import {
         session_id: String,
@@ -187,7 +199,8 @@ impl Conn {
                     )
                 }
                 ev @ (ServerEvent::Ack { req: Some(r), .. }
-                | ServerEvent::Uploaded { req: Some(r), .. })
+                | ServerEvent::Uploaded { req: Some(r), .. }
+                | ServerEvent::Transcription { req: Some(r), .. })
                     if r == req =>
                 {
                     return Ok(ev);
@@ -549,6 +562,28 @@ async fn main() -> Result<()> {
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
             match c.call(ClientMsg::Upload { name, data }).await? {
                 ServerEvent::Uploaded { path, .. } => println!("{path}"),
+                other => bail!("unexpected answer: {other:?}"),
+            }
+        }
+        Cmd::Transcribe { file, mime } => {
+            if !c.model.has_feature(features::DICTATION) {
+                bail!("dictation is off on this daemon (see `burrowd doctor`)");
+            }
+            let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+            if bytes.len() > MAX_AUDIO_BYTES {
+                bail!(
+                    "{} is larger than the {} MiB the daemon accepts",
+                    file.display(),
+                    MAX_AUDIO_BYTES / (1024 * 1024)
+                );
+            }
+            let audio = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let started = std::time::Instant::now();
+            match c.call(ClientMsg::Transcribe { audio, mime }).await? {
+                ServerEvent::Transcription { text, .. } => {
+                    println!("{text}");
+                    eprintln!("({:.2} s)", started.elapsed().as_secs_f64());
+                }
                 other => bail!("unexpected answer: {other:?}"),
             }
         }

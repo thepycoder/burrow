@@ -84,7 +84,7 @@ fn open(app: AppHandle<State>, backoff_ms: i32) {
             format!("disconnected from burrowd ({}) — retrying", e.code())
         };
         a.update(move |s, _| {
-            s.model.disconnected();
+            s.disconnected();
             s.out = None;
             s.status = reason;
         });

@@ -194,6 +194,10 @@ pub fn load(s: &mut State) {
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect(),
+        features: vec![
+            burrow_protocol::features::UPLOAD.into(),
+            burrow_protocol::features::DICTATION.into(),
+        ],
     };
     s.model.apply_event(&snapshot);
     s.model.apply_event(&ServerEvent::Transcript {

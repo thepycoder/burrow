@@ -809,3 +809,345 @@ fn a_pending_branch_shows_its_parents_options() {
         })
     );
 }
+
+// ---------------------------------------------------------------- dictation
+
+use burrow_ui::dictation::{Dictation, Recorder};
+
+/// A 16 kHz mono WAV of `samples` silent samples.
+fn wav(samples: u32) -> Vec<u8> {
+    let data = samples * 2;
+    let mut v = b"RIFF".to_vec();
+    v.extend((36 + data).to_le_bytes());
+    v.extend(b"WAVEfmt ");
+    v.extend(16u32.to_le_bytes());
+    v.extend(1u16.to_le_bytes()); // PCM
+    v.extend(1u16.to_le_bytes()); // mono
+    v.extend(16_000u32.to_le_bytes());
+    v.extend(32_000u32.to_le_bytes());
+    v.extend(2u16.to_le_bytes());
+    v.extend(16u16.to_le_bytes());
+    v.extend(b"data");
+    v.extend(data.to_le_bytes());
+    v.resize(44 + data as usize, 0);
+    v
+}
+
+/// A stand-in for pw-record, as a `BURROW_RECORDER` template: writes a
+/// short WAV into `{file}`, then records until interrupted. Returns the
+/// recorder and the WAV it writes.
+fn fake_recorder(name: &str) -> (Recorder, Vec<u8>) {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("recorder-{name}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let audio = wav(1600);
+    std::fs::write(dir.join("fixture.wav"), &audio).unwrap();
+    std::fs::write(
+        dir.join("rec.sh"),
+        "cp \"$(dirname \"$0\")/fixture.wav\" \"$1\"\nexec sleep 30\n",
+    )
+    .unwrap();
+    let template = format!("sh {} {{file}}", dir.join("rec.sh").display());
+    (Recorder::from_template(&template).unwrap(), audio)
+}
+
+/// The demo with a recorder installed (the daemon offers dictation).
+fn dictation_runtime(name: &str) -> (Runtime<State>, Vec<u8>) {
+    let mut rt = runtime();
+    let (recorder, audio) = fake_recorder(name);
+    rt.update(move |s, _| s.recorder = Some(recorder));
+    rt.frame(1.0 / 60.0);
+    (rt, audio)
+}
+
+/// The recording's file, once the recorder has written `len` bytes to it.
+fn recorded(rt: &Runtime<State>, len: usize) -> std::path::PathBuf {
+    let Dictation::Recording { path, .. } = &rt.state.dictation else {
+        panic!("not recording: {:?}", rt.state.dictation);
+    };
+    for _ in 0..300 {
+        if std::fs::metadata(path).is_ok_and(|m| m.len() == len as u64) {
+            return path.clone();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the recorder wrote nothing to {path:?}");
+}
+
+/// Records with the fake recorder and stops: returns the Transcribe's req.
+fn dictate(rt: &mut Runtime<State>, audio: &[u8]) -> u64 {
+    click(rt, "dictate");
+    assert!(rt.find("dictation-timer").is_some(), "elapsed time shown");
+    let path = recorded(rt, audio.len());
+    click(rt, "dictate");
+    assert!(!path.exists(), "the recording's file is deleted");
+    match &rt.state.dictation {
+        Dictation::Transcribing { req, .. } => *req,
+        other => panic!("expected to be transcribing, got {other:?}"),
+    }
+}
+
+fn server(rt: &mut Runtime<State>, event: burrow_protocol::ServerEvent) {
+    let msg = burrow_protocol::ServerMsg { seq: 99, event };
+    rt.update(move |s, tx| s.apply(&msg, tx));
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn the_mic_needs_the_feature_and_a_recorder() {
+    let mut rt = runtime();
+    assert!(rt.find("dictate").is_none(), "no recorder: no mic");
+    let (recorder, _) = fake_recorder("feature");
+    rt.update(move |s, _| s.recorder = Some(recorder));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("dictate").is_some());
+    rt.update(|s, _| s.model.features.clear());
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("dictate").is_none(),
+        "the daemon doesn't transcribe"
+    );
+}
+
+#[test]
+fn stopping_a_recording_sends_it_to_transcribe() {
+    use base64::Engine;
+    let (mut rt, audio) = dictation_runtime("send");
+    dictate(&mut rt, &audio);
+    match sent(&rt).last() {
+        Some(ClientMsg::Transcribe { audio: b64, mime }) => {
+            assert_eq!(mime.as_deref(), Some("audio/wav"));
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap();
+            assert_eq!(bytes, audio, "the recorder's WAV, as written");
+        }
+        other => panic!("expected a Transcribe, got {other:?}"),
+    }
+    assert!(rt.find("dictation-busy").is_some(), "Transcribing… shown");
+    assert!(rt.find("dictation-timer").is_none());
+}
+
+#[test]
+fn a_transcription_is_typed_at_the_caret() {
+    let (mut rt, audio) = dictation_runtime("insert");
+    rt.update(|s, _| {
+        s.composer = rune::TextEdit::new("Rename it");
+        s.composer.set_caret("Rename".len());
+    });
+    let req = dictate(&mut rt, &audio);
+    // A stale answer (a cancelled request) changes nothing.
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcription {
+            req: Some(req + 100),
+            text: "stale words".into(),
+        },
+    );
+    assert_eq!(rt.state.composer.text, "Rename it");
+    assert!(matches!(rt.state.dictation, Dictation::Transcribing { .. }));
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcription {
+            req: Some(req),
+            text: " the parser module ".into(),
+        },
+    );
+    assert_eq!(rt.state.composer.text, "Rename the parser module it");
+    assert!(matches!(rt.state.dictation, Dictation::Idle));
+    assert!(rt.find("dictation-busy").is_none());
+    assert!(rt.find("dictate").is_some());
+}
+
+#[test]
+fn an_error_ends_the_transcription() {
+    let (mut rt, audio) = dictation_runtime("error");
+    let req = dictate(&mut rt, &audio);
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Error {
+            req: Some(req),
+            code: burrow_protocol::ErrorCode::Backend,
+            message: "dictation is not set up on this daemon".into(),
+            thread: None,
+        },
+    );
+    assert!(matches!(rt.state.dictation, Dictation::Idle));
+    assert!(rt.find("error-banner").is_some(), "the banner says why");
+}
+
+/// What the daemon sends first on every connection, and again when a
+/// client fell behind.
+fn snapshot(rt: &Runtime<State>) -> burrow_protocol::ServerEvent {
+    burrow_protocol::ServerEvent::Snapshot {
+        protocol: burrow_protocol::PROTOCOL_VERSION,
+        threads: rt.state.model.threads.values().cloned().collect(),
+        active: vec![],
+        settings: rt.state.model.settings.clone(),
+        features: rt.state.model.features.clone(),
+    }
+}
+
+#[test]
+fn only_a_dropped_connection_that_carried_it_ends_a_transcription() {
+    let (mut rt, audio) = dictation_runtime("reconnect");
+    // A resync Snapshot on the same connection: the answer still comes.
+    dictate(&mut rt, &audio);
+    let resync = snapshot(&rt);
+    server(&mut rt, resync);
+    assert!(matches!(rt.state.dictation, Dictation::Transcribing { .. }));
+    // The connection it went out on drops: nothing will answer.
+    rt.update(|s, _| s.disconnected());
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.dictation, Dictation::Idle));
+    assert!(rt.find("error-banner").is_some(), "the banner says why");
+
+    // Stopped while disconnected: it waits in the outbox through failed
+    // reconnects, goes out first on the next connection, and is answered.
+    rt.update(|s, _| s.composer = rune::TextEdit::new(""));
+    let req = dictate(&mut rt, &audio);
+    rt.update(|s, _| s.disconnected());
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.dictation, Dictation::Transcribing { .. }));
+    let reconnected = snapshot(&rt);
+    server(&mut rt, reconnected);
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcription {
+            req: Some(req),
+            text: "queued words".into(),
+        },
+    );
+    assert_eq!(rt.state.composer.text, "queued words");
+    assert!(matches!(rt.state.dictation, Dictation::Idle));
+}
+
+#[test]
+fn cancelling_a_recording_sends_nothing() {
+    let (mut rt, audio) = dictation_runtime("cancel");
+    let before = sent(&rt).len();
+    click(&mut rt, "dictate");
+    let path = recorded(&rt, audio.len());
+    click(&mut rt, "dictation-cancel");
+    assert!(matches!(rt.state.dictation, Dictation::Idle));
+    assert!(!path.exists(), "the recording is deleted");
+    // The shortcut starts one while typing; Escape drops it.
+    click(&mut rt, "composer-input");
+    let shortcut = rune::KeyEvent {
+        key: rune::Key::Text(" ".into()),
+        mods: rune::Mods {
+            shift: true,
+            cmd: true,
+            ctrl: true,
+            ..Default::default()
+        },
+    };
+    rt.key(shortcut);
+    rt.frame(1.0 / 60.0);
+    let path = recorded(&rt, audio.len());
+    assert_eq!(rt.state.composer.text, "", "the shortcut types nothing");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.dictation, Dictation::Idle));
+    assert!(!path.exists());
+    assert_eq!(sent(&rt).len(), before, "nothing was sent");
+}
+
+#[test]
+fn settings_offer_the_dictation_language() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    click(&mut rt, "settings");
+    let modal = rt.presented("modal").unwrap().0;
+    rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -5000.0);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(chosen(&rt, "set-dictation_language-"), "Detect by default");
+    click(&mut rt, "set-dictation_language-nl");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetSetting {
+            key: "dictation_language".into(),
+            value: "nl".into()
+        })
+    );
+}
+
+#[test]
+fn a_recording_shows_its_time_and_stops_at_two_minutes() {
+    // The app as it runs: its poll keeps the time, its setup keeps this recorder.
+    let (recorder, audio) = fake_recorder("timer");
+    let mut rt = rune::App::new(burrow_ui::spec())
+        .init(move || {
+            let mut s = State::default();
+            demo::load(&mut s);
+            s.recorder = Some(recorder);
+            s
+        })
+        .headless_runtime(
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+    rt.frame(0.0);
+    click(&mut rt, "dictate");
+    recorded(&rt, audio.len());
+    for _ in 0..5 {
+        rt.frame(1.0);
+    }
+    text_rect(&rt, "0:05");
+    // Nearly two minutes in.
+    rt.update(|s, _| {
+        if let Dictation::Recording { since, .. } = &mut s.dictation {
+            *since -= 114.0;
+        }
+    });
+    for _ in 0..2 {
+        rt.frame(1.0);
+    }
+    assert!(
+        matches!(rt.state.dictation, Dictation::Transcribing { .. }),
+        "sent at the cap: {:?}",
+        rt.state.dictation
+    );
+    assert!(matches!(
+        sent(&rt).last(),
+        Some(ClientMsg::Transcribe { .. })
+    ));
+}
+
+#[test]
+fn the_recording_controls_fit_on_a_phone() {
+    let mut rt = runtime_sized((360.0, 800.0));
+    let (recorder, audio) = fake_recorder("phone");
+    rt.update(move |s, _| s.recorder = Some(recorder));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "dictate");
+    recorded(&rt, audio.len());
+    // Let the row's layout motion settle.
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let card = rt.presented("composer-card").unwrap().0;
+    for key in [
+        "attach",
+        "composer-input",
+        "dictation-timer",
+        "dictation-cancel",
+        "dictate",
+        "send",
+    ] {
+        let (r, _) = rt.presented(key).unwrap_or_else(|| panic!("no {key}"));
+        assert!(
+            r[0] >= card[0] && r[0] + r[2] <= card[0] + card[2] + 0.5,
+            "{key} {r:?} inside the composer {card:?}"
+        );
+    }
+    let input = rt.presented("composer-input").unwrap().0;
+    assert!(input[2] > 100.0, "room left to read the draft: {input:?}");
+    rt.update(|s, _| s.cancel_dictation());
+}

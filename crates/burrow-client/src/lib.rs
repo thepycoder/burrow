@@ -92,6 +92,8 @@ pub struct Model {
     pub last_seq: u64,
     pub protocol: u32,
     pub connected: bool,
+    /// Optional daemon capabilities from the Snapshot (`burrow_protocol::features`).
+    pub features: Vec<String>,
 }
 
 impl Model {
@@ -101,6 +103,11 @@ impl Model {
 
     pub fn thread(&self, id: &str) -> Option<&Thread> {
         self.threads.get(id)
+    }
+
+    /// Whether the daemon offers an optional capability (`burrow_protocol::features`).
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
     }
 
     pub fn transcript(&self, id: &str) -> Option<&Transcript> {
@@ -163,9 +170,11 @@ impl Model {
                 protocol,
                 threads,
                 settings,
+                features,
                 ..
             } => {
                 self.protocol = *protocol;
+                self.features = features.clone();
                 self.connected = true;
                 self.threads = threads.iter().map(|t| (t.id.clone(), t.clone())).collect();
                 self.settings = settings.clone();
@@ -238,7 +247,8 @@ impl Model {
             }
             ServerEvent::PermissionRequest { .. }
             | ServerEvent::ToolEvent { .. }
-            | ServerEvent::Uploaded { .. } => {}
+            | ServerEvent::Uploaded { .. }
+            | ServerEvent::Transcription { .. } => {}
             ServerEvent::BringBackReady { parent, chip } => {
                 self.chips
                     .entry(parent.clone())

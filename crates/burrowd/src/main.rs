@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use burrow_adapter::AgentAdapter;
-use burrowd::config;
 use burrowd::{Daemon, DaemonConfig};
+use burrowd::{config, dictation};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -50,7 +50,7 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Check the `claude` installation (version, flags, sign-in).
+    /// Check the `claude` installation (version, flags, sign-in) and dictation.
     Doctor {
         #[arg(long, env = "BURROW_CLAUDE_BIN")]
         claude_bin: Option<PathBuf>,
@@ -118,6 +118,9 @@ async fn main() -> anyhow::Result<()> {
             if !no_mcp {
                 cfg.mcp_command = std::env::current_exe().ok();
             }
+            let stt = dictation::from_env(file.dictation.as_ref());
+            tracing::info!("dictation: {}", dictation::describe(&stt));
+            cfg.dictation = stt.ok();
             let daemon = Daemon::start(cfg).await?;
             let status = daemon.adapter().check().await;
             for p in &status.problems {
@@ -183,6 +186,13 @@ async fn main() -> anyhow::Result<()> {
                     .unwrap_or_else(|| "unknown".into())
             );
             println!("sessions dir   : {}", a.projects_dir().display());
+            // Optional: never a problem, so it doesn't change the verdict.
+            let file = config::load(&data_dir).unwrap_or_else(|e| {
+                println!("config.toml    : {e:#}");
+                None
+            });
+            let stt = dictation::from_env(file.as_ref().and_then(|f| f.dictation.as_ref()));
+            println!("dictation      : {}", dictation::describe(&stt));
             if st.is_ok() {
                 println!("\nOK");
                 Ok(())
