@@ -55,9 +55,10 @@ pub enum Open {
 pub struct SessionOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Copilot's `allow_all` (approve every tool, path and URL request);
+    /// Copilot's `allow_all`: `off` (Manual: ask), `auto` (Assisted: an
+    /// LLM review approves what it judges safe) or `on` (Allow all);
     /// `None` leaves it as the session or Copilot's settings have it.
-    pub allow_all: Option<bool>,
+    pub allow_all: Option<&'static str>,
     /// The session mode ([`MODE_AGENT`], [`MODE_PLAN`], [`MODE_AUTOPILOT`]);
     /// `None` leaves it.
     pub mode: Option<String>,
@@ -883,12 +884,14 @@ async fn handshake(
         set.push(("reasoning_effort", e.clone()));
     }
     // A loaded session keeps its allow-all and mode: a thread's permission
-    // mode sets them, and only "Copilot's default" leaves them.
-    if let Some(on) = options.allow_all {
-        set.push(("allow_all", if on { "on" } else { "off" }.to_string()));
-    }
+    // mode sets them, and only "Copilot's default" leaves them. The mode
+    // first: switching to Autopilot turns allow-all on, and back to Agent
+    // off, so an explicit allow-all has to come after it.
     if let Some(mode) = &options.mode {
         set.push(("mode", mode.clone()));
+    }
+    if let Some(value) = options.allow_all {
+        set.push(("allow_all", value.to_string()));
     }
     for (config_id, value) in set {
         let params = json!({"sessionId": session_id, "configId": config_id, "value": value});

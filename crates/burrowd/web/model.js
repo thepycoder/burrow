@@ -587,12 +587,16 @@ export const PERMISSION_MODES = {
   copilot: [
     ["inherit", "Copilot's default"],
     ["manual", "Ask"],
-    ["accept-edits", "Accept edits"],
+    ["assisted", "Assisted"],
     ["allow-all", "Allow all"],
-    ["plan", "Plan"],
-    ["autopilot", "Autopilot"],
   ],
 };
+/** Copilot's agent modes, [value, label] (backends::COPILOT_AGENT_MODES). */
+export const COPILOT_AGENT_MODES = [
+  ["agent", "Interactive"],
+  ["plan", "Plan"],
+  ["autopilot", "Autopilot"],
+];
 /** The command that continues a session in a terminal. */
 export const resumeCommand = (t) => `${t.backend === "copilot" ? "copilot" : "claude"} --resume ${t.session_id}`;
 

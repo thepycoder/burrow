@@ -1186,10 +1186,14 @@ impl Daemon {
     }
 
     /// A new session's permission mode: the one asked for, else `backend`'s
-    /// setting (`inherit`: the agent's own default, no mode).
+    /// setting (`inherit`: the agent's own default, no mode). Copilot's also
+    /// holds its agent mode setting (`backends::copilot_mode`).
     fn default_permission_mode(&self, requested: Option<String>, backend: &str) -> Option<String> {
         requested.filter(|m| !m.is_empty()).or_else(|| {
-            let d = self.setting(backends::permission_setting(backend));
+            let mut d = self.setting(backends::permission_setting(backend));
+            if backend == backends::COPILOT {
+                d = backends::copilot_mode(&self.setting(settings::COPILOT_AGENT_MODE), &d);
+            }
             (!d.is_empty() && d != "inherit").then_some(d)
         })
     }
@@ -4146,6 +4150,47 @@ mod tests {
         }
         done.store(true, Ordering::Relaxed);
         busy.join().unwrap();
+    }
+
+    /// A new Copilot session runs in the agent mode and with the
+    /// permissions of their two settings; an older single setting still
+    /// means what it did.
+    #[tokio::test]
+    async fn copilot_sessions_get_both_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = quiet_daemon(tmp.path()).await;
+        // As SetSetting does, without the clients.
+        fn set(d: &Daemon, key: &str, value: &str) {
+            let all = {
+                let store = d.0.store.lock().unwrap();
+                store.set_setting(key, value).unwrap();
+                store.settings().unwrap()
+            };
+            d.0.st.lock().unwrap().settings = all;
+        }
+        let copilot = || d.default_permission_mode(None, backends::COPILOT);
+        assert_eq!(copilot(), None, "Copilot's default");
+        set(&d, settings::COPILOT_PERMISSION_MODE, "assisted");
+        assert_eq!(copilot().as_deref(), Some("assisted"));
+        set(&d, settings::COPILOT_AGENT_MODE, "autopilot");
+        assert_eq!(copilot().as_deref(), Some("autopilot+assisted"));
+        set(&d, settings::COPILOT_PERMISSION_MODE, "inherit");
+        assert_eq!(copilot().as_deref(), Some("autopilot+inherit"));
+        // Asked for, it wins; Claude's setting is apart.
+        let asked = d.default_permission_mode(Some("plan+manual".into()), backends::COPILOT);
+        assert_eq!(asked.as_deref(), Some("plan+manual"));
+        assert_eq!(d.default_permission_mode(None, backends::CLAUDE), None);
+        // What the six-way setting stored before the split.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = quiet_daemon(tmp.path()).await;
+        set(&d, settings::COPILOT_PERMISSION_MODE, "plan");
+        assert_eq!(d.setting(settings::COPILOT_AGENT_MODE), "plan");
+        assert_eq!(d.setting(settings::COPILOT_PERMISSION_MODE), "manual");
+        assert_eq!(
+            d.default_permission_mode(None, backends::COPILOT)
+                .as_deref(),
+            Some("plan+manual")
+        );
     }
 
     #[test]

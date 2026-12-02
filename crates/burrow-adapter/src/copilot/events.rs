@@ -249,12 +249,8 @@ impl EventLines {
                         && let Some(reply) = task_complete_summary(args)
                     {
                         self.task_completes.insert(call_id);
-                        let mut r = rec(
-                            uuid,
-                            "assistant",
-                            RecKind::AssistantText,
-                            reply.to_string(),
-                        );
+                        let mut r =
+                            rec(uuid, "assistant", RecKind::AssistantText, reply.to_string());
                         r.block_index = Some(FIRST_TOOL_BLOCK + i as u32);
                         parts.push(r);
                         continue;
@@ -662,7 +658,11 @@ pub(crate) mod tests {
         assert_eq!(shape.len(), 4, "{shape:?}");
         assert_eq!(
             shape[3],
-            ("a2:tool0", MessageKind::Text, "One item is left:\n\n- **x**")
+            (
+                "a2:tool0",
+                MessageKind::Text,
+                "One item is left:\n\n- **x**"
+            )
         );
         assert_eq!(msgs[3].role, Role::Assistant);
         assert_eq!(msgs[3].unanchorable, None);
@@ -679,10 +679,15 @@ pub(crate) mod tests {
         assert_eq!(event_id("a2:tool0"), "a2");
         assert_eq!(p.last_answer_line().as_deref(), Some("One item is left:"));
         // Without a summary it stays a tool step.
-        let raw = ev("assistant.message", "a9", None, json!({
-            "messageId": "M9", "content": "",
-            "toolRequests": [{"toolCallId": "c9", "name": "task_complete", "arguments": {}}]
-        }));
+        let raw = ev(
+            "assistant.message",
+            "a9",
+            None,
+            json!({
+                "messageId": "M9", "content": "",
+                "toolRequests": [{"toolCallId": "c9", "name": "task_complete", "arguments": {}}]
+            }),
+        );
         let p = parse_str(&raw);
         assert!(matches!(messages(&p)[0].kind, MessageKind::ToolUse { .. }));
     }
