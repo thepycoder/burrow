@@ -518,6 +518,24 @@ export function modelLabel(id) {
 export const defaultBackend = () =>
   hasFeature("copilot") && setting("default_backend") === "copilot" ? "copilot" : "claude";
 export const backendLabel = (b) => (b === "copilot" ? "GitHub Copilot" : "Claude Code");
+/** Each agent's permission modes, [value, label] (backends::permission_modes). */
+export const PERMISSION_MODES = {
+  claude: [
+    ["inherit", "Claude's default"],
+    ["default", "Ask"],
+    ["acceptEdits", "Accept edits"],
+    ["auto", "Auto"],
+    ["plan", "Plan"],
+  ],
+  copilot: [
+    ["inherit", "Copilot's default"],
+    ["manual", "Ask"],
+    ["accept-edits", "Accept edits"],
+    ["allow-all", "Allow all"],
+    ["plan", "Plan"],
+    ["autopilot", "Autopilot"],
+  ],
+};
 /** The command that continues a session in a terminal. */
 export const resumeCommand = (t) => `${t.backend === "copilot" ? "copilot" : "claude"} --resume ${t.session_id}`;
 

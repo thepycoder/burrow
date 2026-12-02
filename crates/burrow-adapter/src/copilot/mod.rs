@@ -11,11 +11,14 @@
 //!   itself, as Copilot's own `/fork` does ([`fork`]), then loads it.
 //! * Model and effort: `session/set_config_option` (`model`,
 //!   `reasoning_effort`), at launch and live.
-//! * Permission modes: `bypassPermissions`/`dontAsk` turn on Copilot's
-//!   `allow_all`; `plan` is plan mode; `acceptEdits` approves edit requests
-//!   in the adapter; everything else asks through Burrow (Copilot itself
-//!   lets read-only commands through). Copilot's "assisted approval" (the
-//!   nearest thing to Claude Code's auto mode) isn't available over ACP.
+//! * Permission modes are Copilot's own
+//!   (`burrow_protocol::backends::permission_modes("copilot")`): `inherit`
+//!   leaves Copilot's settings alone; `manual` asks through Burrow (Copilot
+//!   itself lets read-only commands through); `accept-edits` also asks, but
+//!   Burrow approves edit requests; `allow-all` turns on Copilot's
+//!   `allow_all`; `plan` and `autopilot` are Copilot's session modes. See
+//!   [`permissions`]. Copilot's "assisted approval" isn't available over
+//!   ACP.
 //!
 //! Like the Claude adapter, this never reads or proxies the user's GitHub
 //! token: it only runs the binary with the user's own sign-in.
@@ -359,14 +362,38 @@ fn title_of(parsed: &ParsedSession, ws: &Workspace) -> Option<String> {
     }
 }
 
-/// Copilot's view of a Claude Code permission mode: (allow_all, plan,
-/// accept_edits).
-pub fn permission_options(mode: Option<&str>) -> (bool, bool, bool) {
+/// What a thread's permission mode asks of Copilot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Permissions {
+    /// `allow_all` on or off; `None`: as the session or settings have it.
+    pub allow_all: Option<bool>,
+    /// The session mode to set; `None`: as it is.
+    pub mode: Option<&'static str>,
+    /// Burrow approves edit requests itself.
+    pub accept_edits: bool,
+}
+
+/// A thread's permission mode, one of
+/// `burrow_protocol::backends::permission_modes("copilot")`. Claude Code's
+/// names, which a thread may carry from older versions or a client that
+/// sends them, mean their nearest Copilot mode; anything unknown asks.
+pub fn permissions(mode: Option<&str>) -> Permissions {
+    let p = |allow_all, mode, accept_edits| Permissions {
+        allow_all,
+        mode: Some(mode),
+        accept_edits,
+    };
     match mode {
-        Some("bypassPermissions" | "dontAsk") => (true, false, false),
-        Some("plan") => (false, true, false),
-        Some("acceptEdits") => (false, false, true),
-        _ => (false, false, false),
+        None | Some("" | "inherit") => Permissions::default(),
+        Some("allow-all" | "bypassPermissions" | "dontAsk") => {
+            p(Some(true), acp::MODE_AGENT, false)
+        }
+        Some("plan") => p(Some(false), acp::MODE_PLAN, false),
+        // Autopilot turns allow-all on itself.
+        Some("autopilot") => p(None, acp::MODE_AUTOPILOT, false),
+        Some("accept-edits" | "acceptEdits") => p(Some(false), acp::MODE_AGENT, true),
+        // "manual"; Claude Code's "default" and "auto".
+        Some(_) => p(Some(false), acp::MODE_AGENT, false),
     }
 }
 
@@ -484,7 +511,7 @@ impl AgentAdapter for CopilotAdapter {
                 (acp::Open::Load(new_id), opts.no_persist.then_some(dir))
             }
         };
-        let (allow_all, plan, accept_edits) = permission_options(opts.permission_mode.as_deref());
+        let perms = permissions(opts.permission_mode.as_deref());
         let mut cmd = self.base_command();
         let args = self.args(&opts);
         tracing::debug!(bin = %self.cfg.bin.display(), ?args, cwd = %cwd.display(), ?launch, "launching copilot");
@@ -497,9 +524,9 @@ impl AgentAdapter for CopilotAdapter {
             options: acp::SessionOptions {
                 model: opts.model.clone(),
                 effort: opts.effort.clone(),
-                allow_all,
-                plan,
-                accept_edits,
+                allow_all: perms.allow_all,
+                mode: perms.mode.map(str::to_string),
+                accept_edits: perms.accept_edits,
             },
             delete_on_exit: delete_on_exit.clone(),
         };
@@ -524,17 +551,47 @@ mod tests {
             Some((1, 0, 109))
         );
         assert!(parse_version("GitHub Copilot CLI 1.0.109.").unwrap() >= MIN_VERSION);
-        assert_eq!(
-            permission_options(Some("bypassPermissions")),
-            (true, false, false)
-        );
-        assert_eq!(permission_options(Some("plan")), (false, true, false));
-        assert_eq!(
-            permission_options(Some("acceptEdits")),
-            (false, false, true)
-        );
-        assert_eq!(permission_options(Some("auto")), (false, false, false));
-        assert_eq!(permission_options(None), (false, false, false));
+        use burrow_protocol::backends;
+        let p = |m| permissions(Some(m));
+        // Copilot's own modes, as the UIs offer them.
+        for (m, _) in backends::permission_modes(backends::COPILOT) {
+            let want = match *m {
+                "inherit" => Permissions::default(),
+                "manual" => Permissions {
+                    allow_all: Some(false),
+                    mode: Some(acp::MODE_AGENT),
+                    accept_edits: false,
+                },
+                "accept-edits" => Permissions {
+                    allow_all: Some(false),
+                    mode: Some(acp::MODE_AGENT),
+                    accept_edits: true,
+                },
+                "allow-all" => Permissions {
+                    allow_all: Some(true),
+                    mode: Some(acp::MODE_AGENT),
+                    accept_edits: false,
+                },
+                "plan" => Permissions {
+                    allow_all: Some(false),
+                    mode: Some(acp::MODE_PLAN),
+                    accept_edits: false,
+                },
+                "autopilot" => Permissions {
+                    allow_all: None,
+                    mode: Some(acp::MODE_AUTOPILOT),
+                    accept_edits: false,
+                },
+                other => panic!("no test for Copilot mode {other}"),
+            };
+            assert_eq!(p(m), want, "{m}");
+        }
+        assert_eq!(permissions(None), Permissions::default());
+        // Claude Code's names map to their nearest Copilot mode.
+        assert_eq!(p("bypassPermissions"), p("allow-all"));
+        assert_eq!(p("acceptEdits"), p("accept-edits"));
+        assert_eq!(p("auto"), p("manual"));
+        assert_eq!(p("default"), p("manual"));
     }
 
     #[test]

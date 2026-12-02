@@ -30,7 +30,7 @@ Verified against Copilot CLI 1.0.109 on Linux (2026-12-02), with real turns on C
    # enabled = false          # turns the backend off (also: burrowd serve --no-copilot)
    ```
 
-4. In Burrow, pick the agent per new session with the **Claude / Copilot** pill in the composer, or make Copilot the default in Settings ("Agent for new sessions"). Settings also has "Copilot model for new sessions". Branches always run on their parent's agent.
+4. In Burrow, pick the agent per new session with the **Claude / Copilot** pill in the composer, or make Copilot the default in Settings ("Agent for new sessions"). Settings also has "Copilot permissions" and "Copilot model for new sessions", beside Claude Code's own. Branches always run on their parent's agent, in their parent's permission mode.
 
 The pill and settings only appear when the daemon has the Copilot backend (`Snapshot.features` lists `copilot`).
 
@@ -48,7 +48,7 @@ The pill and settings only appear when the daemon has the Copilot backend (`Snap
 | Interrupt | `session/cancel`; waiting permission requests are answered "cancelled". |
 | Permission prompts | `session/request_permission` → Burrow's permission card. Allow picks `allow_once`, Deny `reject_once`. |
 | Model, effort | `session/set_config_option` (`model`, `reasoning_effort`) at launch and live. |
-| Permission mode | `bypassPermissions`/`dontAsk` → `allow_all` on; `plan` → plan mode; `acceptEdits` → Burrow approves `edit` requests itself; anything else asks. |
+| Permission mode | Copilot's own modes (`backends::permission_modes("copilot")`, setting `copilot_permission_mode`): **Copilot's default** sets nothing, so Copilot's settings (`defaultPermissionMode`, `defaultMode`) or a loaded session's own state decide; **Ask** turns `allow_all` off; **Accept edits** asks too, but Burrow approves `edit` requests itself; **Allow all** turns `allow_all` on; **Plan** and **Autopilot** are Copilot's session modes. |
 | Tree MCP tools | `--additional-mcp-config @<data>/mcp/<thread>.json` (Copilot reads Claude Code's `mcpServers` format). |
 | Uploads | `--add-dir <data>/uploads`. |
 | Transcript | `copilot/events.rs` parses `events.jsonl` (incrementally) into the same `ParsedSession` as Claude's JSONL; titles come from `workspace.yaml`. |
@@ -56,7 +56,7 @@ The pill and settings only appear when the daemon has the Copilot backend (`Snap
 
 ## Limits and differences
 
-- **No auto mode.** Copilot's "assisted approval" (the nearest thing to Claude Code's auto mode) is refused in ACP mode, so `auto` asks like the default mode. Copilot itself lets read-only shell commands through without asking.
+- **No assisted approval.** Copilot's "assisted approval" (the nearest thing to Claude Code's auto mode) is refused in ACP mode, so Burrow doesn't offer it. Copilot itself lets read-only shell commands through without asking.
 - **Deny messages and edited input** don't reach Copilot: ACP answers a permission request with an option only.
 - **Ultracode** is Claude Code's. The pill is hidden for Copilot threads and the daemon refuses `SetUltracode` on them.
 - **No questions form.** `--no-ask-user` turns off Copilot's `ask_user` tool (Burrow has no ACP form for it); the agent asks in its replies instead.

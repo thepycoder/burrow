@@ -749,9 +749,11 @@ impl Daemon {
         })
     }
 
-    fn default_permission_mode(&self, requested: Option<String>) -> Option<String> {
+    /// A new session's permission mode: the one asked for, else `backend`'s
+    /// setting (`inherit`: the agent's own default, no mode).
+    fn default_permission_mode(&self, requested: Option<String>, backend: &str) -> Option<String> {
         requested.filter(|m| !m.is_empty()).or_else(|| {
-            let d = self.setting(settings::DEFAULT_PERMISSION_MODE);
+            let d = self.setting(backends::permission_setting(backend));
             (!d.is_empty() && d != "inherit").then_some(d)
         })
     }
@@ -831,7 +833,7 @@ impl Daemon {
             unread: false,
             model,
             effort: self.option_or_setting(effort, settings::DEFAULT_EFFORT),
-            permission_mode: self.default_permission_mode(permission_mode),
+            permission_mode: self.default_permission_mode(permission_mode, &backend),
             imported: false,
             created_at: now,
             updated_at: now,
@@ -2468,7 +2470,7 @@ impl Daemon {
             unread: false,
             model: None,
             effort: None,
-            permission_mode: self.default_permission_mode(None),
+            permission_mode: self.default_permission_mode(None, backend),
             imported: true,
             created_at: now,
             updated_at: now,

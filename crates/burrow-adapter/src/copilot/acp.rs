@@ -37,6 +37,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(90);
 /// ACP's session mode URLs, as Copilot names them.
 pub const MODE_AGENT: &str = "https://agentclientprotocol.com/protocol/session-modes#agent";
 pub const MODE_PLAN: &str = "https://agentclientprotocol.com/protocol/session-modes#plan";
+pub const MODE_AUTOPILOT: &str = "https://agentclientprotocol.com/protocol/session-modes#autopilot";
 /// The runtime events Copilot sends besides ACP's own updates: a written
 /// `assistant.message` lets the daemon read the session file at once.
 const COPILOT_EVENTS: &[&str] = &["assistant.message"];
@@ -54,11 +55,13 @@ pub enum Open {
 pub struct SessionOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Copilot's `allow_all`: approve every tool, path and URL request.
-    pub allow_all: bool,
-    /// Plan mode instead of the default agent mode.
-    pub plan: bool,
-    /// Approve file edits without asking (Claude Code's `acceptEdits`).
+    /// Copilot's `allow_all` (approve every tool, path and URL request);
+    /// `None` leaves it as the session or Copilot's settings have it.
+    pub allow_all: Option<bool>,
+    /// The session mode ([`MODE_AGENT`], [`MODE_PLAN`], [`MODE_AUTOPILOT`]);
+    /// `None` leaves it.
+    pub mode: Option<String>,
+    /// Burrow approves file edits without asking.
     pub accept_edits: bool,
 }
 
@@ -846,16 +849,14 @@ async fn handshake(
     if let Some(e) = &options.effort {
         set.push(("reasoning_effort", e.clone()));
     }
-    // A loaded session keeps its allow-all and mode: set both, so the
-    // thread's permission mode decides.
-    set.push((
-        "allow_all",
-        if options.allow_all { "on" } else { "off" }.to_string(),
-    ));
-    set.push((
-        "mode",
-        if options.plan { MODE_PLAN } else { MODE_AGENT }.to_string(),
-    ));
+    // A loaded session keeps its allow-all and mode: a thread's permission
+    // mode sets them, and only "Copilot's default" leaves them.
+    if let Some(on) = options.allow_all {
+        set.push(("allow_all", if on { "on" } else { "off" }.to_string()));
+    }
+    if let Some(mode) = &options.mode {
+        set.push(("mode", mode.clone()));
+    }
     for (config_id, value) in set {
         let params = json!({"sessionId": session_id, "configId": config_id, "value": value});
         if let Err(e) = shared.call("session/set_config_option", params).await {

@@ -3,7 +3,7 @@
 //! Import (§6.5) and Settings (§7).
 
 use super::theme::{self as th, ty};
-use burrow_protocol::{ClientMsg, ImportableProject, features, settings};
+use burrow_protocol::{ClientMsg, ImportableProject, backends, features, settings};
 use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use super::{button, choice, effort_row, icons, link, model_rows};
@@ -534,16 +534,15 @@ fn settings_page(s: &State, dark: bool) -> El {
             dark,
             narrow,
         ))
+        // Each agent has its own permission modes, beside its model.
         .child(setting_row(
-            "Permission mode for new sessions",
+            if copilot {
+                "Claude Code permissions"
+            } else {
+                "Permission mode for new sessions"
+            },
             "Branches inherit their parent's mode.",
-            &[
-                ("inherit", "Claude's default"),
-                ("default", "Ask"),
-                ("acceptEdits", "Accept edits"),
-                ("auto", "Auto"),
-                ("plan", "Plan"),
-            ],
+            backends::permission_modes(backends::CLAUDE),
             settings::DEFAULT_PERMISSION_MODE,
             m.setting(settings::DEFAULT_PERMISSION_MODE),
             dark,
@@ -566,7 +565,16 @@ fn settings_page(s: &State, dark: bool) -> El {
             dark,
         ));
     let page = if copilot {
-        page.child(setting_block(
+        page.child(setting_row(
+            "Copilot permissions",
+            "Copilot's default follows Copilot's own settings. Allow all approves every tool, path and URL; Autopilot also keeps going until the task is done. Branches inherit their parent's mode.",
+            backends::permission_modes(backends::COPILOT),
+            settings::COPILOT_PERMISSION_MODE,
+            m.setting(settings::COPILOT_PERMISSION_MODE),
+            dark,
+            narrow,
+        ))
+        .child(setting_block(
             "Copilot model for new sessions",
             "For sessions on GitHub Copilot. Which models you can use depends on your Copilot plan.",
             model_rows(

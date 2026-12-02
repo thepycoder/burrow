@@ -841,6 +841,48 @@ fn a_new_session_can_run_on_copilot() {
 }
 
 #[test]
+fn settings_offer_each_agents_permission_modes() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    click(&mut rt, "settings");
+    assert!(rt.find("set-default_permission_mode-auto").is_some());
+    assert!(
+        rt.find("set-copilot_permission_mode-allow-all").is_none(),
+        "no Copilot rows without the Copilot backend"
+    );
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::COPILOT.into())
+    });
+    set_setting(&mut rt, "copilot_permission_mode", "inherit");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    // Claude's modes and Copilot's, each on its own row.
+    assert!(rt.find("set-default_permission_mode-acceptEdits").is_some());
+    assert!(rt.find("set-default_permission_mode-autopilot").is_none());
+    assert!(chosen(&rt, "set-copilot_permission_mode-inherit"));
+    // Scroll the page inside the modal until the row is in view.
+    let modal = rt.presented("modal").unwrap().0;
+    let key = "set-copilot_permission_mode-autopilot";
+    for _ in 0..40 {
+        let r = rt.presented(key).map(|(r, _)| r);
+        if r.is_some_and(|r| r[1] >= modal[1] && r[1] + r[3] <= modal[1] + modal[3]) {
+            break;
+        }
+        rt.wheel(modal[0] + 100.0, modal[1] + 300.0, -150.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    click(&mut rt, key);
+    assert!(sent(&rt).contains(&ClientMsg::SetSetting {
+        key: "copilot_permission_mode".into(),
+        value: "autopilot".into(),
+    }));
+}
+
+#[test]
 fn a_pending_branch_shows_its_parents_options() {
     let mut rt = runtime();
     // Split layout: the child is focused, the root shown beside it.

@@ -367,6 +367,37 @@ pub mod backends {
             _ => format!("claude --resume {session_id}"),
         }
     }
+
+    /// The permission modes a session on `backend` can run in, as (value,
+    /// label): each agent has its own, and `Thread::permission_mode` holds
+    /// one of its values. `inherit` leaves it to the agent's own settings.
+    pub fn permission_modes(backend: &str) -> &'static [(&'static str, &'static str)] {
+        match backend {
+            COPILOT => &[
+                ("inherit", "Copilot's default"),
+                ("manual", "Ask"),
+                ("accept-edits", "Accept edits"),
+                ("allow-all", "Allow all"),
+                ("plan", "Plan"),
+                ("autopilot", "Autopilot"),
+            ],
+            _ => &[
+                ("inherit", "Claude's default"),
+                ("default", "Ask"),
+                ("acceptEdits", "Accept edits"),
+                ("auto", "Auto"),
+                ("plan", "Plan"),
+            ],
+        }
+    }
+
+    /// The setting holding `backend`'s permission mode for new sessions.
+    pub fn permission_setting(backend: &str) -> &'static str {
+        match backend {
+            COPILOT => super::settings::COPILOT_PERMISSION_MODE,
+            _ => super::settings::DEFAULT_PERMISSION_MODE,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- settings
@@ -384,6 +415,9 @@ pub mod settings {
     pub const DEFAULT_BACKEND: &str = "default_backend"; // "claude" | "copilot"
     /// `default_model` for new Copilot sessions.
     pub const COPILOT_DEFAULT_MODEL: &str = "copilot_default_model"; // "" = Copilot's default
+    /// `default_permission_mode` for new Copilot sessions: one of
+    /// `backends::permission_modes("copilot")`.
+    pub const COPILOT_PERMISSION_MODE: &str = "copilot_permission_mode"; // "inherit" | mode
     pub const DEFAULT_EFFORT: &str = "default_effort"; // "" = claude's default
     /// Font for Claude's replies in the UI.
     pub const REPLY_FONT: &str = "reply_font"; // "sans" | "serif"
@@ -406,6 +440,7 @@ pub mod settings {
             (DEFAULT_EFFORT, ""),
             (DEFAULT_BACKEND, "claude"),
             (COPILOT_DEFAULT_MODEL, ""),
+            (COPILOT_PERMISSION_MODE, "inherit"),
             (MIRROR_SESSIONS, "true"),
             (REPLY_FONT, "sans"),
             (UI_FONT, "noto"),
