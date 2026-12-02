@@ -6,7 +6,7 @@ use burrow_client::view::{self, Swatch};
 use burrow_protocol::ThreadState;
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
-use super::{MARKER, dot, icons, link, marker, state_color};
+use super::{MARKER, dot, icons, link, marker, menu, state_color};
 use crate::{Overlay, State};
 
 fn section(label: &str, dark: bool) -> El {
@@ -426,7 +426,11 @@ fn archived_block(s: &State, touch: bool, dark: bool) -> El {
             .hover_fill(t.hover)
             .cursor(Cursor::Pointer)
             .role("button")
-            .label(if open { "Hide archived" } else { "Show archived" })
+            .label(if open {
+                "Hide archived"
+            } else {
+                "Show archived"
+            })
             .child(
                 icon(
                     if open {
@@ -472,13 +476,25 @@ fn archived_block(s: &State, touch: bool, dark: bool) -> El {
                             .color(if focused { t.text } else { t.text_secondary })
                             .truncate(),
                     )
-                    .child(text(r.context.clone()).font(ty::SMALL).color(t.text3).truncate()),
+                    .child(
+                        text(r.context.clone())
+                            .font(ty::SMALL)
+                            .color(t.text3)
+                            .truncate(),
+                    ),
             )
             .child(
-                row_action(&icons::UNARCHIVE, "Restore", format!("restore-{}", r.thread_id), touch, &t)
-                    .on_press(move |s: &mut State| s.set_archived(&restore_id, false)),
+                row_action(
+                    &icons::UNARCHIVE,
+                    "Restore",
+                    format!("restore-{}", r.thread_id),
+                    touch,
+                    &t,
+                )
+                .on_press(move |s: &mut State| s.set_archived(&restore_id, false)),
             )
             .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open(&id, tx));
+        item = menu::on_thread(item, &r.thread_id);
         item = if focused {
             item.fill(t.raised)
         } else {
@@ -610,6 +626,7 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, touch: bool, dark: b
     } else {
         r = r.hover_fill(t.hover);
     }
+    let r = menu::on_thread(r, &th.id);
     let mut c = col().w_full().child(r);
     if open {
         for ch in &node.children {

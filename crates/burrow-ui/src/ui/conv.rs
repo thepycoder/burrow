@@ -14,14 +14,14 @@ use burrow_protocol::{
     ClientMsg, DeltaKind, Message, MessageKind, PermissionRequest, Role, Thread, ThreadState,
 };
 use rune::{
-    Cursor, Cx, El, ElementInfo, ScrollPos, ScrollSpec, SelectionChange, TextStyle, Tx, col, el,
-    icon, row, text, text_input,
+    Cursor, Cx, El, ElementInfo, PointerPress, ScrollPos, ScrollSpec, SelectionChange, TextStyle,
+    Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::markdown::{Highlight, Markdown, MarkdownStyle};
 use serde_json::Value;
 
-use super::{dot, icons, link, rgb, thread_color};
-use crate::State;
+use super::{dot, icons, link, menu, rgb, thread_color};
+use crate::{MenuKind, State};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneRole {
@@ -678,8 +678,12 @@ fn message(
                     }
                 });
             if !spans.is_empty() {
+                let (uuid3, thr3) = (m.uuid.clone(), thread.to_string());
                 wrap = wrap
-                    .on_press_tx(move |s: &mut State, tx: &mut Tx| on_press(s, &thr2, &uuid2, tx));
+                    .on_press_tx(move |s: &mut State, tx: &mut Tx| on_press(s, &thr2, &uuid2, tx))
+                    .on_secondary_press(move |s: &mut State, p: PointerPress, tx: &mut Tx| {
+                        on_secondary_press(s, &thr3, &uuid3, p, tx)
+                    });
             }
             wrap
         }
@@ -951,13 +955,48 @@ fn error_block(message: &str, t: &th::Theme) -> El {
 }
 
 /// Click on a message: if it lands on a highlight, open that thread
-/// (SPEC §6.3). Hit-tests the rendered text under the pointer, maps the
-/// offset in that text element back to the Markdown source, and looks the
-/// source offset up among the message's highlights.
+/// (SPEC §6.3).
 fn on_press(s: &mut State, thread: &str, uuid: &str, tx: &mut Tx) {
     let _ = s;
     let Some(p) = tx.press_point() else { return };
-    let (x, y) = (p.window_x, p.window_y);
+    highlight_at(
+        thread,
+        uuid,
+        (p.window_x, p.window_y),
+        tx,
+        |s, child, tx| {
+            if let Some(child) = child {
+                s.open_child(&child, tx);
+            }
+        },
+    );
+}
+
+/// Right-click on a message with highlights: the thread menu of the one
+/// under the pointer, else Copy for the selected text (this handler takes
+/// the place of the text's own menu).
+fn on_secondary_press(s: &mut State, thread: &str, uuid: &str, p: PointerPress, tx: &mut Tx) {
+    let _ = s;
+    let at = (p.x, p.y);
+    highlight_at(thread, uuid, at, tx, move |s, child, _tx| match child {
+        Some(child) => menu::open(s, &child, at, MenuKind::Thread),
+        None if s.selected_text.is_some() => menu::open(s, "", at, MenuKind::Text),
+        None => {}
+    });
+}
+
+/// The child whose highlight in message `uuid` is at window point
+/// (`x`, `y`), handed to `then` (None if there is none). Hit-tests the
+/// rendered text under the point, maps the offset in that text element
+/// back to the Markdown source, and looks the source offset up among the
+/// message's highlights.
+fn highlight_at(
+    thread: &str,
+    uuid: &str,
+    (x, y): (f32, f32),
+    tx: &mut Tx,
+    then: impl Fn(&mut State, Option<String>, &mut Tx) + 'static,
+) {
     let key = md_key(uuid);
     let (thread, uuid) = (thread.to_string(), uuid.to_string());
     tx.read_elements(move |s: &mut State, els: &[ElementInfo], tx: &mut Tx| {
@@ -973,8 +1012,7 @@ fn on_press(s: &mut State, thread: &str, uuid: &str, tx: &mut Tx) {
             .filter_map(|e| e.key.as_deref()?.strip_prefix("hl-"))
             .find(|c| s.model.thread(c).is_some())
         {
-            let child = child.to_string();
-            s.open_child(&child, tx);
+            then(s, Some(child.to_string()), tx);
             return;
         }
         // Otherwise hit-test the text and look the source offset up.
@@ -983,6 +1021,7 @@ fn on_press(s: &mut State, thread: &str, uuid: &str, tx: &mut Tx) {
             .filter(|e| e.text.is_some() && !e.path.contains("#mark"))
             .max_by_key(|e| e.path.len())
         else {
+            then(s, None, tx);
             return;
         };
         let (path, el_text) = (hit.path.clone(), hit.text.clone().unwrap_or_default());
@@ -991,23 +1030,22 @@ fn on_press(s: &mut State, thread: &str, uuid: &str, tx: &mut Tx) {
             x,
             y,
             move |s: &mut State, off, tx: &mut Tx| {
-                let Some(off) = off else { return };
+                let Some(off) = off else {
+                    return then(s, None, tx);
+                };
                 let Some(src) = s
                     .model
                     .transcript(&thread)
                     .and_then(|t| t.message(&uuid))
                     .map(|m| m.markdown.clone())
                 else {
-                    return;
+                    return then(s, None, tx);
                 };
                 let hint = locate::block_index_from_path(&path, &key)
                     .and_then(|i| locate::top_level_blocks(&src).get(i).map(|r| r.start));
-                let Some(at) = locate::locate_point(&src, &el_text, off, hint) else {
-                    return;
-                };
-                if let Some(child) = view::highlight_at(&s.model, &thread, &uuid, at) {
-                    s.open_child(&child, tx);
-                }
+                let child = locate::locate_point(&src, &el_text, off, hint)
+                    .and_then(|at| view::highlight_at(&s.model, &thread, &uuid, at));
+                then(s, child, tx);
             },
         );
     });
@@ -1021,8 +1059,10 @@ fn on_selection(s: &mut State, thread: &str, uuid: &str, ch: &SelectionChange) {
     let Some(sel) = ch.selection() else {
         s.selection = None;
         s.selection_hint = None;
+        s.selected_text = None;
         return;
     };
+    s.selected_text = Some(sel.text().to_string()).filter(|t| !t.trim().is_empty());
     let Some(src) = s
         .model
         .transcript(thread)
@@ -1104,7 +1144,7 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
         if style.dot {
             chip = chip.child(dot(c, 6.0));
         }
-        chips = chips.child(chip);
+        chips = chips.child(menu::on_thread(chip, &k.id));
     }
     row()
         .key(format!("checkpoints-{after}"))

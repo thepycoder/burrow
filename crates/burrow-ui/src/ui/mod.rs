@@ -15,6 +15,7 @@ mod composer;
 mod conv;
 pub(crate) mod icons;
 mod left;
+mod menu;
 mod overlays;
 mod right;
 pub mod theme;
@@ -24,7 +25,7 @@ use burrow_protocol::{ClientMsg, ThreadState, backends, palette};
 use rune::{Color, Cursor, Cx, El, Tx, col, el, icon, row, text, text_input};
 use theme::ty;
 
-use crate::{NARROW_W, State};
+use crate::{MenuKind, NARROW_W, State};
 
 pub use conv::{highlight_key, scroll_key};
 
@@ -387,9 +388,11 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     }
     main = main.child(center(s, cx, dark, narrow));
     // The right bar only when the thread has branches to list.
-    let has_branches = s
-        .focused()
-        .is_some_and(|f| s.model.children(f).any(|c| c.anchor.is_some() && !c.archived));
+    let has_branches = s.focused().is_some_and(|f| {
+        s.model
+            .children(f)
+            .any(|c| c.anchor.is_some() && !c.archived)
+    });
     if !narrow && has_branches && s.new_root.is_none() {
         main = main.child(right::bar(s, cx, dark));
     }
@@ -412,7 +415,9 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(v) = conv::image_viewer(s) {
         root = root.child(v);
     }
-    root
+    let mut layer = Vec::new();
+    menu::build(s, cx, dark, &mut layer);
+    root.children(layer)
 }
 
 fn drawer(s: &State, dark: bool, touch: bool) -> El {
@@ -708,36 +713,41 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
     if let Some(th) = th {
         let id = focus.to_string();
         let archived = th.archived;
-        r = r.child(if archived {
-            theme::secondary("Restore", Some(&icons::UNARCHIVE), "unarchive", &t)
-                .help("This thread is archived. Restore it to the lists.")
-        } else {
-            theme::icon_button(
-                &icons::ARCHIVE,
-                if th.is_root() {
-                    "Archive this session and its branches"
-                } else {
-                    "Archive this branch"
-                },
-                "archive",
-                &t,
-            )
-        }
-        .on_press(move |s: &mut State| s.set_archived(&id, !archived)));
+        r = r.child(
+            if archived {
+                theme::secondary("Restore", Some(&icons::UNARCHIVE), "unarchive", &t)
+                    .help("This thread is archived. Restore it to the lists.")
+            } else {
+                theme::icon_button(
+                    &icons::ARCHIVE,
+                    if th.is_root() {
+                        "Archive this session and its branches"
+                    } else {
+                        "Archive this branch"
+                    },
+                    "archive",
+                    &t,
+                )
+            }
+            .on_press(move |s: &mut State| s.set_archived(&id, !archived)),
+        );
     }
     if th.is_some_and(|t| t.parent_id.is_some()) {
         let child = focus.to_string();
-        r = r.child(el().w(4.0)).child(
+        r = r.child(el().w(4.0)).child(split_button(
             theme::secondary("Bring back", Some(&icons::BRING_BACK), "bring-back", &t)
                 .on_press_tx(move |s: &mut State, tx: &mut Tx| s.bring_back(&child, tx)),
-        );
+            MenuKind::BringBack,
+            focus,
+            &t,
+        ));
         let n = view::unread_descendants(&s.model, focus);
         let label = if n > 0 {
             format!("Up \u{00b7} {n}")
         } else {
             "Up".into()
         };
-        r = r.child(
+        r = r.child(split_button(
             theme::secondary(&label, Some(&icons::UP), "up", &t).on_press_tx(
                 |s: &mut State, tx: &mut Tx| {
                     if let Some(target) = s.nav.up(&s.model) {
@@ -745,9 +755,43 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
                     }
                 },
             ),
-        );
+            MenuKind::Up,
+            focus,
+            &t,
+        ));
     }
     r
+}
+
+/// A button with an arrow on its right that opens the thread menu of
+/// `kind` ("… and archive") under it; a click on the button itself does
+/// the plain action.
+fn split_button(button: El, kind: MenuKind, thread: &str, t: &theme::Theme) -> El {
+    let id = thread.to_string();
+    let arrow = el()
+        .key(menu::arrow_key(kind))
+        .padding(6.0)
+        .px(5.0)
+        .center()
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label("More")
+        .help(match kind {
+            MenuKind::Up => "Up and archive",
+            _ => "Bring back and archive",
+        })
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(t.text_secondary))
+        .on_press(move |s: &mut State| menu::open(s, &id, (0.0, 0.0), kind));
+    row()
+        .center_y()
+        .radius(8.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .clip_rounded(8.0)
+        .child(button.radius(0.0).border(0.0, t.card_border))
+        .child(el().w(1.0).h(18.0).fill(t.card_border).a11y_hidden())
+        .child(arrow)
 }
 
 /// `s` as one POSIX shell word.

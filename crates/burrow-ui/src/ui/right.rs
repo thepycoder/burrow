@@ -7,7 +7,7 @@ use super::theme::{self as th, ty};
 use burrow_client::view::{self, HighlightKind};
 use rune::{Cursor, Cx, El, Tx, col, el, row, text};
 
-use super::{RIGHT_W, style_color};
+use super::{RIGHT_W, menu, style_color};
 use crate::State;
 
 pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
@@ -81,7 +81,8 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         if card.style.kind == HighlightKind::Running {
             bar = bar.looping(super::CARD.spec());
         }
-        cards = cards.child(
+        let card_id = card.child_id.clone();
+        cards = cards.child(menu::on_thread(
             row()
                 .key(format!("card-{}", card.child_id))
                 .w_full()
@@ -96,7 +97,8 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                 .child(bar)
                 .child(body)
                 .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open_child(&id, tx)),
-        );
+            &card_id,
+        ));
     }
     col()
         .key("right-bar")

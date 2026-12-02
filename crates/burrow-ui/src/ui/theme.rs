@@ -126,12 +126,7 @@ pub fn markdown(t: &Theme, serif: bool) -> MarkdownStyle {
     } else {
         TextStyle::new(15.0, 400.0).lh(24.5)
     };
-    let kit = rune_kit::Kit::from_palette(rune_kit::PaletteSeed {
-        bg: t.bg,
-        fg: t.text,
-        accent: t.accent,
-    });
-    MarkdownStyle::from_kit(&kit)
+    MarkdownStyle::from_kit(&kit(t))
         .text(t.text)
         .muted(t.text_secondary)
         .link(t.accent)
@@ -148,6 +143,15 @@ pub fn markdown(t: &Theme, serif: bool) -> MarkdownStyle {
         .quote_rule(t.card_border)
         .rule(t.separator)
         .selection(t.accent.alpha(0.32))
+}
+
+/// rune-kit's tokens in Burrow's colours (menus, Markdown).
+pub fn kit(t: &Theme) -> rune_kit::Kit {
+    rune_kit::Kit::from_palette(rune_kit::PaletteSeed {
+        bg: t.bg,
+        fg: t.text,
+        accent: t.accent,
+    })
 }
 
 /// Primary action: accent fill.

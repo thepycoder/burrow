@@ -163,6 +163,12 @@ pub struct State {
     pub all_projects: HashSet<String>,
     /// The left bar's Archived section is open.
     pub archived_open: bool,
+    /// The thread menu that is open: a right-click on a thread, or the
+    /// arrow beside Up or Bring back.
+    pub thread_menu: Option<ThreadMenu>,
+    /// The text last selected in a conversation, for the Copy of a menu
+    /// opened over it (that menu replaces the text's own).
+    pub selected_text: Option<String>,
     /// Scroll to do once a thread's transcript has arrived: to a child's
     /// highlight, or (None) to the latest message.
     pub pending_scroll: Option<(ThreadId, Option<ThreadId>)>,
@@ -200,6 +206,27 @@ pub struct Opening {
     /// What was being composed, given back with the prompt if the daemon
     /// refuses.
     pub retry: Retry,
+}
+
+/// An open thread menu (see [`State::thread_menu`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadMenu {
+    pub thread: ThreadId,
+    /// Where it opens, in window points.
+    pub at: (f32, f32),
+    pub kind: MenuKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    /// Right-click on a thread: open, bring back, archive.
+    Thread,
+    /// Right-click on a message's text off any highlight: just Copy.
+    Text,
+    /// The arrow beside Up: "Up and archive".
+    Up,
+    /// The arrow beside Bring back: "Bring back and archive".
+    BringBack,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -281,6 +308,8 @@ impl Default for State {
             closed_projects: HashSet::new(),
             all_projects: HashSet::new(),
             archived_open: false,
+            thread_menu: None,
+            selected_text: None,
             pending_scroll: None,
             narrow: Cell::new(false),
             items: RefCell::new(Vec::new()),
@@ -1118,6 +1147,25 @@ impl State {
             thread: thread.to_string(),
             archived,
         });
+    }
+
+    /// Up, archiving the branch being left: its highlight in the parent
+    /// goes grey (a to-do ticked off).
+    pub fn up_and_archive(&mut self, tx: &mut Tx) {
+        let Some(child) = self.focused().map(str::to_string) else {
+            return;
+        };
+        self.set_archived(&child, true);
+        if let Some(target) = self.nav.up(&self.model) {
+            self.go(target, tx);
+        }
+    }
+
+    /// Bring back, archiving the branch: its summary still comes to the
+    /// parent's composer (it is written by a throwaway fork).
+    pub fn bring_back_and_archive(&mut self, child: &str, tx: &mut Tx) {
+        self.set_archived(child, true);
+        self.bring_back(child, tx);
     }
 
     /// Ultracode pill: flips the mode of the composer's thread (the daemon

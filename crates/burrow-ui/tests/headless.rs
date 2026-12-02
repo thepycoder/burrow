@@ -2836,3 +2836,103 @@ fn tool_result_images_show_under_the_activity() {
     ));
     assert!(rt.find("image-viewer").is_some());
 }
+
+fn right_click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key:?}"));
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn archived(thread: &str) -> ClientMsg {
+    ClientMsg::SetArchived {
+        thread: thread.into(),
+        archived: true,
+    }
+}
+
+#[test]
+fn right_click_archives_a_thread() {
+    // On a highlight in the parent: the to-do is ticked off.
+    let mut rt = runtime();
+    right_click(&mut rt, "hl-c-done");
+    assert!(rt.find("menu-open").is_some(), "the thread menu opens");
+    click(&mut rt, "menu-archive");
+    assert_eq!(sent(&rt).last(), Some(&archived("c-done")));
+    assert!(rt.state.thread_menu.is_none(), "and closes");
+    assert_eq!(rt.state.focused(), Some("root"), "staying in the parent");
+
+    // On a right bar card, a checkpoint chip, a left bar row.
+    for (key, thread) in [
+        ("card-c-read", "c-read"),
+        ("hl-c-cp-done", "c-cp-done"),
+        ("tree-root", "root"),
+    ] {
+        right_click(&mut rt, key);
+        click(&mut rt, "menu-archive");
+        assert_eq!(sent(&rt).last(), Some(&archived(thread)), "{key}");
+    }
+
+    // An archived one offers Restore.
+    rt.update(|s, _| edit_thread(s, "c-done", |t| t.archived = true));
+    rt.frame(1.0 / 60.0);
+    right_click(&mut rt, "hl-c-done");
+    assert!(rt.find("menu-archive").is_none());
+    click(&mut rt, "menu-restore");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetArchived {
+            thread: "c-done".into(),
+            archived: false
+        })
+    );
+
+    // Plain text next to a highlight, nothing selected: no menu.
+    let r = text_rect(&rt, "moves session storage");
+    rt.secondary_down(r[0] + 3.0, r[1] + 10.0);
+    rt.secondary_up(r[0] + 3.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.thread_menu.is_none());
+    // With text selected, its Copy (the menu stands in for the text's own).
+    rt.update(|s, _| s.selected_text = Some("session storage".into()));
+    rt.secondary_down(r[0] + 3.0, r[1] + 10.0);
+    rt.secondary_up(r[0] + 3.0, r[1] + 10.0);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("menu-copy").is_some());
+}
+
+#[test]
+fn up_and_bring_back_can_archive_the_branch() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.open("c-done", tx));
+    rt.frame(1.0 / 60.0);
+    // The plain buttons still just go.
+    click(&mut rt, "up");
+    assert_eq!(rt.state.focused(), Some("root"));
+    assert!(!sent(&rt).contains(&archived("c-done")));
+
+    rt.update(|s, tx| s.open("c-done", tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "up-more");
+    click(&mut rt, "menu-up-archive");
+    assert_eq!(rt.state.focused(), Some("root"));
+    assert!(sent(&rt).contains(&archived("c-done")));
+
+    rt.update(|s, tx| s.open("c-read", tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "bring-back-more");
+    click(&mut rt, "menu-bring-back-archive");
+    assert_eq!(rt.state.focused(), Some("root"));
+    assert!(sent(&rt).contains(&archived("c-read")));
+    assert!(sent(&rt).contains(&ClientMsg::BringBack {
+        thread: "c-read".into()
+    }));
+    assert!(
+        rt.find("bringing-c-read").is_some(),
+        "the summary still comes"
+    );
+}
