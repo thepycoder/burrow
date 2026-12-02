@@ -67,6 +67,59 @@ fn demo_renders_every_highlight_and_card() {
     assert!(rt.find("up").is_none(), "root has no Up button");
 }
 
+/// A tight numbered list with nested bullets and inline code, as replies
+/// often are: whole items, and an item with its sublist, offer Branch.
+#[test]
+fn selections_over_tight_nested_lists_offer_branch() {
+    let mut rt = runtime();
+    let doc = "Suggested reading order:\n\n1. `control_server.py` (the largest change)\n   - **One owner**: a single manager thread now builds pipelines.\n   - Normal stop vs. fault: (`discard_pending=False`). A *processing* error cancels.\n   - Timeout: see [the docs](https://example.com) and `--cleanup-timeout`.\n2. Next file\n\nEnd.";
+    rt.update(|s, _| {
+        for t in s.model.transcripts.values_mut() {
+            for m in t.messages.iter_mut().filter(|m| m.uuid == "m-reply") {
+                m.markdown = doc.into();
+            }
+        }
+        for t in s.model.threads.values_mut() {
+            if let Some(a) = t.anchor.as_mut().filter(|a| a.message_uuid == "m-reply") {
+                a.message_uuid = "elsewhere".into();
+            }
+        }
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    for (a, b, starts) in [
+        (
+            "the largest change",
+            "One owner",
+            "control_server.py` (the largest change)",
+        ),
+        ("One owner", "Normal stop", "One owner**"),
+        ("Normal stop", "Timeout", "Normal stop"),
+        ("Timeout", "Next file", "Timeout"),
+    ] {
+        let ra = text_rect(&rt, a);
+        let rb = text_rect(&rt, b);
+        drag(
+            &mut rt,
+            (ra[0] + 1.0, ra[1] + ra[3] / 2.0),
+            (rb[0] + rb[2] - 2.0, rb[1] + rb[3] / 2.0),
+        );
+        let sel = rt
+            .state
+            .selection
+            .clone()
+            .unwrap_or_else(|| panic!("no selection for {a}..{b}"));
+        assert!(sel.quote.starts_with(starts), "{a}..{b}: {:?}", sel.quote);
+        assert!(rt.find("branch-btn").is_some(), "Branch for {a}..{b}");
+        rt.pointer_down(5.0, 5.0);
+        rt.pointer_up(5.0, 5.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+}
+
 /// Rune writes the list items a selection covers as Markdown (`- `, `1. `,
 /// `- [x] `); those selections must still map to the source and offer
 /// Branch / Explain this.

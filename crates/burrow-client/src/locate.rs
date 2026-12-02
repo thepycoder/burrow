@@ -75,6 +75,12 @@ impl Projection {
                     }
                 }
                 Event::SoftBreak | Event::HardBreak => push(&mut p, ' ', range),
+                // A nested list starts right after its parent item's text,
+                // with no paragraph end between them in a tight list; Rune
+                // shows (and selects) them on separate lines.
+                Event::Start(Tag::List(_) | Tag::Item) => {
+                    push(&mut p, ' ', range.start..range.start)
+                }
                 Event::End(
                     TagEnd::Paragraph
                     | TagEnd::Heading(_)
@@ -308,6 +314,26 @@ mod tests {
         assert!(r.is_none(), "link URL is not visible text");
         let r = locate(DOC, "link.\nFirst point", None).unwrap();
         assert_eq!(q(DOC, r), "link](https://example.com).\n\n- First point");
+    }
+
+    /// A tight list (no blank lines) nests without a paragraph between an
+    /// item's text and its sublist; the selection (as Rune reported it)
+    /// has a line break there.
+    #[test]
+    fn tight_nested_lists() {
+        let src = "Suggested reading order:\n\n1. `control_server.py` (the largest change)\n   - **One owner**: a single manager thread.\n   - Timeout: see `--cleanup-timeout`.\n2. Next file\n";
+        let sel =
+            "1. control_server.py (the largest change)\n   - One owner: a single manager thread.";
+        let r = locate(src, sel, None).unwrap();
+        assert_eq!(
+            q(src, r),
+            "control_server.py` (the largest change)\n   - **One owner**: a single manager thread."
+        );
+        let sel = "   - Timeout: see --cleanup-timeout.\n2. Next file";
+        let r = locate(src, sel, None).unwrap();
+        assert_eq!(q(src, r), "Timeout: see `--cleanup-timeout`.\n2. Next file");
+        let r = locate("- Outer\n  - Inner\n", "- Outer\n  - Inner", None).unwrap();
+        assert_eq!(q("- Outer\n  - Inner\n", r), "Outer\n  - Inner");
     }
 
     /// Rune's selection text for whole list items carries their Markdown
