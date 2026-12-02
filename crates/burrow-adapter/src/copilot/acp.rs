@@ -15,7 +15,7 @@
 //! are skipped. Text chunks carry the `messageId` of the `assistant.message`
 //! event that the CLI writes for them, which keys the live blocks.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use super::events::{TEXT_BLOCK, THINKING_BLOCK};
+use super::events::{TEXT_BLOCK, THINKING_BLOCK, task_complete_summary};
 use crate::{AgentEvent, BlockKind, LiveSession, PermissionAnswer, SessionControl};
 
 const STDERR_TAIL_LINES: usize = 30;
@@ -110,6 +110,9 @@ struct Stream {
     open: Option<(String, u32)>,
     /// Numbers blocks whose chunks carry no `messageId`.
     synthetic: u64,
+    /// `task_complete` calls: shown as the turn's reply (read from the
+    /// session file), not as a running tool.
+    task_completes: HashSet<String>,
 }
 
 struct Shared {
@@ -335,13 +338,20 @@ impl Shared {
                 }
             }
             "tool_call" => {
-                self.end_stream();
                 let id = str_of(u, "toolCallId");
-                self.emit(AgentEvent::ToolUse {
-                    id,
-                    name: tool_name(u),
-                    input: u.get("rawInput").cloned().unwrap_or(Value::Null),
-                });
+                let input = u.get("rawInput").cloned().unwrap_or(Value::Null);
+                let mut st = self.stream.lock().unwrap();
+                self.close_block(&mut st);
+                if is_task_complete(u, &input) {
+                    st.task_completes.insert(id);
+                } else {
+                    drop(st);
+                    self.emit(AgentEvent::ToolUse {
+                        id,
+                        name: tool_name(u),
+                        input,
+                    });
+                }
                 // The call's assistant.message is on disk by now.
                 self.emit(AgentEvent::MessageComplete {
                     uuid: None,
@@ -351,10 +361,19 @@ impl Shared {
             "tool_call_update" => {
                 let status = u.get("status").and_then(Value::as_str);
                 if matches!(status, Some("completed" | "failed")) {
-                    self.emit(AgentEvent::ToolResult {
-                        tool_use_id: str_of(u, "toolCallId"),
-                        is_error: status == Some("failed"),
-                    });
+                    let tool_use_id = str_of(u, "toolCallId");
+                    let reply = self
+                        .stream
+                        .lock()
+                        .unwrap()
+                        .task_completes
+                        .remove(&tool_use_id);
+                    if !reply {
+                        self.emit(AgentEvent::ToolResult {
+                            tool_use_id,
+                            is_error: status == Some("failed"),
+                        });
+                    }
                     self.emit(AgentEvent::MessageComplete {
                         uuid: None,
                         role: "user".into(),
@@ -479,6 +498,20 @@ fn rpc_message(e: &Value) -> String {
 /// The tool a `tool_call` (or a permission request's `toolCall`) is for,
 /// named like Copilot's own tools where ACP's `kind` says which: the
 /// transcript shows the same names.
+/// Whether a `tool_call` update is Copilot's `task_complete` with a reply
+/// (see [`super::events::TASK_COMPLETE`]). ACP names a call by its title
+/// ("Task complete"); the raw tool name is accepted too.
+fn is_task_complete(call: &Value, input: &Value) -> bool {
+    let title = call
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', " ");
+    title == "task complete" && task_complete_summary(input).is_some()
+}
+
 pub fn tool_name(call: &Value) -> String {
     let title = call.get("title").and_then(Value::as_str);
     match call.get("kind").and_then(Value::as_str) {
@@ -995,6 +1028,32 @@ mod tests {
             },
         ];
         assert_eq!(evs, wanted);
+    }
+
+    #[test]
+    fn task_complete_is_no_running_tool() {
+        let (s, mut ev, _input) = shared();
+        s.on_line(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c9", "title": "Task complete", "kind": "other", "status": "pending", "rawInput": {"summary": "All done."}})));
+        s.on_line(&update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c9", "status": "completed"}),
+        ));
+        // Only refreshes: the reply is read from the session file.
+        assert_eq!(
+            drain(&mut ev),
+            vec![
+                AgentEvent::MessageComplete {
+                    uuid: None,
+                    role: "assistant".into(),
+                },
+                AgentEvent::MessageComplete {
+                    uuid: None,
+                    role: "user".into(),
+                },
+            ]
+        );
+        // Without a summary it is an ordinary tool.
+        s.on_line(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c8", "title": "task_complete", "rawInput": {}})));
+        assert!(matches!(drain(&mut ev)[0], AgentEvent::ToolUse { .. }));
     }
 
     #[test]
