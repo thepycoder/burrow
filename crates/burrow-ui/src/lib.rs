@@ -133,6 +133,11 @@ pub struct State {
     pub open_activity: HashSet<String>,
     /// Files to attach to the next message (absolute paths).
     pub attachments: Vec<String>,
+    /// Background task panels opened or folded by hand, by thread (else
+    /// open while a task runs).
+    pub tasks_open: HashMap<ThreadId, bool>,
+    /// The second the running tasks' elapsed times were drawn at.
+    pub task_second: i64,
     /// Prompts' images, and the attachments' thumbnails.
     pub images: images::Images,
     /// Model picker menu is open.
@@ -243,6 +248,8 @@ impl Default for State {
             flash: None,
             pending_nav: Vec::new(),
             queued_edits: Vec::new(),
+            tasks_open: HashMap::new(),
+            task_second: 0,
             images: images::Images::default(),
             opening: None,
             left_open: true,
@@ -1189,6 +1196,22 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(FLASH - age);
         }
     }
+    // Running background tasks count their seconds.
+    let ticking = s
+        .focused()
+        .and_then(|f| s.model.thread(f))
+        .is_some_and(|t| t.tasks.iter().any(|t| t.is_running()));
+    if ticking {
+        let now = rune::time::system_now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if now / 1000 != s.task_second {
+            s.task_second = now / 1000;
+            changed = true;
+        }
+        tx.wake_after(Duration::from_millis((1000 - now % 1000) as u64));
+    }
     let running = s
         .visible()
         .any(|v| s.model.children(v).any(|c| c.state == ThreadState::Running));
@@ -1296,6 +1319,23 @@ fn demo_images_scene(s: &mut State) {
     s.pending_scroll = Some(("root".into(), None));
 }
 
+/// Background tasks of the open thread: a workflow and a command running,
+/// an agent done and one failed.
+fn demo_tasks_scene(s: &mut State) {
+    demo::load(s);
+    let Some(mut t) = s.model.thread("root").cloned() else {
+        return;
+    };
+    t.tasks = demo::tasks(
+        rune::time::system_now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+    );
+    s.model
+        .apply_event(&ServerEvent::ThreadUpdated { thread: t });
+}
+
 /// The composer while dictating (native; elsewhere the plain demo).
 fn demo_dictation_scene(s: &mut State) {
     demo::load(s);
@@ -1322,6 +1362,7 @@ pub fn spec() -> AppSpec<State> {
             ("demo-opening", demo_opening_scene),
             ("demo-bringing", demo_bringing_scene),
             ("demo-settings", demo_settings_scene),
+            ("demo-tasks", demo_tasks_scene),
             ("demo-images", demo_images_scene),
         ],
         setup: Some(setup),

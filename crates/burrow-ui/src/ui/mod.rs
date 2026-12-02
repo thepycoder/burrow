@@ -17,6 +17,7 @@ pub(crate) mod icons;
 mod left;
 mod overlays;
 mod right;
+mod tasks;
 pub mod theme;
 
 use burrow_client::view::{self, HighlightStyle};

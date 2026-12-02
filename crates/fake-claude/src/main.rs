@@ -44,6 +44,12 @@
 //!   [[settings]]      reply with the process's current options and launch
 //!                     marker: `model=M effort=E ultracode=B add_dirs=A,B pid=P`
 //!                     (proves a live change reached the same process)
+//!   [[background:MS]] start a background command and a workflow (the
+//!                     `system/task_*` events of 2.1.331), end the turn,
+//!                     then MS ms later end both and report in a turn of
+//!                     its own (a new `init`, a `<task-notification>`
+//!                     prompt), as the real CLI does. On stdin EOF the
+//!                     process waits for them before exiting.
 //! Default reply: `Fake reply N. I see K user texts: [a | b | ...]` — what
 //! the "model" saw, so tests can check fork/resume context.
 //!
@@ -57,7 +63,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -252,6 +258,9 @@ struct Session {
     /// A turn is running (control requests then arrive through
     /// `poll_control`).
     in_turn: bool,
+    /// `[[background:MS]]` tasks: when each set ends, and its number.
+    background: Vec<(Instant, u32)>,
+    bg_counter: u32,
 }
 
 impl Session {
@@ -703,6 +712,99 @@ impl Session {
         self.out(json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_streaming", "duration_ms": 1, "num_turns": 1, "total_cost_usd": 0.0, "uuid": new_uuid()}));
     }
 
+    /// `[[background:MS]]`: a background command and a workflow with one
+    /// phase of one agent, as 2.1.331 reports them.
+    fn start_background(&mut self, ms: u64) {
+        self.bg_counter += 1;
+        let n = self.bg_counter;
+        let (b, w) = (format!("bfake{n}"), format!("wfake{n}"));
+        let sys = |subtype: &str, mut v: Value| {
+            v["type"] = json!("system");
+            v["subtype"] = json!(subtype);
+            v["uuid"] = json!(new_uuid());
+            v
+        };
+        self.out(sys(
+            "background_tasks_changed",
+            json!({"tasks": [
+                {"task_id": b, "task_type": "local_bash", "description": "Fake background command"},
+                {"task_id": w, "task_type": "local_workflow", "description": "A fake workflow"},
+            ]}),
+        ));
+        self.out(sys(
+            "task_started",
+            json!({"task_id": b, "task_type": "local_bash", "is_backgrounded": true, "description": "Fake background command"}),
+        ));
+        self.out(sys(
+            "task_started",
+            json!({"task_id": w, "task_type": "local_workflow", "workflow_name": "fake-flow", "description": "A fake workflow"}),
+        ));
+        self.out(sys(
+            "task_progress",
+            json!({"task_id": w, "description": "Look: look:a", "last_tool_name": "look:a", "workflow_progress": workflow_rows("progress")}),
+        ));
+        self.background
+            .push((Instant::now() + Duration::from_millis(ms), n));
+    }
+
+    /// Ends the background tasks that are due, each set reporting in a turn
+    /// of its own. True if any did.
+    fn finish_due_background(&mut self) -> bool {
+        let now = Instant::now();
+        let Some(i) = self.background.iter().position(|(at, _)| *at <= now) else {
+            return false;
+        };
+        let (_, n) = self.background.remove(i);
+        let (b, w) = (format!("bfake{n}"), format!("wfake{n}"));
+        let end = chrono::Utc::now().timestamp_millis();
+        let sys = |subtype: &str, mut v: Value| {
+            v["type"] = json!("system");
+            v["subtype"] = json!(subtype);
+            v["uuid"] = json!(new_uuid());
+            v
+        };
+        self.out(sys(
+            "task_progress",
+            json!({"task_id": w, "description": "Look: look:a", "workflow_progress": workflow_rows("done")}),
+        ));
+        for (id, summary) in [
+            (
+                &b,
+                "Background command \"Fake background command\" completed (exit code 0)",
+            ),
+            (&w, "Dynamic workflow \"A fake workflow\" completed"),
+        ] {
+            self.out(sys(
+                "task_updated",
+                json!({"task_id": id, "patch": {"status": "completed", "end_time": end}}),
+            ));
+            self.out(sys(
+                "task_notification",
+                json!({"task_id": id, "status": "completed", "summary": summary}),
+            ));
+        }
+        let left: Vec<Value> = self
+            .background
+            .iter()
+            .flat_map(|(_, m)| {
+                [
+                    json!({"task_id": format!("bfake{m}"), "task_type": "local_bash", "description": "Fake background command"}),
+                    json!({"task_id": format!("wfake{m}"), "task_type": "local_workflow", "description": "A fake workflow"}),
+                ]
+            })
+            .collect();
+        self.out(sys("background_tasks_changed", json!({"tasks": left})));
+        // The turn the CLI starts by itself to report it.
+        let note = format!(
+            "<task-notification>\n<task-id>{b}</task-id>\n<status>completed</status>\n<summary>Background command \"Fake background command\" completed (exit code 0)</summary>\n</task-notification>"
+        );
+        let msg = json!({"type": "user", "message": {"role": "user", "content": note}});
+        self.in_turn = true;
+        self.run_turn(&msg);
+        self.in_turn = false;
+        true
+    }
+
     fn run_turn(&mut self, msg: &Value) {
         // init at the start of every turn, like the real CLI.
         self.out(json!({
@@ -737,6 +839,9 @@ impl Session {
             let rest = &prompt[i + tag.len()..];
             Some(rest[..rest.find("]]").unwrap_or(rest.len())].to_string())
         };
+        if let Some(ms) = directive("background") {
+            self.start_background(ms.trim().parse().unwrap_or(500));
+        }
         let slow = has("[[slow]]");
         let chunk_delay = if slow {
             Duration::from_millis(40)
@@ -848,6 +953,17 @@ impl Session {
             }
         }
     }
+}
+
+/// The `[[background]]` workflow's progress: one phase, one agent in
+/// `state`, and a second phase nothing has started in.
+fn workflow_rows(state: &str) -> Value {
+    json!([
+        {"type": "workflow_phase", "index": 1, "title": "Look"},
+        {"type": "workflow_phase", "index": 2, "title": "Report"},
+        {"type": "workflow_agent", "index": 1, "label": "look:a", "phaseIndex": 1, "phaseTitle": "Look",
+         "state": state, "startedAt": 1, "lastToolName": "Read"},
+    ])
 }
 
 const LONG_REPLY: &str = "## Overview\n\nThis reply exercises the renderer: **bold**, *italic*, `inline code` and a [link](https://example.com).\n\nA second paragraph that is long enough to wrap across several lines in a typical conversation column, so selections can span line breaks and still map back to exact byte offsets in the Markdown source.\n\n- First point, with a nested list:\n  - nested a\n  - nested b\n- Second point\n- Third point\n\n1. Ordered one\n2. Ordered two\n\n```rust\nfn main() {\n    println!(\"hello, burrow\");\n}\n```\n\n| Column | Meaning |\n|---|---|\n| fork | a new session from a passage |\n| anchor | the highlighted passage |\n\n> A blockquote to close.\n";
@@ -1037,17 +1153,41 @@ fn main() {
         stdin: rx,
         eof: false,
         in_turn: false,
+        background: Vec::new(),
+        bg_counter: 0,
     };
 
     loop {
+        if s.queued.is_empty() && s.finish_due_background() {
+            continue;
+        }
+        // Until the next background task ends.
+        let wait = s
+            .background
+            .iter()
+            .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+            .min();
         let next = if let Some(q) = s.queued.pop_front() {
             Some(q)
         } else if s.eof {
-            None
+            // Background tasks keep the process alive.
+            match wait {
+                Some(w) => {
+                    std::thread::sleep(w);
+                    continue;
+                }
+                None => None,
+            }
         } else {
-            match s.stdin.recv_timeout(Duration::from_secs(3600)) {
+            match s
+                .stdin
+                .recv_timeout(wait.unwrap_or(Duration::from_secs(3600)))
+            {
                 Ok(Some(v)) => Some(v),
-                Ok(None) | Err(RecvTimeoutError::Disconnected) => None,
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                    s.eof = true;
+                    continue;
+                }
                 Err(RecvTimeoutError::Timeout) => continue,
             }
         };

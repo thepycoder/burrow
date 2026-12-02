@@ -2318,6 +2318,85 @@ async fn images_go_to_the_model_and_come_back() {
     }
 }
 
+/// Background tasks (SPEC §6.8b) are listed on their thread from start to
+/// end. While they run the idle reaper leaves `claude` alone (they would
+/// die with it); when they end, the turn Claude Code starts by itself to
+/// report them runs like any other, and the process is reaped after.
+#[tokio::test]
+async fn background_tasks_are_listed_and_keep_claude_alive() {
+    use burrow_protocol::{TaskKind, TaskStatus};
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    // Stop idle processes at once.
+    c.request(ClientMsg::SetSetting {
+        key: "idle_timeout_secs".into(),
+        value: "0".into(),
+    })
+    .await;
+    let root = new_root(&mut c, &h, "go [[background:3000]]", "auto").await;
+    let t = c.wait_thread(&root, |t| t.tasks.len() == 2).await;
+    let kinds: Vec<_> = t.tasks.iter().map(|t| (t.kind, t.status)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (TaskKind::Bash, TaskStatus::Running),
+            (TaskKind::Workflow, TaskStatus::Running)
+        ]
+    );
+    assert!(!c.wait_turn(&root).await);
+    // Progress goes out at most once a second: it comes.
+    let t = c
+        .wait_thread(&root, |t| {
+            t.state == ThreadState::Idle && t.tasks.get(1).is_some_and(|w| !w.phases.is_empty())
+        })
+        .await;
+    let w = &t.tasks[1];
+    assert_eq!(w.workflow.as_deref(), Some("fake-flow"));
+    assert_eq!((w.phases[0].running, w.phases[0].total), (1, 1));
+    assert_eq!(w.up_next().as_deref(), Some("Report"));
+    assert_eq!(w.agents[0].label, "look:a");
+    // Past the idle timeout, the tasks still run: claude stays.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(h.daemon.live_count(), 1, "reaped with tasks running");
+
+    // They end, and Claude reports back in a turn of its own.
+    let t = c
+        .wait_thread(&root, |t| t.tasks.iter().all(|t| !t.is_running()))
+        .await;
+    assert!(
+        t.tasks
+            .iter()
+            .all(|t| t.status == TaskStatus::Completed && t.ended_at.is_some())
+    );
+    assert!(
+        t.tasks[0]
+            .summary
+            .as_deref()
+            .unwrap()
+            .contains("exit code 0")
+    );
+    c.wait_thread(&root, |t| t.state == ThreadState::Running)
+        .await;
+    assert!(!c.wait_turn(&root).await);
+    c.wait_thread(&root, |t| t.state == ThreadState::Idle).await;
+    let msgs = c.open(&root).await;
+    let notices = msgs
+        .iter()
+        .filter(|m| m.kind == MessageKind::Notice && m.markdown.contains("exit code 0"))
+        .count();
+    assert_eq!(notices, 1, "the report's prompt is a notice: {msgs:#?}");
+    assert_eq!(assistant_text(&msgs).len(), 2);
+    for _ in 0..50 {
+        if h.daemon.live_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(h.daemon.live_count(), 0, "reaped once the tasks are over");
+    // Still listed, as finished, after the process went.
+    assert_eq!(h.daemon.thread(&root).unwrap().tasks.len(), 2);
+}
+
 /// Runs one turn of `claude` outside Burrow: a new session `sid` (or a
 /// resumed one with `resume`) in the harness cwd.
 async fn outside_turn(h: &Harness, sid: &str, resume: bool, text: &str) {

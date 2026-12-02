@@ -43,6 +43,7 @@ fn thread(
         ultracode: false,
         archived: false,
         queued: Vec::new(),
+        tasks: Vec::new(),
     }
 }
 
@@ -211,4 +212,93 @@ pub fn load(s: &mut State) {
     s.nav.focus = Some("root".into());
     s.opened = vec!["root".into()];
     s.status = String::new();
+}
+
+/// Background tasks for the demo thread (see `demo-tasks`): a workflow in
+/// its second phase and a command running, an agent done, one failed.
+pub fn tasks(now: i64) -> Vec<burrow_protocol::BackgroundTask> {
+    use burrow_protocol::{AgentState, BackgroundTask, TaskAgent, TaskKind, TaskPhase, TaskStatus};
+    let task = |id: &str, kind, name: &str, status, ago: i64, took: Option<i64>| BackgroundTask {
+        id: id.into(),
+        kind,
+        name: name.into(),
+        agent_type: None,
+        workflow: None,
+        status,
+        started_at: now - ago,
+        ended_at: took.map(|t| now - ago + t),
+        summary: None,
+        last_tool: None,
+        tool_uses: 0,
+        phases: Vec::new(),
+        agents: Vec::new(),
+    };
+    let phase = |title: &str, done, total, running| TaskPhase {
+        title: title.into(),
+        done,
+        total,
+        failed: 0,
+        running,
+    };
+    let mut flow = task(
+        "w1",
+        TaskKind::Workflow,
+        "Review the storage change",
+        TaskStatus::Running,
+        245_000,
+        None,
+    );
+    flow.workflow = Some("review-changes".into());
+    flow.summary = Some("Verify: verify:parser".into());
+    flow.phases = vec![
+        phase("Review", 3, 3, 0),
+        phase("Verify", 1, 3, 2),
+        phase("Report", 0, 0, 0),
+    ];
+    flow.agents = vec![
+        TaskAgent {
+            label: "verify:parser".into(),
+            phase: Some("Verify".into()),
+            state: AgentState::Running,
+            activity: Some("Grep torn writes".into()),
+        },
+        TaskAgent {
+            label: "verify:fork".into(),
+            phase: Some("Verify".into()),
+            state: AgentState::Running,
+            activity: Some("Read src/fork.rs".into()),
+        },
+    ];
+    let mut bash = task(
+        "b1",
+        TaskKind::Bash,
+        "Run the integration tests",
+        TaskStatus::Running,
+        62_000,
+        None,
+    );
+    bash.summary = None;
+    let mut agent = task(
+        "a1",
+        TaskKind::Agent,
+        "Find every caller of fork_point",
+        TaskStatus::Completed,
+        600_000,
+        Some(48_000),
+    );
+    agent.agent_type = Some("Explore".into());
+    agent.summary =
+        Some("Three callers: the daemon's fork and checkpoint, and the MCP tool.".into());
+    agent.tool_uses = 9;
+    let mut failed = task(
+        "b0",
+        TaskKind::Bash,
+        "cargo build --release",
+        TaskStatus::Failed,
+        900_000,
+        Some(31_000),
+    );
+    failed.summary =
+        Some("Background command \"cargo build --release\" failed (exit code 101)".into());
+    vec![failed, agent, flow, bash]
 }

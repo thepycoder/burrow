@@ -2762,3 +2762,45 @@ fn prompt_images_show_as_thumbnails() {
     click(&mut rt, "image-viewer");
     assert!(rt.find("image-viewer").is_none());
 }
+
+/// The background tasks panel: above the composer while a thread has
+/// tasks, open while one runs, folded and unfolded by its header.
+#[test]
+fn background_tasks_show_above_the_composer() {
+    let mut rt = runtime();
+    assert!(rt.find("tasks").is_none());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    rt.update(|s, _| edit_thread(s, "root", |t| t.tasks = demo::tasks(now)));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("tasks-toggle").is_some());
+    assert!(rt.find("task-w1").is_some(), "open while tasks run");
+    let _ = text_rect(&rt, "2 running");
+    let _ = text_rect(&rt, "Up next: Report");
+    let _ = text_rect(&rt, "Verify 1/3");
+    click(&mut rt, "tasks-toggle");
+    assert!(rt.find("task-w1").is_none(), "folded");
+    click(&mut rt, "tasks-toggle");
+    assert!(rt.find("task-w1").is_some());
+
+    // All over: folded unless opened by hand.
+    rt.update(|s, _| {
+        s.tasks_open.clear();
+        edit_thread(s, "root", |t| {
+            for task in &mut t.tasks {
+                task.status = burrow_protocol::TaskStatus::Completed;
+                task.ended_at.get_or_insert(now);
+            }
+        })
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("tasks-toggle").is_some());
+    assert!(rt.find("task-w1").is_none());
+    let _ = text_rect(&rt, "4 done");
+}

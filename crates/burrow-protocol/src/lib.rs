@@ -31,6 +31,9 @@
 //! This crate is dependency-light (serde only) so it compiles for wasm.
 
 pub mod palette;
+pub mod tasks;
+
+pub use tasks::{AgentState, BackgroundTask, TaskAgent, TaskKind, TaskPhase, TaskStatus};
 
 use serde::{Deserialize, Serialize};
 
@@ -185,6 +188,11 @@ pub struct Thread {
     /// drops them. See [`ClientMsg::RemoveQueued`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedMessage>,
+    /// Its background tasks (subagents, background commands, workflow
+    /// runs; see [`tasks`]), running and lately finished, oldest first.
+    /// Not stored: a daemon restart drops them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<BackgroundTask>,
 }
 
 /// A message waiting in [`Thread::queued`].
@@ -1222,6 +1230,7 @@ mod tests {
             ultracode: false,
             archived: false,
             queued: Vec::new(),
+            tasks: Vec::new(),
         };
         let s = serde_json::to_string(&t).unwrap();
         assert_eq!(

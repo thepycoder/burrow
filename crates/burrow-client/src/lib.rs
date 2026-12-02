@@ -753,6 +753,7 @@ pub(crate) mod fixtures {
             ultracode: false,
             archived: false,
             queued: Vec::new(),
+            tasks: Vec::new(),
         }
     }
 

@@ -21,6 +21,7 @@ import {
   copilotGroups,
   defaultBackend,
 } from "./model.js";
+import { renderTasks } from "./tasks.js";
 import { base64, decode, folderName, h, icon, memo, store, toast, utf8, words } from "./util.js";
 
 const $ = (id) => document.getElementById(id);
@@ -121,6 +122,7 @@ export function render() {
         ]
       : []),
   );
+  renderTasks($("ctasks"), !S.newRoot && t, render);
   renderQueue(t);
   renderChips();
   renderFiles();

@@ -12,6 +12,7 @@ pub mod process;
 mod record;
 pub mod stream;
 mod summary;
+pub mod tasks;
 pub mod transcript;
 mod uuids;
 

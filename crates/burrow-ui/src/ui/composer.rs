@@ -89,6 +89,14 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         card.fill(t.card).border(1.0, t.card_border)
     };
 
+    // The thread's background tasks (subagents, commands, workflows).
+    if let Some(thread) = focus.and_then(|f| s.model.thread(f))
+        && s.new_root.is_none()
+        && let Some(p) = super::tasks::panel(s, thread, &t)
+    {
+        card = card.child(p);
+    }
+
     // What the message will start (a branch, a checkpoint), with Cancel.
     let banner = |glyph: &'static rune::Icon, label: String| {
         row()
