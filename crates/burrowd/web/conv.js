@@ -6,7 +6,7 @@
 // painted onto the daemon's HTML without re-rendering it.
 
 import { request, send } from "./conn.js";
-import { imageStrip, pendingPrompt } from "./images.js";
+import { imageStrip, pendingPrompt, toolImages } from "./images.js";
 import { paint } from "./marks.js";
 import {
   A,
@@ -201,6 +201,11 @@ export function render(id) {
       const live = i === lastAct;
       const sig = `${it.steps.length}/${it.steps.filter((s) => s.result).length}/${live}`;
       want.push(["a" + it.key, sig, "", () => activity(it, live)]);
+      // What its tools showed Claude stays in view when it is folded.
+      if (it.shown) {
+        const imgs = it.shown.map((m) => `${m.uuid}:${m.images.length}`).join("|");
+        want.push(["i" + it.key, imgs, "", () => toolImages(id, it.shown)]);
+      }
       return;
     }
     const m = it.m;

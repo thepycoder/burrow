@@ -1,18 +1,26 @@
-//! Images in prompts. A transcript lists each message's images (media
-//! types only): the bytes stay in the agent's session file, and come from
-//! burrowd by message and index (`GetImage`), as thumbnails for the
-//! conversation and whole for the viewer. Files attached in the composer
+//! Images in prompts and tool results. A transcript lists each message's
+//! images (media types only): the bytes stay in the agent's session file,
+//! and come from burrowd by message and index (`GetImage`), scaled down for
+//! the conversation and whole for the viewer. A prompt's show as square
+//! thumbnails; a tool result's (a screenshot, an image file Claude read)
+//! as larger previews at their own shape. Files attached in the composer
 //! show local thumbnails until they are sent.
 
 use std::collections::{HashMap, VecDeque};
 
 use base64::Engine;
-use burrow_protocol::{ClientMsg, Message, ServerEvent};
+use burrow_protocol::{ClientMsg, Message, MessageKind, ServerEvent};
 
 /// Edge of a prompt's thumbnails, in points.
 pub const THUMB_PT: f32 = 96.0;
 /// Edge asked of the daemon for them, in pixels (sharp at 2×).
 const THUMB_PX: u32 = 192;
+/// Height a tool result's images show at, at most, in points.
+pub const PREVIEW_PT: f32 = 180.0;
+/// Width they show at, at most, in points.
+pub const PREVIEW_MAX_W: f32 = 360.0;
+/// Edge asked of the daemon for them, in pixels (sharp at 2×).
+const PREVIEW_PX: u32 = 720;
 /// Edge of an attachment's thumbnail in the composer, in points.
 pub const CHIP_PT: f32 = 22.0;
 /// Decoded images kept, at most; the oldest go first.
@@ -57,7 +65,7 @@ impl Images {
     }
 
     /// The images of `messages` (of `thread`) not asked for yet, as
-    /// thumbnail requests to send.
+    /// thumbnail (or, for tool results, preview) requests to send.
     pub fn missing<'a>(
         &'a self,
         thread: &'a str,
@@ -67,6 +75,11 @@ impl Images {
             .iter()
             .filter(|m| !m.images.is_empty() && !m.uuid.starts_with(burrow_client::SEED))
             .flat_map(move |m| {
+                let px = if matches!(m.kind, MessageKind::ToolResult { .. }) {
+                    PREVIEW_PX
+                } else {
+                    THUMB_PX
+                };
                 (0..m.images.len() as u32).filter_map(move |i| {
                     let key = (thread.to_string(), m.uuid.clone(), i, false);
                     (!self.slots.contains_key(&key)).then(|| {
@@ -74,7 +87,7 @@ impl Images {
                             thread: thread.to_string(),
                             message: m.uuid.clone(),
                             index: i,
-                            max_px: Some(THUMB_PX),
+                            max_px: Some(px),
                         };
                         (key, msg)
                     })

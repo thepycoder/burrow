@@ -189,6 +189,17 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                         version,
                         || activity(a, open, &t),
                     ));
+                    // What its tools showed Claude (screenshots, image
+                    // files it read) stays in view when it is folded.
+                    let folded = &tr.messages()[a.messages.clone()];
+                    if folded.iter().any(|m| !m.images.is_empty()) {
+                        let version = (&revs[a.messages.clone()], s.images.generation, dark);
+                        conv = conv.child(rune::memo(
+                            format!("act-img-{thread}-{}", a.key),
+                            version,
+                            || tool_images(s, thread, folded, &t),
+                        ));
+                    }
                 }
                 view::Item::Message(i) => {
                     let m = &tr.messages()[*i];
@@ -484,6 +495,50 @@ fn prompt_images(s: &State, thread: &str, m: &Message, t: &th::Theme) -> Option<
         let (thr, uuid) = (thread.to_string(), m.uuid.clone());
         cell.on_press(move |s: &mut State| s.show_image(&thr, &uuid, i))
     }))
+}
+
+/// The images in a run of tool steps' results, as previews at their own
+/// shape, left-aligned like the reply they belong to; a click shows one
+/// whole.
+fn tool_images(s: &State, thread: &str, messages: &[Message], t: &th::Theme) -> El {
+    use crate::images::{PREVIEW_MAX_W, PREVIEW_PT};
+    let cells = messages
+        .iter()
+        .filter(|m| matches!(m.kind, MessageKind::ToolResult { .. }))
+        .flat_map(|m| (0..m.images.len() as u32).map(move |i| (m, i)))
+        .map(|(m, i)| {
+            let key = (thread.to_string(), m.uuid.clone(), i, false);
+            let img = s.images.get(&key);
+            // At most PREVIEW_PT high and PREVIEW_MAX_W wide, never
+            // enlarged; a box of that height while it comes.
+            let (w, h) = match img.and_then(rune::Image::size) {
+                Some([w, h]) if w > 0 && h > 0 => {
+                    let (w, h) = (w as f32, h as f32);
+                    let k = (PREVIEW_PT / h).min(PREVIEW_MAX_W / w).min(1.0);
+                    // A tiny one keeps a box big enough to click.
+                    ((w * k).max(48.0), (h * k).max(48.0))
+                }
+                _ => (PREVIEW_PT * 4.0 / 3.0, PREVIEW_PT),
+            };
+            let mut cell = el()
+                .key(format!("timg-{}-{i}", m.uuid))
+                .size(w, h)
+                .radius(10.0)
+                .fill(t.card)
+                .border(1.0, t.separator)
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label("Show the image");
+            if let Some(img) = img {
+                cell = cell.pixels_fit(img.pixels(), rune::SurfaceFit::Fit);
+            }
+            if s.images.failed(&key) {
+                cell = cell.border(1.0, t.danger);
+            }
+            let (thr, uuid) = (thread.to_string(), m.uuid.clone());
+            cell.on_press(move |s: &mut State| s.show_image(&thr, &uuid, i))
+        });
+    row().gap(8.0).flex_wrap().px(10.0).children(cells)
 }
 
 /// The image shown whole (see [`State::show_image`]), over everything,

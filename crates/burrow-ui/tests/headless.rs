@@ -2762,3 +2762,77 @@ fn prompt_images_show_as_thumbnails() {
     click(&mut rt, "image-viewer");
     assert!(rt.find("image-viewer").is_none());
 }
+
+/// A tool result's images (a screenshot, an image file Claude read) show
+/// under the activity, folded or not: fetched as larger previews, and one
+/// shown whole on a click.
+#[test]
+fn tool_result_images_show_under_the_activity() {
+    use burrow_protocol::{MessageKind, Role};
+    let mut rt = runtime();
+    let mut call = demo::messages()[1].clone();
+    call.uuid = "m-call".into();
+    call.kind = MessageKind::ToolUse {
+        tool_use_id: "tu-1".into(),
+        name: "Read".into(),
+    };
+    call.markdown = "Read: shot.png".into();
+    let mut result = demo::messages()[1].clone();
+    result.uuid = "m-shot".into();
+    result.role = Role::User;
+    result.kind = MessageKind::ToolResult {
+        tool_use_id: "tu-1".into(),
+        is_error: false,
+    };
+    result.markdown = String::new();
+    result.images = vec![burrow_protocol::ImageRef {
+        media_type: "image/png".into(),
+    }];
+    server(
+        &mut rt,
+        ServerEvent::MessagesAppended {
+            thread: "root".into(),
+            messages: vec![call, result],
+        },
+    );
+    let asked = sent(&rt)
+        .into_iter()
+        .rev()
+        .find(|m| matches!(m, ClientMsg::GetImage { .. }));
+    assert_eq!(
+        asked,
+        Some(ClientMsg::GetImage {
+            thread: "root".into(),
+            message: "m-shot".into(),
+            index: 0,
+            max_px: Some(720),
+        })
+    );
+    // Its place shows while it comes, with the steps folded.
+    assert!(rt.find("timg-m-shot-0").is_some());
+    let req = last_req(&rt);
+    assert!(server(
+        &mut rt,
+        ServerEvent::Image {
+            req: Some(req),
+            thread: "root".into(),
+            message: "m-shot".into(),
+            index: 0,
+            max_px: Some(720),
+            media_type: "image/png".into(),
+            data: PNG_1PX.into(),
+        }
+    ));
+    let key = ("root".to_string(), "m-shot".to_string(), 0, false);
+    assert!(rt.state.images.get(&key).is_some());
+    // Once decoded it takes its own size: let the layout settle.
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "timg-m-shot-0");
+    assert!(matches!(
+        sent(&rt).last(),
+        Some(ClientMsg::GetImage { max_px: None, .. })
+    ));
+    assert!(rt.find("image-viewer").is_some());
+}

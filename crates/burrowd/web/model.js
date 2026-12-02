@@ -419,6 +419,7 @@ export function items(messages) {
       if (p < 0) p = last.steps.findLastIndex((s) => s.tool && !s.result);
       const s = last.steps[p];
       if (s?.tool) s.result = [oneLine(m.markdown, 220), m.is_error];
+      if (m.images?.length) (last.shown ??= []).push(m);
       continue;
     }
     let step;
