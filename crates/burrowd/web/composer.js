@@ -15,12 +15,13 @@ import {
   effortLabel,
   hasFeature,
   isBusy,
+  label,
   modelLabel,
   setting,
   copilotGroups,
   defaultBackend,
 } from "./model.js";
-import { base64, decode, h, icon, memo, store, toast, utf8, words } from "./util.js";
+import { base64, decode, folderName, h, icon, memo, store, toast, utf8, words } from "./util.js";
 
 const $ = (id) => document.getElementById(id);
 const input = $("input");
@@ -91,7 +92,7 @@ function options() {
 
 export function render() {
   const t = S.threads.get(S.focus);
-  const shown = !!(S.newRoot || t);
+  const shown = !S.opening && !!(S.newRoot || t);
   $("composer").hidden = !shown;
   if (!shown) return;
   // What the message will start, with Cancel.
@@ -158,28 +159,67 @@ function cancelBranch() {
   render();
 }
 
-/** Bring-back summaries waiting in this thread's composer (SPEC §6.8); a
- * new session has none. */
+/** Bring-back summaries (SPEC §6.8) in this thread's composer: those
+ * being written, then those waiting to be inserted, one card per branch;
+ * a new session has none. */
 function renderChips() {
-  const list = (!S.newRoot && S.chips.get(S.focus)) || [];
+  const parent = !S.newRoot && S.focus;
+  const card = (color, ...kids) => {
+    const n = h("div.bchip", null, ...kids);
+    n.style.setProperty("--hc", color ? `var(--c-${color})` : "var(--sep)");
+    return n;
+  };
+  const close = (onclick) => h("button.ib.sm", { type: "button", "aria-label": "Dismiss", onclick }, icon("close"));
+  const coming = [...S.bringing]
+    .filter(([, b]) => parent && b.parent === parent && !b.dismissed)
+    .map(([child, b]) => {
+      const t = S.threads.get(child);
+      return card(
+        t?.color,
+        h("span.coming", { text: `Summarizing ${t ? label(t, 8) : "the branch"}…` }),
+        close(() => {
+          b.dismissed = true;
+          render();
+        }),
+      );
+    });
+  const list = (parent && S.chips.get(parent)) || [];
   $("cchips").replaceChildren(
-    ...list.map((c, i) => {
-      const text = `From “${c.quote_excerpt}”: ${c.summary}`;
+    ...coming,
+    ...list.map((c) => {
+      const text = chipText(c);
       const drop = () => {
-        list.splice(i, 1);
+        takeChip(parent, c.child_id);
         render();
       };
-      const chip = h(
-        "div.bchip",
-        null,
+      return card(
+        c.color,
         h("span", { text: words(text, 24) }),
         h("button.btn.ghost", { type: "button", onclick: () => (insertText(text, "\n\n"), drop()) }, "Insert"),
-        h("button.ib.sm", { type: "button", "aria-label": "Dismiss", onclick: drop }, icon("close")),
+        close(drop),
       );
-      chip.style.setProperty("--hc", c.color ? `var(--c-${c.color})` : "var(--sep)");
-      return chip;
     }),
   );
+}
+
+const chipText = (c) => `From “${c.quote_excerpt}”: ${c.summary}`;
+
+/** Removes and returns the summary from `child` waiting in `parent`. */
+function takeChip(parent, child) {
+  const list = S.chips.get(parent) || [];
+  const c = list.find((x) => x.child_id === child);
+  if (c) S.chips.set(parent, list.filter((x) => x !== c));
+  return c;
+}
+
+/** A summary asked for from here is ready, and its parent is open: into the
+ * composer it goes, editable; nothing is sent. */
+export function insertSummary(parent, child) {
+  const c = takeChip(parent, child);
+  if (!c) return;
+  const text = chipText(c);
+  input.value = input.value.trim() ? `${input.value.replace(/\s+$/, "")}\n\n${text}` : text;
+  render();
 }
 
 function renderFiles() {
@@ -285,9 +325,19 @@ export function submit() {
     tr.queued = isBusy(S.threads.get(S.focus));
     A.toLatest();
   }
+  // A new session, or a branch that opens on its own, shows at once.
+  let opening = null;
+  if (kind === "root") {
+    const [cwd, opts] = [S.newRoot, { ...S.newOpts }];
+    opening = { title: `New session in ${folderName(cwd)}`, restore: () => (A.newRoot(cwd, "none"), (S.newOpts = opts)) };
+  } else if (kind === "fork" && A.opensBranch()) {
+    const parent = S.branch.parent;
+    opening = { title: "New branch", quote: S.branch.checkpoint ? null : S.branch.quote, restore: () => A.open(parent, { mode: "none" }) };
+  }
   input.value = "";
   S.attachments = [];
   S.branch = null;
+  if (opening) opening = A.opening({ ...opening, prompt: text });
   A.afterSend(kind, request(msg), () => {
     if (tr) tr.sent = null;
     if (!input.value) {
@@ -296,7 +346,7 @@ export function submit() {
       if (!S.branch && S.focus === kept.branch?.parent) S.branch = kept.branch;
     }
     A.invalidate("live", "composer");
-  });
+  }, opening);
   A.invalidate("live", "composer");
 }
 

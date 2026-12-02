@@ -92,8 +92,11 @@ export const S = {
    * (one opened mid-reply shows the whole block), until their records
    * arrive or the turn ends. */
   live: new Map(),
-  /** parent → bring-back chips waiting in its composer. */
+  /** parent → bring-back chips waiting in its composer, one per branch. */
   chips: new Map(),
+  /** branch → {parent, dismissed} for the summaries asked for here and
+   * not in yet (a dismissed one is dropped when it arrives). */
+  bringing: new Map(),
   importable: null,
   /** Bumped on every thread change (memoises `kids`). */
   ver: 0,
@@ -111,6 +114,9 @@ export const S = {
   selection: null,
   /** [thread, uuid] of the prompt being edited. */
   editing: null,
+  /** A new session or branch sent and not answered yet, shown at once:
+   * {title, prompt, quote}. Going elsewhere drops it. */
+  opening: null,
   attachments: [],
   openActivity: new Set(),
   expanded: new Set(),
@@ -162,6 +168,9 @@ export function apply(ev) {
       // Kept for display, reloaded on the next OpenThread.
       for (const t of S.transcripts.values()) t.loaded = false;
       S.live.clear();
+      // A summary finished while disconnected is lost; one still being
+      // written arrives as a card, without being waited for.
+      S.bringing.clear();
       break;
     case "thread_updated": {
       const prev = S.threads.get(ev.thread.id);
@@ -177,6 +186,8 @@ export function apply(ev) {
       t.loaded = true;
       t.opening = false;
       if (t.messages.some((m) => m.role === "user" && m.markdown === t.sent)) t.sent = null;
+      // A new thread's prompt shows until Claude has written it.
+      if (t.seeded && t.messages.some((m) => m.role === "user" && m.kind === "text")) t.sent = t.seeded = null;
       dropArrived(ev.thread, ev.messages);
       break;
     }
@@ -230,9 +241,15 @@ export function apply(ev) {
       cues.push([ev.is_error ? "failed" : "finished", ev.thread]);
       break;
     case "bring_back_ready": {
-      const list = S.chips.get(ev.parent) || [];
+      const child = ev.chip.child_id;
+      const asked = S.bringing.get(child);
+      S.bringing.delete(child);
+      if (asked?.dismissed) break;
+      // One card per branch: a newer summary replaces the older.
+      const list = (S.chips.get(ev.parent) || []).filter((c) => c.child_id !== child);
       list.push(ev.chip);
       S.chips.set(ev.parent, list);
+      if (asked) cues.push(["summary", ev.parent, child]);
       break;
     }
     case "importable":
@@ -243,6 +260,8 @@ export function apply(ev) {
       break;
     case "error":
       if (ev.code === "overlap" && ev.thread) cues.push(["flash", ev.thread]);
+      // A summary failing names its branch, not a request.
+      if (ev.req == null && ev.thread) S.bringing.delete(ev.thread);
       break;
   }
   return cues;

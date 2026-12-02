@@ -523,3 +523,4 @@ mark.hl.unread.end::after {
   *, *::before, *::after { animation: none !important; transition: none !important; }
   [data-flash] { background: color-mix(in srgb, var(--hc, var(--accent)) 55%, transparent) !important; }
 }
+.bchip .coming { color: var(--text2); animation: breathe 1.6s ease-in-out infinite; }

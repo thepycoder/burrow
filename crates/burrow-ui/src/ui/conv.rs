@@ -378,6 +378,62 @@ fn right_bar_sync(s: &State, cx: &mut Cx<State>, thread: &str) -> impl Fn(Scroll
     }
 }
 
+/// A thread being started (see [`crate::Opening`]): its prompt, as the
+/// thread will show it, and the waiting dots.
+pub fn opening(o: &crate::Opening, dark: bool) -> El {
+    let t = th::theme(dark);
+    let mut conv = col()
+        .key("opening")
+        .w_full()
+        .max_w(860.0)
+        .gap(14.0)
+        .padding(20.0);
+    if let Some(q) = &o.quote {
+        conv = conv.child(
+            row()
+                .gap(8.0)
+                .padding(8.0)
+                .px(12.0)
+                .radius(10.0)
+                .fill(t.accent_soft())
+                .child(icon(&icons::BRANCH, 15.0).color(t.accent))
+                .child(
+                    text(view::words(q, 40))
+                        .font(ty::UI)
+                        .color(t.text_secondary)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    conv = conv
+        .child(
+            row().w_full().justify_end().child(
+                col()
+                    .key("opening-prompt")
+                    .padding(11.0)
+                    .px(15.0)
+                    .radius(16.0)
+                    .fill(t.raised)
+                    .max_w(620.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(text(o.prompt.clone()).font(ty::UI).color(t.text).wrap()),
+            ),
+        )
+        .child(row().key("opening-wait").gap(5.0).padding(4.0).children(
+            (0..3).map(|i| dot(t.text3, 6.0).looping(super::WAITING.delayed(i as f32 * 0.2))),
+        ));
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .items_center()
+        .fill(t.bg)
+        .child(conv)
+}
+
 fn message(
     s: &State,
     thread: &str,

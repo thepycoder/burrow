@@ -72,7 +72,7 @@ A.invalidate = invalidate;
 
 function flush() {
   frame = 0;
-  if (S.focus && !S.newRoot && (dirty.has("conv") || dirty.has("live"))) {
+  if (S.focus && !S.newRoot && !S.opening && (dirty.has("conv") || dirty.has("live"))) {
     if (dirty.has("conv")) conv.render(S.focus);
     else conv.renderLive(S.focus);
     liveAt = performance.now();
@@ -83,7 +83,7 @@ function flush() {
       conv.placed();
     }
   }
-  if (!S.focus && !S.newRoot && dirty.has("conv")) conv.clear(empty());
+  if (!S.focus && !S.newRoot && !S.opening && dirty.has("conv")) conv.clear(empty());
   if (dirty.has("top")) renderTop();
   if (dirty.has("composer")) composer.render();
   if (dirty.has("drawer") && (wide.matches || $("drawer").classList.contains("open"))) drawer.render();
@@ -161,7 +161,6 @@ function onEvent(m, settled, first) {
       if (focused) invalidate("live");
       break;
     case "bring_back_ready":
-      toast(m.parent === S.focus ? "The summary is in the composer." : "Bring back: the summary waits in the parent's composer.");
       invalidate("composer");
       break;
     case "settings":
@@ -184,6 +183,12 @@ function onEvent(m, settled, first) {
     if (kind === "needs_input" && id === S.focus) pendingScroll = { id };
     if (kind === "reload" && conv.paneOf(id)) load(id);
   }
+  // Bring back: the summary goes into the parent's composer if it is open.
+  for (const [kind, parent, child] of cues) {
+    if (kind !== "summary") continue;
+    if (parent === S.focus && !S.newRoot && !S.opening) composer.insertSummary(parent, child);
+    else toast("Bring back: the summary waits in the parent's composer.");
+  }
 }
 
 /** Asks for `id`'s transcript, unless it is on its way already (going
@@ -203,7 +208,7 @@ function reopen() {
   }
   const t = history.state?.t;
   if (t && S.threads.has(t)) return show(t, { mode: "none", hl: history.state.hl });
-  if (S.newRoot) return;
+  if (S.newRoot || S.opening) return;
   const first = [...S.threads.values()]
     .filter((x) => x.parent_id == null)
     .sort((a, b) => b.updated_at - a.updated_at)[0];
@@ -261,6 +266,7 @@ function show(id, { hl = null, mode = "push" } = {}) {
   if (S.branch && S.branch.parent !== id) S.branch = null;
   S.focus = id;
   S.newRoot = null;
+  S.opening = null;
   S.editing = null;
   setSelection(null);
   const p = conv.show(id);
@@ -279,7 +285,7 @@ function show(id, { hl = null, mode = "push" } = {}) {
   invalidate(...ALL);
 }
 
-A.open = (id) => show(id);
+A.open = (id, opts) => show(id, opts);
 
 /** A highlight or checkpoint chip: the child, with back returning to this
  * passage (SPEC §6.10). */
@@ -296,6 +302,31 @@ A.openFromActive = (id) => {
   else show(id);
 };
 
+/** Bring back: the parent opens at once; the branch's summary goes into
+ * its composer when it is ready, and a card says it is coming meanwhile.
+ * Asking again while it is written waits for the same one. */
+A.bringBack = (child) => {
+  const t = S.threads.get(child);
+  if (!t?.parent_id) return;
+  const asked = S.bringing.get(child);
+  if (asked) asked.dismissed = false;
+  else {
+    // The new summary replaces one still waiting.
+    const chips = S.chips.get(t.parent_id);
+    if (chips) S.chips.set(t.parent_id, chips.filter((c) => c.child_id !== child));
+    S.bringing.set(child, { parent: t.parent_id, dismissed: false });
+    request({ type: "bring_back", thread: child }).catch((e) => {
+      S.bringing.delete(child);
+      showError(e.message);
+      invalidate("composer");
+    });
+  }
+  if (S.focus === t.parent_id) {
+    dismiss();
+    invalidate("composer");
+  } else show(t.parent_id, { hl: child });
+};
+
 A.up = () => {
   const t = S.threads.get(S.focus);
   if (t?.parent_id) show(t.parent_id, { hl: t.id });
@@ -306,6 +337,7 @@ A.up = () => {
 A.newRoot = (cwd, mode = "push") => {
   go({ t: S.focus, nr: cwd }, mode);
   S.newRoot = cwd;
+  S.opening = null;
   S.newOpts = { model: null, effort: null, ultracode: false, backend: null };
   S.branch = null;
   setSelection(null);
@@ -340,11 +372,19 @@ addEventListener("popstate", (e) => {
 /** What happens once a request from the composer is answered: open the new
  * session, or go back to the parent at the new highlight (setting "Return
  * to parent after sending"), else into the branch. */
-A.afterSend = (kind, answer, failed) => {
+A.afterSend = (kind, answer, failed, opening = null) => {
   answer.then(
     (ack) => {
       const id = ack.thread;
       if (!id || !kind) return;
+      if (opening) {
+        // Gone elsewhere meanwhile: the thread is in the list, no jump.
+        if (S.opening !== opening) return;
+        S.opening = null;
+        // It opens on the prompt, not on "Loading…".
+        const tr = transcript(id);
+        if (!tr.loaded && !tr.messages.length) Object.assign(tr, { sent: opening.prompt, seeded: true });
+      }
       if (kind === "root") return show(id, { mode: "replace" });
       const parent = S.threads.get(id)?.parent_id;
       if (kind === "fork" && setting("return_to_parent") !== "false") {
@@ -358,10 +398,40 @@ A.afterSend = (kind, answer, failed) => {
     (err) => {
       if (err.code === "overlap" && err.thread) conv.flash(err.thread);
       else showError(err.message);
-      failed?.();
+      // Still on screen: what was being written comes back.
+      const back = opening && S.opening === opening;
+      if (back) {
+        S.opening = null;
+        opening.restore?.();
+        invalidate(...ALL);
+      }
+      if (!opening || back) failed?.();
     },
   );
 };
+
+/** A new session or branch is on its way: its prompt shows at once, with
+ * the working dots, until the daemon names the thread. `o` is {title,
+ * prompt, quote, restore}; `restore` brings back what was being written if
+ * the daemon refuses. Returns `o` for `afterSend`. */
+A.opening = (o) => {
+  S.opening = o;
+  S.newRoot = null;
+  S.branch = null;
+  S.editing = null;
+  setSelection(null);
+  const q =
+    o.quote &&
+    h("div.pin", { style: "--hc: var(--accent)" }, h("small", null, icon("branch"), "Branched from"), h("span.q", { text: o.quote }));
+  const prompt = h("div.msg.user.pending", null, h("div.bubble", null, h("div.md", null, h("p.plain", { text: o.prompt }))));
+  const dots = h("div.typing", { "aria-label": "Starting" }, h("i"), h("i"), h("i"));
+  conv.clear(h("div.pane.opening", null, q, h("div.list", null, prompt), h("div.list", null, dots)));
+  invalidate(...ALL);
+  return o;
+};
+
+/** "Without return to parent", a branch opens on its own (`afterSend`). */
+A.opensBranch = () => setting("return_to_parent") === "false";
 
 // -- editing
 
@@ -390,9 +460,15 @@ A.editSend = (text) => {
         backend: t.backend,
       }
     : { type: "checkpoint", parent: tgt.parent, at: tgt.at, text };
-  S.editing = null;
-  invalidate("conv");
-  A.afterSend("edit", request(msg));
+  const o = A.opening({
+    title: tgt.cwd ? `New session in ${folderName(tgt.cwd)}` : "New branch",
+    prompt: text,
+    restore: () => {
+      show(thread, { mode: "none" });
+      S.editing = [thread, uuid, text];
+    },
+  });
+  A.afterSend("edit", request(msg), null, o);
 };
 
 // -- selection → Branch
@@ -453,10 +529,14 @@ $("sel-branch").onclick = () => {
 };
 $("sel-explain").onclick = () => {
   if (!S.selection) return;
-  const msg = composer.forkMsg(S.selection, EXPLAIN_THIS);
+  const sel = S.selection;
+  const msg = composer.forkMsg(sel, EXPLAIN_THIS);
   getSelection().removeAllRanges();
   setSelection(null);
-  A.afterSend("fork", request(msg));
+  const o = A.opensBranch()
+    ? A.opening({ title: "New branch", prompt: EXPLAIN_THIS, quote: sel.quote, restore: () => show(sel.parent, { mode: "none" }) })
+    : null;
+  A.afterSend("fork", request(msg), null, o);
 };
 
 // -- the conversation's controls
@@ -488,6 +568,7 @@ function renderTop() {
   const crumbs = $("crumbs");
   const t = S.threads.get(S.focus);
   $("up").hidden = $("more").hidden = true;
+  if (S.opening) return crumbs.replaceChildren(h("span.title", { text: S.opening.title }));
   if (S.newRoot) {
     crumbs.replaceChildren(
       h("span.title", { text: `New session in ${folderName(S.newRoot)}` }),
@@ -542,10 +623,9 @@ function threadMenu(body) {
       item(
         "back",
         "Bring back a summary to the parent",
-        close(() => {
-          send({ type: "bring_back", thread: t.id });
-          toast("Asking the branch for a summary…");
-        }),
+        // Not `close`: its history step back would land after the parent
+        // opened, and show the branch again. Opening it closes the sheet.
+        () => A.bringBack(t.id),
       ),
     t.session_id &&
       item(

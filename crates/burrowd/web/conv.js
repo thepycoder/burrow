@@ -214,7 +214,8 @@ export function render(id) {
     const c = cps.get(m.uuid);
     if (c) want.push(["c" + m.uuid, cpSig(c), "", () => cpRow(c)]);
   });
-  if (!want.length) {
+  // A new thread's prompt shows (as sent) until Claude has written it.
+  if (!want.length && !tr.sent) {
     const note = !tr.loaded ? "Loading…" : running ? "Starting…" : "Nothing here yet.";
     want.push(["note", note, "", () => h("p.note", { text: note })]);
   }
@@ -380,7 +381,8 @@ function message(m, editable) {
  * it (or a new session for a first prompt); the original stays. */
 function editor(id, m) {
   const fresh = !!editTarget(id, m.uuid)?.cwd;
-  const ta = h("textarea.grow", { "aria-label": "Edit message", rows: 2, value: m.markdown });
+  // An edit the daemon refused comes back as it was sent.
+  const ta = h("textarea.grow", { "aria-label": "Edit message", rows: 2, value: S.editing?.[2] ?? m.markdown });
   const send = () => A.editSend(ta.value);
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Escape") A.editCancel();

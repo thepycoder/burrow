@@ -331,6 +331,10 @@ pub enum EditTarget {
 /// highlight).
 pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget> {
     use burrow_protocol::{MessageKind, Role};
+    // A prompt shown before its record arrived: nothing to edit yet.
+    if uuid.starts_with(crate::SEED) {
+        return None;
+    }
     let t = model.thread(thread)?;
     let tr = model.transcript(thread)?;
     let i = tr.index_of(uuid)?;

@@ -83,6 +83,8 @@ pub struct State {
     pub flash: Option<(ThreadId, rune::time::Instant)>,
     /// Requests whose Ack should navigate (req id → what to do).
     pub pending_nav: Vec<(u64, AfterAck)>,
+    /// A thread being started, shown at once until the daemon names it.
+    pub opening: Option<Opening>,
     pub left_open: bool,
     pub status: String,
     /// Split layout: the parent shown left of the focused child (SPEC §6.1).
@@ -170,6 +172,37 @@ pub struct State {
     pub dictation: dictation::Dictation,
 }
 
+/// A new session or branch whose request is on its way: the centre shows
+/// its prompt and a spinner at once, and the thread itself once the
+/// daemon's Ack names it. Going elsewhere first drops it (the thread
+/// still appears in the left bar).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opening {
+    pub req: u64,
+    /// The header: the new session's folder, or "New branch".
+    pub title: String,
+    pub prompt: String,
+    /// A passage branch's quote, pinned above the prompt.
+    pub quote: Option<String>,
+    /// What was being composed, given back with the prompt if the daemon
+    /// refuses.
+    pub retry: Retry,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Retry {
+    NewRoot {
+        cwd: String,
+        model: Option<String>,
+        effort: Option<String>,
+        ultracode: bool,
+        backend: Option<String>,
+    },
+    Branch(PendingBranch),
+    /// An edited message: (thread, message uuid).
+    Edit(ThreadId, String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfterAck {
     /// A fork (passage or checkpoint) was sent from a branch composer.
@@ -196,6 +229,7 @@ impl Default for State {
             selection_hint: None,
             flash: None,
             pending_nav: Vec::new(),
+            opening: None,
             left_open: true,
             status: "connecting…".into(),
             split_parent: None,
@@ -282,6 +316,14 @@ impl State {
     /// The connection to burrowd dropped (it reconnects by itself).
     pub fn disconnected(&mut self) {
         self.model.disconnected();
+        // Its answer is lost with the connection, if it was sent at all.
+        if self.opening.is_some() {
+            self.retry_opening(
+                "The connection to burrowd dropped before it answered. If the new thread \
+                 shows in the left bar, it started after all."
+                    .into(),
+            );
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.dictation_disconnected();
     }
@@ -316,6 +358,7 @@ impl State {
             self.branch = None;
         }
         self.new_root = None;
+        self.drop_opening();
         self.selection = None;
         self.drawer = false;
         self.split_parent = t.split_parent.clone();
@@ -427,6 +470,16 @@ impl State {
                     self.cue_sound(&id, c_kind(&self.model, &id))
                 }
                 Cue::Failed(_) => {}
+                // Bring back: into the parent's composer if it is open.
+                Cue::Summary { parent, child } => {
+                    if self.focused() == Some(parent.as_str())
+                        && self.new_root.is_none()
+                        && self.opening.is_none()
+                        && let Some(chip) = self.model.take_chip(&parent, &child)
+                    {
+                        self.insert_summary(&chip.to_text());
+                    }
+                }
                 Cue::OutOfStep(id) => {
                     if self.visible().any(|v| v == id) {
                         self.send(ClientMsg::OpenThread { thread: id });
@@ -461,6 +514,11 @@ impl State {
             } => {
                 if let Some(pos) = self.pending_nav.iter().position(|(q, _)| q == r) {
                     let (_, what) = self.pending_nav.remove(pos);
+                    // The new thread opens on the prompt shown meanwhile.
+                    let opened = self.opening.take_if(|o| o.req == *r);
+                    if let (Some(o), Some(id)) = (&opened, thread) {
+                        self.model.seed_prompt(id, &o.prompt);
+                    }
                     if let Some(id) = thread.clone() {
                         let target = match what {
                             AfterAck::ForkSent => {
@@ -491,7 +549,9 @@ impl State {
                 if let Some(r) = req {
                     self.pending_nav.retain(|(q, _)| q != r);
                 }
-                if *code != ErrorCode::Overlap {
+                if self.opening.as_ref().is_some_and(|o| Some(o.req) == *req) {
+                    self.retry_opening(message.clone());
+                } else if *code != ErrorCode::Overlap {
                     self.error = Some(message.clone());
                 }
             }
@@ -508,6 +568,8 @@ impl State {
                         }
                     }
                     self.opened = self.visible().map(str::to_string).collect();
+                } else if self.opening.is_some() {
+                    // The new session opens once it is answered.
                 } else if let Some(first) = burrow_client::view::trees(&self.model).first() {
                     let id = first.thread.id.clone();
                     self.open(&id, tx);
@@ -605,31 +667,47 @@ impl State {
             let model = self.new_model.take();
             let effort = self.new_effort.take();
             let ultracode = std::mem::take(&mut self.new_ultracode);
-            let backend = self.new_session_backend();
-            self.new_backend = None;
+            let picked = self.new_backend.take();
+            let backend = picked
+                .clone()
+                .unwrap_or_else(|| burrow_client::view::default_backend(&self.model).to_string());
             let r = self.send(ClientMsg::NewSession {
-                cwd,
-                text,
-                model,
-                effort,
+                cwd: cwd.clone(),
+                text: text.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
                 permission_mode: None,
                 ultracode: ultracode && !burrow_client::view::is_copilot(&backend),
                 backend: Some(backend),
             });
             self.pending_nav.push((r, AfterAck::NewRoot));
+            self.opening = Some(Opening {
+                req: r,
+                title: burrow_client::view::folder_name(&cwd).to_string(),
+                prompt: text,
+                quote: None,
+                retry: Retry::NewRoot {
+                    cwd,
+                    model,
+                    effort,
+                    ultracode,
+                    backend: picked,
+                },
+            });
         } else if let Some(b) = self.branch.take() {
-            let req = match b {
+            let req = match &b {
                 PendingBranch::Passage(sel) => {
-                    selection::fork_request(&self.model, &sel, Some(&text))
+                    selection::fork_request(&self.model, sel, Some(&text))
                 }
                 PendingBranch::Checkpoint { parent } => ClientMsg::Checkpoint {
-                    parent,
+                    parent: parent.clone(),
                     at: None,
-                    text,
+                    text: text.clone(),
                 },
             };
             let r = self.send(req);
             self.pending_nav.push((r, AfterAck::ForkSent));
+            self.open_branch(r, b, text);
         } else if let Some(f) = self.focused().map(str::to_string) {
             // The prompt and its reply come at the end: the view goes there,
             // wherever it was (a highlight "Up" centred, say).
@@ -663,6 +741,8 @@ impl State {
             let req = selection::fork_request(&self.model, &sel, None);
             let r = self.send(req);
             self.pending_nav.push((r, AfterAck::ForkSent));
+            let prompt = burrow_protocol::EXPLAIN_THIS.to_string();
+            self.open_branch(r, PendingBranch::Passage(sel), prompt);
             tx.clear_text_selection();
         }
     }
@@ -690,12 +770,18 @@ impl State {
         if text.is_empty() {
             return;
         }
+        let title = match burrow_client::view::edit_target(&self.model, &thread, &uuid) {
+            Some(burrow_client::view::EditTarget::NewRoot { cwd }) => {
+                burrow_client::view::folder_name(&cwd).to_string()
+            }
+            _ => "New branch".to_string(),
+        };
         let req = match burrow_client::view::edit_target(&self.model, &thread, &uuid) {
             Some(burrow_client::view::EditTarget::Checkpoint { parent, at }) => {
                 ClientMsg::Checkpoint {
                     parent,
                     at: Some(at),
-                    text,
+                    text: text.clone(),
                 }
             }
             Some(burrow_client::view::EditTarget::NewRoot { cwd }) => {
@@ -704,7 +790,7 @@ impl State {
                 // whatever the Settings say now).
                 ClientMsg::NewSession {
                     cwd,
-                    text,
+                    text: text.clone(),
                     model: Some(t.and_then(|t| t.model.clone()).unwrap_or_default()),
                     effort: Some(t.and_then(|t| t.effort.clone()).unwrap_or_default()),
                     permission_mode: t.and_then(|t| t.permission_mode.clone()),
@@ -716,8 +802,110 @@ impl State {
         };
         let r = self.send(req);
         self.pending_nav.push((r, AfterAck::Edited));
+        self.opening = Some(Opening {
+            req: r,
+            title,
+            prompt: text,
+            quote: None,
+            retry: Retry::Edit(thread, uuid),
+        });
         self.edit_text.clear();
         let _ = tx;
+    }
+
+    /// A branch's first question was sent: unless "Return to parent after
+    /// sending" keeps the parent on screen, the branch shows at once.
+    fn open_branch(&mut self, req: u64, b: PendingBranch, prompt: String) {
+        if self.model.return_to_parent() {
+            return;
+        }
+        let quote = match &b {
+            PendingBranch::Passage(sel) => Some(sel.quote.clone()),
+            PendingBranch::Checkpoint { .. } => None,
+        };
+        self.opening = Some(Opening {
+            req,
+            title: "New branch".into(),
+            prompt,
+            quote,
+            retry: Retry::Branch(b),
+        });
+    }
+
+    /// Leaves the thread being started for another view: its Ack no longer
+    /// navigates (the thread still shows in the left bar).
+    fn drop_opening(&mut self) {
+        if let Some(o) = self.opening.take() {
+            self.pending_nav.retain(|(q, _)| *q != o.req);
+        }
+    }
+
+    /// The thread being started was refused (or its answer lost): what was
+    /// composed comes back, prompt included, with the reason above it.
+    fn retry_opening(&mut self, error: String) {
+        let Some(o) = self.opening.take() else {
+            return;
+        };
+        self.pending_nav.retain(|(q, _)| *q != o.req);
+        self.error = Some(error);
+        match o.retry {
+            Retry::NewRoot {
+                cwd,
+                model,
+                effort,
+                ultracode,
+                backend,
+            } => {
+                self.new_root = Some(cwd);
+                self.new_model = model;
+                self.new_effort = effort;
+                self.new_ultracode = ultracode;
+                self.new_backend = backend;
+                self.composer = TextEdit::new(o.prompt);
+            }
+            Retry::Branch(b) => {
+                self.branch = Some(b);
+                // "Explain this" had no prompt of its own.
+                if o.prompt != burrow_protocol::EXPLAIN_THIS {
+                    self.composer = TextEdit::new(o.prompt);
+                }
+            }
+            Retry::Edit(thread, uuid) => {
+                self.editing = Some((thread, uuid));
+                self.edit_text = TextEdit::new(o.prompt);
+            }
+        }
+    }
+
+    /// Bring back: the parent opens at once, and the branch's summary goes
+    /// into its composer when it is ready (meanwhile a card says it is
+    /// coming). Asking again while it is written waits for the same one.
+    pub fn bring_back(&mut self, child: &str, tx: &mut Tx) {
+        if !self.model.awaits_summary(child) {
+            let r = self.send(ClientMsg::BringBack {
+                thread: child.to_string(),
+            });
+            self.model.bring_back(child, r);
+        }
+        let target = if self.focused() == Some(child) {
+            self.nav.up(&self.model)
+        } else {
+            let parent = self.model.thread(child).and_then(|t| t.parent_id.clone());
+            parent.map(|p| self.nav.open(&self.model, &p))
+        };
+        if let Some(t) = target {
+            self.go(t, tx);
+        }
+    }
+
+    /// Puts a summary into the composer, after what is there; nothing is sent.
+    pub fn insert_summary(&mut self, body: &str) {
+        let mut txt = self.composer.text.clone();
+        if !txt.is_empty() {
+            txt.push_str("\n\n");
+        }
+        txt.push_str(body);
+        self.composer = TextEdit::new(txt);
     }
 
     pub fn show_overlay(&mut self, o: Overlay) {
@@ -740,6 +928,7 @@ impl State {
         self.overlay = None;
         self.branch = None;
         self.drawer = false;
+        self.drop_opening();
         self.new_root = Some(cwd);
         // Fresh options: a cancelled session's choices don't carry over.
         self.new_model = None;
@@ -887,6 +1076,35 @@ fn demo_split_scene(s: &mut State) {
     s.opened = vec!["c-done".into(), "root".into()];
 }
 
+/// A new branch sent and not answered yet (see [`Opening`]).
+fn demo_opening_scene(s: &mut State) {
+    demo::load(s);
+    s.opening = Some(Opening {
+        req: 1,
+        title: "New branch".into(),
+        prompt: "Why does the parser keep the old buffer around?".into(),
+        quote: Some("the parser keeps its buffer between calls".into()),
+        retry: Retry::Branch(PendingBranch::Checkpoint {
+            parent: "root".into(),
+        }),
+    });
+}
+
+/// Bring back: one summary being written, one waiting to be inserted.
+fn demo_bringing_scene(s: &mut State) {
+    demo::load(s);
+    s.model.bring_back("c-running", 1);
+    s.model.apply_event(&ServerEvent::BringBackReady {
+        parent: "root".into(),
+        chip: burrow_protocol::BringBackChip {
+            child_id: "c-done".into(),
+            color: Some("blue".into()),
+            quote_excerpt: "the parser".into(),
+            summary: "It keeps the buffer to reuse its allocation; safe to drop.".into(),
+        },
+    });
+}
+
 /// The composer while dictating (native; elsewhere the plain demo).
 fn demo_dictation_scene(s: &mut State) {
     demo::load(s);
@@ -911,6 +1129,8 @@ pub fn spec() -> AppSpec<State> {
             ("demo", demo_scene),
             ("demo-split", demo_split_scene),
             ("demo-dictation", demo_dictation_scene),
+            ("demo-opening", demo_opening_scene),
+            ("demo-bringing", demo_bringing_scene),
         ],
         setup: Some(setup),
         poll: Some(poll),
