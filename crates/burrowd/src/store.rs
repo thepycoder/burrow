@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS thread (
   model         TEXT, effort TEXT, permission_mode TEXT,
   imported      INTEGER NOT NULL DEFAULT 0,
   created_at    INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-  ultracode     INTEGER NOT NULL DEFAULT 0
+  ultracode     INTEGER NOT NULL DEFAULT 0,
+  archived      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS thread_session ON thread(backend, session_id);
 CREATE INDEX IF NOT EXISTS thread_tree ON thread(tree_id);
@@ -100,6 +101,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         error: None,
         // Absent in a database a newer burrowd hasn't migrated yet.
         ultracode: r.get::<_, i64>("ultracode").unwrap_or(0) != 0,
+        archived: r.get::<_, i64>("archived").unwrap_or(0) != 0,
     })
 }
 
@@ -154,6 +156,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has_column(conn, "thread", "ultracode")? {
         conn.execute_batch("ALTER TABLE thread ADD COLUMN ultracode INTEGER NOT NULL DEFAULT 0;")?;
     }
+    if !has_column(conn, "thread", "archived")? {
+        conn.execute_batch("ALTER TABLE thread ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?;
+    }
     // One thread per passage (D11), but any number of checkpoints per turn.
     conn.execute_batch(
         "DROP INDEX IF EXISTS one_thread_per_passage;
@@ -166,8 +171,9 @@ fn migrate(conn: &Connection) -> Result<()> {
 fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
-                             model, effort, permission_mode, imported, created_at, updated_at, ultracode)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                             model, effort, permission_mode, imported, created_at, updated_at, ultracode,
+                             archived)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
     )?
     .execute(params![
             t.id,
@@ -186,7 +192,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
             t.imported as i64,
             t.created_at,
             t.updated_at,
-            t.ultracode as i64
+            t.ultracode as i64,
+            t.archived as i64
         ],
     )?;
     Ok(())
@@ -196,7 +203,7 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
     conn.prepare_cached(
         "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
                            model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
-                           ultracode = ?11
+                           ultracode = ?11, archived = ?12
          WHERE id = ?1",
     )?
     .execute(params![
@@ -210,7 +217,8 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         t.effort,
         t.permission_mode,
         t.updated_at,
-        t.ultracode as i64
+        t.ultracode as i64,
+        t.archived as i64
     ])?;
     Ok(())
 }
@@ -469,6 +477,7 @@ mod tests {
             pending: None,
             error: None,
             ultracode: false,
+            archived: false,
         }
     }
 
@@ -508,6 +517,7 @@ mod tests {
         root.state = ThreadState::Idle;
         root.unread = true;
         root.ultracode = true;
+        root.archived = true;
         s.update_thread(&root).unwrap();
         let all = s.load_threads().unwrap();
         assert_eq!(all.len(), 2);
@@ -515,6 +525,7 @@ mod tests {
         assert_eq!(get("root").color.as_deref(), Some("red"));
         assert!(get("root").unread);
         assert!(get("root").ultracode && !get("c1").ultracode);
+        assert!(get("root").archived && !get("c1").archived);
         assert_eq!(
             get("c1").anchor.as_ref().unwrap().fork_at_uuid.as_deref(),
             Some("f1")
@@ -595,6 +606,7 @@ mod tests {
         }
         let mut uc = thread("uc", None);
         uc.ultracode = true;
+        uc.archived = true;
         s.insert_thread(&uc).unwrap();
         drop(s);
         let mut s = Store::open(&path).unwrap(); // idempotent
@@ -602,6 +614,7 @@ mod tests {
         let get = |id: &str| all.iter().find(|t| t.id == id).unwrap();
         assert!(!get("old").ultracode, "existing threads default to off");
         assert!(get("uc").ultracode);
+        assert!(!get("old").archived && get("uc").archived);
         assert_eq!(s.load_summaries(1).unwrap(), [summary], "kept on reopen");
     }
 

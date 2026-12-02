@@ -21,6 +21,9 @@ pub enum HighlightKind {
     Error,
     /// The thread's identity colour.
     Done,
+    /// Archived: a faint grey wash, so the passage is still findable
+    /// without competing with live branches' colours.
+    Archived,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -51,6 +54,7 @@ pub struct HighlightPaint {
 impl HighlightStyle {
     pub fn for_thread(t: &Thread) -> Self {
         let kind = match t.state {
+            _ if t.archived => HighlightKind::Archived,
             ThreadState::Running => HighlightKind::Running,
             ThreadState::NeedsInput => HighlightKind::NeedsInput,
             ThreadState::Error => HighlightKind::Error,
@@ -86,6 +90,13 @@ impl HighlightStyle {
                 fill: grey,
                 fill_alpha: 0x38,
                 ring: Some(if dark { ERROR_DARK } else { ERROR_LIGHT }),
+                pulse: false,
+                underline: None,
+            },
+            HighlightKind::Archived => HighlightPaint {
+                fill: grey,
+                fill_alpha: if dark { 0x1C } else { 0x18 },
+                ring: None,
                 pulse: false,
                 underline: None,
             },
@@ -576,8 +587,22 @@ pub struct TreeNode<'a> {
     pub unread_descendants: usize,
 }
 
+/// Archived itself, or below an archived thread: left out of the left bar,
+/// Active, unread counts and the right bar.
+pub fn is_archived(model: &Model, t: &Thread) -> bool {
+    let mut cur = Some(t);
+    for _ in 0..256 {
+        let Some(c) = cur else { break };
+        if c.archived {
+            return true;
+        }
+        cur = c.parent_id.as_deref().and_then(|p| model.thread(p));
+    }
+    false
+}
+
 fn build_node<'a>(model: &'a Model, t: &'a Thread) -> TreeNode<'a> {
-    let mut kids: Vec<&Thread> = model.children(&t.id).collect();
+    let mut kids: Vec<&Thread> = model.children(&t.id).filter(|k| !k.archived).collect();
     kids.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     let children: Vec<TreeNode> = kids.into_iter().map(|k| build_node(model, k)).collect();
     let any_running = t.state == ThreadState::Running || children.iter().any(|c| c.any_running);
@@ -605,7 +630,7 @@ fn build_node<'a>(model: &'a Model, t: &'a Thread) -> TreeNode<'a> {
 pub fn trees(model: &Model) -> Vec<TreeNode<'_>> {
     let mut nodes: Vec<TreeNode> = model
         .threads()
-        .filter(|t| t.is_root())
+        .filter(|t| t.is_root() && !t.archived)
         .map(|r| build_node(model, r))
         .collect();
     nodes.sort_by(|a, b| {
@@ -768,7 +793,10 @@ pub struct ActiveRow {
 
 /// Running, needs input, or done & unread — across all trees, newest first.
 pub fn active_rows(model: &Model) -> Vec<ActiveRow> {
-    let mut v: Vec<&Thread> = model.threads().filter(|t| t.is_active()).collect();
+    let mut v: Vec<&Thread> = model
+        .threads()
+        .filter(|t| t.is_active() && !is_archived(model, t))
+        .collect();
     v.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     v.into_iter()
         .map(|t| {
@@ -794,6 +822,38 @@ pub fn active_rows(model: &Model) -> Vec<ActiveRow> {
                 label,
                 tree_title,
             }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedRow {
+    pub thread_id: ThreadId,
+    /// As in the trees: the title, or a few words of a branch's quote.
+    pub label: String,
+    /// Where it sits: the folder for a root, the tree's title for a branch.
+    pub context: String,
+}
+
+/// Threads archived themselves (not those hidden by an archived ancestor),
+/// most recently archived first.
+pub fn archived_rows(model: &Model) -> Vec<ArchivedRow> {
+    let mut v: Vec<&Thread> = model.threads().filter(|t| t.archived).collect();
+    v.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
+    v.into_iter()
+        .map(|t| ArchivedRow {
+            thread_id: t.id.clone(),
+            label: label(t, 6),
+            context: if project_key(&t.cwd) == SCRATCH_GROUP {
+                "Scratch chats".into()
+            } else if t.is_root() {
+                folder_name(&t.cwd)
+            } else {
+                model
+                    .thread(&t.tree_id)
+                    .and_then(|r| r.title.clone())
+                    .unwrap_or_else(|| "Untitled".into())
+            },
         })
         .collect()
 }
@@ -865,13 +925,17 @@ pub fn breadcrumb(model: &Model, thread: &str) -> Vec<Crumb> {
 pub fn unread_descendants(model: &Model, thread: &str) -> usize {
     model
         .children(thread)
+        .filter(|c| !c.archived)
         .map(|c| usize::from(c.is_done_unread()) + unread_descendants(model, &c.id))
         .sum()
 }
 
 /// `(n) Burrow`, n = done & unread threads.
 pub fn window_title(model: &Model) -> String {
-    let n = model.threads().filter(|t| t.is_done_unread()).count();
+    let n = model
+        .threads()
+        .filter(|t| t.is_done_unread() && !is_archived(model, t))
+        .count();
     if n == 0 {
         "Burrow".into()
     } else {
@@ -898,6 +962,7 @@ pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
     let tr = model.transcript(thread);
     let mut v: Vec<((usize, usize, i64, String), Card)> = model
         .children(thread)
+        .filter(|c| !c.archived)
         .filter_map(|c| {
             let a = c.anchor.as_ref()?;
             let idx = if a.checkpoint {
@@ -1387,6 +1452,45 @@ mod tests {
         assert_eq!(unread_descendants(&m, "root"), 2);
         assert_eq!(unread_descendants(&m, "a"), 1);
         assert_eq!(window_title(&m), "(2) Burrow");
+    }
+
+    #[test]
+    fn archived_threads_leave_the_lists() {
+        // Branch `a` (with `c` below it) archived: gone from the tree, Active,
+        // the counts and the right bar, listed once under Archived.
+        let mut m = model();
+        let mut a = m.thread("a").unwrap().clone();
+        a.archived = true;
+        a.updated_at = 30;
+        put(&mut m, a);
+        let t = trees(&m);
+        let kids: Vec<&str> = t[0].children.iter().map(|n| n.thread.id.as_str()).collect();
+        assert_eq!(kids, ["b"]);
+        assert_eq!(t[0].unread_descendants, 0);
+        assert_eq!(unread_descendants(&m, "root"), 0);
+        assert_eq!(window_title(&m), "Burrow");
+        let active: Vec<String> = active_rows(&m).into_iter().map(|r| r.thread_id).collect();
+        assert_eq!(active, ["b"]);
+        let cards: Vec<String> = right_bar_cards(&m, "root").into_iter().map(|c| c.child_id).collect();
+        assert_eq!(cards, ["b"]);
+        let rows = archived_rows(&m);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].thread_id.as_str(), rows[0].context.as_str()), ("a", "title root"));
+        assert!(is_archived(&m, m.thread("c").unwrap()));
+        // Its highlight stays in the parent's text, faintly, with no dot.
+        let h = highlights(&m, "root");
+        let a = &h["m2"][0].style;
+        assert_eq!((a.kind, a.dot), (HighlightKind::Archived, false));
+        let p = a.paint(true);
+        assert!(p.fill_alpha < 0x20 && p.ring.is_none() && p.underline.is_none() && !p.pulse);
+
+        // The root archived: the whole tree goes.
+        let mut root = m.thread("root").unwrap().clone();
+        root.archived = true;
+        put(&mut m, root);
+        assert!(trees(&m).is_empty() && projects(&m).is_empty());
+        assert!(active_rows(&m).is_empty());
+        assert_eq!(archived_rows(&m).len(), 2);
     }
 
     #[test]

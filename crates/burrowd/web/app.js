@@ -526,7 +526,8 @@ wide.addEventListener("change", () => {
   invalidate(...ALL);
 });
 
-/** Rename, re-roll the colour, bring back, and continue in a terminal. */
+/** Rename, re-roll the colour, bring back, continue in a terminal, and
+ * archive or restore. */
 function threadMenu(body) {
   const t = S.threads.get(S.focus);
   if (!t) return;
@@ -553,6 +554,16 @@ function threadMenu(body) {
         "Copy the command that resumes it in a terminal",
         close(() => copy(`cd ${shellQuote(t.cwd)} && ${resumeCommand(t)}`)),
       ),
+    t.archived
+      ? item("unarchive", "Restore to the lists", close(() => send({ type: "set_archived", thread: t.id, archived: false })))
+      : item(
+          "archive",
+          t.parent_id ? "Archive this branch" : "Archive this session and its branches",
+          close(() => {
+            send({ type: "set_archived", thread: t.id, archived: true });
+            toast("Archived. Restore it from the bottom of the session list.");
+          }),
+        ),
   );
 }
 

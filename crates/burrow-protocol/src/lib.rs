@@ -176,6 +176,10 @@ pub struct Thread {
     /// thread's turns. Branches started from it inherit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ultracode: bool,
+    /// Hidden from the lists until restored (see [`ClientMsg::SetArchived`]).
+    /// An archived root hides its whole tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 impl Thread {
@@ -658,6 +662,14 @@ pub enum ClientMsg {
         thread: ThreadId,
         on: bool,
     },
+    /// Archive (hide from the left bar, Active and the right bar) or restore
+    /// a thread. Archiving a root hides its whole tree. Nothing is deleted:
+    /// the backend's session stays, and the thread comes back by itself when
+    /// it gets a new prompt or branch, or its session moves on elsewhere.
+    SetArchived {
+        thread: ThreadId,
+        archived: bool,
+    },
     /// Speech to text for the composer's dictation button. `audio` is a
     /// recording in standard base64 (WAV, WebM/Opus, Ogg, MP3, M4A, FLAC...),
     /// at most [`MAX_AUDIO_BYTES`] decoded; `mime` is its type when the client
@@ -963,6 +975,7 @@ mod tests {
             pending: None,
             error: None,
             ultracode: false,
+            archived: false,
         };
         let s = serde_json::to_string(&t).unwrap();
         assert_eq!(

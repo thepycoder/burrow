@@ -2110,3 +2110,52 @@ fn a_prompt_bubble_holds_every_block_and_hugs_short_prompts() {
         );
     }
 }
+
+#[test]
+fn archiving_hides_a_tree_until_restored() {
+    let mut rt = runtime();
+    assert!(rt.find("archived-toggle").is_none(), "nothing archived yet");
+    click(&mut rt, "archive");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetArchived {
+            thread: "root".into(),
+            archived: true
+        })
+    );
+    // The daemon echoes it: the tree leaves the projects for Archived.
+    rt.update(|s, _| edit_thread(s, "root", |t| t.archived = true));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-root").is_none());
+    assert!(rt.find("archived-root").is_none(), "Archived starts collapsed");
+    click(&mut rt, "archived-toggle");
+    assert!(rt.find("archived-root").is_some());
+
+    // Restore from the list (shown on hover)...
+    let (x, y) = rt.find("archived-root").unwrap();
+    rt.pointer_move(x, y);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "restore-root");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetArchived {
+            thread: "root".into(),
+            archived: false
+        })
+    );
+    // ...or from the open thread's header.
+    click(&mut rt, "unarchive");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetArchived {
+            thread: "root".into(),
+            archived: false
+        })
+    );
+    rt.update(|s, _| edit_thread(s, "root", |t| t.archived = false));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-root").is_some());
+    assert!(rt.find("archived-toggle").is_none());
+}

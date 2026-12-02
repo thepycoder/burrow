@@ -954,6 +954,7 @@ impl Daemon {
             ClientMsg::SendMessage { thread, text } => self
                 .send_message(&thread, &text)
                 .await
+                .inspect(|_| self.unarchive(&thread))
                 .map(|_| vec![ack(None)]),
             ClientMsg::Interrupt { thread } => self.interrupt(&thread).map(|_| vec![ack(None)]),
             ClientMsg::Fork {
@@ -967,10 +968,12 @@ impl Daemon {
             } => self
                 .fork(&parent, &message_uuid, start, end, &quote, &text)
                 .await
+                .inspect(|_| self.unarchive(&parent))
                 .map(|id| vec![ack(Some(id))]),
             ClientMsg::Checkpoint { parent, at, text } => self
                 .checkpoint(&parent, at.as_deref(), &text)
                 .await
+                .inspect(|_| self.unarchive(&parent))
                 .map(|id| vec![ack(Some(id))]),
             ClientMsg::AnswerPermission {
                 thread,
@@ -1001,6 +1004,10 @@ impl Daemon {
             ClientMsg::SetUltracode { thread, on } => {
                 self.set_ultracode(&thread, on).map(|_| vec![ack(None)])
             }
+            ClientMsg::SetArchived { thread, archived } => self
+                .update(&thread, |t| t.archived = archived)
+                .map(|_| vec![ack(None)])
+                .ok_or_else(|| ApiError::not_found("thread")),
             ClientMsg::BringBack { thread } => self.bring_back(&thread).map(|_| vec![ack(None)]),
             ClientMsg::Transcribe { audio, mime } => self
                 .transcribe(audio, mime)
@@ -1255,6 +1262,7 @@ impl Daemon {
             error: None,
             // A Claude Code mode.
             ultracode: ultracode && !copilot,
+            archived: false,
         };
         let session_id = Some(t.session_id.clone()).filter(|s| !s.is_empty());
         self.insert_thread(t)?;
@@ -1437,6 +1445,7 @@ impl Daemon {
             pending: None,
             error: None,
             ultracode: parent.ultracode,
+            archived: false,
         };
         let child_session = child.session_id.clone();
         let prompt = proto::fork_prompt(quote, question);
@@ -1551,6 +1560,7 @@ impl Daemon {
             pending: None,
             error: None,
             ultracode: parent.ultracode,
+            archived: false,
         };
         let child_session = child.session_id.clone();
         match fork_at {
@@ -1950,6 +1960,24 @@ impl Daemon {
             .ok_or_else(|| ApiError::not_found("thread"))?;
         self.sync_options(id);
         Ok(())
+    }
+
+    /// Restores `id` and every archived thread above it, so a thread that
+    /// gets a new prompt or branch is listed again (an archived root would
+    /// still hide it).
+    fn unarchive(&self, id: &str) {
+        let mut at = Some(id.to_string());
+        let mut n = 0;
+        while let Some(cur) = at.take()
+            && n < 256
+        {
+            n += 1;
+            let Some(t) = self.thread(&cur) else { break };
+            if t.archived {
+                self.update(&cur, |t| t.archived = false);
+            }
+            at = t.parent_id;
+        }
     }
 
     /// Turns ultracode on or off for a thread's next turns, like
@@ -2867,16 +2895,31 @@ impl Daemon {
                             pending: None,
                             error: None,
                             ultracode: false,
+                            archived: false,
                         });
                     }
                     Some(id) => {
                         let Some(t) = st.threads.get_mut(id) else {
                             continue;
                         };
+                        // Its session moved on outside Burrow (`claude
+                        // --resume` in a terminal, say): list it again.
+                        // Archiving stamped `updated_at`, so only later
+                        // activity counts.
+                        let resumed = t.archived && s.updated_at > t.updated_at;
                         if !is_mirrored(t) || t.state.is_busy() {
+                            if resumed && !t.state.is_busy() {
+                                t.archived = false;
+                                t.updated_at = s.updated_at;
+                                changed.push(t.clone());
+                            }
                             continue;
                         }
                         let mut dirty = false;
+                        if resumed {
+                            t.archived = false;
+                            dirty = true;
+                        }
                         // Its session is back (restored from a backup, say).
                         if t.error.as_deref() == Some(SESSION_GONE) {
                             t.state = ThreadState::Idle;
@@ -3062,6 +3105,7 @@ impl Daemon {
             pending: None,
             error: None,
             ultracode: false,
+            archived: false,
         })?;
         let _ = self.refresh(&id).await;
         Ok(id)
@@ -3375,6 +3419,7 @@ mod tests {
             pending: None,
             error: None,
             ultracode: false,
+            archived: false,
         }
     }
 

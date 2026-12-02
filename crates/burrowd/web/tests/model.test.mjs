@@ -70,3 +70,35 @@ test("a tail drops the streamed blocks whose records it carries", () => {
   apply({ type: "transcript_tail", thread: "t", from: 1, messages: [msg("b", { api_id: "m1", block_index: 0 })] });
   assert.equal(S.live.has("t"), false);
 });
+
+test("archived threads leave the drawer, Active and the counts", async () => {
+  const { activeRows, archivedRows, projects, trees, unreadBelow, unreadTotal } = await import("../model.js");
+  const th = (id, parent, extra = {}) => ({
+    id,
+    parent_id: parent,
+    tree_id: "r",
+    backend: "claude",
+    session_id: `s-${id}`,
+    cwd: "/w/proj",
+    title: id === "r" ? "Root" : undefined,
+    state: "idle",
+    created_at: 1,
+    updated_at: 1,
+    anchor: parent ? { parent_id: parent, message_uuid: "m", start: 0, end: 1, quote: id } : undefined,
+    ...extra,
+  });
+  S.threads.clear();
+  for (const t of [th("r", null), th("a", "r", { unread: true, archived: true, updated_at: 5 }), th("c", "a", { unread: true }), th("b", "r", { state: "running" })])
+    apply({ type: "thread_updated", thread: t });
+  assert.deepEqual(trees()[0].ch.map((n) => n.t.id), ["b"]);
+  assert.deepEqual(activeRows().map((r) => r.t.id), ["b"]);
+  assert.equal(unreadBelow("r"), 0);
+  assert.equal(unreadTotal(), 0);
+  assert.deepEqual(archivedRows().map((r) => [r.t.id, r.context]), [["a", "Root"]]);
+
+  apply({ type: "thread_updated", thread: th("r", null, { archived: true }) });
+  assert.deepEqual(projects(), []);
+  assert.deepEqual(activeRows(), []);
+  assert.deepEqual(archivedRows().map((r) => [r.t.id, r.context]), [["a", "Root"], ["r", "proj"]]);
+  S.threads.clear();
+});

@@ -2999,3 +2999,57 @@ async fn real_claude_via_mock_api() {
     let _ = mock.kill();
     let _ = mock.wait();
 }
+
+/// Archiving hides a thread without deleting anything: mirroring doesn't
+/// import its session again, and it comes back by itself when its session
+/// moves on in Claude Code or it gets a new prompt in Burrow.
+#[tokio::test]
+async fn archived_threads_stay_archived_until_used() {
+    let h = Harness::with_config(|c| c.mirror_sessions = true).await;
+    let mut c = h.client().await;
+    let a = uuid::Uuid::new_v4().to_string();
+    outside_turn(&h, &a, false, "outside [[reply:Answer A.]]").await;
+    let id = wait_session(&mut c, &a, |_| true).await.id;
+    let archive = |on: bool| ClientMsg::SetArchived {
+        thread: id.clone(),
+        archived: on,
+    };
+
+    c.request(archive(true)).await;
+    c.wait_thread(&id, |t| t.archived).await;
+    // Syncs go by: still archived, still one thread for the session.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.daemon.sync_sessions().await.unwrap();
+    let same: Vec<Thread> = h
+        .daemon
+        .snapshot_threads()
+        .into_iter()
+        .filter(|t| t.session_id == a)
+        .collect();
+    assert_eq!(same.len(), 1, "not imported again");
+    assert!(same[0].archived);
+
+    // Going on in Claude Code brings it back.
+    outside_turn(&h, &a, true, "again outside").await;
+    wait_session(&mut c, &a, |t| !t.archived).await;
+
+    // So does a prompt in Burrow.
+    c.request(archive(true)).await;
+    c.wait_thread(&id, |t| t.archived).await;
+    c.request(ClientMsg::SendMessage {
+        thread: id.clone(),
+        text: "back in burrow".into(),
+    })
+    .await;
+    c.wait_thread(&id, |t| !t.archived).await;
+    c.wait_turn(&id).await;
+
+    // An unknown thread is an error, not a silent no-op.
+    let err = c
+        .request(ClientMsg::SetArchived {
+            thread: "nope".into(),
+            archived: true,
+        })
+        .await;
+    assert!(matches!(err, ServerEvent::Error { .. }), "{err:?}");
+}

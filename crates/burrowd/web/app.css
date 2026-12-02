@@ -195,6 +195,8 @@ small { font-size: 12px; color: var(--text3); }
 #filter { background: none; padding-left: 4px; }
 #dlist { flex: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 1px; }
 .sec { margin: 12px 8px 4px; font-size: 11px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text3); }
+#dlist .archhead { margin-top: 12px; gap: 6px; font-size: 11px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text3); }
+#dlist .archhead .i { width: 13px; height: 13px; }
 #dlist .row { min-height: 42px; width: 100%; padding: 4px 8px; border-radius: 9px; text-align: left; }
 #dlist .row:hover, .mi:hover, .dir:hover { background: var(--hover); }
 #dlist .row .i { width: 15px; height: 15px; color: var(--text3); }
@@ -314,6 +316,9 @@ mark.hl {
 mark.hl.running { animation: hl-pulse 1.6s ease-in-out infinite; }
 mark.hl.needs { box-shadow: inset 0 0 0 1.5px var(--c-pending); }
 mark.hl.error { box-shadow: inset 0 0 0 1.5px var(--c-error); }
+/* Archived branches: a faint wash, findable without competing with the
+   live branches' colours. */
+mark.hl.archived, :root[data-theme="light"] mark.hl.archived { background: color-mix(in srgb, var(--c-pending) 11%, transparent); box-shadow: none; }
 mark.hl.unread.end::after {
   content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 1px 0 3px;
   border-radius: 50%; background: var(--hc); vertical-align: 0.5em;
@@ -381,6 +386,8 @@ mark.hl.unread.end::after {
 
 .chip:hover { background: var(--hover); }
 .chip .dot { background: var(--hc); }
+.chip.archived { color: var(--text3); }
+.chip.archived .dot { background: var(--sep); }
 .chip.running .dot { animation: breathe 1.6s ease-in-out infinite; }
 .chip.needs { border-color: var(--c-pending); }
 .chip.error { border-color: var(--c-error); }

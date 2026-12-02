@@ -98,6 +98,16 @@ outline!(
 );
 outline!(MENU, "menu", r#"<path d="M4.5 7h15M4.5 12h15M4.5 17h15"/>"#);
 outline!(
+    ARCHIVE,
+    "archive",
+    r#"<rect x="3.5" y="4.5" width="17" height="4" rx="1"/><path d="M5 8.5v9.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5V8.5M10 12.5h4"/>"#
+);
+outline!(
+    UNARCHIVE,
+    "unarchive",
+    r#"<rect x="3.5" y="4.5" width="17" height="4" rx="1"/><path d="M5 8.5v9.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5V8.5M12 17v-5.5M9.5 14 12 11.5l2.5 2.5"/>"#
+);
+outline!(
     IMPORT,
     "import",
     r#"<path d="M12 4.5v9.5M8 10l4 4 4-4"/><path d="M5 16.5v1.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-1.5"/>"#

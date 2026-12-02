@@ -40,6 +40,7 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             HighlightKind::Error => "error",
             HighlightKind::Done if card.style.dot => "new",
             HighlightKind::Done => "",
+            HighlightKind::Archived => "archived",
         };
         let mut meta = row().gap(6.0).center_y();
         if card.checkpoint {

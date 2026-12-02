@@ -10,6 +10,7 @@ import {
   S,
   SCRATCH,
   activeRows,
+  archivedRows,
   colorVar,
   doneUnread,
   hasFeature,
@@ -86,8 +87,49 @@ export function render() {
           ),
         );
     }
+    out.push(archived());
   }
   list.replaceChildren(...out.flat(Infinity));
+}
+
+/** Archived threads, collapsed by default, each with a Restore button. */
+function archived() {
+  const rows = archivedRows();
+  if (!rows.length) return [];
+  const open = S.archivedOpen;
+  const head = h(
+    "button.row.archhead",
+    {
+      type: "button",
+      "aria-expanded": String(open),
+      onclick: () => {
+        S.archivedOpen = !open;
+        render();
+      },
+    },
+    icon(open ? "down" : "right"),
+    h("span.grow", { text: `Archived (${rows.length})` }),
+  );
+  if (!open) return [head];
+  return [
+    head,
+    ...rows.map((r) =>
+      h(
+        "div.trow" + (S.focus === r.t.id ? ".on" : ""),
+        null,
+        h(
+          "button.row",
+          { type: "button", onclick: () => A.open(r.t.id) },
+          h("span.two", null, h("span", { text: label(r.t, 6) }), h("small", { text: r.context })),
+        ),
+        h(
+          "button.ib.sm",
+          { type: "button", "aria-label": "Restore", title: "Restore", onclick: () => send({ type: "set_archived", thread: r.t.id, archived: false }) },
+          icon("unarchive"),
+        ),
+      ),
+    ),
+  ];
 }
 
 function project(p, open) {

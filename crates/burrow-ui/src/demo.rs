@@ -41,6 +41,7 @@ fn thread(
         pending: None,
         error: None,
         ultracode: false,
+        archived: false,
     }
 }
 

@@ -858,7 +858,12 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
     let mut chips = row().gap(6.0).flex_wrap().grow(1.0).min_w(0.0);
     for k in kids {
         let style = view::HighlightStyle::for_thread(k);
-        let mut c = thread_color(k, dark);
+        let archived = style.kind == HighlightKind::Archived;
+        let mut c = if archived {
+            t.separator
+        } else {
+            thread_color(k, dark)
+        };
         if style.kind == HighlightKind::Running {
             c = c.alpha(pulse_alpha(1.0, s.pulse).min(1.0));
         }
@@ -884,7 +889,7 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
             .child(
                 text(view::words(k.question.as_deref().unwrap_or("branch"), 7))
                     .font(ty::UI)
-                    .color(t.text)
+                    .color(if archived { t.text3 } else { t.text })
                     .truncate(),
             );
         if style.kind == HighlightKind::NeedsInput {

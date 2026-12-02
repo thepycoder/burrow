@@ -151,6 +151,8 @@ pub struct State {
     pub closed_projects: HashSet<String>,
     /// Projects showing all their trees, not just the most recent.
     pub all_projects: HashSet<String>,
+    /// The left bar's Archived section is open.
+    pub archived_open: bool,
     /// Scroll to do once a thread's transcript has arrived: to a child's
     /// highlight, or (None) to the latest message.
     pub pending_scroll: Option<(ThreadId, Option<ThreadId>)>,
@@ -231,6 +233,7 @@ impl Default for State {
             open_projects: HashSet::new(),
             closed_projects: HashSet::new(),
             all_projects: HashSet::new(),
+            archived_open: false,
             pending_scroll: None,
             narrow: Cell::new(false),
             items: RefCell::new(Vec::new()),
@@ -778,6 +781,14 @@ impl State {
             .as_ref()
             .map(PendingBranch::parent)
             .or_else(|| self.focused())
+    }
+
+    /// Archives a thread (with its branches, for a root) or restores it.
+    pub fn set_archived(&mut self, thread: &str, archived: bool) {
+        self.send(ClientMsg::SetArchived {
+            thread: thread.to_string(),
+            archived,
+        });
     }
 
     /// Ultracode pill: flips the mode of the composer's thread (the daemon

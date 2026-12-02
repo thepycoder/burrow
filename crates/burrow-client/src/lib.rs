@@ -589,6 +589,7 @@ pub(crate) mod fixtures {
             pending: None,
             error: None,
             ultracode: false,
+            archived: false,
         }
     }
 

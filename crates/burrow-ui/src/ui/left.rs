@@ -180,12 +180,12 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
             s,
             "matches".into(),
             running,
-            &query,
+            (&query, touch),
             dark,
             || {
                 let mut matches = col().w_full().gap(4.0);
                 for tree in shown {
-                    matches = matches.child(tree_row(s, tree, 0, dark)).child(
+                    matches = matches.child(tree_row(s, tree, 0, touch, dark)).child(
                         text(view::folder_name(&tree.thread.cwd))
                             .font(ty::SMALL)
                             .color(t.text_secondary)
@@ -225,6 +225,7 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                 || project_block(s, p, open, all, touch, dark),
             ));
         }
+        list = list.child(archived_block(s, touch, dark));
     }
 
     let footer = row()
@@ -285,7 +286,7 @@ fn project_block(
     }
     let cap = if all { usize::MAX } else { PROJECT_TREES };
     for tree in p.trees.iter().take(cap) {
-        block = block.child(tree_row(s, tree, 1, dark));
+        block = block.child(tree_row(s, tree, 1, touch, dark));
     }
     if p.trees.len() > PROJECT_TREES {
         let cwd = p.cwd.clone();
@@ -404,7 +405,113 @@ fn new_in_project(p: &view::Project, touch: bool, t: &th::Theme) -> El {
         .on_press_tx(move |s: &mut State, tx: &mut Tx| s.begin_new_root(cwd.clone(), tx))
 }
 
-fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
+/// Archived threads, collapsed by default, each with a Restore button.
+fn archived_block(s: &State, touch: bool, dark: bool) -> El {
+    let t = th::theme(dark);
+    let rows = view::archived_rows(&s.model);
+    let mut block = col().w_full().gap(2.0);
+    if rows.is_empty() {
+        return block;
+    }
+    let open = s.archived_open;
+    block = block.child(el().h(8.0)).child(
+        row()
+            .key("archived-toggle")
+            .w_full()
+            .gap(6.0)
+            .padding(6.0)
+            .px(8.0)
+            .radius(8.0)
+            .center_y()
+            .hover_fill(t.hover)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(if open { "Hide archived" } else { "Show archived" })
+            .child(
+                icon(
+                    if open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    13.0,
+                )
+                .color(t.text3),
+            )
+            .child(
+                text(format!("ARCHIVED ({})", rows.len()))
+                    .font(ty::SECTION)
+                    .color(t.text3),
+            )
+            .on_press(|s: &mut State| s.archived_open = !s.archived_open),
+    );
+    if !open {
+        return block;
+    }
+    for r in rows {
+        let id = r.thread_id.clone();
+        let restore_id = r.thread_id.clone();
+        let focused = s.focused() == Some(r.thread_id.as_str());
+        let mut item = row()
+            .key(format!("archived-{}", r.thread_id))
+            .w_full()
+            .gap(6.0)
+            .padding(5.0)
+            .px(8.0)
+            .radius(8.0)
+            .center_y()
+            .hover_group()
+            .cursor(Cursor::Pointer)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(r.label.clone())
+                            .font(ty::UI)
+                            .color(if focused { t.text } else { t.text_secondary })
+                            .truncate(),
+                    )
+                    .child(text(r.context.clone()).font(ty::SMALL).color(t.text3).truncate()),
+            )
+            .child(
+                row_action(&icons::UNARCHIVE, "Restore", format!("restore-{}", r.thread_id), touch, &t)
+                    .on_press(move |s: &mut State| s.set_archived(&restore_id, false)),
+            )
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open(&id, tx));
+        item = if focused {
+            item.fill(t.raised)
+        } else {
+            item.hover_fill(t.hover)
+        };
+        block = block.child(item);
+    }
+    block
+}
+
+/// A small button at the end of a row, shown while the row is hovered (or
+/// at rest on `touch`).
+fn row_action(
+    glyph: &'static rune::Icon,
+    label: &str,
+    key: String,
+    touch: bool,
+    t: &th::Theme,
+) -> El {
+    el().key(key)
+        .size(22.0, 22.0)
+        .radius(6.0)
+        .center()
+        .hover_fill(t.card_border)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(label.to_string())
+        .help(label.to_string())
+        .group_opacity(if touch { 1.0 } else { 0.0 }, 1.0)
+        .child(icon(glyph, 14.0).color(t.text_secondary))
+}
+
+fn tree_row(s: &State, node: &view::TreeNode, depth: usize, touch: bool, dark: bool) -> El {
     let t = th::theme(dark);
     let th = &node.thread;
     let open = s.expanded.contains(&th.id);
@@ -448,6 +555,7 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
                 }
             })
     };
+    let archive_id = th.id.clone();
     let mut r = row()
         .key(format!("tree-{}", th.id))
         .w_full()
@@ -456,6 +564,7 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
         .px(6.0)
         .radius(8.0)
         .center_y()
+        .hover_group()
         .child(el().w(depth as f32 * 12.0))
         .child(disclosure)
         .child(mark)
@@ -479,6 +588,23 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
                 .fill(t.text_secondary),
         );
     }
+    // Archive only on hover: the badge above stays readable at rest.
+    if !touch {
+        r = r.child(
+            row_action(
+                &icons::ARCHIVE,
+                if th.is_root() {
+                    "Archive this session and its branches"
+                } else {
+                    "Archive this branch"
+                },
+                format!("archive-{}", th.id),
+                false,
+                &t,
+            )
+            .on_press(move |s: &mut State| s.set_archived(&archive_id, true)),
+        );
+    }
     if focused {
         r = r.fill(t.raised);
     } else {
@@ -487,7 +613,7 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, dark: bool) -> El {
     let mut c = col().w_full().child(r);
     if open {
         for ch in &node.children {
-            c = c.child(tree_row(s, ch, depth + 1, dark));
+            c = c.child(tree_row(s, ch, depth + 1, touch, dark));
         }
     }
     c

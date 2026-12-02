@@ -381,7 +381,7 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     // The right bar only when the thread has branches to list.
     let has_branches = s
         .focused()
-        .is_some_and(|f| s.model.children(f).any(|c| c.anchor.is_some()));
+        .is_some_and(|f| s.model.children(f).any(|c| c.anchor.is_some() && !c.archived));
     if !narrow && has_branches && s.new_root.is_none() {
         main = main.child(right::bar(s, cx, dark));
     }
@@ -678,6 +678,27 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             )
             .on_press_tx(move |_s: &mut State, tx: &mut Tx| tx.copy(cmd.clone())),
         );
+    }
+    // Archive the thread (a root takes its branches along), or restore it.
+    if let Some(th) = th {
+        let id = focus.to_string();
+        let archived = th.archived;
+        r = r.child(if archived {
+            theme::secondary("Restore", Some(&icons::UNARCHIVE), "unarchive", &t)
+                .help("This thread is archived. Restore it to the lists.")
+        } else {
+            theme::icon_button(
+                &icons::ARCHIVE,
+                if th.is_root() {
+                    "Archive this session and its branches"
+                } else {
+                    "Archive this branch"
+                },
+                "archive",
+                &t,
+            )
+        }
+        .on_press(move |s: &mut State| s.set_archived(&id, !archived)));
     }
     if th.is_some_and(|t| t.parent_id.is_some()) {
         let child = focus.to_string();

@@ -117,6 +117,7 @@ export const S = {
   openProjects: new Set(),
   closedProjects: new Set(),
   allProjects: new Set(),
+  archivedOpen: false,
   filter: "",
 };
 
@@ -267,12 +268,20 @@ export function kids(id) {
   return kidsMap.get(id) || [];
 }
 
+/** Archived itself or below an archived thread: left out of the drawer,
+ * Active and the unread counts (view::is_archived). */
+export function isArchived(t) {
+  for (let n = 0; t && n < 256; n++, t = S.threads.get(t.parent_id)) if (t.archived) return true;
+  return false;
+}
+
 export const isBusy = (t) => t?.state === "running" || t?.state === "needs_input";
 export const doneUnread = (t) => t.unread && t.state === "idle";
 
 /** Highlight state (SPEC §6.3): running, needs, error or done. An idle
  * thread that never finished (no colour yet) still looks pending. */
 export function hlKind(t) {
+  if (t.archived) return "archived";
   if (t.state === "needs_input") return "needs";
   if (t.state === "error") return "error";
   return t.state === "idle" && t.color ? "done" : "running";
@@ -411,7 +420,7 @@ export const runningStep = (a) => a.steps.findLast((s) => s.tool && !s.result);
 // -- left bar (§6.5)
 
 function node(t) {
-  const ch = kids(t.id).slice().sort(byCreation).map(node);
+  const ch = kids(t.id).filter((c) => !c.archived).sort(byCreation).map(node);
   return {
     t,
     ch,
@@ -424,7 +433,7 @@ function node(t) {
 
 /** One entry per tree, most recently active first (view::trees). */
 export function trees() {
-  const roots = [...S.threads.values()].filter((t) => t.parent_id == null).map(node);
+  const roots = [...S.threads.values()].filter((t) => t.parent_id == null && !t.archived).map(node);
   return roots.sort(
     (a, b) =>
       b.latest - a.latest || b.t.created_at - a.t.created_at || (b.t.id < a.t.id ? -1 : 1),
@@ -484,7 +493,7 @@ export function searchTrees(query) {
 /** Running, needs input, or done & unread, across all trees, newest first. */
 export function activeRows() {
   return [...S.threads.values()]
-    .filter((t) => isBusy(t) || t.unread)
+    .filter((t) => (isBusy(t) || t.unread) && !isArchived(t))
     .sort((a, b) => b.updated_at - a.updated_at)
     .map((t) => ({
       t,
@@ -504,13 +513,30 @@ export function breadcrumb(id) {
 
 /** Done & unread threads below `id` (the Up badge). */
 export const unreadBelow = (id) =>
-  kids(id).reduce((n, c) => n + (doneUnread(c) ? 1 : 0) + unreadBelow(c.id), 0);
+  kids(id).reduce((n, c) => n + (c.archived ? 0 : (doneUnread(c) ? 1 : 0) + unreadBelow(c.id)), 0);
 
 /** Done & unread threads anywhere: "(n) Burrow". */
 export function unreadTotal() {
   let n = 0;
-  for (const t of S.threads.values()) if (doneUnread(t)) n++;
+  for (const t of S.threads.values()) if (doneUnread(t) && !isArchived(t)) n++;
   return n;
+}
+
+/** Threads archived themselves, most recently archived first, with where
+ * they sit: a root's folder, a branch's tree (view::archived_rows). */
+export function archivedRows() {
+  return [...S.threads.values()]
+    .filter((t) => t.archived)
+    .sort((a, b) => b.updated_at - a.updated_at || (b.id < a.id ? -1 : 1))
+    .map((t) => ({
+      t,
+      context:
+        projectKey(t.cwd) === SCRATCH
+          ? "Scratch chats"
+          : t.parent_id == null
+            ? t.cwd.replace(/\/+$/, "").split("/").pop() || t.cwd
+            : S.threads.get(t.tree_id)?.title || "Untitled",
+    }));
 }
 
 // -- models
