@@ -17,6 +17,8 @@ pub mod demo;
 pub mod dictation;
 pub mod images;
 mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod uploads;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -1198,6 +1200,21 @@ impl State {
                 .into_iter()
                 .map(|p| std::path::absolute(&p).unwrap_or(p).display().to_string()),
         );
+    }
+
+    /// A pasted image (a screenshot), attached as if picked (see `uploads`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_pasted_image(&mut self, png: &[u8]) {
+        let saved = uploads::data_dir()
+            .ok_or_else(|| "no data folder".to_string())
+            .and_then(|dir| {
+                uploads::save_png(&dir.join("uploads"), png, std::time::SystemTime::now())
+                    .map_err(|e| e.to_string())
+            });
+        match saved {
+            Ok(path) => self.attach_files([path]),
+            Err(e) => self.error = Some(format!("Couldn't attach the pasted image: {e}")),
+        }
     }
 
     /// Threads whose conversation is on screen.

@@ -297,7 +297,7 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
             .gap(4.0)
             .items_start()
             .children(attach_button(&t))
-            .child(
+            .child(takes_pasted_files(
                 text_input(&s.composer, ty::INPUT)
                     .key("composer-input")
                     .label("Message")
@@ -308,7 +308,7 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
                     .px(4.0)
                     .on_edit(|s: &mut State| &mut s.composer)
                     .on_submit(|s: &mut State, tx: &mut Tx| s.submit(tx)),
-            )
+            ))
             .children(mic(s, &t)),
     );
 
@@ -457,6 +457,27 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
 }
 
 /// The paperclip: picks files to attach (native file dialog).
+/// A pasted image (a screenshot) or files copied in a file manager become
+/// attachments, as if picked with the paperclip; text pastes as usual.
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_pasted_files(input: El) -> El {
+    input.on_input_paste(|s: &mut State, content, _tx: &mut Tx| {
+        if !content.files().is_empty() {
+            s.attach_files(content.files().iter().cloned());
+        } else if let Some(image) = content.image() {
+            s.attach_pasted_image(image.png());
+        } else {
+            return false;
+        }
+        true
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn takes_pasted_files(input: El) -> El {
+    input
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn attach_button(t: &th::Theme) -> Option<El> {
     let b = th::icon_button(&icons::PAPERCLIP, "Attach files", "attach", t)

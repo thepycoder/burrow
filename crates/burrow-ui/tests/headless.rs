@@ -2978,3 +2978,27 @@ fn background_tasks_show_above_the_composer() {
     assert!(rt.find("task-w1").is_none());
     let _ = text_rect(&rt, "4 done");
 }
+
+#[test]
+fn a_pasted_screenshot_is_attached_and_text_still_pastes() {
+    let data = std::env::temp_dir().join(format!("burrow-ui-paste-{}", std::process::id()));
+    // SAFETY: no other test reads or writes BURROW_DATA_DIR.
+    unsafe { std::env::set_var("BURROW_DATA_DIR", &data) };
+    let mut rt = runtime();
+    click(&mut rt, "composer-input");
+    let png = rune::clipboard::ClipboardImage::from_rgba(1, 1, &[255, 0, 0, 255]).unwrap();
+    rt.paste_content(rune::ClipboardContent::default().with_image(png));
+    rt.frame(1.0 / 60.0);
+    let attached = rt.state.attachments.clone();
+    assert_eq!(attached.len(), 1, "{attached:?}");
+    assert!(attached[0].starts_with(data.join("uploads").to_str().unwrap()));
+    assert!(attached[0].ends_with(".png"));
+    assert!(std::fs::read(&attached[0]).unwrap().starts_with(b"\x89PNG"));
+    assert_eq!(rt.state.composer.text, "");
+
+    rt.paste("plain words");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.composer.text, "plain words");
+    assert_eq!(rt.state.attachments.len(), 1);
+    std::fs::remove_dir_all(&data).unwrap();
+}

@@ -23,9 +23,7 @@ use tungstenite::Message;
 use tungstenite::protocol::{Role, WebSocket};
 
 pub fn token_from_config() -> Option<String> {
-    let dir = std::env::var_os("BURROW_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::data_dir().map(|d| d.join("burrow")))?;
+    let dir = burrow_ui::uploads::data_dir()?;
     let raw = std::fs::read_to_string(dir.join("config.toml")).ok()?;
     raw.lines()
         .find_map(|l| l.trim().strip_prefix("token"))
