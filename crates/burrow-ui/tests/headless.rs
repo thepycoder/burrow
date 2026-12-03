@@ -3403,3 +3403,59 @@ fn each_thread_keeps_its_own_draft() {
     rt.update(|s, tx| s.open("c-read", tx));
     assert_eq!(rt.state.composer.text, "");
 }
+
+#[test]
+fn a_sent_message_shows_at_once_until_the_thread_has_it() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.composer = rune::TextEdit::new("And the tests?"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    let r = last_req(&rt);
+    // Before any answer: the prompt and the waiting dots.
+    let key = format!("sending-{r}");
+    assert!(rt.find(&key).is_some(), "shown at once");
+    text_rect(&rt, "And the tests?");
+    // Taken, while the agent resumes: still shown.
+    reply(
+        &mut rt,
+        ServerEvent::Ack {
+            req: Some(r),
+            thread: None,
+        },
+    );
+    assert!(rt.find(&key).is_some());
+    // The thread's own copy replaces it.
+    let mut prompt = demo::messages()[0].clone();
+    prompt.uuid = "m-sent".into();
+    prompt.markdown = "And the tests?".into();
+    reply(
+        &mut rt,
+        ServerEvent::MessagesAppended {
+            thread: "root".into(),
+            messages: vec![prompt],
+        },
+    );
+    assert!(rt.find(&key).is_none(), "replaced");
+    assert!(rt.find("md-m-sent").is_some());
+    assert!(rt.state.sending.is_empty());
+}
+
+#[test]
+fn a_refused_message_goes_back_to_the_composer() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.composer = rune::TextEdit::new("And the tests?"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    let r = last_req(&rt);
+    reply(
+        &mut rt,
+        ServerEvent::Error {
+            req: Some(r),
+            code: burrow_protocol::ErrorCode::Backend,
+            message: "claude could not start".into(),
+            thread: None,
+        },
+    );
+    assert!(rt.find(&format!("sending-{r}")).is_none());
+    assert_eq!(rt.state.composer.text, "And the tests?");
+}

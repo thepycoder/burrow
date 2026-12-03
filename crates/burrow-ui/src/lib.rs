@@ -32,7 +32,7 @@ use burrow_client::nav::{Nav, Target};
 use burrow_client::selection::{self, Selection};
 use burrow_client::{Cue, Model, Requests, Transcript, view::Item};
 use burrow_protocol::{
-    ClientMsg, ErrorCode, QueuedMessage, ServerEvent, ServerMsg, ThreadId, ThreadState,
+    ClientMsg, ErrorCode, MessageKind, QueuedMessage, ServerEvent, ServerMsg, ThreadId, ThreadState,
 };
 use rune::{AppSpec, Cx, El, Live, TextEdit, Tx};
 
@@ -105,6 +105,9 @@ pub struct State {
     pub queued_edits: Vec<(u64, QueuedMessage)>,
     /// A thread being started, shown at once until the daemon names it.
     pub opening: Option<Opening>,
+    /// Messages sent to threads, shown at the end of them at once until the
+    /// daemon has them.
+    pub sending: Vec<Sending>,
     pub left_open: bool,
     pub status: String,
     /// Split layout: the parent shown left of the focused child (SPEC §6.1).
@@ -245,6 +248,32 @@ pub struct Opening {
     pub retry: Retry,
 }
 
+/// A message sent to an idle thread. Its prompt shows at the end of the
+/// conversation as soon as it is sent: the thread's own copy only comes
+/// once the agent has it in its session file, after resuming the agent if
+/// it had stopped. Gone once that copy (or the thread's queue) has it,
+/// and given back to the composer if the daemon refuses it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sending {
+    pub req: u64,
+    pub thread: ThreadId,
+    pub text: String,
+    pub attachments: Vec<String>,
+    /// The thread's prompts when it was sent: one more is this one.
+    prompts: usize,
+    acked: bool,
+}
+
+/// The prompts in `thread`'s transcript as this client holds it.
+fn prompt_count(model: &Model, thread: &str) -> usize {
+    model.transcript(thread).map_or(0, |t| {
+        t.messages()
+            .iter()
+            .filter(|m| m.role == burrow_protocol::Role::User && m.kind == MessageKind::Text)
+            .count()
+    })
+}
+
 /// An open thread menu (see [`State::thread_menu`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadMenu {
@@ -309,6 +338,7 @@ impl Default for State {
             flash: None,
             pending_nav: Vec::new(),
             queued_edits: Vec::new(),
+            sending: Vec::new(),
             tasks_open: HashMap::new(),
             task_second: 0,
             images: images::Images::default(),
@@ -401,6 +431,13 @@ impl State {
     /// up): what they asked is answered on no connection. Comes before the
     /// [`Self::disconnected`] of that connection.
     pub fn answers_lost(&mut self) {
+        // Messages it didn't take: back to the composer. Those it took show
+        // in the transcripts the next connection opens.
+        for m in std::mem::take(&mut self.sending) {
+            if !m.acked {
+                self.give_back(m);
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.dictation_answer_lost();
     }
@@ -408,6 +445,9 @@ impl State {
     /// The connection to burrowd dropped (it reconnects by itself).
     pub fn disconnected(&mut self) {
         self.model.disconnected();
+        // Taken, or given back by `answers_lost`: the transcripts opened on
+        // the next connection show them.
+        self.sending.clear();
         // Its answer is lost with the connection, if it was sent at all.
         if self.opening.is_some() {
             self.retry_opening(
@@ -644,6 +684,9 @@ impl State {
                     let (_, q) = self.queued_edits.remove(pos);
                     self.restore_to_composer(&[q]);
                 }
+                if let Some(m) = self.sending.iter_mut().find(|m| m.req == *r) {
+                    m.acked = true;
+                }
                 if let Some(pos) = self.pending_nav.iter().position(|(q, _)| q == r) {
                     let (_, what) = self.pending_nav.remove(pos);
                     // The new thread opens on the prompt shown meanwhile.
@@ -681,6 +724,10 @@ impl State {
                 if let Some(r) = req {
                     self.pending_nav.retain(|(q, _)| q != r);
                     self.queued_edits.retain(|(q, _)| q != r);
+                    if let Some(pos) = self.sending.iter().position(|m| m.req == *r) {
+                        let m = self.sending.remove(pos);
+                        self.give_back(m);
+                    }
                 }
                 if self.opening.as_ref().is_some_and(|o| Some(o.req) == *req) {
                     self.retry_opening(message.clone());
@@ -753,7 +800,56 @@ impl State {
         if image && self.images.shown.is_some() {
             image = true;
         }
-        image || !self.unseen(&msg.event)
+        let sent = self.settle_sending();
+        image || sent || !self.unseen(&msg.event)
+    }
+
+    /// Drops the messages being sent that their thread now shows: in its
+    /// transcript, in its queue, or as the error that stopped them (once
+    /// taken: until then, the error may be the last turn's). True if any
+    /// was.
+    fn settle_sending(&mut self) -> bool {
+        let n = self.sending.len();
+        let model = &self.model;
+        self.sending.retain(|m| {
+            model.thread(&m.thread).is_some_and(|t| {
+                !(m.acked && t.state == ThreadState::Error)
+                    && !t.queued.iter().any(|q| q.text == m.text)
+                    && prompt_count(model, &m.thread) <= m.prompts
+            })
+        });
+        self.sending.len() != n
+    }
+
+    /// A message the daemon didn't take goes back into its thread's
+    /// composer, before what is being written there.
+    fn give_back(&mut self, m: Sending) {
+        let q = QueuedMessage {
+            id: String::new(),
+            text: m.text,
+            attachments: m.attachments,
+        };
+        if self.focused() == Some(m.thread.as_str()) && self.new_root.is_none() {
+            self.restore_to_composer(&[q]);
+        } else {
+            let d = self.drafts.entry(m.thread).or_insert_with(|| Draft {
+                text: TextEdit::new(""),
+                attachments: Vec::new(),
+                branch: None,
+            });
+            let draft = d.text.text.trim();
+            let text = if draft.is_empty() {
+                q.text
+            } else {
+                format!("{}\n\n{draft}", q.text)
+            };
+            d.text = TextEdit::new(text);
+            for p in q.attachments {
+                if !d.attachments.contains(&p) {
+                    d.attachments.push(p);
+                }
+            }
+        }
     }
 
     /// Asks the daemon for the thumbnails of `thread`'s images it hasn't
@@ -892,11 +988,26 @@ impl State {
             // The prompt and its reply come at the end: the view goes there,
             // wherever it was (a highlight "Up" centred, say).
             tx.scroll_to_bottom(ui::scroll_key(&f));
-            self.send(ClientMsg::SendMessage {
-                thread: f,
-                text,
-                attachments,
+            // A busy thread queues it, and shows it in its queue.
+            let shown = self
+                .model
+                .thread(&f)
+                .is_some_and(|t| !t.state.is_busy() && t.queued.is_empty());
+            let req = self.send(ClientMsg::SendMessage {
+                thread: f.clone(),
+                text: text.clone(),
+                attachments: attachments.clone(),
             });
+            if shown {
+                self.sending.push(Sending {
+                    req,
+                    prompts: prompt_count(&self.model, &f),
+                    thread: f,
+                    text,
+                    attachments,
+                    acked: false,
+                });
+            }
         }
         self.composer.clear();
         self.composer_max = false;

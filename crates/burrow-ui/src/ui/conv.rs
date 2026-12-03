@@ -176,6 +176,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
     let error_text = th
         .filter(|x| x.state == ThreadState::Error)
         .and_then(|x| x.error.clone());
+    let sending_here = s.sending.iter().any(|m| m.thread == thread);
     if let Some(tr) = tr {
         let revs = tr.message_revs();
         for item in s.items(tr).iter() {
@@ -295,7 +296,10 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             };
             conv = conv.child(body.key(format!("live-{}", l.live_id)));
         }
-        if tr.messages().is_empty() && tr.live.is_empty() {
+        for m in s.sending.iter().filter(|m| m.thread == thread) {
+            conv = conv.child(sending(s, m, &prompt_md, &t));
+        }
+        if tr.messages().is_empty() && tr.live.is_empty() && !sending_here {
             let note = if !tr.loaded {
                 "Loading\u{2026}"
             } else if th.is_some_and(|t| t.state == ThreadState::Running) {
@@ -329,7 +333,9 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             let resume = th.can_continue().then(|| thread.to_string());
             conv = conv.child(error_block(e, resume, &t));
         }
-        if th.state == ThreadState::Running && tr.is_some_and(|t| t.live.is_empty()) {
+        if (th.state == ThreadState::Running || sending_here)
+            && tr.is_none_or(|t| t.live.is_empty())
+        {
             conv = conv.child(row().gap(5.0).padding(4.0).children(
                 (0..3).map(|i| dot(t.text3, 6.0).looping(super::WAITING.delayed(i as f32 * 0.2))),
             ));
@@ -467,6 +473,34 @@ pub fn opening(s: &State, o: &crate::Opening, dark: bool) -> El {
         .items_center()
         .fill(t.bg)
         .child(conv)
+}
+
+/// A prompt on its way to the thread (see [`crate::Sending`]), drawn as
+/// the thread will draw it once it has it.
+fn sending(s: &State, m: &crate::Sending, md: &MarkdownStyle, t: &th::Theme) -> El {
+    row()
+        .key(format!("sending-{}", m.req))
+        .w_full()
+        .justify_end()
+        .child(
+            col()
+                .padding(11.0)
+                .px(15.0)
+                .radius(16.0)
+                .fill(t.raised)
+                .max_w(620.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(8.0)
+                .children(thumbs(
+                    m.attachments
+                        .iter()
+                        .filter_map(|p| s.images.local(p))
+                        .enumerate()
+                        .map(|(i, img)| thumb(format!("sending-{}-img-{i}", m.req), Some(img), t)),
+                ))
+                .children((!m.text.is_empty()).then(|| Markdown::new(m.text.clone()).render(md))),
+        )
 }
 
 /// A row of thumbnails, right-aligned like the prompt they belong to;
