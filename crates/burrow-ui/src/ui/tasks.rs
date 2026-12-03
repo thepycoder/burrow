@@ -3,7 +3,8 @@
 //! counts them and folds the list; it is open while something runs, unless
 //! folded. Each task: its kind, name and elapsed time (or how it ended),
 //! what it does now; a workflow adds its phases with done/total, its
-//! running agents and what is up next.
+//! running agents and what is up next. A subagent opens its trace in
+//! place of the conversation (see `trace::pane`).
 
 use burrow_client::view;
 use burrow_protocol::{
@@ -102,6 +103,7 @@ pub fn panel(s: &State, thread: &Thread, t: &th::Theme) -> Option<El> {
     let mut c = col().key("tasks").w_full().gap(6.0).child(header);
     if open {
         let now = now_ms();
+        let traces = s.model.has_feature(burrow_protocol::features::TASK_TRACE);
         // Running first (newest first), then the finished (newest first).
         let mut list: Vec<&BackgroundTask> = thread.tasks.iter().collect();
         list.reverse();
@@ -112,7 +114,33 @@ pub fn panel(s: &State, thread: &Thread, t: &th::Theme) -> Option<El> {
             .gap(6.0)
             .max_h(260.0)
             .scroll(rune::ScrollSpec::default())
-            .children(list.into_iter().map(|task| task_card(task, now, t)));
+            .children(list.into_iter().map(|task| {
+                let card = task_card(task, now, t);
+                if task.kind != TaskKind::Agent || !traces {
+                    return card;
+                }
+                // A subagent: its trace opens in place of the conversation.
+                let shown = s
+                    .trace
+                    .as_ref()
+                    .is_some_and(|(th, id)| *th == thread.id && *id == task.id);
+                let (th, id) = (thread.id.clone(), task.id.clone());
+                let card = card
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(t.hover)
+                    .role("button")
+                    .label(if shown {
+                        "Back to the conversation"
+                    } else {
+                        "Show this subagent's trace"
+                    })
+                    .on_press(move |s: &mut State| s.toggle_trace(&th, &id));
+                if shown {
+                    card.border(1.0, t.accent)
+                } else {
+                    card
+                }
+            }));
         c = c.child(rows);
     }
     Some(c)

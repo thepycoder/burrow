@@ -775,6 +775,9 @@ pub mod features {
     pub const TOPIC_STATUS: &str = "topic_status";
     /// The daemon keeps when threads were last opened (`ClientMsg::Visit`).
     pub const VISITS: &str = "visits";
+    /// The daemon answers `ReadTrace`: a subagent's trace can be opened
+    /// from the background tasks panel.
+    pub const TASK_TRACE: &str = "task_trace";
 }
 
 pub mod backends {
@@ -1215,6 +1218,17 @@ pub enum ClientMsg {
     CloseThread {
         thread: ThreadId,
     },
+    /// The trace of a thread's subagent (a [`BackgroundTask`] of kind
+    /// `Agent`): its prompt, thinking, tool calls and reply, from message
+    /// `from` on. Answered, to this connection only, with `Trace`. Nothing
+    /// follows by itself: ask again (from what you hold) as the task's
+    /// progress changes. Needs [`features::TASK_TRACE`].
+    ReadTrace {
+        thread: ThreadId,
+        task: String,
+        #[serde(default)]
+        from: u32,
+    },
     /// Start a new root session in `cwd` and send `text` as its first message.
     NewSession {
         cwd: String,
@@ -1597,6 +1611,15 @@ pub enum ServerEvent {
     /// messages is out of step and should send `OpenThread` again.
     TranscriptTail {
         thread: ThreadId,
+        from: u32,
+        messages: Vec<Message>,
+    },
+    /// The answer to `ReadTrace`: subagent `task`'s messages from `from` on
+    /// (keep the first `from` messages held, replace the rest). `from` is 0
+    /// when the trace is shorter than asked for: it was read again whole.
+    Trace {
+        thread: ThreadId,
+        task: String,
         from: u32,
         messages: Vec<Message>,
     },

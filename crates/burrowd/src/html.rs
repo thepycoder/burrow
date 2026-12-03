@@ -38,7 +38,8 @@ pub fn annotate(ev: &mut Cow<'_, ServerEvent>) {
     let has_text = match &**ev {
         ServerEvent::Transcript { messages, .. }
         | ServerEvent::MessagesAppended { messages, .. }
-        | ServerEvent::TranscriptTail { messages, .. } => {
+        | ServerEvent::TranscriptTail { messages, .. }
+        | ServerEvent::Trace { messages, .. } => {
             messages.iter().any(|m| m.kind == MessageKind::Text)
         }
         _ => false,
@@ -48,7 +49,8 @@ pub fn annotate(ev: &mut Cow<'_, ServerEvent>) {
     }
     if let ServerEvent::Transcript { messages, .. }
     | ServerEvent::MessagesAppended { messages, .. }
-    | ServerEvent::TranscriptTail { messages, .. } = ev.to_mut()
+    | ServerEvent::TranscriptTail { messages, .. }
+    | ServerEvent::Trace { messages, .. } = ev.to_mut()
     {
         for m in messages {
             if m.kind == MessageKind::Text {
