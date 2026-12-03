@@ -152,6 +152,11 @@ pub struct State {
     /// Background task panels opened or folded by hand, by thread (else
     /// open while a task runs).
     pub tasks_open: HashMap<ThreadId, bool>,
+    /// A subagent's trace shown in place of the conversation of its thread
+    /// (thread, task id), opened from the background tasks panel.
+    pub trace: Option<(ThreadId, String)>,
+    /// That task as last read: when it changes the trace is read again.
+    pub trace_task: Option<burrow_protocol::BackgroundTask>,
     /// The second the running tasks' elapsed times were drawn at.
     pub task_second: i64,
     /// Prompts' images, and the attachments' thumbnails.
@@ -310,6 +315,8 @@ impl Default for State {
             pending_nav: Vec::new(),
             queued_edits: Vec::new(),
             tasks_open: HashMap::new(),
+            trace: None,
+            trace_task: None,
             task_second: 0,
             images: images::Images::default(),
             opening: None,
@@ -445,6 +452,9 @@ impl State {
         if self.nav.focus.as_deref() != Some(t.focus.as_str()) || self.new_root.is_some() {
             self.renaming = None;
         }
+        if self.trace.as_ref().is_some_and(|(th, _)| *th != t.focus) {
+            self.close_trace();
+        }
         // A pending branch belongs to the thread it starts from.
         if self.branch.as_ref().is_some_and(|b| {
             b.parent() != t.focus && b.parent() != t.split_parent.as_deref().unwrap_or("")
@@ -572,6 +582,73 @@ impl State {
         let desktop = !self.narrow.get();
         let t = self.nav.open_child(&self.model, child, desktop);
         self.go(t, tx);
+    }
+
+    /// Shows subagent `task`'s trace in place of `thread`'s conversation
+    /// (the thread focused), or goes back to the conversation when it is
+    /// the one shown.
+    pub fn toggle_trace(&mut self, thread: &str, task: &str) {
+        let shown = self
+            .trace
+            .as_ref()
+            .is_some_and(|(th, t)| th == thread && t == task);
+        self.close_trace();
+        if shown {
+            return;
+        }
+        self.trace = Some((thread.to_string(), task.to_string()));
+        self.trace_task = self.task_of(thread, task);
+        self.read_trace(0);
+    }
+
+    /// Back to the conversation; the trace is let go.
+    pub fn close_trace(&mut self) {
+        if let Some((th, task)) = self.trace.take() {
+            self.model
+                .forget_transcript(&burrow_client::trace_key(&th, &task));
+        }
+        self.trace_task = None;
+    }
+
+    fn task_of(&self, thread: &str, task: &str) -> Option<burrow_protocol::BackgroundTask> {
+        self.model
+            .thread(thread)?
+            .tasks
+            .iter()
+            .find(|t| t.id == task)
+            .cloned()
+    }
+
+    /// Asks for the open trace from message `from` on.
+    fn read_trace(&mut self, from: u32) {
+        if let Some((thread, task)) = self.trace.clone() {
+            self.send(ClientMsg::ReadTrace { thread, task, from });
+        }
+    }
+
+    /// The open trace's task changed (a tool call, its end): read what it
+    /// added. A new connection reads it whole.
+    fn follow_trace(&mut self, ev: &ServerEvent) {
+        let Some((thread, task)) = self.trace.clone() else {
+            return;
+        };
+        match ev {
+            ServerEvent::Snapshot { .. } => self.read_trace(0),
+            ServerEvent::ThreadUpdated { thread: t } if t.id == thread => {
+                let now = self.task_of(&thread, &task);
+                if now != self.trace_task {
+                    self.trace_task = now;
+                    let held = self
+                        .model
+                        .trace(&thread, &task)
+                        .map_or(0, |t| t.messages().len());
+                    // The last message may still change (its tool result
+                    // arrives with the next one): read from it again.
+                    self.read_trace(held.saturating_sub(1) as u32);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn open(&mut self, thread: &str, tx: &mut Tx) {
@@ -710,6 +787,7 @@ impl State {
             }
             _ => {}
         }
+        self.follow_trace(&msg.event);
         #[cfg(not(target_arch = "wasm32"))]
         self.dictation_reply(&msg.event, tx);
         self.upload_reply(&msg.event);
@@ -1558,6 +1636,21 @@ fn demo_tasks_scene(s: &mut State) {
         .apply_event(&ServerEvent::ThreadUpdated { thread: t });
 }
 
+/// A subagent's trace opened from the tasks panel.
+fn demo_trace_scene(s: &mut State) {
+    demo_tasks_scene(s);
+    s.model
+        .features
+        .push(burrow_protocol::features::TASK_TRACE.into());
+    s.trace = Some(("root".into(), "a1".into()));
+    s.model.apply_event(&ServerEvent::Trace {
+        thread: "root".into(),
+        task: "a1".into(),
+        from: 0,
+        messages: demo::trace_messages(),
+    });
+}
+
 /// The composer while dictating (native; elsewhere the plain demo).
 fn demo_dictation_scene(s: &mut State) {
     demo::load(s);
@@ -1601,6 +1694,7 @@ pub fn spec() -> AppSpec<State> {
             ("demo-bringing", demo_bringing_scene),
             ("demo-settings", demo_settings_scene),
             ("demo-tasks", demo_tasks_scene),
+            ("demo-trace", demo_trace_scene),
             ("demo-images", demo_images_scene),
             ("demo-remote", demo_remote_scene),
             ("demo-remote-connecting", demo_remote_connecting_scene),

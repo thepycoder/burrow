@@ -201,6 +201,83 @@ pub fn messages() -> Vec<Message> {
     ]
 }
 
+/// A subagent's trace (see `demo-trace`): its prompt, thinking, a tool
+/// call with its result, and its report.
+pub fn trace_messages() -> Vec<Message> {
+    let msg = |uuid: &str, role: Role, kind: MessageKind, md: &str| Message {
+        uuid: uuid.into(),
+        role,
+        kind,
+        markdown: md.into(),
+        turn: 0,
+        api_id: None,
+        block_index: None,
+        unanchorable: None,
+        timestamp: None,
+        is_fork_prompt: false,
+        html: None,
+        images: Vec::new(),
+    };
+    let tool = |id: &str| MessageKind::ToolUse {
+        tool_use_id: id.into(),
+        name: "Bash".into(),
+    };
+    let result = |id: &str| MessageKind::ToolResult {
+        tool_use_id: id.into(),
+        is_error: false,
+    };
+    vec![
+        msg(
+            "t-prompt",
+            Role::User,
+            MessageKind::Text,
+            "Map the storage layer: where sessions are written, and what happens on a torn write. Report in under 200 words.",
+        ),
+        msg(
+            "t-think1",
+            Role::Assistant,
+            MessageKind::Thinking,
+            "I'll start from the store module, then follow the append path to see how a half-written line is read back.",
+        ),
+        msg(
+            "t-tool1",
+            Role::Assistant,
+            tool("k1"),
+            "Bash: rg -n \"fn append\" crates/burrowd/src",
+        ),
+        msg(
+            "t-res1",
+            Role::User,
+            result("k1"),
+            "crates/burrowd/src/store.rs:212: pub fn append(&self, rec: &Record) -> Result<()>",
+        ),
+        msg(
+            "t-think2",
+            Role::Assistant,
+            MessageKind::Thinking,
+            "append writes the record and the newline in one call, so a torn write leaves a line without its newline. The reader has to skip it rather than stop.",
+        ),
+        msg(
+            "t-tool2",
+            Role::Assistant,
+            tool("k2"),
+            "Bash: sed -n 180,240p crates/burrowd/src/store.rs",
+        ),
+        msg(
+            "t-res2",
+            Role::User,
+            result("k2"),
+            "let Some(end) = buf.iter().position(|&b| b == b'\\n') else { return Ok(None) };",
+        ),
+        msg(
+            "t-report",
+            Role::Assistant,
+            MessageKind::Text,
+            "Sessions are appended in `store.rs:212`, one JSON record per line. A torn write leaves a final line without its newline; the reader buffers until `\\n` and skips a last line that doesn't parse, so nothing after it is lost.",
+        ),
+    ]
+}
+
 /// The orange branch's conversation (see `demo-split`).
 pub fn branch_messages() -> Vec<Message> {
     let mut msgs = messages();

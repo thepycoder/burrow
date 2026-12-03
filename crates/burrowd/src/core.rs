@@ -1034,6 +1034,7 @@ impl Daemon {
         let mut features = vec![
             proto::features::UPLOAD.to_string(),
             proto::features::EDIT_IN_PLACE.to_string(),
+            proto::features::TASK_TRACE.to_string(),
         ];
         if self.0.dictation.is_some() {
             features.push(proto::features::DICTATION.to_string());
@@ -1181,6 +1182,33 @@ impl Daemon {
 
     // ------------------------------------------------------------ requests
 
+    /// Subagent `task`'s trace from message `from` on (whole, when it has
+    /// fewer messages than that).
+    async fn read_trace(&self, id: &str, task: &str, from: u32) -> ApiResult<Vec<ServerEvent>> {
+        let t = self
+            .thread(id)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        let backend = |e: anyhow::Error| ApiError::new(ErrorCode::Backend, format!("{e:#}"));
+        let mut messages = self
+            .agent(&t.backend)
+            .map_err(backend)?
+            .read_subagent(&t.session_id, Some(Path::new(&t.cwd)), task)
+            .await
+            .map_err(backend)?;
+        let from = if from as usize <= messages.len() {
+            from
+        } else {
+            0
+        };
+        messages.drain(..from as usize);
+        Ok(vec![ServerEvent::Trace {
+            thread: id.to_string(),
+            task: task.to_string(),
+            from,
+            messages,
+        }])
+    }
+
     /// Handles one client request from the connection whose open threads
     /// are `subs`. Returns events for that connection only; broadcasts go
     /// through the bus.
@@ -1193,6 +1221,9 @@ impl Daemon {
             ClientMsg::CloseThread { thread } => {
                 subs.close(&thread);
                 Ok(vec![ack(None)])
+            }
+            ClientMsg::ReadTrace { thread, task, from } => {
+                self.read_trace(&thread, &task, from).await
             }
             ClientMsg::NewSession {
                 cwd,

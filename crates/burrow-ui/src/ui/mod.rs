@@ -20,6 +20,7 @@ mod overlays;
 mod right;
 mod tasks;
 pub mod theme;
+mod trace;
 
 use burrow_client::view::{self, HighlightStyle};
 use burrow_protocol::{ClientMsg, ThreadState, backends, palette};
@@ -406,7 +407,13 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
         || s.opening
             .as_ref()
             .is_some_and(|o| matches!(o.retry, crate::Retry::NewRoot { .. }));
-    if !narrow && has_branches && !new_session {
+    // A subagent's trace has no branches of its own: the parent's cards
+    // would sit beside text they don't belong to.
+    let trace = s
+        .trace
+        .as_ref()
+        .is_some_and(|(th, _)| s.focused() == Some(th.as_str()));
+    if !narrow && has_branches && !new_session && !trace {
         main = main.child(right::bar(s, cx, dark));
     }
     let mut root = el().key("root").w_full().h_full().child(main);
@@ -590,7 +597,10 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
             .child(conv::pane(s, cx, p, conv::PaneRole::SplitParent, dark))
             .child(el().w(1.0).h_full().fill(t.separator));
     }
-    panes = panes.child(conv::pane(s, cx, &focus, conv::PaneRole::Focused, dark));
+    panes = panes.child(match &s.trace {
+        Some((th, task)) if *th == focus => trace::pane(s, cx, th, task, dark),
+        _ => conv::pane(s, cx, &focus, conv::PaneRole::Focused, dark),
+    });
     // Collapsed rather than dropped, so the conversation keeps its scroll.
     if s.composer_max {
         panes = panes.grow(0.0).h(0.0);

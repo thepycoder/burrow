@@ -28,6 +28,9 @@ pub enum PaneRole {
     Focused,
     /// The parent, left of a child opened in split layout.
     SplitParent,
+    /// A subagent's trace (see `super::trace`): read-only, its steps
+    /// unfolded.
+    Trace,
 }
 
 pub fn highlight_key(child: &str) -> String {
@@ -167,7 +170,12 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
     }
     let hl = view::highlights(&s.model, thread);
     let checkpoints = view::checkpoints(&s.model, thread);
-    let fork_points = view::reply_fork_points(&s.model, thread);
+    // A trace can't be branched from.
+    let fork_points = if role == PaneRole::Trace {
+        Default::default()
+    } else {
+        view::reply_fork_points(&s.model, thread)
+    };
     let tr = s.model.transcript(thread);
     let serif = s.model.setting(REPLY_FONT) == "serif";
     let reply_md = th::markdown(&t, serif);
@@ -181,7 +189,9 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         for item in s.items(tr).iter() {
             match item {
                 view::Item::Activity(a) => {
-                    let open = s.open_activity.contains(&a.key);
+                    // A trace is read for its steps: they start unfolded
+                    // (the set then holds the folded ones).
+                    let open = s.open_activity.contains(&a.key) != (role == PaneRole::Trace);
                     // An activity is made from the messages it folds alone,
                     // so their revisions say when it changes.
                     let version = (open, dark, &revs[a.messages.clone()]);
@@ -1089,6 +1099,12 @@ fn on_selection(s: &mut State, thread: &str, uuid: &str, ch: &SelectionChange) {
         return;
     };
     s.selected_text = Some(sel.text().to_string()).filter(|t| !t.trim().is_empty());
+    // A trace can be copied from, not branched from.
+    if burrow_client::is_trace_key(thread) {
+        s.selection = None;
+        s.selection_hint = None;
+        return;
+    }
     let Some(src) = s
         .model
         .transcript(thread)

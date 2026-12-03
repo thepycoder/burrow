@@ -125,9 +125,21 @@ pub struct EventLines {
     lines: usize,
     /// `task_complete` calls shown as replies: their results are hidden.
     task_completes: HashSet<String>,
+    /// Read this subagent's events (by `agentId`) instead of the main
+    /// agent's.
+    agent: Option<String>,
 }
 
 impl EventLines {
+    /// Reads subagent `agent_id`'s events: its prompt, thinking, tool calls
+    /// and replies, as if it were the session.
+    pub fn for_agent(agent_id: &str) -> Self {
+        Self {
+            agent: Some(agent_id.to_string()),
+            ..Self::default()
+        }
+    }
+
     pub fn feed(&mut self, chunk: &str) {
         for line in chunk.lines() {
             let line_no = self.lines;
@@ -158,9 +170,12 @@ impl EventLines {
         }
         let null = Value::Null;
         let data = v.get("data").unwrap_or(&null);
-        let subagent = v.get("agentId").is_some_and(|a| !a.is_null())
-            || data.get("parentToolCallId").is_some_and(|p| !p.is_null());
-        if subagent {
+        let agent = v.get("agentId").filter(|a| !a.is_null());
+        let shown = match &self.agent {
+            Some(want) => agent.and_then(Value::as_str) == Some(want.as_str()),
+            None => agent.is_none() && data.get("parentToolCallId").is_none_or(Value::is_null),
+        };
+        if !shown {
             return;
         }
         let Some(id) = str_field(v, "id") else {
@@ -388,6 +403,13 @@ pub fn parse_str(raw: &str) -> ParsedSession {
     st.finish()
 }
 
+/// Parses subagent `agent_id`'s part of a whole `events.jsonl` text.
+pub fn parse_agent_str(raw: &str, agent_id: &str) -> ParsedSession {
+    let mut st = EventLines::for_agent(agent_id);
+    st.feed(raw);
+    st.finish()
+}
+
 /// What Burrow reads from a session's `workspace.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Workspace {
@@ -572,6 +594,34 @@ pub(crate) mod tests {
             msgs.iter()
                 .all(|m| m.unanchorable.is_none() || m.kind != MessageKind::Text)
         );
+    }
+
+    /// A subagent's events read on their own: its prompt, thinking, tool
+    /// call and reply; the main agent's and other subagents' are left out.
+    #[test]
+    fn reads_one_subagent() {
+        let sub = |t: &str, id: &str, agent: &str, data: Value| {
+            json!({"type": t, "data": data, "agentId": agent, "id": id, "timestamp": "2026-12-02T06:46:17Z", "parentId": "x"}).to_string()
+        };
+        let raw = [
+            sample(),
+            sub("subagent.started", "g0", "sub1", json!({"toolCallId": "c9", "agentDisplayName": "docs"})),
+            sub("user.message", "g1", "sub1", json!({"content": "Document the modes."})),
+            sub("system.message", "g2", "sub1", json!({"content": "As a sub-agent, ..."})),
+            sub("assistant.message", "g3", "sub1", json!({"messageId": "SM", "content": "", "reasoningText": "Reading the PLC.", "toolRequests": [{"toolCallId": "k1", "name": "bash", "arguments": {"command": "ls"}}]})),
+            sub("assistant.message", "o1", "other", json!({"messageId": "OM", "content": "not mine", "toolRequests": []})),
+            sub("tool.execution_complete", "g4", "sub1", json!({"toolCallId": "k1", "success": true, "result": {"content": "a\n"}})),
+            sub("assistant.message", "g5", "sub1", json!({"messageId": "SM2", "content": "Wrote modes.md.", "toolRequests": []})),
+        ]
+        .join("\n");
+        let p = parse_agent_str(&raw, "sub1");
+        assert_eq!(uuids(&p), ["g1", "g3:think", "g3:tool0", "g4", "g5"]);
+        let msgs = messages(&p);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[0].markdown, "Document the modes.");
+        assert_eq!(msgs.last().unwrap().markdown, "Wrote modes.md.");
+        // The main agent's reading still hides it.
+        assert!(!uuids(&parse_str(&raw)).contains(&"g5"));
     }
 
     #[test]

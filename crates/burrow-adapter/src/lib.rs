@@ -313,6 +313,19 @@ pub trait AgentAdapter: Send + Sync {
         let _ = (session_id, cwd_hint, uuid);
         anyhow::bail!("this agent's sessions keep no images")
     }
+    /// The trace of subagent `agent_id` of the session (its prompt,
+    /// thinking, tool calls and reply), which the session's own transcript
+    /// hides. The id is the [`burrow_protocol::BackgroundTask::id`] of the
+    /// subagent's task.
+    async fn read_subagent(
+        &self,
+        session_id: &str,
+        cwd_hint: Option<&Path>,
+        agent_id: &str,
+    ) -> anyhow::Result<Vec<burrow_protocol::Message>> {
+        let _ = (session_id, cwd_hint, agent_id);
+        anyhow::bail!("this agent's subagents can't be read")
+    }
     async fn launch(
         &self,
         cwd: &Path,

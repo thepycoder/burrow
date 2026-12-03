@@ -3403,3 +3403,84 @@ fn each_thread_keeps_its_own_draft() {
     rt.update(|s, tx| s.open("c-read", tx));
     assert_eq!(rt.state.composer.text, "");
 }
+
+/// A subagent in the tasks panel opens its trace in place of the
+/// conversation, read again as its task changes; the strip leads back.
+#[test]
+fn a_subagents_trace_opens_from_the_tasks_panel() {
+    let mut rt = runtime();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::TASK_TRACE.into());
+        edit_thread(s, "root", |t| t.tasks = demo::tasks(now));
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| s.outbox.clear());
+    click(&mut rt, "task-a1");
+    assert_eq!(
+        sent(&rt),
+        vec![ClientMsg::ReadTrace {
+            thread: "root".into(),
+            task: "a1".into(),
+            from: 0,
+        }]
+    );
+    assert!(rt.find("trace-strip").is_some());
+    let mut trace = demo::messages();
+    trace.truncate(2);
+    trace[0].markdown = "Map the storage layer.".into();
+    reply(
+        &mut rt,
+        ServerEvent::Trace {
+            thread: "root".into(),
+            task: "a1".into(),
+            from: 0,
+            messages: trace.clone(),
+        },
+    );
+    let _ = text_rect(&rt, "Map the storage layer.");
+    assert_eq!(
+        rt.state.model.trace("root", "a1").unwrap().messages().len(),
+        2
+    );
+
+    // Its task changes: what it added is read, from its last message.
+    rt.update(|s, _| {
+        s.outbox.clear();
+        edit_thread(s, "root", |t| {
+            let a = t.tasks.iter_mut().find(|x| x.id == "a1").unwrap();
+            a.tool_uses += 1;
+        });
+    });
+    rt.update(|s, tx| {
+        let t = s.model.thread("root").unwrap().clone();
+        s.apply(
+            &burrow_protocol::ServerMsg {
+                seq: 2,
+                event: ServerEvent::ThreadUpdated { thread: t },
+            },
+            tx,
+        );
+    });
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::ReadTrace {
+            thread: "root".into(),
+            task: "a1".into(),
+            from: 1,
+        })
+    );
+
+    // Back to the conversation; the trace is let go.
+    click(&mut rt, "trace-back");
+    assert!(rt.find("trace-strip").is_none());
+    assert!(rt.state.trace.is_none());
+    assert!(rt.state.model.trace("root", "a1").is_none());
+}

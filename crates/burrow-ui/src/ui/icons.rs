@@ -64,6 +64,11 @@ outline!(
     r#"<path d="M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"#
 );
 outline!(
+    ARROW_LEFT,
+    "arrow-left",
+    r#"<path d="M19 12H5.5"/><path d="M11 6.5 5.5 12l5.5 5.5"/>"#
+);
+outline!(
     CHEVRON_RIGHT,
     "chevron-right",
     r#"<path d="m9.5 6.5 5.5 5.5-5.5 5.5"/>"#

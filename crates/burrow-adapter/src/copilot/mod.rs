@@ -40,6 +40,7 @@ use serde_json::Value;
 use crate::claude::incremental::IncrementalReader;
 use crate::claude::transcript::ParsedSession;
 use crate::{AgentAdapter, BackendStatus, Launch, LiveSession, RunOpts, SessionSummary};
+use burrow_protocol::Message;
 use events::{EventLines, Workspace, parse_workspace, prompt_title};
 
 /// A file as it was when summarized (inode, size, mtime): a cached summary
@@ -489,6 +490,23 @@ impl AgentAdapter for CopilotAdapter {
             parsed.cwd = ws.cwd;
         }
         Ok(parsed)
+    }
+
+    async fn read_subagent(
+        &self,
+        session_id: &str,
+        cwd_hint: Option<&Path>,
+        agent_id: &str,
+    ) -> anyhow::Result<Vec<Message>> {
+        let path = self
+            .locate(session_id, cwd_hint)
+            .ok_or_else(|| anyhow::anyhow!("Copilot session {session_id} not found"))?;
+        let agent_id = agent_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let raw = std::fs::read_to_string(&path)?;
+            Ok(events::messages(&events::parse_agent_str(&raw, &agent_id)))
+        })
+        .await?
     }
 
     async fn launch(

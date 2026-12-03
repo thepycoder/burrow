@@ -446,6 +446,38 @@ impl AgentAdapter for ClaudeAdapter {
         Ok(parsed)
     }
 
+    async fn read_subagent(
+        &self,
+        session_id: &str,
+        cwd_hint: Option<&Path>,
+        agent_id: &str,
+    ) -> anyhow::Result<Vec<burrow_protocol::Message>> {
+        anyhow::ensure!(
+            !agent_id.is_empty()
+                && agent_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "not a subagent id: {agent_id}"
+        );
+        let session = self
+            .locate(session_id, cwd_hint)
+            .ok_or_else(|| anyhow::anyhow!("session {session_id} not found"))?;
+        // `<project>/<session>.jsonl` → `<project>/<session>/subagents/`.
+        let path = session
+            .with_extension("")
+            .join("subagents")
+            .join(format!("agent-{agent_id}.jsonl"));
+        tokio::task::spawn_blocking(move || {
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                anyhow::anyhow!("no transcript for this subagent ({}): {e}", path.display())
+            })?;
+            Ok(transcript::ParsedSession::parse_subagent_str(&raw)
+                .messages_after(None)
+                .unwrap_or_default())
+        })
+        .await?
+    }
+
     async fn record_images(
         &self,
         session_id: &str,

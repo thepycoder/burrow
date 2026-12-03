@@ -44,7 +44,18 @@ pub const MODE_AUTOPILOT: &str = "https://agentclientprotocol.com/protocol/sessi
 /// `permission.requested` (sent just before ACP's permission request)
 /// carries what ACP leaves out: the whole command, its intention and the
 /// Assisted review's verdict.
-const COPILOT_EVENTS: &[&str] = &["assistant.message", "permission.requested"];
+///
+/// A subagent's `subagent.started`, `tool.execution_start`,
+/// `assistant.message` and `subagent.completed`/`failed` (they carry its
+/// `agentId`) list it among the thread's background tasks.
+const COPILOT_EVENTS: &[&str] = &[
+    "assistant.message",
+    "permission.requested",
+    "subagent.started",
+    "subagent.completed",
+    "subagent.failed",
+    "tool.execution_start",
+];
 /// The fewest non-blank characters a streamed block and a subagent's saved
 /// message must share for the block to count as the subagent's.
 const MATCH_MIN: usize = 16;
@@ -127,6 +138,15 @@ struct Stream {
     streamed: HashMap<(String, u32), String>,
     /// Message ids found to be a subagent's: their chunks are not shown.
     subagent_ids: HashSet<String>,
+    /// Running subagents by `agentId`: tool calls so far and latest reply
+    /// (see [`Shared::subagent_task`]).
+    subagents: HashMap<String, Subagent>,
+}
+
+#[derive(Default)]
+struct Subagent {
+    tool_uses: u64,
+    reply: Option<String>,
 }
 
 struct Shared {
@@ -268,6 +288,75 @@ impl Shared {
         st.streamed.clear();
     }
 
+    /// A subagent's event as the `system` task event Claude Code would send
+    /// for it (see [`crate::claude::tasks`]), so it is listed the same way.
+    fn subagent_task(&self, agent: &str, ty: &str, data: &Value) -> Option<Value> {
+        let text = |k: &str| {
+            data.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        let mut st = self.stream.lock().unwrap();
+        Some(match ty {
+            "subagent.started" => {
+                st.subagents.insert(agent.to_string(), Subagent::default());
+                json!({
+                    "subtype": "task_started",
+                    "task_id": agent,
+                    "task_type": "local_agent",
+                    "description": text("agentDescription").or(text("agentDisplayName")).unwrap_or("Subagent"),
+                    "subagent_type": text("agentDisplayName").or(text("agentName")),
+                    "is_backgrounded": text("executionMode") == Some("background"),
+                })
+            }
+            "tool.execution_start" => {
+                let a = st.subagents.get_mut(agent)?;
+                a.tool_uses += 1;
+                let tool = text("toolName").unwrap_or("tool");
+                let doing = data
+                    .pointer("/arguments/description")
+                    .and_then(Value::as_str)
+                    .or(text("toolTitle"))
+                    .unwrap_or(tool);
+                json!({
+                    "subtype": "task_progress",
+                    "task_id": agent,
+                    "description": doing,
+                    "last_tool_name": tool,
+                    "usage": {"tool_uses": a.tool_uses},
+                })
+            }
+            "assistant.message" => {
+                let a = st.subagents.get_mut(agent)?;
+                if let Some(c) = text("content") {
+                    a.reply = Some(c.to_string());
+                }
+                return None;
+            }
+            "subagent.completed" | "subagent.failed" => {
+                let a = st.subagents.remove(agent).unwrap_or_default();
+                let failed = ty == "subagent.failed";
+                let summary = if failed {
+                    text("error").map(str::to_string).or(a.reply)
+                } else {
+                    a.reply
+                };
+                let tool_uses = data
+                    .get("totalToolCalls")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(a.tool_uses);
+                json!({
+                    "subtype": "task_notification",
+                    "task_id": agent,
+                    "status": if failed { "failed" } else { "completed" },
+                    "summary": summary,
+                    "usage": {"tool_uses": tool_uses},
+                })
+            }
+            _ => return None,
+        })
+    }
+
     /// A subagent wrote a message (`data` of its `assistant.message`).
     /// ACP streams subagents' text and reasoning like the main agent's,
     /// under ids their saved messages don't carry, and the transcript hides
@@ -389,6 +478,13 @@ impl Shared {
                 }
                 if sub && ty == Some("assistant.message") {
                     self.hide_subagent_blocks(params.get("data").unwrap_or(&Value::Null));
+                }
+                if let (Some(agent), Some(ty)) = (params.get("agentId").and_then(Value::as_str), ty)
+                    && self.replaying.lock().unwrap().is_none()
+                    && let Some(task) =
+                        self.subagent_task(agent, ty, params.get("data").unwrap_or(&Value::Null))
+                {
+                    self.emit(AgentEvent::Task(task));
                 }
                 if !sub && ty == Some("assistant.message") {
                     // Written to events.jsonl: the daemon can read it.
@@ -1308,6 +1404,73 @@ mod tests {
             &drain(&mut ev)[..],
             [.., AgentEvent::ThinkingDelta { api_id, .. }] if api_id == "MAIN"
         ));
+    }
+
+    /// A subagent's events list it as a background task, as Claude Code's
+    /// `system/task_*` events would; the main agent's tool calls don't.
+    #[test]
+    fn subagents_are_background_tasks() {
+        let (s, mut ev, _input) = shared();
+        let event = |ty: &str, agent: Option<&str>, data: Value| {
+            json!({"jsonrpc": "2.0", "method": "github.com/copilot/sessionEvent", "params": {
+                "type": ty, "agentId": agent, "data": data,
+            }})
+            .to_string()
+        };
+        let tasks = |ev: &mut mpsc::UnboundedReceiver<AgentEvent>| -> Vec<Value> {
+            drain(ev)
+                .into_iter()
+                .filter_map(|e| match e {
+                    AgentEvent::Task(v) => Some(v),
+                    _ => None,
+                })
+                .collect()
+        };
+        s.on_line(&event("subagent.started", Some("ag1"), json!({"toolCallId": "c1", "agentName": "general-purpose", "agentDisplayName": "mode-learning", "agentDescription": "Document Learning mode", "executionMode": "background"})));
+        s.on_line(&event(
+            "tool.execution_start",
+            None,
+            json!({"toolName": "bash", "arguments": {"description": "main"}}),
+        ));
+        s.on_line(&event("tool.execution_start", Some("ag1"), json!({"toolName": "bash", "arguments": {"command": "cat x", "description": "Read agent brief"}})));
+        s.on_line(&event(
+            "assistant.message",
+            Some("ag1"),
+            json!({"messageId": "m", "content": "Wrote learning.md.", "toolRequests": []}),
+        ));
+        s.on_line(&event(
+            "subagent.completed",
+            Some("ag1"),
+            json!({"toolCallId": "c1", "totalToolCalls": 42}),
+        ));
+        assert_eq!(
+            tasks(&mut ev),
+            vec![
+                json!({"subtype": "task_started", "task_id": "ag1", "task_type": "local_agent", "description": "Document Learning mode", "subagent_type": "mode-learning", "is_backgrounded": true}),
+                json!({"subtype": "task_progress", "task_id": "ag1", "description": "Read agent brief", "last_tool_name": "bash", "usage": {"tool_uses": 1}}),
+                json!({"subtype": "task_notification", "task_id": "ag1", "status": "completed", "summary": "Wrote learning.md.", "usage": {"tool_uses": 42}}),
+            ]
+        );
+        // Fed to the task book, it is a finished subagent with its reply.
+        let mut book = crate::claude::tasks::TaskBook::default();
+        s.on_line(&event(
+            "subagent.started",
+            Some("ag2"),
+            json!({"agentDisplayName": "mode-sync", "agentDescription": "Document Sync"}),
+        ));
+        s.on_line(&event(
+            "subagent.failed",
+            Some("ag2"),
+            json!({"error": "rate limited"}),
+        ));
+        for t in tasks(&mut ev) {
+            book.apply(&t, 1);
+        }
+        let list = book.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, burrow_protocol::TaskKind::Agent);
+        assert_eq!(list[0].status, burrow_protocol::TaskStatus::Failed);
+        assert_eq!(list[0].summary.as_deref(), Some("rate limited"));
     }
 
     #[test]

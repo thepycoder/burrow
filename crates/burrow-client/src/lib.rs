@@ -78,6 +78,19 @@ pub struct Transcript {
     index: HashMap<String, usize>,
 }
 
+/// Where the trace of subagent `task` of `thread` is kept among the
+/// transcripts: a key no thread id takes (see [`is_trace_key`]).
+pub fn trace_key(thread: &str, task: &str) -> String {
+    format!("{TRACE_PREFIX}{thread}/{task}")
+}
+
+const TRACE_PREFIX: &str = "trace:";
+
+/// The transcript under `key` is a subagent's trace: read-only.
+pub fn is_trace_key(key: &str) -> bool {
+    key.starts_with(TRACE_PREFIX)
+}
+
 impl Transcript {
     pub fn messages(&self) -> &[Message] {
         &self.messages
@@ -314,6 +327,12 @@ impl Model {
     /// Whether the daemon offers an optional capability (`burrow_protocol::features`).
     pub fn has_feature(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
+    }
+
+    /// The trace of subagent `task` of `thread` (see [`trace_key`]), as
+    /// far as it was read.
+    pub fn trace(&self, thread: &str, task: &str) -> Option<&Transcript> {
+        self.transcripts.get(&trace_key(thread, task))
     }
 
     pub fn transcript(&self, id: &str) -> Option<&Transcript> {
@@ -555,6 +574,20 @@ impl Model {
                 } else {
                     Cue::Finished(thread.clone())
                 });
+            }
+            ServerEvent::Trace {
+                thread,
+                task,
+                from,
+                messages,
+            } => {
+                let t = self.transcripts.entry(trace_key(thread, task)).or_default();
+                // Behind what it was read from (a reply crossed another
+                // request): wait for the next answer.
+                if (*from as usize) <= t.messages.len() {
+                    t.splice(*from as usize, messages);
+                    t.loaded = true;
+                }
             }
             ServerEvent::PermissionRequest { .. }
             | ServerEvent::ToolEvent { .. }

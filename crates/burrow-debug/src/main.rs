@@ -3,6 +3,7 @@
 //!   burrow-debug tree
 //!   burrow-debug new ~/proj "Review this PR"         # waits, prints the reply
 //!   burrow-debug show <thread>                       # transcript, highlights as [[text]]{child}
+//!   burrow-debug trace <thread> <task>               # a subagent's trace (task id from `tasks`)
 //!   burrow-debug fork <thread> "quoted passage" "question?"
 //!   burrow-debug send <thread> "follow-up"
 //!   burrow-debug ultracode <thread> on               # ultracode for its next turns
@@ -72,6 +73,11 @@ enum Cmd {
     /// Print a thread's transcript.
     Show {
         thread: String,
+    },
+    /// A subagent's trace (TASK is its background task's id).
+    Trace {
+        thread: String,
+        task: String,
     },
     /// Branch from the first anchorable message containing QUOTE.
     Fork {
@@ -429,6 +435,20 @@ async fn main() -> Result<()> {
         Cmd::Show { thread } => {
             c.open(&thread).await?;
             print_transcript(&c.model, &thread);
+        }
+        Cmd::Trace { thread, task } => {
+            c.send(ClientMsg::ReadTrace {
+                thread: thread.clone(),
+                task: task.clone(),
+                from: 0,
+            })
+            .await?;
+            while c.model.trace(&thread, &task).is_none() {
+                if let ServerEvent::Error { message, .. } = c.next().await? {
+                    bail!("{message}");
+                }
+            }
+            print_transcript(&c.model, &burrow_client::trace_key(&thread, &task));
         }
         Cmd::Fork {
             thread,

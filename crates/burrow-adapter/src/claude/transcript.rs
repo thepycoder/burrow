@@ -441,6 +441,8 @@ pub struct LineState {
     last_compact_line: Option<usize>,
     /// Lines seen so far (the next line's number).
     lines: usize,
+    /// Keep `isSidechain` records: this is a subagent's own transcript.
+    sidechain: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -498,7 +500,7 @@ impl LineState {
             let Some(uuid) = str_field(&v, "uuid") else {
                 continue;
             };
-            if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            if !self.sidechain && v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
             if self.session_id.is_none() {
@@ -676,6 +678,17 @@ impl ParsedSession {
 
     pub fn parse_str(raw: &str) -> Self {
         let mut st = LineState::default();
+        st.feed(raw);
+        st.finish()
+    }
+
+    /// Parses a subagent's transcript (`<session>/subagents/agent-<id>.jsonl`),
+    /// whose records are all `isSidechain`.
+    pub fn parse_subagent_str(raw: &str) -> Self {
+        let mut st = LineState {
+            sidechain: true,
+            ..LineState::default()
+        };
         st.feed(raw);
         st.finish()
     }
@@ -1006,6 +1019,24 @@ mod tests {
         assert_eq!(msgs[1].unanchorable, Some(Unanchorable::PreCompact));
         assert_eq!(msgs.last().unwrap().unanchorable, None);
         assert!(msgs.iter().any(|m| m.markdown == "Conversation compacted"));
+    }
+
+    /// A subagent's own transcript (`subagents/agent-<id>.jsonl`): every
+    /// record is `isSidechain`, and all of them are its trace.
+    #[test]
+    fn a_subagent_transcript_is_read_whole() {
+        let raw = [
+            r#"{"type":"user","uuid":"s1","parentUuid":null,"isSidechain":true,"agentId":"a9","message":{"role":"user","content":"Map the storage layer."}}"#,
+            r#"{"type":"assistant","uuid":"s2","parentUuid":"s1","isSidechain":true,"agentId":"a9","message":{"id":"m1","role":"assistant","content":[{"type":"thinking","thinking":"Start with store.rs."}]}}"#,
+            r#"{"type":"assistant","uuid":"s3","parentUuid":"s2","isSidechain":true,"agentId":"a9","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"It is SQLite."}]}}"#,
+        ]
+        .join("\n");
+        let p = ParsedSession::parse_subagent_str(&raw);
+        let msgs = p.messages_after(None).unwrap();
+        assert_eq!(msgs.first().unwrap().markdown, "Map the storage layer.");
+        assert_eq!(msgs[1].markdown, "Start with store.rs.");
+        assert_eq!(msgs.last().unwrap().markdown, "It is SQLite.");
+        assert!(ParsedSession::parse_str(&raw).chain.is_empty());
     }
 
     #[test]
