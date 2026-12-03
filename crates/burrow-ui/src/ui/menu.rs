@@ -143,6 +143,16 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                         }),
                 );
             }
+            let todo_id = id.clone();
+            let todo = th.todo;
+            v.push(
+                item(if todo { "Clear to do" } else { "Mark to do" }, "todo")
+                    .icon(&icons::PIN)
+                    .on_select(move |s: &mut State| {
+                        s.thread_menu = None;
+                        s.set_todo(&todo_id, !todo);
+                    }),
+            );
             v.push(if th.archived {
                 item("Restore", "restore")
                     .icon(&icons::UNARCHIVE)

@@ -1275,6 +1275,14 @@ impl State {
         });
     }
 
+    /// Marks a thread to do, or clears the mark.
+    pub fn set_todo(&mut self, thread: &str, todo: bool) {
+        self.send(ClientMsg::SetTodo {
+            thread: thread.to_string(),
+            todo,
+        });
+    }
+
     /// Up, archiving the branch being left: its highlight in the parent
     /// goes grey (a to-do ticked off).
     pub fn up_and_archive(&mut self, tx: &mut Tx) {

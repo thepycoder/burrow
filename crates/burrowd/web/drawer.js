@@ -12,6 +12,7 @@ import {
   SCRATCH,
   activeRows,
   archivedRows,
+  todoRows,
   colorVar,
   doneUnread,
   backendLabel,
@@ -40,6 +41,9 @@ function marker(t, kind = hlKind(t)) {
 
 const badge = (n) => n > 0 && h("span.badge", { text: String(n), "aria-label": `${n} unread` });
 const section = (text) => h("h3.sec", { text });
+/** On a thread marked to do; outlined on a collapsed tree when it's a
+ * branch below that is. */
+const todoBadge = (own) => h("span.todo" + (own ? "" : ".below"), { text: "TODO", title: own ? "Marked to do" : "A branch below is marked to do" });
 
 export function render() {
   const out = [];
@@ -56,6 +60,28 @@ export function render() {
         marker(r.t),
         // A branch says which tree it is in; a session, its folder.
         h("span.two", null, h("span", { text: r.label || "Untitled" }), h("small", { text: r.t.parent_id ? r.tree : folderName(r.t.cwd) })),
+      ),
+    );
+  }
+  // To do: above the projects, so a read thread can't get lost.
+  const todos = q ? [] : todoRows();
+  if (todos.length) out.push(section(`To do (${todos.length})`));
+  for (const r of todos) {
+    out.push(
+      h(
+        "div.trow" + (S.focus === r.t.id ? ".on" : ""),
+        null,
+        h(
+          "button.row",
+          { type: "button", onclick: () => A.open(r.t.id) },
+          marker(r.t, r.t.color || r.t.state !== "idle" ? undefined : "none"),
+          h("span.two", null, h("span", { text: label(r.t, 6) }), h("small", { text: r.context })),
+        ),
+        h(
+          "button.ib.sm",
+          { type: "button", "aria-label": "Clear to do", title: "Clear to do", onclick: () => send({ type: "set_todo", thread: r.t.id, todo: false }) },
+          icon("pin"),
+        ),
       ),
     );
   }
@@ -157,6 +183,7 @@ function project(p, open) {
       icon("folder"),
       h("span.grow", { text: p.name }),
       status,
+      !open && p.todo > 0 && todoBadge(true),
       !open && badge(p.unread),
       h("small", { text: String(p.trees.length) }),
     ),
@@ -201,6 +228,7 @@ function tree(n, depth, sub) {
         h(depth ? "span" : "span.b", { text: label(t, depth ? 5 : 6) }),
         sub && h("small", { text: sub }),
       ),
+      t.todo ? todoBadge(true) : !open && n.todo > 0 && todoBadge(false),
       !open && badge(n.unread + (depth === 0 && doneUnread(t) ? 1 : 0)),
     ),
   );

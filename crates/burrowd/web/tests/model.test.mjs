@@ -103,6 +103,42 @@ test("archived threads leave the drawer, Active and the counts", async () => {
   S.threads.clear();
 });
 
+test("to-do trees lead their project, and are listed above it (view::todo_rows)", async () => {
+  const { projects, todoRows, trees } = await import("../model.js");
+  const th = (id, parent, extra = {}) => ({
+    id,
+    parent_id: parent,
+    tree_id: parent ? "r" : id,
+    backend: "claude",
+    session_id: `s-${id}`,
+    cwd: "/w/proj",
+    title: parent ? undefined : id,
+    state: "idle",
+    created_at: 1,
+    updated_at: 1,
+    anchor: parent ? { parent_id: parent, message_uuid: "m", start: 0, end: 1, quote: id } : undefined,
+    ...extra,
+  });
+  S.threads.clear();
+  for (const t of [th("r", null, { updated_at: 10 }), th("a", "r"), th("old", null), th("x", null, { cwd: "/w/other", updated_at: 50 })])
+    apply({ type: "thread_updated", thread: t });
+  assert.deepEqual(trees().map((n) => n.t.id), ["x", "r", "old"]);
+  assert.deepEqual(todoRows(), []);
+
+  apply({ type: "thread_updated", thread: th("old", null, { todo: true }) });
+  apply({ type: "thread_updated", thread: th("a", "r", { todo: true }) });
+  assert.deepEqual(trees().map((n) => n.t.id), ["r", "old", "x"]);
+  const ps = projects();
+  assert.deepEqual(ps.map((p) => p.cwd), ["/w/other", "/w/proj"]);
+  assert.equal(ps[1].todo, 2);
+  assert.deepEqual(ps[1].trees.map((n) => n.t.id), ["r", "old"]);
+  assert.deepEqual(todoRows().map((r) => [r.t.id, r.context]).sort(), [["a", "r"], ["old", "proj"]]);
+
+  apply({ type: "thread_updated", thread: th("r", null, { archived: true }) });
+  assert.deepEqual(todoRows().map((r) => r.t.id), ["old"]);
+  S.threads.clear();
+});
+
 test("an edit rewrites in place unless a branch starts further down (view::edit_target)", () => {
   const th = (id, extra = {}) => ({ id, backend: "claude", cwd: "/w", parent_id: null, anchor: null, ...extra });
   const prompt = (uuid) => msg(uuid, { role: "user" });

@@ -1248,6 +1248,10 @@ impl Daemon {
                 .update(&thread, |t| t.archived = archived)
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
+            ClientMsg::SetTodo { thread, todo } => self
+                .update(&thread, |t| t.todo = todo)
+                .map(|_| vec![ack(None)])
+                .ok_or_else(|| ApiError::not_found("thread")),
             ClientMsg::BringBack { thread } => self.bring_back(&thread).map(|_| vec![ack(None)]),
             ClientMsg::Transcribe { audio, mime } => self
                 .transcribe(audio, mime)
@@ -1522,6 +1526,7 @@ impl Daemon {
             // A Claude Code mode.
             ultracode: ultracode && backend == backends::CLAUDE,
             archived: false,
+            todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
         };
@@ -1909,6 +1914,7 @@ impl Daemon {
             error: None,
             ultracode: parent.ultracode,
             archived: false,
+            todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
         };
@@ -2032,6 +2038,7 @@ impl Daemon {
             error: None,
             ultracode: parent.ultracode,
             archived: false,
+            todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
         };
@@ -3703,6 +3710,7 @@ impl Daemon {
                             error: None,
                             ultracode: false,
                             archived: false,
+                            todo: false,
                             queued: Vec::new(),
                             tasks: Vec::new(),
                         });
@@ -3923,6 +3931,7 @@ impl Daemon {
             error: None,
             ultracode: false,
             archived: false,
+            todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
         })?;
@@ -4252,6 +4261,7 @@ mod tests {
             error: None,
             ultracode: false,
             archived: false,
+            todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
         }

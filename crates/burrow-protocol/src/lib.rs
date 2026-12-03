@@ -184,6 +184,11 @@ pub struct Thread {
     /// An archived root hides its whole tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// Marked to do by the user (see [`ClientMsg::SetTodo`]): badged, listed
+    /// in the left bar's To do section and sorted first in its project, until
+    /// the user clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub todo: bool,
     /// Messages sent while a turn was running, waiting for it to end, in the
     /// order they will go out (one turn each). Not stored: a daemon restart
     /// drops them. See [`ClientMsg::RemoveQueued`].
@@ -981,6 +986,11 @@ pub enum ClientMsg {
         thread: ThreadId,
         archived: bool,
     },
+    /// Mark a thread to do, or clear the mark. Only the user changes it.
+    SetTodo {
+        thread: ThreadId,
+        todo: bool,
+    },
     /// Speech to text for the composer's dictation button. `audio` is a
     /// recording in standard base64 (WAV, WebM/Opus, Ogg, MP3, M4A, FLAC...),
     /// at most [`MAX_AUDIO_BYTES`] decoded; `mime` is its type when the client
@@ -1365,6 +1375,7 @@ mod tests {
             error: None,
             ultracode: false,
             archived: false,
+            todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
         };

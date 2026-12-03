@@ -727,6 +727,8 @@ pub struct TreeNode<'a> {
     pub any_running: bool,
     pub any_needs_input: bool,
     pub unread_descendants: usize,
+    /// Something in this subtree (including itself) is marked to do.
+    pub any_todo: bool,
 }
 
 /// Archived itself, or below an archived thread: left out of the left bar,
@@ -758,6 +760,7 @@ fn build_node<'a>(model: &'a Model, t: &'a Thread) -> TreeNode<'a> {
         .iter()
         .map(|c| c.latest)
         .fold(t.updated_at, i64::max);
+    let any_todo = t.todo || children.iter().any(|c| c.any_todo);
     TreeNode {
         thread: t,
         children,
@@ -765,10 +768,12 @@ fn build_node<'a>(model: &'a Model, t: &'a Thread) -> TreeNode<'a> {
         any_running,
         any_needs_input,
         unread_descendants,
+        any_todo,
     }
 }
 
-/// One entry per tree (root session), most recently active first.
+/// One entry per tree (root session): those with something marked to do
+/// first, then most recently active first.
 pub fn trees(model: &Model) -> Vec<TreeNode<'_>> {
     let mut nodes: Vec<TreeNode> = model
         .threads()
@@ -776,7 +781,8 @@ pub fn trees(model: &Model) -> Vec<TreeNode<'_>> {
         .map(|r| build_node(model, r))
         .collect();
     nodes.sort_by(|a, b| {
-        (b.latest, b.thread.created_at, &b.thread.id).cmp(&(
+        (b.any_todo, b.latest, b.thread.created_at, &b.thread.id).cmp(&(
+            a.any_todo,
             a.latest,
             a.thread.created_at,
             &a.thread.id,
@@ -798,6 +804,8 @@ pub struct Project<'a> {
     pub any_needs_input: bool,
     /// Done & unread threads anywhere in the project.
     pub unread: usize,
+    /// Threads marked to do anywhere in the project.
+    pub todo: usize,
 }
 
 pub fn folder_name(cwd: &str) -> String {
@@ -825,7 +833,13 @@ pub fn project_key(cwd: &str) -> String {
     }
 }
 
-/// Projects, most recently active first. The desktop app's folder-less
+/// Marked to do in this subtree.
+fn todo_count(n: &TreeNode) -> usize {
+    usize::from(n.thread.todo) + n.children.iter().map(todo_count).sum::<usize>()
+}
+
+/// Projects, most recently active first (their trees as [`trees`] orders
+/// them). The desktop app's folder-less
 /// chats are gathered in one "Scratch chats" group, and folders sharing a
 /// name are told apart by their parent folder.
 pub fn projects(model: &Model) -> Vec<Project<'_>> {
@@ -834,13 +848,16 @@ pub fn projects(model: &Model) -> Vec<Project<'_>> {
     let mut at: HashMap<String, usize> = HashMap::new();
     for tree in trees(model) {
         let unread = tree.unread_descendants + usize::from(tree.thread.is_done_unread());
+        let todo = todo_count(&tree);
         let key = project_key(&tree.thread.cwd);
         match at.get(&key) {
             Some(&i) => {
                 let p = &mut out[i];
+                p.latest = p.latest.max(tree.latest);
                 p.any_running |= tree.any_running;
                 p.any_needs_input |= tree.any_needs_input;
                 p.unread += unread;
+                p.todo += todo;
                 p.trees.push(tree);
             }
             None => {
@@ -856,11 +873,14 @@ pub fn projects(model: &Model) -> Vec<Project<'_>> {
                     any_running: tree.any_running,
                     any_needs_input: tree.any_needs_input,
                     unread,
+                    todo,
                     trees: vec![tree],
                 });
             }
         }
     }
+    // Trees with a to-do come first, so order the projects by recency here.
+    out.sort_by(|a, b| b.latest.cmp(&a.latest));
     // "work · real" and "work · dev" rather than two "work"s.
     let names: Vec<String> = out.iter().map(|p| p.name.clone()).collect();
     for p in out.iter_mut() {
@@ -969,6 +989,47 @@ pub fn active_rows(model: &Model) -> Vec<ActiveRow> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TodoRow {
+    pub thread_id: ThreadId,
+    /// As in the trees: the title, or a few words of a branch's quote.
+    pub label: String,
+    /// Where it sits: the folder for a root, the tree's title for a branch.
+    pub context: String,
+}
+
+/// Where a thread sits, for a row outside the trees: the folder for a root,
+/// the tree's title for a branch.
+fn context(model: &Model, t: &Thread) -> String {
+    if project_key(&t.cwd) == SCRATCH_GROUP {
+        "Scratch chats".into()
+    } else if t.is_root() {
+        folder_name(&t.cwd)
+    } else {
+        model
+            .thread(&t.tree_id)
+            .and_then(|r| r.title.clone())
+            .unwrap_or_else(|| "Untitled".into())
+    }
+}
+
+/// Threads marked to do (archived ones aside), oldest first: the left bar
+/// lists them above the projects so they can't be pushed out of view.
+pub fn todo_rows(model: &Model) -> Vec<TodoRow> {
+    let mut v: Vec<&Thread> = model
+        .threads()
+        .filter(|t| t.todo && !is_archived(model, t))
+        .collect();
+    v.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    v.into_iter()
+        .map(|t| TodoRow {
+            thread_id: t.id.clone(),
+            label: label(t, 6),
+            context: context(model, t),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ArchivedRow {
     pub thread_id: ThreadId,
     /// As in the trees: the title, or a few words of a branch's quote.
@@ -986,16 +1047,7 @@ pub fn archived_rows(model: &Model) -> Vec<ArchivedRow> {
         .map(|t| ArchivedRow {
             thread_id: t.id.clone(),
             label: label(t, 6),
-            context: if project_key(&t.cwd) == SCRATCH_GROUP {
-                "Scratch chats".into()
-            } else if t.is_root() {
-                folder_name(&t.cwd)
-            } else {
-                model
-                    .thread(&t.tree_id)
-                    .and_then(|r| r.title.clone())
-                    .unwrap_or_else(|| "Untitled".into())
-            },
+            context: context(model, t),
         })
         .collect()
 }
@@ -1792,6 +1844,52 @@ mod tests {
         assert_eq!(unread_descendants(&m, "root"), 2);
         assert_eq!(unread_descendants(&m, "a"), 1);
         assert_eq!(window_title(&m), "(2) Burrow");
+    }
+
+    #[test]
+    fn todo_trees_stay_on_top() {
+        // An older session in the same folder, and one in another folder
+        // that was active more recently than both.
+        let mut m = model();
+        let mut old = thread("old", None);
+        old.updated_at = 1;
+        put(&mut m, old);
+        let mut other = thread("other", None);
+        other.cwd = "/elsewhere".into();
+        other.updated_at = 50;
+        put(&mut m, other);
+        let ids =
+            |m: &Model| -> Vec<String> { trees(m).iter().map(|n| n.thread.id.clone()).collect() };
+        assert_eq!(ids(&m), ["other", "root", "old"]);
+        assert!(todo_rows(&m).is_empty());
+
+        // Mark the old root and a deep branch of `root`.
+        let mut o = m.thread("old").unwrap().clone();
+        o.todo = true;
+        put(&mut m, o);
+        let mut c = m.thread("c").unwrap().clone();
+        c.todo = true;
+        put(&mut m, c);
+        assert_eq!(ids(&m), ["root", "old", "other"]);
+        let t = trees(&m);
+        assert!(t[0].any_todo && t[1].any_todo && !t[2].any_todo);
+        // Projects keep their recency order; the to-dos lead inside one.
+        let p = projects(&m);
+        assert_eq!(p[0].cwd, "/elsewhere");
+        assert_eq!(p[1].todo, 2);
+        let rows: Vec<(String, String)> = todo_rows(&m)
+            .into_iter()
+            .map(|r| (r.thread_id, r.context))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&("c".into(), "title root".into())));
+
+        // An archived to-do leaves the list.
+        let mut a = m.thread("a").unwrap().clone();
+        a.archived = true;
+        put(&mut m, a);
+        let rows: Vec<String> = todo_rows(&m).into_iter().map(|r| r.thread_id).collect();
+        assert_eq!(rows, ["old"]);
     }
 
     #[test]

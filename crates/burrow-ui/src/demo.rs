@@ -42,6 +42,7 @@ fn thread(
         error: None,
         ultracode: false,
         archived: false,
+        todo: false,
         queued: Vec::new(),
         tasks: Vec::new(),
     }

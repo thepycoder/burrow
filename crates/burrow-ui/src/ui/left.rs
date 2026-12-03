@@ -181,6 +181,80 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
     }
 
     let query = s.tree_filter.text.trim().to_string();
+    // To do: pinned above the projects, so a read thread can't get lost.
+    let todos = if query.is_empty() {
+        view::todo_rows(&s.model)
+    } else {
+        Vec::new()
+    };
+    if !todos.is_empty() {
+        list = list
+            .child(el().h(8.0))
+            .child(section(&format!("TO DO ({})", todos.len()), dark));
+    }
+    for r in todos {
+        let id = r.thread_id.clone();
+        let clear_id = r.thread_id.clone();
+        let focused = s.focused() == Some(r.thread_id.as_str());
+        let mark = s
+            .model
+            .thread(&r.thread_id)
+            .map(|th| {
+                if th.color.is_some() || th.state != ThreadState::Idle {
+                    super::marker(th, dark, 8.0)
+                } else {
+                    dot(t.separator, 8.0)
+                }
+            })
+            .unwrap_or_else(|| dot(t.separator, 8.0));
+        let mut item = row()
+            .key(format!("todo-{}", r.thread_id))
+            .w_full()
+            .gap(9.0)
+            .padding(6.0)
+            .px(8.0)
+            .radius(8.0)
+            .center_y()
+            .hover_group()
+            .cursor(Cursor::Pointer)
+            .child(mark)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(r.label.clone())
+                            .font(ty::UI)
+                            .color(if focused { t.text } else { t.text_secondary })
+                            .truncate(),
+                    )
+                    .child(
+                        text(r.context.clone())
+                            .font(ty::SMALL)
+                            .color(t.text3)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                row_action(
+                    &icons::PIN,
+                    "Clear to do",
+                    format!("untodo-{}", r.thread_id),
+                    touch,
+                    &t,
+                )
+                .on_press(move |s: &mut State| s.set_todo(&clear_id, false)),
+            )
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open(&id, tx));
+        item = menu::on_thread(item, &r.thread_id);
+        item = if focused {
+            item.fill(t.raised)
+        } else {
+            item.hover_fill(t.hover)
+        };
+        list = list.child(item);
+    }
+
     if !query.is_empty() {
         let found = view::search_trees(&s.model, &query);
         list = list
@@ -381,6 +455,9 @@ fn project_row(p: &view::Project, open: bool, touch: bool, dark: bool) -> El {
     } else if !open && p.any_running {
         r = r.child(dot(state_color(ThreadState::Running, dark), 8.0).looping(MARKER.spec()));
     }
+    if p.todo > 0 && !open {
+        r = r.child(todo_badge(true, &t).help(format!("{} marked to do", p.todo)));
+    }
     if p.unread > 0 && !open {
         r = r.child(
             text(p.unread.to_string())
@@ -536,6 +613,21 @@ fn archived_block(s: &State, touch: bool, dark: bool) -> El {
     block
 }
 
+/// The "TODO" pill on a marked thread's row.
+/// `filled`: the thread itself; outlined: a branch below it.
+fn todo_badge(filled: bool, t: &th::Theme) -> El {
+    let b = text("TODO")
+        .font(ty::SMALL)
+        .padding(1.0)
+        .px(5.0)
+        .radius(6.0);
+    if filled {
+        b.color(t.on_accent).fill(t.accent)
+    } else {
+        b.color(t.accent).border(1.0, t.accent)
+    }
+}
+
 /// A small button at the end of a row, shown while the row is hovered (or
 /// at rest on `touch`).
 fn row_action(
@@ -625,6 +717,12 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, touch: bool, dark: b
                 .cursor(Cursor::Pointer)
                 .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open(&id, tx)),
         );
+    if th.todo {
+        r = r.child(todo_badge(true, &t).help("Marked to do"));
+    } else if node.any_todo && !open {
+        // Collapsed: a branch below is marked; a ring says it's not this one.
+        r = r.child(todo_badge(false, &t).help("A branch below is marked to do"));
+    }
     if node.unread_descendants > 0 && !open {
         r = r.child(
             text(node.unread_descendants.to_string())

@@ -775,6 +775,20 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             .on_press_tx(move |_s: &mut State, tx: &mut Tx| tx.copy(cmd.clone())),
         );
     }
+    // Mark it to do (pinned above the projects in the left bar), or clear it.
+    if let Some(th) = th.filter(|t| !t.archived) {
+        let id = focus.to_string();
+        let todo = th.todo;
+        r = r.child(
+            if todo {
+                theme::secondary("To do", Some(&icons::PIN), "todo", &t)
+                    .help("Marked to do. Click when done to clear the mark.")
+            } else {
+                theme::icon_button(&icons::PIN, "Mark to do", "todo", &t)
+            }
+            .on_press(move |s: &mut State| s.set_todo(&id, !todo)),
+        );
+    }
     // Archive the thread (a root takes its branches along), or restore it.
     if let Some(th) = th {
         let id = focus.to_string();

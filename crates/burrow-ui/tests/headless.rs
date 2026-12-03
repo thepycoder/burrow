@@ -2875,6 +2875,38 @@ fn archiving_hides_a_tree_until_restored() {
     assert!(rt.find("archived-toggle").is_none());
 }
 
+#[test]
+fn a_thread_marked_to_do_is_pinned_above_the_projects() {
+    let mut rt = runtime();
+    assert!(rt.find("todo-root").is_none(), "nothing marked yet");
+    click(&mut rt, "todo");
+    let mark = |thread: &str, todo: bool| ClientMsg::SetTodo {
+        thread: thread.into(),
+        todo,
+    };
+    assert_eq!(sent(&rt).last(), Some(&mark("root", true)));
+    // The daemon echoes it: listed under To do, above its tree.
+    rt.update(|s, _| edit_thread(s, "root", |t| t.todo = true));
+    rt.frame(1.0 / 60.0);
+    let (_, todo_y) = rt.find("todo-root").expect("listed under To do");
+    let (_, tree_y) = rt.find("tree-root").expect("still in its project");
+    assert!(todo_y < tree_y);
+    // Clearing it: from the header, or from the right-click menu.
+    click(&mut rt, "todo");
+    assert_eq!(sent(&rt).last(), Some(&mark("root", false)));
+    right_click(&mut rt, "tree-root");
+    click(&mut rt, "menu-todo");
+    assert_eq!(sent(&rt).last(), Some(&mark("root", false)));
+    rt.update(|s, _| edit_thread(s, "root", |t| t.todo = false));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("todo-root").is_none());
+
+    // A branch from the menu, too.
+    right_click(&mut rt, "card-c-read");
+    click(&mut rt, "menu-todo");
+    assert_eq!(sent(&rt).last(), Some(&mark("c-read", true)));
+}
+
 fn queue(rt: &mut Runtime<State>, entries: &[(&str, &str)]) {
     let queued = entries
         .iter()

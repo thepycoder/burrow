@@ -533,15 +533,21 @@ function node(t) {
     running: t.state === "running" || ch.some((c) => c.running),
     needs: t.state === "needs_input" || ch.some((c) => c.needs),
     unread: ch.reduce((n, c) => n + c.unread + (doneUnread(c.t) ? 1 : 0), 0),
+    // Marked to do in this subtree, itself included.
+    todo: (t.todo ? 1 : 0) + ch.reduce((n, c) => n + c.todo, 0),
   };
 }
 
-/** One entry per tree, most recently active first (view::trees). */
+/** One entry per tree: those with something marked to do first, then most
+ * recently active first (view::trees). */
 export function trees() {
   const roots = [...S.threads.values()].filter((t) => t.parent_id == null && !t.archived).map(node);
   return roots.sort(
     (a, b) =>
-      b.latest - a.latest || b.t.created_at - a.t.created_at || (b.t.id < a.t.id ? -1 : 1),
+      (b.todo > 0) - (a.todo > 0) ||
+      b.latest - a.latest ||
+      b.t.created_at - a.t.created_at ||
+      (b.t.id < a.t.id ? -1 : 1),
   );
 }
 
@@ -561,15 +567,19 @@ export function projects() {
     let p = byKey.get(key);
     if (!p) {
       const name = key === SCRATCH ? "Scratch chats" : key.replace(/\/+$/, "").split("/").pop() || key;
-      p = { cwd: key, name, trees: [], running: false, needs: false, unread: 0 };
+      p = { cwd: key, name, trees: [], running: false, needs: false, unread: 0, todo: 0, latest: tree.latest };
       byKey.set(key, p);
       out.push(p);
     }
     p.trees.push(tree);
+    p.latest = Math.max(p.latest, tree.latest);
     p.running ||= tree.running;
     p.needs ||= tree.needs;
     p.unread += unread;
+    p.todo += tree.todo;
   }
+  // Trees with a to-do come first, so order the projects by recency here.
+  out.sort((a, b) => b.latest - a.latest);
   const count = new Map();
   for (const p of out) count.set(p.name, (count.get(p.name) || 0) + 1);
   for (const p of out) {
@@ -627,21 +637,30 @@ export function unreadTotal() {
   return n;
 }
 
+/** Where a thread sits, for a row outside the trees: a root's folder, a
+ * branch's tree. */
+const context = (t) =>
+  projectKey(t.cwd) === SCRATCH
+    ? "Scratch chats"
+    : t.parent_id == null
+      ? t.cwd.replace(/\/+$/, "").split("/").pop() || t.cwd
+      : S.threads.get(t.tree_id)?.title || "Untitled";
+
 /** Threads archived themselves, most recently archived first, with where
- * they sit: a root's folder, a branch's tree (view::archived_rows). */
+ * they sit (view::archived_rows). */
 export function archivedRows() {
   return [...S.threads.values()]
     .filter((t) => t.archived)
     .sort((a, b) => b.updated_at - a.updated_at || (b.id < a.id ? -1 : 1))
-    .map((t) => ({
-      t,
-      context:
-        projectKey(t.cwd) === SCRATCH
-          ? "Scratch chats"
-          : t.parent_id == null
-            ? t.cwd.replace(/\/+$/, "").split("/").pop() || t.cwd
-            : S.threads.get(t.tree_id)?.title || "Untitled",
-    }));
+    .map((t) => ({ t, context: context(t) }));
+}
+
+/** Threads marked to do, archived ones aside, oldest first (view::todo_rows). */
+export function todoRows() {
+  return [...S.threads.values()]
+    .filter((t) => t.todo && !isArchived(t))
+    .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1))
+    .map((t) => ({ t, context: context(t) }));
 }
 
 // -- models
