@@ -4,6 +4,7 @@
 //!   burrow-ui --addr host:port --token T
 //!   burrow-ui --remote <ssh host>   # a host's burrowd over SSH, installed and started as needed
 //!   burrow-ui --demo                # canned content, no daemon
+//!   burrow-ui --review [<repo>]     # a review window (docs/REVIEW-SPEC.md)
 //!   burrow-ui --snap out.png --scene demo   # headless screenshot (Rune tooling)
 //!   burrow-ui --live --realtime --at 3 --settle --snap out.png --addr …  # screenshot against a daemon
 
@@ -47,6 +48,16 @@ fn main() {
     } else {
         app
     };
+    // A review window: `--review` with an optional repository after it.
+    #[cfg(feature = "review")]
+    if let Some(i) = args.iter().position(|a| a == "--review") {
+        let repo = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned();
+        let addr = arg("--addr");
+        handle.update(move |s, _| {
+            s.enter_review(repo);
+            s.review.addr = addr;
+        });
+    }
     let remote_host = arg("--remote").filter(|h| !h.is_empty());
     if let Some(host) = remote_host.filter(|_| !tooling && !demo) {
         burrow_ui::hosts::remember(&host);

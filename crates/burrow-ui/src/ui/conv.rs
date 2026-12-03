@@ -655,12 +655,32 @@ fn message(
             {
                 return editor(s, thread, &m.uuid, t);
             }
-            let mut md = Markdown::new(m.markdown.clone())
-                .selectable(true)
-                .highlights(items);
+            // File references in replies link to the review window
+            // (REVIEW-SPEC §7): the Markdown gets link syntax around them,
+            // and the highlights move with the inserted text.
+            let linked = (m.role != Role::User)
+                .then(|| crate::links::linkify(&m.markdown))
+                .flatten();
+            let (src, items) = match &linked {
+                Some(l) => (
+                    l.text.clone(),
+                    items.into_iter().map(|(r, h)| (l.map(r), h)).collect(),
+                ),
+                None => (m.markdown.clone(), items),
+            };
+            let mut md = Markdown::new(src).selectable(true).highlights(items);
             // A link handler turns off rune-kit's render cache: only where
             // there can be a link.
-            if may_link(&m.markdown) {
+            if linked.is_some() {
+                let cwd = s
+                    .model
+                    .thread(thread)
+                    .map(|t| t.cwd.clone())
+                    .unwrap_or_default();
+                md = md.on_link_tx(move |s: &mut State, url: &str, tx: &mut Tx| {
+                    open_or_reveal(s, &cwd, url, tx)
+                });
+            } else if may_link(&m.markdown) {
                 md = md.on_link_tx(open_link);
             }
             let md = md.render(md_style).key(md_key(&m.uuid));
@@ -755,6 +775,22 @@ fn message(
 /// Links in messages open in the browser.
 fn open_link(_s: &mut State, url: &str, tx: &mut Tx) {
     let _ = tx.open_url(url);
+}
+
+/// A file reference asks the review window to reveal it; other links open.
+fn open_or_reveal(s: &mut State, cwd: &str, url: &str, tx: &mut Tx) {
+    match crate::links::parse_url(url) {
+        Some(r) => {
+            s.send(ClientMsg::Intent {
+                intent: burrow_protocol::UiIntent::Reveal {
+                    repo: cwd.to_string(),
+                    path: r.path,
+                    line: r.line,
+                },
+            });
+        }
+        None => open_link(s, url, tx),
+    }
 }
 
 /// Whether Markdown source can hold a link: an inline link or image

@@ -370,9 +370,15 @@ impl Reviews {
                 vec![rmsg(ReviewServerMsg::Paths { id, query, paths }), ack(None)]
             }
             ReviewClientMsg::Comment { id, draft } => {
+                let send = draft.send;
                 let c = self.comment(&id, draft).await?;
-                self.announce(d, &id);
-                vec![ack(c.thread_id)]
+                if send && c.kind == CommentKind::Ask && c.thread_id.is_none() {
+                    self.send(d, &id, vec![c.id.clone()]).await?;
+                    vec![ack(None)]
+                } else {
+                    self.announce(d, &id);
+                    vec![ack(c.thread_id)]
+                }
             }
             ReviewClientMsg::Delete { id, comment } => {
                 let lock = self.lock(&id);

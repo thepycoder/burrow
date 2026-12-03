@@ -21,7 +21,10 @@ name = "burrow-ui"
 path = "src/main.rs"
 
 [features]
+default = ["review"]
 hot = ["rune/hot"]
+# The review window (docs/REVIEW-SPEC.md): `burrow-ui --review [repo]`.
+review = ["burrow-protocol/review"]
 
 [dependencies]
 burrow-protocol = { path = "../burrow-protocol" }

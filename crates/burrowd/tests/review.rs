@@ -204,6 +204,7 @@ impl Fixture {
                 line_end: line,
                 quote: String::new(),
                 body: body.into(),
+                send: false,
             },
         })
         .await;

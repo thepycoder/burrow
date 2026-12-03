@@ -17,6 +17,8 @@ pub(crate) mod icons;
 mod left;
 mod menu;
 mod overlays;
+#[cfg(feature = "review")]
+pub(crate) mod review;
 mod right;
 mod tasks;
 pub mod theme;
@@ -409,7 +411,12 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     if !narrow && has_branches && !new_session {
         main = main.child(right::bar(s, cx, dark));
     }
-    let mut root = el().key("root").w_full().h_full().child(main);
+    let mut root = el()
+        .key("root")
+        .w_full()
+        .h_full()
+        .child(main)
+        .on_window_focus(|s: &mut State, focused: bool, _tx: &mut Tx| s.report_focus(focused));
     // Dictation's keys, even while typing in the composer (the window's
     // `on_key` takes them when nothing has focus).
     #[cfg(not(target_arch = "wasm32"))]

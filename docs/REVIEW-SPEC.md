@@ -295,3 +295,16 @@ Targets: copy to clipboard (client side) · save as `.md` (path on the daemon's 
 3. **R-M3 — Comments**: Ask/Note, drafts, Submit, branch creation, cards with TL;DR, outdated on Refresh.
 4. **R-M4 — Linking**: `UiIntent` (FocusThread, Reveal), window focus tracking, path links in the chat window.
 5. **R-M5 — Editor and export**: editor templates (local/remote), markdown export, new-thread export.
+
+## 12. Implementation notes
+
+Status: R-M1 to R-M5 are built (behind the `review` cargo feature, on by default in `burrowd`, `burrow-protocol` and `burrow-ui`).
+
+- **Daemon**: `crates/burrowd/src/review/` (`git.rs`, `diff.rs`, `store.rs`, `prompts.rs`, `mod.rs`); tests in `crates/burrowd/tests/review.rs` (fixture repos, fake agent).
+- **Window**: `burrow-ui --review [<repo>]` (the daemon starts it this way for a `Reveal` with no review window, and the tray has "New review window"). State and logic in `crates/burrow-ui/src/review/`, views in `src/ui/review.rs`, headless tests in `tests/review.rs`, screenshots with `--scene demo-review` / `demo-review-picker`.
+- **Diff view**: rune-kit's `DiffView` (its syntax highlighting, not `syntect`). The file first shows from the summary's hunks, then from both whole texts, which makes unchanged ranges expandable.
+- **Before / after only**: the whole file at that side. rune-kit can't tint unchanged rows, so the changed lines are listed as chips above the file (click to scroll) rather than highlighted in place.
+- **Selection**: line numbers (click, shift-click, drag) or the hovered line's `+`. The quote is the selected lines' text, not a sub-line text selection.
+- **Send now**: `CommentDraft.send` saves and branches an Ask in one request.
+- **Editor config**: `~/.config/burrow-ui/config.toml` (`[review.editor]` with `local`, `remote`, `ssh_host`). Templates are split into arguments before the placeholders are filled; no shell.
+- **Path links**: the chat window rewrites `path:line` references in replies (in code spans, or bare with a line number) into `burrow-reveal:` links; highlight offsets are remapped.

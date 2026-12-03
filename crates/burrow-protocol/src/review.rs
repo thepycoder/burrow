@@ -142,6 +142,9 @@ pub struct CommentDraft {
     #[serde(default)]
     pub quote: String,
     pub body: String,
+    /// Send it (an Ask) right after saving: "Send now".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send: bool,
 }
 
 /// A file marked viewed while it had this content (R12).

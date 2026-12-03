@@ -37,11 +37,22 @@ pub fn spawn(addr: String, token: String, app: AppHandle<State>) {
         s.attach(Box::new(move |f| outbox.send(f)));
     });
     let updates = app.clone();
+    let front = app.clone();
     start(
         addr,
         token,
         queue,
-        move |msg| updates.update_if(move |s, tx| s.apply(&msg, tx)),
+        move |msg| {
+            let front = front.clone();
+            updates.update_if(move |s, tx| {
+                let changed = s.apply(&msg, tx);
+                // An intent for this window (REVIEW-SPEC §7).
+                if std::mem::take(&mut s.raise) {
+                    front.focus();
+                }
+                changed
+            })
+        },
         move |why, unheard| {
             app.update(move |s, _| {
                 if unheard {

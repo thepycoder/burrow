@@ -17,6 +17,9 @@ pub mod demo;
 pub mod dictation;
 pub mod hosts;
 pub mod images;
+pub mod links;
+#[cfg(feature = "review")]
+pub mod review;
 mod ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod uploads;
@@ -32,7 +35,8 @@ use burrow_client::nav::{Nav, Target};
 use burrow_client::selection::{self, Selection};
 use burrow_client::{Cue, Model, Requests, Transcript, view::Item};
 use burrow_protocol::{
-    ClientMsg, ErrorCode, MessageKind, QueuedMessage, ServerEvent, ServerMsg, ThreadId, ThreadState,
+    ClientMsg, ErrorCode, MessageKind, QueuedMessage, ServerEvent, ServerMsg, ThreadId,
+    ThreadState, UiIntent, WindowKind,
 };
 use rune::{AppSpec, Cx, El, Live, TextEdit, Tx};
 
@@ -219,6 +223,15 @@ pub struct State {
     /// The host typed in the Remote overlay, and the ones it lists.
     pub host_edit: TextEdit,
     pub host_list: Vec<String>,
+    /// The review window's state (`--review`; REVIEW-SPEC §8).
+    #[cfg(feature = "review")]
+    pub review: review::ReviewUi,
+    /// Bring the window to the front (an intent for it arrived); the
+    /// connection does it, it has the app handle.
+    pub raise: bool,
+    /// A thread to open once the daemon lists it (FocusThread on a thread
+    /// just started).
+    pub pending_focus: Option<ThreadId>,
 }
 
 /// A composer left with something in it (see [`State::drafts`]).
@@ -396,6 +409,10 @@ impl Default for State {
             uploads: hosts::Uploads::default(),
             host_edit: TextEdit::new(""),
             host_list: Vec::new(),
+            #[cfg(feature = "review")]
+            review: review::ReviewUi::default(),
+            raise: false,
+            pending_focus: None,
         }
     }
 }
@@ -411,6 +428,59 @@ const PANES: usize = 2;
 impl State {
     pub fn focused(&self) -> Option<&str> {
         self.nav.focus.as_deref()
+    }
+
+    /// This window is a review window (`--review`), not a chat window.
+    pub fn is_review(&self) -> bool {
+        #[cfg(feature = "review")]
+        return self.review.on;
+        #[cfg(not(feature = "review"))]
+        false
+    }
+
+    /// Tells the daemon what this window is and whether it has the focus,
+    /// so intents reach the right one (REVIEW-SPEC §7).
+    pub fn report_focus(&mut self, focused: bool) {
+        #[cfg(feature = "review")]
+        let (kind, review) = if self.review.on {
+            (WindowKind::Review, self.review.id().map(str::to_string))
+        } else {
+            (WindowKind::Chat, None)
+        };
+        #[cfg(not(feature = "review"))]
+        let (kind, review) = (WindowKind::Chat, None);
+        self.send(ClientMsg::WindowFocused {
+            kind,
+            review,
+            focused,
+        });
+    }
+
+    /// Intents the daemon routed to this window: a chat window opens a
+    /// thread, a review window reveals a file.
+    fn take_intents(&mut self, tx: &mut Tx) {
+        for intent in self.model.take_intents() {
+            match intent {
+                UiIntent::FocusThread { thread } if !self.is_review() => {
+                    if self.model.thread(&thread).is_some() {
+                        self.open(&thread, tx);
+                    } else {
+                        // Not listed yet (just created): once it is.
+                        self.pending_focus = Some(thread);
+                    }
+                    self.raise = true;
+                }
+                #[cfg(feature = "review")]
+                i @ UiIntent::Reveal { .. } if self.is_review() => self.review_intent(i, tx),
+                _ => {}
+            }
+        }
+        if let Some(t) = self.pending_focus.clone()
+            && self.model.thread(&t).is_some()
+        {
+            self.pending_focus = None;
+            self.open(&t, tx);
+        }
     }
 
     pub fn send(&mut self, msg: ClientMsg) -> u64 {
@@ -737,7 +807,14 @@ impl State {
             }
             ServerEvent::Snapshot { .. } => {
                 self.status = String::new();
-                if let Some(f) = self.nav.focus.clone() {
+                if fresh {
+                    self.report_focus(true);
+                    #[cfg(feature = "review")]
+                    self.review_connected();
+                }
+                if self.is_review() {
+                    // A review window opens no thread.
+                } else if let Some(f) = self.nav.focus.clone() {
                     // Re-open what is on screen on a new connection. One
                     // that fell behind gets a Snapshot again, and fresh
                     // copies of the transcripts it has open with it.
@@ -757,6 +834,9 @@ impl State {
             }
             _ => {}
         }
+        self.take_intents(tx);
+        #[cfg(feature = "review")]
+        self.review_apply(&msg.event, tx);
         #[cfg(not(target_arch = "wasm32"))]
         self.dictation_reply(&msg.event, tx);
         self.upload_reply(&msg.event);
@@ -779,12 +859,12 @@ impl State {
             tx.set_font_families(ui::theme::sans_families(&font), "ui-monospace");
             self.font = font;
         }
-        // Window title "(n) Burrow" (SPEC §6.7).
+        // Window title "(n) Burrow" (SPEC §6.7); a review window sets its own.
         let mut title = burrow_client::view::window_title(&self.model);
         if let Some(r) = &self.remote {
             title = format!("{title} — {}", r.host);
         }
-        if title != self.title {
+        if title != self.title && !self.is_review() {
             tx.set_title(title.clone());
             self.title = title;
         }
@@ -1504,6 +1584,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.tick_dictation(now, tx);
     #[cfg(target_arch = "wasm32")]
     let mut changed = false;
+    #[cfg(feature = "review")]
+    {
+        changed |= s.finder_query();
+    }
     if let Some((_, at)) = &s.flash {
         let age = rune::time::now().duration_since(*at);
         if age >= FLASH {
@@ -1552,6 +1636,10 @@ const PULSE_PERIOD: f64 = 1.6;
 const PULSE_STEPS: f64 = 12.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    #[cfg(feature = "review")]
+    if s.review.on {
+        return ui::review::root(s, cx);
+    }
     ui::root(s, cx)
 }
 
@@ -1701,6 +1789,17 @@ fn setup(s: &mut State, wake: rune::Waker) {
     }
 }
 
+/// The window's keys while nothing has focus: the review window's
+/// (REVIEW-SPEC §8.4), or dictation's.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    #[cfg(feature = "review")]
+    if s.review.on {
+        return s.review_key(ev, tx);
+    }
+    dictation::on_key(s, ev, tx)
+}
+
 pub fn spec() -> AppSpec<State> {
     AppSpec {
         scenes: &[
@@ -1715,11 +1814,15 @@ pub fn spec() -> AppSpec<State> {
             ("demo-images", demo_images_scene),
             ("demo-remote", demo_remote_scene),
             ("demo-remote-connecting", demo_remote_connecting_scene),
+            #[cfg(feature = "review")]
+            ("demo-review", review::demo::load),
+            #[cfg(feature = "review")]
+            ("demo-review-picker", review::demo::load_picker),
         ],
         setup: Some(setup),
         poll: Some(poll),
         #[cfg(not(target_arch = "wasm32"))]
-        on_key: Some(dictation::on_key),
+        on_key: Some(on_key),
         min_size: Some((360.0, 480.0)),
         families: ("Noto Sans, Inter", "ui-monospace"),
         ..AppSpec::new("Burrow", (1280.0, 800.0), State::default, view)
