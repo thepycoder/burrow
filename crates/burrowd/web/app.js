@@ -489,6 +489,9 @@ A.editSend = (text) => {
 
 // -- selection → Branch
 
+/** The selected text, as shown, while the Comment button is up. */
+let commentText = "";
+
 let selTimer = 0;
 document.addEventListener("selectionchange", () => {
   clearTimeout(selTimer);
@@ -502,7 +505,7 @@ const WHY = {
 };
 
 /** A selection inside one message maps to a passage; one overlapping a
- * highlight flashes it instead (D11). */
+ * highlight flashes it instead (D11). Any selected text can be commented. */
 function checkSelection() {
   const sel = getSelection();
   if (!sel.rangeCount || sel.isCollapsed || !S.focus || S.newRoot) return setSelection(null);
@@ -510,28 +513,31 @@ function checkSelection() {
   const start = r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentElement;
   const md = start?.closest(".md[data-uuid]");
   if (!md || !conv.el.contains(md)) return setSelection(null);
+  const text = sel.toString().trim() ? sel.toString() : "";
   const msg = S.transcripts.get(S.focus)?.messages.find((m) => m.uuid === md.dataset.uuid);
-  if (!msg) return setSelection(null);
-  if (msg.unanchorable) return setSelection(null, WHY[msg.unanchorable]);
+  if (!msg) return setSelection(null, null, text);
+  if (msg.unanchorable) return setSelection(null, WHY[msg.unanchorable], text);
   const p = rangeToPassage(r, md, msg.markdown);
-  if (!p) return setSelection(null);
+  if (!p) return setSelection(null, null, text);
   const clash = kids(S.focus).find(
     (c) => c.anchor && !c.anchor.checkpoint && c.anchor.message_uuid === p.uuid && p.start < c.anchor.end && c.anchor.start < p.end,
   );
   if (clash) {
     conv.flash(clash.id);
-    return setSelection(null, "This passage already has a branch.");
+    return setSelection(null, "This passage already has a branch.", text);
   }
-  setSelection({ parent: S.focus, ...p });
+  setSelection({ parent: S.focus, ...p }, null, text);
 }
 
-function setSelection(sel, hint) {
+function setSelection(sel, hint, comment = "") {
   S.selection = sel;
+  commentText = comment;
   const bar = $("selbar");
-  bar.hidden = !sel && !hint;
+  bar.hidden = !sel && !hint && !commentText;
   $("sel-hint").textContent = hint || "";
   $("sel-hint").hidden = !hint;
-  for (const b of bar.querySelectorAll("button")) b.hidden = !sel;
+  $("sel-branch").hidden = $("sel-explain").hidden = !sel;
+  $("sel-comment").hidden = !commentText;
 }
 
 $("selbar").addEventListener("pointerdown", (e) => e.preventDefault()); // keep the selection
@@ -553,6 +559,14 @@ $("sel-explain").onclick = () => {
     ? A.opening({ title: "New branch", prompt: EXPLAIN_THIS, quote: sel.quote, restore: () => show(sel.parent, { mode: "none" }) })
     : null;
   A.afterSend("fork", request(msg), null, o);
+};
+
+$("sel-comment").onclick = () => {
+  const text = commentText;
+  if (!text) return;
+  getSelection().removeAllRanges();
+  setSelection(null);
+  composer.insertQuote(text);
 };
 
 // -- the conversation's controls

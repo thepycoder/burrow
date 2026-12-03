@@ -318,6 +318,37 @@ fn selection_over_an_existing_highlight_flashes_it() {
     );
 }
 
+/// Comment takes any selected text, even over a highlight that can't be
+/// branched again: it goes into the composer as a quote, after the draft,
+/// and nothing is sent.
+#[test]
+fn comment_quotes_the_selection_into_the_composer() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Notes:"));
+    let r = text_rect(&rt, "moves session storage");
+    let y = r[1] + 10.0;
+    drag(&mut rt, (r[0] + 1.0, y), (r[0] + r[2] - 2.0, y));
+    assert!(rt.state.selection.is_none(), "no Branch over a highlight");
+    assert!(rt.find("branch-btn").is_none());
+    let quote = rt.state.selected_text.clone().expect("selected text");
+    let before = rt.state.outbox.len();
+    click(&mut rt, "comment-btn");
+    assert_eq!(
+        rt.state.composer.text,
+        format!("Notes:\n\n> {}\n\n", quote.trim())
+    );
+    assert_eq!(rt.state.outbox.len(), before, "nothing sent");
+    assert!(rt.find("branch-toolbar").is_none(), "toolbar gone");
+}
+
+#[test]
+fn quote_block_marks_every_line() {
+    assert_eq!(
+        burrow_ui::quote_block("  one\n\ntwo  \n"),
+        "> one\n>\n> two"
+    );
+}
+
 fn sent(rt: &Runtime<State>) -> Vec<ClientMsg> {
     rt.state
         .outbox

@@ -1079,6 +1079,25 @@ impl State {
         }
     }
 
+    /// Comment: the selected passage goes into the composer as a quote,
+    /// after what is there, with the caret below it for the remark.
+    pub fn comment(&mut self, tx: &mut Tx) {
+        let Some(sel) = self.selected_text.take() else {
+            return;
+        };
+        let mut txt = self.composer.text.trim_end().to_string();
+        if !txt.is_empty() {
+            txt.push_str("\n\n");
+        }
+        txt.push_str(&quote_block(&sel));
+        txt.push_str("\n\n");
+        self.composer = TextEdit::new(txt);
+        self.selection = None;
+        self.selection_hint = None;
+        tx.clear_text_selection();
+        tx.focus("composer-input", false);
+    }
+
     /// Puts a summary into the composer, after what is there; nothing is sent.
     pub fn insert_summary(&mut self, body: &str) {
         let mut txt = self.composer.text.clone();
@@ -1451,4 +1470,16 @@ pub fn start() {
     let app = rune::App::new(spec());
     web::connect(app.handle());
     app.run();
+}
+
+/// `text` as a Markdown blockquote: every line behind `> `.
+pub fn quote_block(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|l| match l.trim_end() {
+            "" => ">".to_string(),
+            l => format!("> {l}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }

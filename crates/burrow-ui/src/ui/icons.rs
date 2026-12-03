@@ -27,6 +27,11 @@ outline!(
     "branch",
     r#"<circle cx="6" cy="5.5" r="2.2"/><circle cx="18" cy="5.5" r="2.2"/><circle cx="12" cy="18.5" r="2.2"/><path d="M6 7.7v.8a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-.8M12 11.5v4.8"/>"#
 );
+outline!(
+    COMMENT,
+    "comment",
+    r#"<path d="M5 6.5A2 2 0 0 1 7 4.5h10a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-6.5L6.5 19.5v-3.5H7a2 2 0 0 1-2-2z"/><path d="M8.5 9h7M8.5 12h4.5"/>"#
+);
 outline!(PLUS, "plus", r#"<path d="M12 5.5v13M5.5 12h13"/>"#);
 outline!(
     PAPERCLIP,

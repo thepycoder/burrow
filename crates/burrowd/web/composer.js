@@ -25,6 +25,7 @@ import {
   defaultBackend,
   nextBackend,
   offeredBackends,
+  withQuote,
 } from "./model.js";
 import { renderTasks } from "./tasks.js";
 import { base64, decode, folderName, h, icon, memo, store, toast, utf8, words } from "./util.js";
@@ -299,6 +300,15 @@ export function insertSummary(parent, child) {
   const text = chipText(c);
   input.value = input.value.trim() ? `${input.value.replace(/\s+$/, "")}\n\n${text}` : text;
   render();
+}
+
+/** Comment: the selected text goes in as a quote, after the draft, with
+ * the caret below it for the remark; nothing is sent. */
+export function insertQuote(text) {
+  input.value = withQuote(input.value, text);
+  render();
+  input.focus({ preventScroll: true });
+  input.setSelectionRange(input.value.length, input.value.length);
 }
 
 function renderFiles() {

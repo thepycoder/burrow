@@ -1,4 +1,4 @@
-//! Things drawn over the layout: the floating Branch / Explain this toolbar
+//! Things drawn over the layout: the floating Branch / Explain this / Comment toolbar
 //! at a selection (SPEC §6.2), and the modal pages — New session (§6.5),
 //! Import (§6.5) and Settings (§7).
 
@@ -11,7 +11,9 @@ use super::{button, choice, effort_row, icons, link, model_rows};
 use crate::{AfterAck, Overlay, State};
 
 pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
-    s.selection.as_ref()?;
+    if s.selection.is_none() && s.selected_text.is_none() {
+        return None;
+    }
     let t = th::theme(dark);
     let rects = cx.selection_rects();
     let last = rects.last()?;
@@ -27,17 +29,19 @@ pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
     } else {
         below
     };
-    Some(
-        row()
-            .key("branch-toolbar")
-            .gap(6.0)
-            .absolute(x, y)
-            .keeps_text_selection()
-            .padding(4.0)
-            .radius(12.0)
-            .fill(t.card)
-            .border(1.0, t.card_border)
-            .shadow(6.0, 18.0, t.shadow)
+    let mut bar = row()
+        .key("branch-toolbar")
+        .gap(6.0)
+        .absolute(x, y)
+        .keeps_text_selection()
+        .padding(4.0)
+        .radius(12.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(6.0, 18.0, t.shadow);
+    // Branching needs a passage it can anchor to; a comment takes any text.
+    if s.selection.is_some() {
+        bar = bar
             .child(
                 th::primary("Branch", Some(&icons::BRANCH), "branch-btn", &t)
                     .on_press_tx(|s: &mut State, tx: &mut Tx| s.start_branch(tx)),
@@ -45,8 +49,15 @@ pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
             .child(
                 th::ghost("Explain this", Some(&icons::SPARK), "explain-btn", &t)
                     .on_press_tx(|s: &mut State, tx: &mut Tx| s.explain(tx)),
-            ),
-    )
+            );
+    }
+    if s.selected_text.is_some() {
+        bar = bar.child(
+            th::ghost("Comment", Some(&icons::COMMENT), "comment-btn", &t)
+                .on_press_tx(|s: &mut State, tx: &mut Tx| s.comment(tx)),
+        );
+    }
+    Some(bar)
 }
 
 pub fn modal(s: &State, o: Overlay, dark: bool) -> El {

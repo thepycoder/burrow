@@ -230,7 +230,8 @@ Opening a child: **split** (parent left, child right of it) or **full screen**, 
 ### 6.2 Making a fork
 
 1. Select text (any message, assistant or user). A floating **Branch** button appears near the selection (Rune `Cx::selection_rects()`), plus **Explain this**.
-2. If the selection overlaps an existing highlight, no button; the existing highlight flashes.
+2. If the selection overlaps an existing highlight, no Branch button; the existing highlight flashes.
+2b. **Comment** (any selected text, even where Branch isn't offered) puts the text into the current composer as a Markdown quote (`> ` lines), after the draft, with the cursor on a blank line below it for the remark. Nothing is sent and no branch starts, so notes on several passages can be gathered into one message.
 3. Branch opens the child view: quote pinned at the top, cursor in the composer. The composer is **the same full composer as any session** (model, attachments, slash commands, everything) — never a reduced "branch box".
 4. On send, the fork starts. Setting **"Return to parent after sending"** (default on) jumps back to the parent at the highlight so the user keeps reading.
 5. A thread being started opens at once. On send, a new session (or a branch, with "Return to parent after sending" off, or an edited message) shows its prompt and the working dots before the daemon answers; the thread replaces that view when the daemon's Ack names it, still showing the prompt until Claude has written it. If the daemon refuses, what was being written comes back (the new-session composer, the pending branch or the editor) with the prompt and the error. Going elsewhere first drops the view; the thread still appears in the left bar.

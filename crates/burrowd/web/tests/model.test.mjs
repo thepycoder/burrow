@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, canContinue, editCutsBranches, editTarget, transcript } from "../model.js";
+import { S, apply, canContinue, editCutsBranches, editTarget, transcript, withQuote } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -225,4 +225,9 @@ test("Continue is offered for a failed thread with a session, not a branch that 
   assert.equal(canContinue({ ...t, session_id: "" }), false);
   assert.equal(canContinue({ ...t, anchor: { fork_at_uuid: "u" } }), true);
   assert.equal(canContinue({ ...t, anchor: {} }), false);
+});
+
+test("a comment quotes every line after the draft, with room for the remark", () => {
+  assert.equal(withQuote("", "  one\n\ntwo  \n"), "> one\n>\n> two\n\n");
+  assert.equal(withQuote("Notes:\n", "x"), "Notes:\n\n> x\n\n");
 });

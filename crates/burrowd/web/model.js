@@ -6,6 +6,20 @@ import { oneLine, words } from "./util.js";
 
 export const EXPLAIN_THIS =
   "Explain this passage in more depth, in the context of the conversation so far.";
+/** `text` as a Markdown blockquote: every line behind `> ` (quote_block). */
+export const quoteBlock = (text) =>
+  text
+    .trim()
+    .split("\n")
+    .map((l) => (l.trimEnd() ? `> ${l.trimEnd()}` : ">"))
+    .join("\n");
+
+/** A draft with a comment's quote after it, and room below for the remark. */
+export const withQuote = (draft, text) => {
+  const d = draft.trimEnd();
+  return `${d ? `${d}\n\n` : ""}${quoteBlock(text)}\n\n`;
+};
+
 export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
 export const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
 
