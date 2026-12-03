@@ -531,11 +531,15 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
             .child(conv::opening(s, o, dark));
     }
     let Some(focus) = s.focused().map(str::to_string) else {
-        let note = if s.status.is_empty() {
-            "Start a session, or pick one on the left.".to_string()
-        } else {
-            s.status.clone()
+        let note = match &s.remote {
+            Some(r) if !s.model.connected => r.note.clone(),
+            _ if s.status.is_empty() => "Start a session, or pick one on the left.".to_string(),
+            _ => s.status.clone(),
         };
+        let failed = s
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.failed && !s.model.connected);
         return c
             .child(header_bar(dark).child(menu_button(narrow, s.left_open, dark)))
             .child(
@@ -546,7 +550,15 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
                     .gap(14.0)
                     .child(icon(&icons::LOGO, 64.0))
                     .child(text("Burrow").font(ty::TITLE).color(t.text))
-                    .child(text(note).font(ty::UI).color(t.text_secondary))
+                    .child(
+                        text(note)
+                            .key("empty-note")
+                            .font(ty::UI)
+                            .color(if failed { t.danger } else { t.text_secondary })
+                            .wrap()
+                            .max_w(560.0),
+                    )
+                    .children(remote_agents(s, dark))
                     .child(
                         row()
                             .gap(8.0)
@@ -585,6 +597,45 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
     }
     let composer = composer::composer(s, cx, Some(&focus), dark, narrow);
     takes_dropped_files(c).child(panes).child(composer)
+}
+
+/// On a remote host's window: which agent CLIs it has, signed in or not,
+/// and a daemon of another version (the host's own install).
+fn remote_agents(s: &State, dark: bool) -> Option<El> {
+    let t = theme::theme(dark);
+    let r = s.remote.as_ref()?;
+    let report = r.report.as_ref()?;
+    let mut c = col().key("remote-agents").gap(4.0).center().child(
+        text(format!("On {}:", r.host))
+            .font(ty::SMALL)
+            .color(t.text_secondary),
+    );
+    for (i, (line, ok)) in crate::hosts::backend_lines(report).into_iter().enumerate() {
+        c = c.child(
+            text(format!(
+                "{} {line}",
+                if ok { "\u{2713}" } else { "\u{2715}" }
+            ))
+            .key(format!("remote-agent-{i}"))
+            .font(ty::SMALL)
+            .color(if ok { t.text_secondary } else { t.text3 }),
+        );
+    }
+    if s.model.connected && s.model.protocol != burrow_protocol::PROTOCOL_VERSION {
+        let whose = report.foreign.as_deref().unwrap_or("its own burrowd");
+        c = c.child(
+            text(format!(
+                "{} runs a different version of Burrow ({whose}); stop it there to let this \
+                 window start its own.",
+                r.host
+            ))
+            .font(ty::SMALL)
+            .color(t.danger)
+            .wrap()
+            .max_w(560.0),
+        );
+    }
+    Some(c)
 }
 
 fn header_bar(dark: bool) -> El {

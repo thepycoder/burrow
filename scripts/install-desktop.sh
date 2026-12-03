@@ -5,6 +5,9 @@
 #   ~/.local/bin/burrowd, burrow-ui     release builds
 #   ~/.local/share/applications/burrow.desktop
 #   ~/.local/share/icons/hicolor/scalable/apps/burrow.svg
+#   ~/.local/share/burrow/remote-bin/burrowd-<cpu>   static builds the app sends to
+#                                       remote hosts (needs the musl Rust target, e.g.
+#                                       `sudo pacman -S rust-musl musl`)
 #
 #   scripts/install-desktop.sh              build and install
 #   scripts/install-desktop.sh --no-build   install what target/release already has
@@ -37,6 +40,42 @@ fi
 if [[ "${1:-}" != "--no-build" ]]; then
   cargo build --release -p burrowd
   (cd crates/burrow-ui && cargo build --release)
+fi
+
+# Static burrowd builds for remote hosts ("Open a window on another
+# machine"): any Linux of that CPU runs them, whatever its C library. One per
+# musl Rust target installed; without any, hosts of this CPU get the build
+# above, which needs a C library as new as this machine's.
+REMOTE_BIN=${BURROW_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/burrow}/remote-bin
+sysroot=$(rustc --print sysroot)
+built_static=false
+for arch in x86_64 aarch64; do
+  target=$arch-unknown-linux-musl
+  [[ -d "$sysroot/lib/rustlib/$target" ]] || continue
+  if [[ "${1:-}" != "--no-build" ]]; then
+    linker_var=CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER
+    if [[ "$arch" != "$(uname -m)" && -z "${!linker_var:-}" ]]; then
+      if command -v "$arch-linux-musl-gcc" >/dev/null 2>&1; then
+        export "$linker_var=$arch-linux-musl-gcc" "CC_${target//-/_}=$arch-linux-musl-gcc"
+      else
+        echo "skipping $target: no $arch-linux-musl-gcc to link it with" >&2
+        continue
+      fi
+    fi
+    if ! cargo build --release -p burrowd --target "$target"; then
+      echo "the static $arch build failed; remote $arch hosts won't get one" >&2
+      continue
+    fi
+  fi
+  if [[ -f "target/$target/release/burrowd" ]]; then
+    install -Dm755 "target/$target/release/burrowd" "$REMOTE_BIN/burrowd-$arch"
+    built_static=true
+  fi
+done
+if ! $built_static; then
+  echo "note: no musl Rust target installed, so remote hosts get this machine's burrowd," >&2
+  echo "      which only runs where the C library is as new as here. For older hosts:" >&2
+  echo "      sudo pacman -S rust-musl musl   (then run this script again)" >&2
 fi
 
 # A running daemon keeps the old binary; restart it after the update. (The

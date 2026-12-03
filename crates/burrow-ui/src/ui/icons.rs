@@ -32,6 +32,11 @@ outline!(
     "comment",
     r#"<path d="M5 6.5A2 2 0 0 1 7 4.5h10a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-6.5L6.5 19.5v-3.5H7a2 2 0 0 1-2-2z"/><path d="M8.5 9h7M8.5 12h4.5"/>"#
 );
+outline!(
+    SERVER,
+    "server",
+    r#"<rect x="4" y="4.5" width="16" height="6" rx="1.6"/><rect x="4" y="13.5" width="16" height="6" rx="1.6"/><path d="M7.5 7.5h.01M7.5 16.5h.01M11 7.5h5.5M11 16.5h5.5"/>"#
+);
 outline!(PLUS, "plus", r#"<path d="M12 5.5v13M5.5 12h13"/>"#);
 outline!(
     PAPERCLIP,

@@ -61,7 +61,27 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
         .px(6.0)
         .center_y()
         .child(icon(&icons::LOGO, 24.0))
-        .child(text("Burrow").font(ty::TITLE).color(t.text).grow(1.0))
+        .child(match &s.remote {
+            // A window on another machine says which, under the name.
+            Some(r) => col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text("Burrow").font(ty::TITLE).color(t.text))
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(icon(&icons::SERVER, 12.0).color(t.text_secondary))
+                        .child(
+                            text(r.host.clone())
+                                .key("remote-host")
+                                .font(ty::SMALL)
+                                .color(t.text_secondary)
+                                .truncate(),
+                        ),
+                ),
+            None => text("Burrow").font(ty::TITLE).color(t.text).grow(1.0),
+        })
         .child(
             th::icon_button(&icons::SIDEBAR, "Hide sidebar", "hide-left", &t).on_press(
                 |s: &mut State| {
@@ -235,11 +255,22 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
             th::ghost("Import", Some(&icons::IMPORT), "import", &t)
                 .on_press(|s: &mut State| s.show_overlay(Overlay::Import)),
         )
-        .child(el().grow(1.0))
-        .child(
-            th::ghost("Settings", Some(&icons::SLIDERS), "settings", &t)
-                .on_press(|s: &mut State| s.show_overlay(Overlay::Settings)),
-        );
+        .child(el().grow(1.0));
+    // Windows on other machines: the desktop app only (it runs ssh).
+    #[cfg(not(target_arch = "wasm32"))]
+    let footer = footer.child(
+        th::icon_button(
+            &icons::SERVER,
+            "Open a window on another machine",
+            "remote",
+            &t,
+        )
+        .on_press(|s: &mut State| s.show_overlay(Overlay::Remote)),
+    );
+    let footer = footer.child(
+        th::ghost("Settings", Some(&icons::SLIDERS), "settings", &t)
+            .on_press(|s: &mut State| s.show_overlay(Overlay::Settings)),
+    );
 
     col()
         .key("left-bar")

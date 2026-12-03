@@ -15,6 +15,7 @@ pub mod chime;
 pub mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dictation;
+pub mod hosts;
 pub mod images;
 mod ui;
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,6 +70,8 @@ pub enum Overlay {
     NewSession,
     Import,
     Settings,
+    /// Open a window on another machine (`hosts`).
+    Remote,
 }
 
 /// Sends one JSON frame; `Err` hands the frame back (kept in the outbox).
@@ -206,6 +209,13 @@ pub struct State {
     /// The mic button's phase.
     #[cfg(not(target_arch = "wasm32"))]
     pub dictation: dictation::Dictation,
+    /// This window is on a remote host's daemon (`--remote`, see `hosts`).
+    pub remote: Option<hosts::RemoteHost>,
+    /// Files on their way to a remote daemon (`hosts`).
+    pub uploads: hosts::Uploads,
+    /// The host typed in the Remote overlay, and the ones it lists.
+    pub host_edit: TextEdit,
+    pub host_list: Vec<String>,
 }
 
 /// A composer left with something in it (see [`State::drafts`]).
@@ -352,6 +362,10 @@ impl Default for State {
             recorder: None,
             #[cfg(not(target_arch = "wasm32"))]
             dictation: dictation::Dictation::Idle,
+            remote: None,
+            uploads: hosts::Uploads::default(),
+            host_edit: TextEdit::new(""),
+            host_list: Vec::new(),
         }
     }
 }
@@ -404,6 +418,7 @@ impl State {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.dictation_disconnected();
+        self.uploads_lost();
     }
 
     /// Attaches a connection; anything queued before goes out first.
@@ -697,6 +712,7 @@ impl State {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.dictation_reply(&msg.event, tx);
+        self.upload_reply(&msg.event);
         // A thread finishing while it's on screen has been seen.
         if let ServerEvent::ThreadUpdated { thread } = &msg.event
             && thread.unread
@@ -717,7 +733,10 @@ impl State {
             self.font = font;
         }
         // Window title "(n) Burrow" (SPEC §6.7).
-        let title = burrow_client::view::window_title(&self.model);
+        let mut title = burrow_client::view::window_title(&self.model);
+        if let Some(r) = &self.remote {
+            title = format!("{title} — {}", r.host);
+        }
         if title != self.title {
             tx.set_title(title.clone());
             self.title = title;
@@ -807,7 +826,11 @@ impl State {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
-        // Paths on this machine (the daemon runs here too): it sends images
+        if !self.uploads.is_empty() {
+            self.error = Some("Wait a moment: the attached files are still on their way.".into());
+            return;
+        }
+        // Paths on the daemon's machine (this one, or uploads): it sends images
         // to the model as images and lists the other files after the text.
         let attachments = std::mem::take(&mut self.attachments);
         self.model_menu = false;
@@ -1189,6 +1212,10 @@ impl State {
         if o == Overlay::Settings {
             self.send(ClientMsg::GetSettings);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if o == Overlay::Remote {
+            self.host_list = hosts::known_hosts();
+        }
         self.overlay = Some(o);
         self.drawer = false;
     }
@@ -1285,6 +1312,10 @@ impl State {
     /// absolute paths: Claude reads them with its own tools on this machine.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn attach_files(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
+        // The daemon is elsewhere: it gets copies.
+        if self.is_remote() {
+            return self.upload_files(paths);
+        }
         self.add_attachments(
             paths
                 .into_iter()
@@ -1295,6 +1326,13 @@ impl State {
     /// A pasted image (a screenshot), attached as if picked (see `uploads`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn attach_pasted_image(&mut self, png: &[u8]) {
+        if self.is_remote() {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            return self.upload_bytes(format!("pasted-{}.png", ms % 100_000), png.to_vec());
+        }
         let saved = uploads::data_dir()
             .ok_or_else(|| "no data folder".to_string())
             .and_then(|dir| {
@@ -1519,6 +1557,21 @@ fn demo_dictation_scene(s: &mut State) {
     dictation::demo(s);
 }
 
+/// The Remote overlay, over a window on a host whose report came in.
+fn demo_remote_scene(s: &mut State) {
+    demo::load(s);
+    s.remote = Some(hosts::demo());
+    s.host_list = vec!["gpu-box".into(), "loginnode".into(), "beast".into()];
+    s.overlay = Some(Overlay::Remote);
+}
+
+/// A window on a host, not connected yet: what it's doing, and its agents.
+fn demo_remote_connecting_scene(s: &mut State) {
+    let mut r = hosts::demo();
+    r.note = "Installing burrowd on gpu-box (x86_64)…".into();
+    s.remote = Some(r);
+}
+
 /// Startup work kept out of `State::default`, so headless tests start
 /// without it: finding a recorder for dictation (unless a scene set one).
 fn setup(s: &mut State, wake: rune::Waker) {
@@ -1541,6 +1594,8 @@ pub fn spec() -> AppSpec<State> {
             ("demo-settings", demo_settings_scene),
             ("demo-tasks", demo_tasks_scene),
             ("demo-images", demo_images_scene),
+            ("demo-remote", demo_remote_scene),
+            ("demo-remote-connecting", demo_remote_connecting_scene),
         ],
         setup: Some(setup),
         poll: Some(poll),

@@ -4,6 +4,8 @@
 #   burrow            start burrowd in the background if it isn't running, then open the window
 #   burrow --stop     stop the background burrowd on its address (running branches are interrupted)
 #   burrow --status   say whether burrowd is running
+#   burrow --remote <host>   open a window on <host>'s burrowd over SSH (installed
+#                            and started there as needed; see burrow-ui)
 #
 # burrowd keeps running after the window closes, so branches you started keep
 # working; open the window again (or click its tray icon) to see them. It uses your own `claude` login
@@ -42,6 +44,10 @@ daemon_pids() {
 }
 
 case "${1:-}" in
+  --remote)
+    # No local daemon involved.
+    exec "$BIN_DIR/burrow-ui" "$@"
+    ;;
   --stop)
     if ! command -v ss >/dev/null 2>&1; then
       echo "burrow: \`ss\` (iproute2) is needed to find burrowd" >&2

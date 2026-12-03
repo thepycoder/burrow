@@ -19,6 +19,17 @@ use tokio::sync::mpsc;
 
 pub use claude::transcript::{ForkError, ForkPoint, ParsedSession};
 
+/// Whether `bin` names a program that exists: a path to a file, or a bare
+/// name found on `PATH`. Cheap (no process), so a daemon can ask it often
+/// and notice a CLI installed after it started.
+pub fn installed(bin: &Path) -> bool {
+    if bin.components().count() > 1 {
+        return bin.is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(bin).is_file()))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOpts {
     pub model: Option<String>,

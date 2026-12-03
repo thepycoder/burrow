@@ -66,6 +66,7 @@ pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
         Overlay::NewSession => ("New session", new_session(s, dark)),
         Overlay::Import => ("Import a Claude Code session", import(s, dark)),
         Overlay::Settings => ("Settings", settings_page(s, dark)),
+        Overlay::Remote => ("Open a window on another machine", remote_hosts(s, dark)),
     };
     // Fits the window both ways: 640 wide at most (Settings, with its name
     // column, 860; narrower on a phone), and shrinking with a short window,
@@ -246,6 +247,124 @@ fn new_session(s: &State, dark: bool) -> El {
             .key("dir-scroll")
             .child(list),
     )
+}
+
+/// Hosts to open a window on (`crate::hosts`): one typed, or one from
+/// `~/.ssh/config` and earlier connections.
+fn remote_hosts(s: &State, dark: bool) -> El {
+    let t = th::theme(dark);
+    let connect = |s: &mut State| {
+        let h = s.host_edit.text.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        s.connect_host(Some(h));
+        #[cfg(target_arch = "wasm32")]
+        let _ = h;
+    };
+    let mut c = col()
+        .w_full()
+        .gap(10.0)
+        .min_h(0.0)
+        .child(
+            text(
+                "A new window on another machine, over SSH. Burrow installs and starts its daemon there by itself; your agents run on that machine, with its files and sign-ins.",
+            )
+            .font(ty::UI)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text_input(&s.host_edit, ty::INPUT)
+                        .key("host-input")
+                        .label("SSH host")
+                        .placeholder("host, user@host or an ~/.ssh/config name", t.text3)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .padding(8.0)
+                        .px(10.0)
+                        .radius(10.0)
+                        .fill(t.raised)
+                        .on_edit(|s: &mut State| &mut s.host_edit)
+                        .on_submit(move |s: &mut State, _tx: &mut Tx| connect(s)),
+                )
+                .child(th::primary("Connect", None, "host-go", &t).on_press(connect)),
+        );
+    let mut list = col().w_full().gap(2.0);
+    let entry = |key: String, name: String, note: &str, host: Option<String>| {
+        row()
+            .key(key)
+            .w_full()
+            .gap(8.0)
+            .padding(6.0)
+            .radius(6.0)
+            .center_y()
+            .hover_fill(t.hover)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(name.clone())
+            .child(icon_slot(dark))
+            .child(
+                text(name)
+                    .font(ty::UI_STRONG)
+                    .color(t.text)
+                    .grow(1.0)
+                    .truncate(),
+            )
+            .child(
+                text(note.to_string())
+                    .font(ty::SMALL)
+                    .color(t.text_secondary),
+            )
+            .on_press(move |_s: &mut State| {
+                #[cfg(not(target_arch = "wasm32"))]
+                _s.connect_host(host.clone());
+                #[cfg(target_arch = "wasm32")]
+                let _ = &host;
+            })
+    };
+    if s.is_remote() {
+        list = list.child(entry(
+            "host-local".into(),
+            "This computer".into(),
+            "local",
+            None,
+        ));
+    }
+    for h in &s.host_list {
+        let here = s.remote.as_ref().is_some_and(|r| &r.host == h);
+        list = list.child(entry(
+            format!("host-{h}"),
+            h.clone(),
+            if here { "this window" } else { "" },
+            Some(h.clone()),
+        ));
+    }
+    if s.host_list.is_empty() {
+        list = list.child(
+            text("No hosts in ~/.ssh/config yet: type one above.")
+                .font(ty::UI)
+                .color(t.text_secondary),
+        );
+    }
+    c = c.child(text("SSH HOSTS").font(ty::SECTION).color(t.text_secondary));
+    c.child(
+        col()
+            .w_full()
+            .min_h(0.0)
+            .max_h(380.0)
+            .scroll(ScrollSpec::default())
+            .key("host-scroll")
+            .child(list),
+    )
+}
+
+fn icon_slot(dark: bool) -> El {
+    let t = th::theme(dark);
+    rune::icon(&icons::SERVER, 16.0).color(t.text_secondary)
 }
 
 fn import(s: &State, dark: bool) -> El {

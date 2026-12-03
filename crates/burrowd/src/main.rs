@@ -85,6 +85,11 @@ enum Cmd {
         #[arg(long, env = "BURROW_CODEX_BIN")]
         codex_bin: Option<PathBuf>,
     },
+    /// Make sure a daemon serves this host's configured address (starting
+    /// one in the background if none does) and print, as one line of JSON,
+    /// its address, token and how each agent CLI looks here. Run over SSH by
+    /// the desktop app's "Connect to a remote host".
+    RemoteUp,
     /// MCP server for one thread (spawned by the agent via its MCP config).
     Mcp {
         #[arg(long)]
@@ -149,6 +154,12 @@ async fn shutdown_signal() {
 const MAX_WORKERS: usize = 4;
 
 fn main() -> anyhow::Result<()> {
+    // Over SSH, PATH is often shorter than in a terminal: add the usual
+    // places agent CLIs live, while this is still the only thread (the
+    // daemon it starts inherits it).
+    if std::env::args().any(|a| a == "remote-up") {
+        burrowd::remote::extend_path();
+    }
     // First, while this is the only thread. glibc raises its mmap threshold
     // to the size of the largest block freed (up to 32 MiB), and its trim
     // threshold to twice that: once a whole session file has been read,
@@ -417,6 +428,15 @@ async fn run() -> anyhow::Result<()> {
                 }
                 std::process::exit(1)
             }
+        }
+        Cmd::RemoteUp => {
+            let report = burrowd::remote::up(&data_dir).await?;
+            println!(
+                "{}{}",
+                burrowd::remote::MARK,
+                serde_json::to_string(&report)?
+            );
+            Ok(())
         }
         Cmd::Mcp { .. } => unreachable!(),
     }

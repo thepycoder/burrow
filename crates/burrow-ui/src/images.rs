@@ -185,6 +185,14 @@ impl Images {
         self.local.insert(path.to_string(), image);
     }
 
+    /// A thumbnail for an attachment whose file isn't on this machine (an
+    /// upload to a remote daemon): from the bytes sent.
+    pub fn attach_bytes(&mut self, path: &str, bytes: Vec<u8>) {
+        let image = burrow_protocol::image_type_of(path)
+            .map(|_| self.cache().load_scaled(bytes, CHIP_PT * 2.0, 2.0));
+        self.local.insert(path.to_string(), image);
+    }
+
     /// Keeps the local thumbnails of `paths` only.
     pub fn keep_local(&mut self, paths: &[String]) {
         self.local.retain(|p, _| paths.contains(p));

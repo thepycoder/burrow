@@ -21,6 +21,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 - **And Codex.** Or run it on OpenAI's Codex CLI (its models, your ChatGPT or API sign-in), with branching, editing in place and mirroring of your Codex sessions. See [docs/CODEX.md](docs/CODEX.md).
 - **Background work.** Branches keep running after you close the window; a tray icon shows the daemon is up. Claude's background commands and subagent workflows get their own panel.
 - **Phone client.** The daemon serves a light web client, so you can read, branch and reply from your phone over Tailscale.
+- **Remote machines.** Open a window on any machine you can `ssh` to: Burrow installs and starts its daemon there by itself, and your agents run on that machine.
 - **Voice dictation** on desktop and phone, through any OpenAI-compatible speech-to-text API.
 - **The usual agent controls:** permission prompts and modes, model and effort per thread, edit a sent prompt in place, queued replies, images and pasted screenshots, archive.
 - **Tree-aware agents.** Each session gets `burrow_tree` and `burrow_read_thread` MCP tools, so an agent can read its sibling branches when you ask it to.
@@ -91,6 +92,18 @@ burrowd token --qr --host https://<machine>.<tailnet>.ts.net
 ```
 
 The page keeps the token, so after the first visit you can add it to the home screen. Without Tailscale, `burrowd serve --listen <ip>:7878` and `burrowd token --qr --host <ip>` work too, over plain http (dictation then falls back to the phone's recorder app).
+
+## Work on another machine
+
+The server icon at the bottom of the left bar (or `burrow --remote <host>`) opens a window on another Linux machine over SSH. It lists the hosts in your `~/.ssh/config`, and you can type any `user@host`. The first time, Burrow uploads its daemon to `~/.local/share/burrow/bin/` on that machine and starts it. After that, each window reuses the running daemon, and replaces it when your build changes. The daemon only listens on that machine's loopback, and the window reaches it through an `ssh -L` tunnel that comes back by itself after sleep or a network change.
+
+The window lists which agents the machine has: Claude Code, GitHub Copilot and Codex, with their versions and whether they're signed in. It only offers the ones that are installed. Attachments and pasted screenshots are uploaded to the machine.
+
+What it needs:
+
+- Key-based SSH login. Burrow can't answer a password prompt, so `ssh <host>` must work without one. Accept a new host's key once in a terminal.
+- The agent CLIs installed and signed in on that machine (`claude`, `copilot`, `codex`). The daemon looks for them on the PATH of your login shell there, and in the usual places (`~/.local/bin`, nvm, npm, bun).
+- A static build of `burrowd` for older machines. With the musl Rust target installed (`sudo pacman -S rust-musl musl`), `scripts/install-desktop.sh` builds one that runs on any x86_64 Linux. Without it, machines get this computer's `burrowd`, which needs a C library at least as new as yours.
 
 ## Voice dictation
 

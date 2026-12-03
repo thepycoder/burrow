@@ -849,12 +849,22 @@ impl Daemon {
         self.0.codex.clone()
     }
 
-    /// Whether this daemon runs threads on `backend`.
+    /// Whether this daemon runs new threads on `backend`: Copilot and Codex
+    /// when they're on and their CLI is installed (on a remote host, often
+    /// only some are). Threads that exist keep their adapter regardless.
     fn has_backend(&self, backend: &str) -> bool {
         match backend {
             backends::CLAUDE => true,
-            backends::COPILOT => self.0.copilot.is_some(),
-            backends::CODEX => self.0.codex.is_some(),
+            backends::COPILOT => self
+                .0
+                .copilot
+                .as_ref()
+                .is_some_and(|c| burrow_adapter::installed(&c.cfg.bin)),
+            backends::CODEX => self
+                .0
+                .codex
+                .as_ref()
+                .is_some_and(|c| burrow_adapter::installed(&c.cfg.bin)),
             _ => false,
         }
     }
@@ -885,11 +895,27 @@ impl Daemon {
 
     /// Checks the default backend's installation (version, sign-in) and
     /// keeps its problems for clients that connect (see [`Self::problems`]).
+    ///
+    /// The other backends that are installed are checked too, and their
+    /// problems kept with the default's (one that isn't installed is simply
+    /// not offered, see [`Self::has_backend`]). The status returned is the
+    /// default backend's, with every problem.
     pub async fn check_backends(&self) -> burrow_adapter::BackendStatus {
-        let st = match self.agent(&self.default_backend()) {
+        let default = self.default_backend();
+        let mut st = match self.agent(&default) {
             Ok(a) => a.check().await,
             Err(_) => self.0.adapter.check().await,
         };
+        let others = [backends::CLAUDE, backends::COPILOT, backends::CODEX]
+            .into_iter()
+            .filter(|b| *b != default && self.has_backend(b))
+            .filter(|b| {
+                *b != backends::CLAUDE || burrow_adapter::installed(&self.0.adapter.cfg.bin)
+            })
+            .filter_map(|b| self.agent(b).ok());
+        for a in others {
+            st.problems.extend(a.check().await.problems);
+        }
         self.set_problems(st.problems.clone());
         st
     }
@@ -981,10 +1007,10 @@ impl Daemon {
         if self.0.dictation.is_some() {
             features.push(proto::features::DICTATION.to_string());
         }
-        if self.0.copilot.is_some() {
+        if self.has_backend(backends::COPILOT) {
             features.push(proto::features::COPILOT.to_string());
         }
-        if self.0.codex.is_some() {
+        if self.has_backend(backends::CODEX) {
             features.push(proto::features::CODEX.to_string());
         }
         features

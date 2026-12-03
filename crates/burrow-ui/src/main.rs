@@ -2,12 +2,15 @@
 //!
 //!   burrow-ui                       # connect to burrowd on 127.0.0.1:7878 (token from its config.toml)
 //!   burrow-ui --addr host:port --token T
+//!   burrow-ui --remote <ssh host>   # a host's burrowd over SSH, installed and started as needed
 //!   burrow-ui --demo                # canned content, no daemon
 //!   burrow-ui --snap out.png --scene demo   # headless screenshot (Rune tooling)
 //!   burrow-ui --live --realtime --at 3 --settle --snap out.png --addr …  # screenshot against a daemon
 
 #[cfg(not(target_arch = "wasm32"))]
 mod conn;
+#[cfg(not(target_arch = "wasm32"))]
+mod remote;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
@@ -44,7 +47,11 @@ fn main() {
     } else {
         app
     };
-    if !tooling && !demo {
+    let remote_host = arg("--remote").filter(|h| !h.is_empty());
+    if let Some(host) = remote_host.filter(|_| !tooling && !demo) {
+        burrow_ui::hosts::remember(&host);
+        remote::spawn(host, handle);
+    } else if !tooling && !demo {
         let addr = arg("--addr").unwrap_or_else(|| "127.0.0.1:7878".into());
         let token = arg("--token")
             .or_else(conn::token_from_config)

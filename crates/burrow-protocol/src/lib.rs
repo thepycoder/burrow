@@ -31,6 +31,7 @@
 //! This crate is dependency-light (serde only) so it compiles for wasm.
 
 pub mod palette;
+pub mod remote;
 pub mod tasks;
 
 pub use tasks::{AgentState, BackgroundTask, TaskAgent, TaskKind, TaskPhase, TaskStatus};
