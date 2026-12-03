@@ -264,6 +264,7 @@ function go(state, mode) {
 function show(id, { hl = null, mode = "push" } = {}) {
   if (!S.threads.has(id)) return;
   go(hl ? { t: id, hl } : { t: id }, mode);
+  composer.switchDraft(id);
   if (S.branch && S.branch.parent !== id) S.branch = null;
   S.focus = id;
   S.newRoot = null;
@@ -337,6 +338,7 @@ A.up = () => {
  * `show`. */
 A.newRoot = (cwd, mode = "push") => {
   go({ t: S.focus, nr: cwd }, mode);
+  composer.switchDraft(`new:${cwd}`);
   S.newRoot = cwd;
   S.opening = null;
   S.newOpts = { model: null, effort: null, ultracode: false, backend: null };
@@ -365,6 +367,7 @@ addEventListener("popstate", (e) => {
     return;
   }
   const leftNew = S.newRoot != null;
+  if (leftNew) composer.switchDraft(S.focus);
   S.newRoot = null;
   if (st.t && (st.t !== S.focus || leftNew)) show(st.t, { hl: st.hl, mode: "none" });
   else invalidate(...ALL);

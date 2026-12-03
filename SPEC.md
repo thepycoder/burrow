@@ -208,6 +208,7 @@ Dark theme first. All text in conversations is rendered Markdown (code with synt
 - One accent colour for primary actions: Send, Branch, Allow.
 - Runs of thinking and tool calls fold into one collapsible activity row per run ("Used 3 tools · …"), each step with its result.
 - The composer has attach, a model and effort picker (exact versions per family), Branch from here, Stop and Send.
+- Each thread (and the New session page) keeps its own draft: text, attachments and a pending branch typed but not sent stay with it when you switch to another thread, and come back when you return. Drafts live in the client, not the daemon.
 - Links in messages open in the browser.
 
 ### 6.1 Layout (desktop)

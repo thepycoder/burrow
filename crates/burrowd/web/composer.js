@@ -80,6 +80,29 @@ export function init() {
   };
 }
 
+/** Unsent drafts by what they were written to (a thread id, or "new:" and
+ * a new session's folder): switching threads keeps each one's text, files
+ * and pending branch, as Claude Code does. `draftAt` is the composer's. */
+const drafts = new Map();
+let draftAt = null;
+
+/** Keeps the composer as the draft of what it was writing to and brings
+ * back `key`'s; called before S.focus or S.newRoot change. */
+export function switchDraft(key) {
+  if (key === draftAt) return;
+  if (draftAt != null) {
+    if (input.value.trim() || S.attachments.length || S.branch)
+      drafts.set(draftAt, { text: input.value, attachments: S.attachments, branch: S.branch });
+    else drafts.delete(draftAt);
+  }
+  draftAt = key;
+  const d = drafts.get(key);
+  drafts.delete(key);
+  input.value = d?.text ?? "";
+  S.attachments = d?.attachments ?? [];
+  S.branch = d?.branch ?? null;
+}
+
 export function focus() {
   input.focus({ preventScroll: true });
 }
@@ -329,6 +352,7 @@ function renderFiles() {
 }
 
 function removeFile(a) {
+  a.removed = true;
   S.attachments = S.attachments.filter((x) => x !== a);
   render();
 }
@@ -356,7 +380,7 @@ function addFiles(list) {
 
 /** Sends one file as Upload; progress is what has left the socket. */
 async function upload(a, f) {
-  if (!S.attachments.includes(a)) return;
+  if (a.removed) return;
   let tick = 0;
   try {
     const data = await base64(f);

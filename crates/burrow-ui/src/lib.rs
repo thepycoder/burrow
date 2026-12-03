@@ -79,6 +79,11 @@ pub struct State {
     /// ...and are kept here otherwise (tests, demo, before connecting).
     pub outbox: Vec<String>,
     pub composer: TextEdit,
+    /// What the composer belongs to (see [`State::draft_key`]), and the
+    /// drafts left in the others: switching threads keeps each one's
+    /// unsent text, files and pending branch, as Claude Code does.
+    pub draft_key: String,
+    pub drafts: HashMap<String, Draft>,
     pub branch: Option<PendingBranch>,
     /// Validated selection under the floating Branch button.
     pub selection: Option<Selection>,
@@ -195,6 +200,13 @@ pub struct State {
     pub dictation: dictation::Dictation,
 }
 
+/// A composer left with something in it (see [`State::drafts`]).
+pub struct Draft {
+    pub text: TextEdit,
+    pub attachments: Vec<String>,
+    pub branch: Option<PendingBranch>,
+}
+
 /// A new session or branch whose request is on its way: the centre shows
 /// its prompt and a spinner at once, and the thread itself once the
 /// daemon's Ack names it. Going elsewhere first drops it (the thread
@@ -271,6 +283,8 @@ impl Default for State {
             out: None,
             outbox: Vec::new(),
             composer: TextEdit::new(""),
+            draft_key: String::new(),
+            drafts: HashMap::new(),
             branch: None,
             selection: None,
             selection_hint: None,
@@ -394,6 +408,7 @@ impl State {
     }
 
     pub fn go(&mut self, t: Target, tx: &mut Tx) {
+        self.switch_draft(t.focus.clone());
         for r in t.requests.clone() {
             if let ClientMsg::OpenThread { thread } = &r
                 && !self.needs_open(thread)
@@ -439,6 +454,40 @@ impl State {
         self.pending_scroll = (!loaded).then(|| (t.focus.clone(), t.scroll_to_highlight.clone()));
         if t.focus_composer {
             tx.focus("composer-input", false);
+        }
+    }
+
+    /// Leaves the New session page for the thread behind it.
+    pub fn cancel_new_root(&mut self) {
+        self.switch_draft(self.nav.focus.clone().unwrap_or_default());
+        self.new_root = None;
+    }
+
+    /// Keeps the composer's text, files and pending branch as the draft of
+    /// what it was writing to, and brings back `key`'s (a thread id, or
+    /// [`new_root_key`]); nothing changes if that is where it already is.
+    fn switch_draft(&mut self, key: String) {
+        if key == self.draft_key {
+            return;
+        }
+        let old = std::mem::replace(&mut self.draft_key, key);
+        let draft = Draft {
+            text: std::mem::replace(&mut self.composer, TextEdit::new("")),
+            attachments: std::mem::take(&mut self.attachments),
+            branch: self.branch.take(),
+        };
+        if draft.text.text.trim().is_empty()
+            && draft.attachments.is_empty()
+            && draft.branch.is_none()
+        {
+            self.drafts.remove(&old);
+        } else {
+            self.drafts.insert(old, draft);
+        }
+        if let Some(d) = self.drafts.remove(&self.draft_key) {
+            self.composer = d.text;
+            self.attachments = d.attachments;
+            self.branch = d.branch;
         }
     }
 
@@ -1126,6 +1175,7 @@ impl State {
             return;
         }
         self.overlay = None;
+        self.switch_draft(new_root_key(&cwd));
         self.branch = None;
         self.drawer = false;
         self.drop_opening();
@@ -1238,6 +1288,11 @@ impl State {
             .into_iter()
             .chain(self.split_parent.as_deref())
     }
+}
+
+/// The draft key of a new session being written in `cwd`.
+fn new_root_key(cwd: &str) -> String {
+    format!("new:{cwd}")
 }
 
 fn scroll_to(tx: &mut Tx, thread: &str, highlight: Option<&str>) {

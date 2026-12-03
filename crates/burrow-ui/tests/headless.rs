@@ -3150,3 +3150,54 @@ fn a_pasted_screenshot_is_attached_and_text_still_pastes() {
     assert_eq!(rt.state.attachments.len(), 1);
     std::fs::remove_dir_all(&data).unwrap();
 }
+
+#[test]
+fn each_thread_keeps_its_own_draft() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.open("root", tx));
+    rt.update(|s, _| {
+        s.composer = rune::TextEdit::new("Half a thought");
+        s.attachments = vec!["/tmp/shot.png".into()];
+    });
+    rt.update(|s, tx| s.open("c-read", tx));
+    assert_eq!(rt.state.composer.text, "", "another thread starts empty");
+    assert!(rt.state.attachments.is_empty());
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Something else"));
+    rt.update(|s, tx| s.open("root", tx));
+    assert_eq!(rt.state.composer.text, "Half a thought");
+    assert_eq!(rt.state.attachments, vec!["/tmp/shot.png".to_string()]);
+    rt.update(|s, tx| s.open("c-read", tx));
+    assert_eq!(rt.state.composer.text, "Something else");
+
+    // A pending branch comes back with its draft.
+    rt.update(|s, tx| s.open("root", tx));
+    click(&mut rt, "checkpoint");
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Branch question"));
+    rt.update(|s, tx| s.open("c-read", tx));
+    assert!(rt.state.branch.is_none());
+    rt.update(|s, tx| s.open("root", tx));
+    assert_eq!(rt.state.composer.text, "Branch question");
+    assert_eq!(
+        rt.state.branch,
+        Some(burrow_ui::PendingBranch::Checkpoint {
+            parent: "root".into()
+        })
+    );
+
+    // A new session's page has its own draft too.
+    rt.update(|s, tx| s.begin_new_root("/home/me/project".into(), tx));
+    assert_eq!(rt.state.composer.text, "");
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Start the parser"));
+    rt.update(|s, _| s.cancel_new_root());
+    assert_eq!(rt.state.composer.text, "Branch question");
+    rt.update(|s, tx| s.begin_new_root("/home/me/project".into(), tx));
+    assert_eq!(rt.state.composer.text, "Start the parser");
+
+    // Sending empties it for good.
+    rt.update(|s, tx| s.open("c-read", tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    rt.update(|s, tx| s.open("root", tx));
+    rt.update(|s, tx| s.open("c-read", tx));
+    assert_eq!(rt.state.composer.text, "");
+}

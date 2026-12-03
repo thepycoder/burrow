@@ -506,7 +506,7 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
                             .wrap()
                             .max_w(460.0),
                     )
-                    .child(link("Cancel", "new-root-cancel", dark).on_press(|s: &mut State| s.new_root = None)),
+                    .child(link("Cancel", "new-root-cancel", dark).on_press(|s: &mut State| s.cancel_new_root())),
             )
             .child(composer::composer(s, None, dark, narrow));
     }
