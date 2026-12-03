@@ -1097,6 +1097,67 @@ async fn a_checkpoint_right_after_a_message_follows_its_turn() {
     );
 }
 
+/// An agent asking several permissions at once (parallel subagents): each
+/// is shown in turn, a client connecting meanwhile sees the one showing,
+/// and the thread waits until the last is answered.
+#[tokio::test]
+async fn simultaneous_permission_requests_are_asked_in_turn() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "both [[tools:touch a|touch b]]", "default").await;
+    let first = c.pending_permission(&root).await;
+    assert_eq!(first.summary, "Bash: touch a");
+
+    // A client connecting now (a reconnect) is shown the first.
+    let mut c2 = h.client().await;
+    let (threads, _) = c2.snapshot().await;
+    let t = threads.iter().find(|t| t.id == root).unwrap();
+    assert_eq!(t.state, ThreadState::NeedsInput);
+    assert_eq!(t.pending.as_ref().map(|p| &p.id), Some(&first.id));
+
+    c2.request(ClientMsg::AnswerPermission {
+        thread: root.clone(),
+        req_id: first.id.clone(),
+        allow: true,
+        updated_input: None,
+        message: None,
+    })
+    .await;
+    // The second takes its place: the thread still waits on the user.
+    let t = c2
+        .wait_thread(&root, |t| {
+            t.pending.as_ref().is_some_and(|p| p.id != first.id)
+        })
+        .await;
+    assert_eq!(t.state, ThreadState::NeedsInput);
+    let second = t.pending.unwrap();
+    assert_eq!(second.summary, "Bash: touch b");
+
+    c2.request(ClientMsg::AnswerPermission {
+        thread: root.clone(),
+        req_id: second.id,
+        allow: false,
+        updated_input: None,
+        message: Some("not b".into()),
+    })
+    .await;
+    assert!(!c2.wait_turn(&root).await);
+    let t = h.daemon.thread(&root).unwrap();
+    assert!(t.pending.is_none());
+    let msgs = c2.open(&root).await;
+    assert!(msgs.iter().any(|m| matches!(
+        m.kind,
+        MessageKind::ToolResult {
+            is_error: false,
+            ..
+        }
+    ) && m.markdown == "fake output of `touch a`"));
+    assert!(msgs.iter().any(
+        |m| matches!(m.kind, MessageKind::ToolResult { is_error: true, .. })
+            && m.markdown == "not b"
+    ));
+}
+
 #[tokio::test]
 async fn permission_deny_and_api_error() {
     let h = Harness::new().await;

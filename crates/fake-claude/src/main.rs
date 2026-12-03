@@ -36,6 +36,9 @@
 //!   [[slow]]          stream a long reply slowly (interrupt tests)
 //!   [[tool:CMD]]      call Bash with CMD (asks permission unless the mode never prompts)
 //!   [[question]]      call AskUserQuestion (always asks)
+//!   [[tools:A|B|…]]   call Bash once per command in one message, asking
+//!                     every permission at once (as parallel subagents do)
+//!                     before waiting for the answers, in any order
 //!   [[thinking]]      emit a thinking block first
 //!   [[long]]          reply with long Markdown (paragraphs, list, code, table)
 //!   [[reply:TEXT]]    reply with exactly TEXT (to the end of the line)
@@ -653,19 +656,37 @@ impl Session {
         input: &Value,
         tool_use_id: &str,
     ) -> Option<(bool, Value, String)> {
-        let rid = new_uuid();
-        self.out(json!({
-            "type": "control_request", "request_id": rid,
-            "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": tool, "input": input,
-                        "tool_use_id": tool_use_id, "permission_suggestions": []}
-        }));
-        loop {
+        self.ask_permissions(&[(tool.to_string(), input.clone(), tool_use_id.to_string())])
+            .map(|mut a| a.remove(0))
+    }
+
+    /// Sends a can_use_tool request for each call, all at once, then waits
+    /// for every answer (in whatever order they come). The answers are in
+    /// the order of `calls`; None if interrupted / EOF.
+    fn ask_permissions(
+        &mut self,
+        calls: &[(String, Value, String)],
+    ) -> Option<Vec<(bool, Value, String)>> {
+        let mut rids = Vec::new();
+        for (tool, input, tool_use_id) in calls {
+            let rid = new_uuid();
+            self.out(json!({
+                "type": "control_request", "request_id": rid,
+                "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": tool, "input": input,
+                            "tool_use_id": tool_use_id, "permission_suggestions": []}
+            }));
+            rids.push(rid);
+        }
+        let mut answers: Vec<Option<(bool, Value, String)>> = vec![None; calls.len()];
+        while answers.iter().any(Option::is_none) {
             match self.stdin.recv() {
                 Ok(Some(v)) => {
-                    if v.get("type").and_then(Value::as_str) == Some("control_response")
-                        && v.pointer("/response/request_id").and_then(Value::as_str)
-                            == Some(rid.as_str())
-                    {
+                    let answered = (v.get("type").and_then(Value::as_str)
+                        == Some("control_response"))
+                    .then(|| v.pointer("/response/request_id").and_then(Value::as_str))
+                    .flatten()
+                    .and_then(|r| rids.iter().position(|rid| rid == r));
+                    if let Some(i) = answered {
                         let r = v
                             .pointer("/response/response")
                             .cloned()
@@ -674,16 +695,23 @@ impl Session {
                         let upd = r
                             .get("updatedInput")
                             .cloned()
-                            .unwrap_or_else(|| input.clone());
+                            .unwrap_or_else(|| calls[i].1.clone());
                         let msg = r
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("denied")
                             .to_string();
-                        return Some((allow, upd, msg));
+                        answers[i] = Some((allow, upd, msg));
+                        continue;
                     }
                     if self.handle_control(&v) {
-                        self.out(json!({"type": "control_cancel_request", "request_id": rid}));
+                        for (rid, a) in rids.iter().zip(&answers) {
+                            if a.is_none() {
+                                self.out(
+                                    json!({"type": "control_cancel_request", "request_id": rid}),
+                                );
+                            }
+                        }
                         return None;
                     }
                 }
@@ -693,6 +721,7 @@ impl Session {
                 }
             }
         }
+        Some(answers.into_iter().map(Option::unwrap).collect())
     }
 
     fn tool_result(&mut self, tool_use_id: &str, source_uuid: &str, content: &str, is_error: bool) {
@@ -862,6 +891,37 @@ impl Session {
         let mut blocks = Vec::new();
         if has("[[thinking]]") {
             blocks.push(json!({"type": "thinking", "thinking": "Let me think about this carefully.", "signature": "fake"}));
+        }
+
+        // Several Bash calls in one message, asked about all at once.
+        if let Some(cmds) = directive("tools") {
+            let calls: Vec<(String, Value, String)> = cmds
+                .split('|')
+                .enumerate()
+                .map(|(i, cmd)| {
+                    let id = format!("{}_{i}", self.api_id("toolu", self.msg_counter + 1));
+                    let input = json!({"command": cmd.trim(), "description": "fake tool call"});
+                    ("Bash".to_string(), input, id)
+                })
+                .collect();
+            for (name, input, id) in &calls {
+                blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+            }
+            if !self.api_message(std::mem::take(&mut blocks), chunk_delay, false) {
+                return self.interrupted();
+            }
+            let source = self.last_uuid.clone().unwrap_or_default();
+            let Some(answers) = self.ask_permissions(&calls) else {
+                return self.interrupted();
+            };
+            for ((_, _, id), (allow, upd, msg)) in calls.iter().zip(answers) {
+                if allow {
+                    let out = format!("fake output of `{}`", upd["command"].as_str().unwrap_or(""));
+                    self.tool_result(id, &source, &out, false);
+                } else {
+                    self.tool_result(id, &source, &msg, true);
+                }
+            }
         }
 
         // Tool call (Bash or AskUserQuestion) before the final answer.

@@ -5,7 +5,7 @@
 //! across an `.await`. Transcript refreshes are serialized by an async mutex
 //! so incremental diffs reach clients in order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -237,6 +237,12 @@ struct State {
     /// them into those in this text and those after it.
     streaming: HashMap<ThreadId, Vec<StreamingBlock>>,
     interrupting: HashSet<ThreadId>,
+    /// Permission requests waiting behind each thread's
+    /// [`Thread::pending`], oldest first: an agent can ask several at once
+    /// (parallel subagents), and each is shown in turn as the one before
+    /// it is answered, so none is lost and the thread can't stay stuck on
+    /// a request no card shows.
+    asks: HashMap<ThreadId, VecDeque<PermissionRequest>>,
     refresh_pending: HashSet<ThreadId>,
     /// Branches whose bring-back summary is being written: asking again
     /// waits for the same one (one card per branch in the parent).
@@ -1079,6 +1085,54 @@ impl Daemon {
         }
         self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
         Some(t)
+    }
+
+    /// [`Self::update`] with the thread's queue of permission requests
+    /// waiting behind its `pending` one ([`State::asks`]), in one lock.
+    fn update_asks(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut Thread, &mut VecDeque<PermissionRequest>),
+    ) -> Option<Thread> {
+        let t = {
+            let mut guard = self.0.st.lock().unwrap();
+            let st = &mut *guard;
+            let t = st.threads.get_mut(id)?;
+            let q = st.asks.entry(id.to_string()).or_default();
+            f(t, q);
+            if q.is_empty() {
+                st.asks.remove(id);
+            }
+            t.updated_at = now_ms();
+            t.clone()
+        };
+        if let Err(e) = self.0.store.lock().unwrap().update_thread(&t) {
+            tracing::error!(thread = %id, "persist thread: {e:#}");
+        }
+        self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+        Some(t)
+    }
+
+    /// Permission request `req_id` was answered or withdrawn: the next one
+    /// waiting takes its place, and the thread runs again once none is.
+    fn resolve_ask(&self, id: &str, req_id: &str) {
+        self.update_asks(id, |t, q| {
+            if t.pending.as_ref().is_some_and(|p| p.id == req_id) {
+                t.pending = q.pop_front();
+                t.state = if t.pending.is_some() {
+                    ThreadState::NeedsInput
+                } else {
+                    ThreadState::Running
+                };
+            } else {
+                q.retain(|p| p.id != req_id);
+            }
+        });
+    }
+
+    /// Drops every permission request the thread was waiting on.
+    fn clear_asks(&self, id: &str) {
+        self.0.st.lock().unwrap().asks.remove(id);
     }
 
     fn insert_thread(&self, t: Thread) -> ApiResult<()> {
@@ -2287,6 +2341,10 @@ impl Daemon {
             .pending
             .clone()
             .filter(|p| p.id == req_id)
+            .or_else(|| {
+                let st = self.0.st.lock().unwrap();
+                st.asks.get(id)?.iter().find(|p| p.id == req_id).cloned()
+            })
             .ok_or_else(|| ApiError::not_found("permission request"))?;
         let control = self
             .0
@@ -2309,10 +2367,7 @@ impl Daemon {
         control
             .answer_permission(req_id, answer)
             .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
-        self.update(id, |t| {
-            t.pending = None;
-            t.state = ThreadState::Running;
-        });
+        self.resolve_ask(id, req_id);
         Ok(())
     }
 
@@ -2740,6 +2795,7 @@ impl Daemon {
                 message.push_str(&q.text);
             }
         }
+        self.clear_asks(id);
         self.update(id, |t| {
             t.state = ThreadState::Error;
             t.error = Some(message);
@@ -2912,9 +2968,13 @@ impl Daemon {
                     input,
                     context,
                 };
-                self.update(id, |t| {
+                // Another request already showing: this one waits its turn.
+                self.update_asks(id, |t, q| {
                     t.state = ThreadState::NeedsInput;
-                    t.pending = Some(req.clone());
+                    match &t.pending {
+                        Some(p) if p.id != req.id => q.push_back(req.clone()),
+                        _ => t.pending = Some(req.clone()),
+                    }
                 });
                 self.emit(ServerEvent::PermissionRequest {
                     thread: id.to_string(),
@@ -2922,16 +2982,7 @@ impl Daemon {
                 });
             }
             AgentEvent::PermissionCancelled { request_id } => {
-                if self
-                    .thread(id)
-                    .and_then(|t| t.pending)
-                    .is_some_and(|p| p.id == request_id)
-                {
-                    self.update(id, |t| {
-                        t.pending = None;
-                        t.state = ThreadState::Running;
-                    });
-                }
+                self.resolve_ask(id, &request_id);
             }
             AgentEvent::TurnComplete {
                 is_error, result, ..
@@ -3094,6 +3145,7 @@ impl Daemon {
         });
         let needs_color = !failed && self.thread(id).is_some_and(|t| t.color.is_none());
         let color = needs_color.then(|| self.pick_color(id, None));
+        self.clear_asks(id);
         self.update(id, |t| {
             t.pending = None;
             t.unread = true;
