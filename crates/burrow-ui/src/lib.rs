@@ -46,15 +46,19 @@ pub const NARROW_W: f32 = 760.0;
 pub enum PendingBranch {
     /// From a highlighted passage.
     Passage(Selection),
-    /// A checkpoint: from the end of `parent`'s latest turn, no highlight.
-    Checkpoint { parent: ThreadId },
+    /// A checkpoint: from the end of a turn of `parent`, no highlight. `at`
+    /// is a reply of that turn; `None` means the latest turn.
+    Checkpoint {
+        parent: ThreadId,
+        at: Option<String>,
+    },
 }
 
 impl PendingBranch {
     pub fn parent(&self) -> &str {
         match self {
             PendingBranch::Passage(s) => &s.thread,
-            PendingBranch::Checkpoint { parent } => parent,
+            PendingBranch::Checkpoint { parent, .. } => parent,
         }
     }
 }
@@ -138,6 +142,8 @@ pub struct State {
     pub drawer: bool,
     /// Activity blocks (tool and thinking steps) the user unfolded, by key.
     pub open_activity: HashSet<String>,
+    /// The permission request whose whole command is unfolded, by id.
+    pub open_permission: Option<String>,
     /// Files to attach to the next message (absolute paths).
     pub attachments: Vec<String>,
     /// Background task panels opened or folded by hand, by thread (else
@@ -149,6 +155,8 @@ pub struct State {
     pub images: images::Images,
     /// Model picker menu is open.
     pub model_menu: bool,
+    /// The composer fills the centre column (for long prompts), until sent.
+    pub composer_max: bool,
     /// Model and effort for a new root session: None for the Settings
     /// defaults, "" for Claude Code's own (picked in the menu).
     pub new_model: Option<String>,
@@ -316,8 +324,10 @@ impl Default for State {
             pulse: 0.0,
             drawer: false,
             open_activity: HashSet::new(),
+            open_permission: None,
             attachments: Vec::new(),
             model_menu: false,
+            composer_max: false,
             new_model: None,
             new_effort: None,
             new_ultracode: false,
@@ -840,10 +850,10 @@ impl State {
                 PendingBranch::Passage(sel) => {
                     selection::fork_request(&self.model, sel, Some(&text))
                 }
-                PendingBranch::Checkpoint { parent } => ClientMsg::Checkpoint {
+                PendingBranch::Checkpoint { parent, at } => ClientMsg::Checkpoint {
                     attachments: Vec::new(),
                     parent: parent.clone(),
-                    at: None,
+                    at: at.clone(),
                     text: text.clone(),
                 },
             };
@@ -866,6 +876,7 @@ impl State {
             });
         }
         self.composer.clear();
+        self.composer_max = false;
     }
 
     /// Stop: interrupts the thread's turn. The daemon drops the messages
@@ -937,10 +948,24 @@ impl State {
     /// "Branch from here": a checkpoint branch of the focused thread.
     pub fn start_checkpoint(&mut self, tx: &mut Tx) {
         if let Some(f) = self.focused().map(str::to_string) {
-            self.branch = Some(PendingBranch::Checkpoint { parent: f });
+            self.branch = Some(PendingBranch::Checkpoint {
+                parent: f,
+                at: None,
+            });
             self.selection = None;
             tx.focus("composer-input", false);
         }
+    }
+
+    /// The branch icon under a reply: a checkpoint branch of `thread` from
+    /// the end of that reply's turn, even with later turns after it.
+    pub fn start_reply_fork(&mut self, thread: &str, reply: &str, tx: &mut Tx) {
+        self.branch = Some(PendingBranch::Checkpoint {
+            parent: thread.to_string(),
+            at: Some(reply.to_string()),
+        });
+        self.selection = None;
+        tx.focus("composer-input", false);
     }
 
     /// Explain this: fork immediately with the fixed question.
@@ -1388,6 +1413,13 @@ fn demo_split_scene(s: &mut State) {
     s.opened = vec!["c-done".into(), "root".into()];
 }
 
+/// A branch waiting on a permission, its whole command unfolded.
+fn demo_permission_scene(s: &mut State) {
+    demo::load(s);
+    s.nav.focus = Some("c-needs".into());
+    s.open_permission = Some("perm-1".into());
+}
+
 /// A new branch sent and not answered yet (see [`Opening`]).
 fn demo_opening_scene(s: &mut State) {
     demo::load(s);
@@ -1399,6 +1431,7 @@ fn demo_opening_scene(s: &mut State) {
         quote: Some("the parser keeps its buffer between calls".into()),
         retry: Retry::Branch(PendingBranch::Checkpoint {
             parent: "root".into(),
+            at: None,
         }),
     });
 }
@@ -1501,6 +1534,7 @@ pub fn spec() -> AppSpec<State> {
         scenes: &[
             ("demo", demo_scene),
             ("demo-split", demo_split_scene),
+            ("demo-permission", demo_permission_scene),
             ("demo-dictation", demo_dictation_scene),
             ("demo-opening", demo_opening_scene),
             ("demo-bringing", demo_bringing_scene),

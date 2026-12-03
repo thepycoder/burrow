@@ -6,8 +6,8 @@
 //! here, Stop and Send.
 
 use burrow_client::view;
-use burrow_protocol::{ClientMsg, QueuedMessage, backends, settings};
-use rune::{Cursor, El, Tx, col, el, icon, row, text, text_input};
+use burrow_protocol::{ClientMsg, QueuedMessage, backends, features, settings};
+use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use super::theme::{self as th, ty};
 use super::{effort_row, icons, model_rows, swatch_rgb};
@@ -71,8 +71,17 @@ fn files_note(n: usize) -> String {
     format!("{n} {}", if n == 1 { "file" } else { "files" })
 }
 
+/// The input's height before it scrolls, at the least (a short window).
+const MIN_CAP: f32 = 120.0;
+
 /// `narrow`: the phone layout, where the controls show as icons.
-pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El {
+pub fn composer(
+    s: &State,
+    cx: &mut Cx<State>,
+    focus: Option<&str>,
+    dark: bool,
+    narrow: bool,
+) -> El {
     let t = th::theme(dark);
     let mut card = col()
         .key("composer-card")
@@ -130,11 +139,28 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
                 ),
             ))
         }
-        Some(PendingBranch::Checkpoint { .. }) => {
+        Some(PendingBranch::Checkpoint { at: None, .. }) => {
             card = card.child(banner(
                 &icons::BRANCH,
                 "New branch from the end of this conversation \u{2014} this thread stays as it is"
                     .into(),
+            ))
+        }
+        Some(PendingBranch::Checkpoint {
+            parent,
+            at: Some(at),
+        }) => {
+            let reply = s
+                .model
+                .transcript(parent)
+                .and_then(|t| t.message(at))
+                .map(|m| view::words(&view::one_line(&m.markdown, 200), 10))
+                .unwrap_or_default();
+            card = card.child(banner(
+                &icons::BRANCH,
+                format!(
+                    "New branch after \u{201c}{reply}\u{201d} \u{2014} this thread stays as it is"
+                ),
             ))
         }
         None => {}
@@ -293,28 +319,63 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         (None, None, true) => "Queue a reply\u{2026} (sent when the current turn ends)",
         (None, None, false) => "Reply\u{2026}",
     };
+    // A long prompt scrolls inside the field past 40% of the window (the
+    // caret stays in view), and can then be maximized to fill the centre.
+    let max = s.composer_max;
+    let cap = cx
+        .layout_with("root", |r| (r[3] * 0.4).max(MIN_CAP))
+        .unwrap_or(320.0);
+    let overflows = cx
+        .layout_with("composer-input", move |r| r[3] > cap + 0.5)
+        .unwrap_or(false);
+    let mut input = text_input(&s.composer, ty::INPUT)
+        .key("composer-input")
+        .label("Message")
+        .placeholder(placeholder, t.text3)
+        .w_full()
+        .padding(4.0)
+        .px(4.0)
+        .on_edit(|s: &mut State| &mut s.composer)
+        .on_submit(|s: &mut State, tx: &mut Tx| s.submit(tx));
+    let mut field = col()
+        .key("composer-scroll")
+        .grow(1.0)
+        .min_w(0.0)
+        .scroll(ScrollSpec::default());
+    if max {
+        // The whole area takes clicks, not only the lines written so far.
+        if let Some(h) = cx.layout_with("composer-scroll", |r| r[3]) {
+            input = input.min_h(h);
+        }
+        field = field.h_full().min_h(0.0);
+    } else {
+        field = field.max_h(cap);
+    }
+    let resize = (max || overflows).then(|| {
+        let (glyph, label) = if max {
+            (&icons::MINIMIZE, "Restore the message box")
+        } else {
+            (&icons::MAXIMIZE, "Maximize the message box")
+        };
+        th::icon_button(glyph, label, "composer-max", &t)
+            .help(label)
+            .on_press(|s: &mut State| s.composer_max = !s.composer_max)
+    });
     // The paperclip sits in the input row, left of the text, where the eye
     // already is when writing; the mic ends it, above Send.
-    card = card.child(
-        row()
-            .w_full()
-            .gap(4.0)
-            .items_start()
-            .children(attach_button(&t))
-            .child(takes_pasted_files(
-                text_input(&s.composer, ty::INPUT)
-                    .key("composer-input")
-                    .label("Message")
-                    .placeholder(placeholder, t.text3)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .padding(4.0)
-                    .px(4.0)
-                    .on_edit(|s: &mut State| &mut s.composer)
-                    .on_submit(|s: &mut State, tx: &mut Tx| s.submit(tx)),
-            ))
-            .children(mic(s, &t)),
-    );
+    let mut input_row = row()
+        .w_full()
+        .gap(4.0)
+        .items_start()
+        .children(attach_button(&t))
+        .child(field.child(takes_pasted_files(input)))
+        .children(resize)
+        .children(mic(s, &t));
+    if max {
+        input_row = input_row.grow(1.0).min_h(0.0);
+        card = card.grow(1.0).min_h(0.0);
+    }
+    card = card.child(input_row);
 
     // Model, effort and ultracode: those of the composer's thread (a
     // pending branch's parent: see `State::options_thread`), or for a new
@@ -445,6 +506,9 @@ pub fn composer(s: &State, focus: Option<&str>, dark: bool, narrow: bool) -> El 
         .px(16.0)
         .items_center()
         .child(card);
+    if max {
+        c = c.grow(1.0).min_h(0.0);
+    }
     if !narrow {
         let hint = recording_hint(s).unwrap_or_else(|| {
             "Enter to send \u{00b7} Shift+Enter for a new line \u{00b7} select any text to branch from it".into()

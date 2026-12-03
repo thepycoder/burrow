@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, canContinue, editCutsBranches, editTarget, transcript, withQuote } from "../model.js";
+import { S, apply, canContinue, editCutsBranches, editTarget, replyForkPoints, transcript, withQuote } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -230,4 +230,13 @@ test("Continue is offered for a failed thread with a session, not a branch that 
 test("a comment quotes every line after the draft, with room for the remark", () => {
   assert.equal(withQuote("", "  one\n\ntwo  \n"), "> one\n>\n> two\n\n");
   assert.equal(withQuote("Notes:\n", "x"), "Notes:\n\n> x\n\n");
+});
+
+test("each finished turn's last reply is a fork point", () => {
+  const u = (uuid, turn) => msg(uuid, { role: "user", turn });
+  apply({ type: "thread_updated", thread: { id: "f", state: "idle" } });
+  apply({ type: "transcript", thread: "f", messages: [u("p1", 0), msg("a1"), msg("b1"), u("p2", 1), msg("a2", { turn: 1 })] });
+  assert.deepEqual([...replyForkPoints("f")].sort(), ["a2", "b1"]);
+  apply({ type: "thread_updated", thread: { id: "f", state: "running" } });
+  assert.deepEqual([...replyForkPoints("f")], ["b1"], "not the turn still running");
 });

@@ -108,6 +108,7 @@ pub enum AgentEvent {
         tool: String,
         input: serde_json::Value,
         tool_use_id: Option<String>,
+        context: burrow_protocol::PermissionContext,
     },
     /// The CLI withdrew a permission request (e.g. after an interrupt).
     PermissionCancelled {

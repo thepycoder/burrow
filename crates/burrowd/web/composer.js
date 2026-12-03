@@ -28,7 +28,7 @@ import {
   withQuote,
 } from "./model.js";
 import { renderTasks } from "./tasks.js";
-import { base64, decode, folderName, h, icon, memo, store, toast, utf8, words } from "./util.js";
+import { base64, decode, folderName, h, icon, memo, oneLine, store, toast, utf8, words } from "./util.js";
 
 const $ = (id) => document.getElementById(id);
 const input = $("input");
@@ -127,6 +127,9 @@ function options() {
   return { backend: t?.backend ?? "claude", model: t?.model, effort: t?.effort, ultracode: !!t?.ultracode };
 }
 
+/** The reply a checkpoint branch starts after, on one line. */
+const replyText = (b) => oneLine(S.transcripts.get(b.parent)?.messages.find((m) => m.uuid === b.at)?.markdown, 200);
+
 export function render() {
   const t = S.threads.get(S.focus);
   const shown = !S.opening && !!(S.newRoot || t);
@@ -142,9 +145,11 @@ export function render() {
             null,
             icon("branch"),
             h("span", {
-              text: b.checkpoint
-                ? "New branch from the end of this conversation — this thread stays as it is"
-                : `Branch from “${words(b.quote, 12)}”`,
+              text: b.at
+                ? `New branch after “${words(replyText(b), 10)}” — this thread stays as it is`
+                : b.checkpoint
+                  ? "New branch from the end of this conversation — this thread stays as it is"
+                  : `Branch from “${words(b.quote, 12)}”`,
             }),
             h("button.btn.ghost", { type: "button", onclick: cancelBranch }, "Cancel"),
           ),
@@ -438,7 +443,7 @@ export function submit() {
     };
     kind = "root";
   } else if (S.branch) {
-    msg = S.branch.checkpoint ? { type: "checkpoint", parent: S.branch.parent, text } : forkMsg(S.branch, text);
+    msg = S.branch.checkpoint ? { type: "checkpoint", parent: S.branch.parent, at: S.branch.at, text } : forkMsg(S.branch, text);
     kind = "fork";
   } else msg = { type: "send_message", thread: S.focus, text };
   if (paths.length) msg.attachments = paths;

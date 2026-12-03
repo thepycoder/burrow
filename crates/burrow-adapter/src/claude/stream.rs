@@ -133,6 +133,10 @@ impl StreamParser {
                         tool: s(&req, "tool_name").unwrap_or_default(),
                         input: req.get("input").cloned().unwrap_or(Value::Null),
                         tool_use_id: s(&req, "tool_use_id"),
+                        context: burrow_protocol::PermissionContext {
+                            reason: s(&req, "decision_reason").filter(|r| !r.is_empty()),
+                            ..Default::default()
+                        },
                     }),
                     other => {
                         out.reply = Some(control_error(
@@ -445,7 +449,8 @@ mod tests {
                 request_id: "r1".into(),
                 tool: "Bash".into(),
                 input: json!({"command": "ls"}),
-                tool_use_id: Some("toolu_1".into())
+                tool_use_id: Some("toolu_1".into()),
+                context: Default::default(),
             }]
         );
         assert!(r.reply.is_none());

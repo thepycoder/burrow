@@ -421,7 +421,8 @@ fn checkpoint_branch_from_the_composer() {
     assert_eq!(
         rt.state.branch,
         Some(burrow_ui::PendingBranch::Checkpoint {
-            parent: "root".into()
+            parent: "root".into(),
+            at: None,
         })
     );
     rt.update(|s, _| s.composer = rune::TextEdit::new("Now the migration plan"));
@@ -437,6 +438,42 @@ fn checkpoint_branch_from_the_composer() {
         })
     );
     assert!(rt.state.branch.is_none());
+}
+
+#[test]
+fn branch_from_an_earlier_reply() {
+    let mut rt = runtime();
+    // A later turn: the first reply keeps its branch icon.
+    rt.update(|s, _| {
+        let mut msgs = demo::messages();
+        let mut more = demo::messages();
+        more[0].uuid = "m-prompt-2".into();
+        more[1].uuid = "m-reply-2".into();
+        more[1].markdown = "Done.".into();
+        for m in &mut more {
+            m.turn = 1;
+        }
+        msgs.extend(more);
+        s.model.apply_event(&ServerEvent::Transcript {
+            thread: "root".into(),
+            messages: msgs,
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("fork-m-reply-2").is_some());
+    click(&mut rt, "fork-m-reply");
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Another way"));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::Checkpoint {
+            attachments: Vec::new(),
+            parent: "root".into(),
+            at: Some("m-reply".into()),
+            text: "Another way".into()
+        })
+    );
 }
 
 #[test]
@@ -463,7 +500,9 @@ fn ask_user_question_form_answers_with_updated_input() {
             "options": [{"label": "A", "description": "first"}, {"label": "B", "description": "second"}],
             "multiSelect": false}]}),
         summary: "AskUserQuestion".into(),
+        detail: None,
         is_question: true,
+        context: Default::default(),
     });
     rt.update(move |s, _| {
         put_thread(s, t);
@@ -486,6 +525,53 @@ fn ask_user_question_form_answers_with_updated_input() {
         }
         other => panic!("expected an answer, got {other:?}"),
     }
+}
+
+/// A permission card shows what the call is for and the Assisted review's
+/// verdict, and unfolds to the whole command.
+#[test]
+fn permission_card_shows_the_review_and_unfolds_the_command() {
+    let mut rt = runtime_sized((1280.0, 1200.0));
+    let mut t = rt.state.model.thread("root").unwrap().clone();
+    t.state = burrow_protocol::ThreadState::NeedsInput;
+    t.pending = Some(burrow_protocol::PermissionRequest {
+        id: "p1".into(),
+        tool: "bash".into(),
+        input: serde_json::json!({"command": "ls\nrm -rf /opt/x"}),
+        summary: "bash: ls".into(),
+        detail: Some("ls\nrm -rf /opt/x".into()),
+        is_question: false,
+        context: burrow_protocol::PermissionContext {
+            intention: Some("Clean up the test folder".into()),
+            reason: Some("Path permission needed: /opt/x".into()),
+            review: Some(burrow_protocol::PermissionReview {
+                approve: false,
+                rationale: "Recursive deletion may destroy data.".into(),
+                model: Some("gpt-6-luna".into()),
+            }),
+        },
+    });
+    rt.update(move |s, _| put_thread(s, t));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let has = |rt: &Runtime<State>, needle: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+    };
+    for needle in [
+        "Clean up the test folder",
+        "Path permission needed: /opt/x",
+        "needs your approval",
+        "Recursive deletion may destroy data.",
+    ] {
+        assert!(has(&rt, needle), "card shows {needle:?}");
+    }
+    assert!(!has(&rt, "rm -rf /opt/x"), "folded to the summary");
+    click(&mut rt, "perm-call");
+    assert!(has(&rt, "rm -rf /opt/x"), "unfolded to the whole command");
+    click(&mut rt, "perm-call");
+    assert!(!has(&rt, "rm -rf /opt/x"));
 }
 
 #[test]
@@ -546,6 +632,84 @@ fn right_bar_follows_the_conversation_scroll() {
         c_bottom < c_top - 50.0,
         "the bar followed: later cards came into view ({c_top} -> {c_bottom})"
     );
+}
+
+/// A pasted wall of text scrolls inside the composer instead of pushing it
+/// off screen; past that size it can be maximized, until sent.
+#[test]
+fn a_long_prompt_scrolls_and_can_be_maximized() {
+    let mut rt = runtime_sized((1280.0, 800.0));
+    let rect = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element {key:?}"))
+            .rect
+    };
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    rt.update(|s, _| s.composer = rune::TextEdit::new("A short one"));
+    settle(&mut rt);
+    assert!(rt.find("composer-max").is_none(), "nothing to maximize yet");
+
+    let settle_long = |rt: &mut Runtime<State>| {
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    // Read up the conversation first.
+    rt.wheel(600.0, 200.0, 5000.0);
+    settle_long(&mut rt);
+
+    let long = (0..200)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    rt.update(|s, _| s.composer = rune::TextEdit::new(long.clone()));
+    settle(&mut rt);
+    let field = rect(&rt, "composer-scroll");
+    assert!(
+        field[3] <= 800.0 * 0.4 + 0.5,
+        "capped at 40% of the window: {field:?}"
+    );
+    let composer = rect(&rt, "composer");
+    assert!(
+        composer[1] + composer[3] <= 800.5,
+        "the composer stays on screen: {composer:?}"
+    );
+    let panes = rect(&rt, "center");
+    assert!(
+        composer[1] > panes[1] + 200.0,
+        "the conversation keeps its room"
+    );
+
+    let prompt_y = rt.find("md-m-prompt").map(|p| p.1);
+    click(&mut rt, "composer-max");
+    settle_long(&mut rt);
+    let field = rect(&rt, "composer-scroll");
+    assert!(
+        field[3] > 800.0 * 0.6,
+        "maximized, the field fills the centre: {field:?}"
+    );
+    let composer = rect(&rt, "composer");
+    assert!(
+        composer[1] + composer[3] <= 800.5,
+        "still on screen: {composer:?}"
+    );
+
+    // Restored, the conversation is where it was.
+    click(&mut rt, "composer-max");
+    settle_long(&mut rt);
+    assert_eq!(rt.find("md-m-prompt").map(|p| p.1), prompt_y);
+    click(&mut rt, "composer-max");
+    settle_long(&mut rt);
+
+    click(&mut rt, "send");
+    assert!(!rt.state.composer_max, "sending restores the composer");
+    assert!(matches!(sent(&rt).last(), Some(ClientMsg::SendMessage { text, .. }) if *text == long));
 }
 
 #[test]
@@ -708,6 +872,10 @@ fn a_new_session_opens_at_once_on_its_prompt() {
     assert!(rt.find("opening-prompt").is_some());
     assert!(rt.find("opening-wait").is_some());
     assert!(rt.find("md-m-prompt").is_none());
+    assert!(
+        rt.find("right-bar").is_none(),
+        "not the old thread's branches"
+    );
     let r = last_req(&rt);
     // The daemon stores the thread, then answers once claude runs.
     let mut t = rt.state.model.thread("root").unwrap().clone();
@@ -916,7 +1084,7 @@ fn editing_a_later_prompt_rewrites_the_thread_in_place() {
         s.model
             .features
             .push(burrow_protocol::features::EDIT_IN_PLACE.into());
-        let mut msgs = burrow_ui::demo::messages();
+        let mut msgs = demo::messages();
         let mut later = msgs[0].clone();
         later.uuid = "m-later".into();
         later.markdown = "And the tests?".into();
@@ -967,7 +1135,7 @@ fn editing_a_later_prompt_rewrites_the_thread_in_place() {
 fn links_open_in_the_browser() {
     let mut rt = runtime();
     rt.update(|s, _| {
-        let mut msgs = burrow_ui::demo::messages();
+        let mut msgs = demo::messages();
         msgs[1].markdown = "See [the docs](https://example.com/docs) for more.".into();
         s.model
             .apply_event(&burrow_protocol::ServerEvent::Transcript {
@@ -1660,6 +1828,7 @@ fn a_pending_branch_shows_its_parents_options() {
         edit_thread(s, "root", |t| t.ultracode = true);
         s.branch = Some(burrow_ui::PendingBranch::Checkpoint {
             parent: "root".into(),
+            at: None,
         });
     });
     rt.frame(1.0 / 60.0);
@@ -3180,7 +3349,8 @@ fn each_thread_keeps_its_own_draft() {
     assert_eq!(
         rt.state.branch,
         Some(burrow_ui::PendingBranch::Checkpoint {
-            parent: "root".into()
+            parent: "root".into(),
+            at: None,
         })
     );
 

@@ -14,6 +14,25 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 /// "Bash: ls -la", "Read: /path", "WebFetch: https://..." — the most telling
 /// input field for well-known tools, else the first string field.
 pub fn summarize_tool_input(name: &str, input: &Value) -> String {
+    match tool_detail(name, input) {
+        Some(d) => {
+            let one_line = d.lines().next().unwrap_or("").trim();
+            truncate_chars(&format!("{name}: {one_line}"), 160)
+        }
+        None => name.to_string(),
+    }
+}
+
+/// The whole input field [`summarize_tool_input`] shows a line of, when
+/// that line leaves part of it out (a long or multi-line command).
+pub fn full_tool_detail(name: &str, input: &Value) -> Option<String> {
+    let d = tool_detail(name, input)?;
+    let d = d.trim();
+    let shown = summarize_tool_input(name, input);
+    (d.contains('\n') || shown != format!("{name}: {d}")).then(|| d.to_string())
+}
+
+fn tool_detail(name: &str, input: &Value) -> Option<String> {
     let key = match name {
         "Bash" | "BashOutput" => "command",
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "file_path",
@@ -31,7 +50,7 @@ pub fn summarize_tool_input(name: &str, input: &Value) -> String {
         "task" => "description",
         _ => "",
     };
-    let detail = input
+    input
         .get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -45,14 +64,7 @@ pub fn summarize_tool_input(name: &str, input: &Value) -> String {
             input
                 .as_object()
                 .and_then(|o| o.values().find_map(|v| v.as_str().map(str::to_string)))
-        });
-    match detail {
-        Some(d) => {
-            let one_line = d.lines().next().unwrap_or("").trim();
-            truncate_chars(&format!("{name}: {one_line}"), 160)
-        }
-        None => name.to_string(),
-    }
+        })
 }
 
 #[cfg(test)]
@@ -79,5 +91,15 @@ mod tests {
             "TodoWrite"
         );
         assert_eq!(truncate_chars("héllo", 3), "hé…");
+        assert_eq!(
+            full_tool_detail("Bash", &json!({"command": "ls\nrm -rf /"})).as_deref(),
+            Some("ls\nrm -rf /")
+        );
+        let long = "x".repeat(200);
+        assert_eq!(
+            full_tool_detail("bash", &json!({"command": long})),
+            Some(long)
+        );
+        assert_eq!(full_tool_detail("Bash", &json!({"command": "ls"})), None);
     }
 }

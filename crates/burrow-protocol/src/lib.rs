@@ -385,10 +385,45 @@ pub struct PermissionRequest {
     pub input: serde_json::Value,
     /// Short human summary, e.g. "Bash: ls -la".
     pub summary: String,
+    /// The whole of what the summary cuts short (a long or multi-line
+    /// command), for the card to unfold. `None` when the summary says it all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// `AskUserQuestion` and friends: the UI should render a question form,
     /// and answer with `updated_input`.
     #[serde(default)]
     pub is_question: bool,
+    #[serde(flatten)]
+    pub context: PermissionContext,
+}
+
+/// What the agent says about a permission request besides the tool call.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PermissionContext {
+    /// What the agent says the call is for (Copilot's `intention`, a shell
+    /// tool's `description`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intention: Option<String>,
+    /// What exactly needs approval, when narrower than the call itself
+    /// (Copilot: "Fetch URL: …", "Path permission needed: …").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The agent's own review of the call (Copilot's Assisted mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<PermissionReview>,
+}
+
+/// An automatic reviewer's verdict on a tool call, such as Copilot's
+/// Assisted approval classifier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionReview {
+    /// The reviewer judged the call safe; otherwise it asks the user.
+    pub approve: bool,
+    /// Its one-line explanation.
+    pub rationale: String,
+    /// The model that reviewed, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 // ---------------------------------------------------------------- import

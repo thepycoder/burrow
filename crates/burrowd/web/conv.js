@@ -23,6 +23,7 @@ import {
   items,
   label,
   liveOf,
+  replyForkPoints,
   runningStep,
 } from "./model.js";
 import { h, icon, oneLine, words } from "./util.js";
@@ -189,6 +190,7 @@ export function render(id) {
   if (!tr) return;
   const err = t?.state === "error" ? t.error || "" : null;
   const cps = checkpoints(id);
+  const forks = replyForkPoints(id);
   const running = t?.state === "running";
   const editing = S.editing?.[0] === id ? S.editing[1] : null;
   const want = [];
@@ -220,6 +222,7 @@ export function render(id) {
       want.push(["m" + m.uuid, m, `${editable}/${ed}`, () => (ed ? editor(id, m) : message(id, m, editable))]);
       if (m.unanchorable == null) prev = true;
     }
+    if (forks.has(m.uuid)) want.push(["f" + m.uuid, "fork", "", () => forkRow(m.uuid)]);
     const c = cps.get(m.uuid);
     if (c) want.push(["c" + m.uuid, cpSig(c), "", () => cpRow(c)]);
   });
@@ -502,6 +505,19 @@ function cpRow(list) {
   return h("div.cps", null, icon("branch"), h("div.chips", null, chips));
 }
 
+/** Under the reply that ends a turn: branch from there. */
+function forkRow(uuid) {
+  return h(
+    "div.reply-acts",
+    null,
+    h(
+      "button.ib.sm.fork",
+      { type: "button", dataset: { fork: uuid }, "aria-label": "Branch from this reply", title: "Branch from this reply" },
+      icon("branch"),
+    ),
+  );
+}
+
 /** What a branch came from, pinned above its conversation; tapping it goes
  * back to the passage. */
 function pin(p, t) {
@@ -533,7 +549,7 @@ function tail(p, id, t, tr, endCps) {
   p.tailSig = sig;
   if (!pend) p.card = null;
   else if (p.card?._id !== pend.id) {
-    p.card = pend.is_question ? question(id, pend) : permission(id, pend);
+    p.card = pend.is_question ? question(id, pend) : permission(id, pend, t.backend === "copilot" ? "Copilot" : "Claude");
     p.card._id = pend.id;
   }
   const typing = h("div.typing", { "aria-label": "Claude is working", hidden: t?.state !== "running" || !!liveOf(id).length }, h("i"), h("i"), h("i"));
@@ -571,12 +587,39 @@ function answer(card, thread, req, allow, extra) {
   });
 }
 
-function permission(id, p) {
+/** A tool call waiting for approval: what the agent says it is for, the
+ * call (unfolding to the whole command), what exactly is asked, and the
+ * agent's own review of it (Copilot's Assisted mode). */
+function permission(id, p, agent) {
+  const call = p.detail
+    ? h(
+        "details.ask-call",
+        null,
+        h("summary.ask-sum", { title: "Show the whole command" }, h("span.ask-line", { text: p.summary }), h("span.ask-whole", { text: "Whole command" })),
+        h("pre.ask-sum", { text: p.detail }),
+      )
+    : h("pre.ask-sum", { text: p.summary });
+  const r = p.review;
   const card = h(
     "div.card.ask",
     null,
-    h("div.ask-head", null, icon("tool"), h("strong", { text: "Claude wants to run a tool" })),
-    h("pre.ask-sum", { text: p.summary }),
+    h("div.ask-head", null, icon("tool"), h("strong", { text: `${agent} wants to run a tool` })),
+    p.intention && h("p.ask-why", { text: p.intention }),
+    call,
+    p.reason && h("small.ask-reason", { text: p.reason }),
+    r &&
+      h(
+        r.approve ? "div.ask-review.ok" : "div.ask-review",
+        null,
+        icon(r.approve ? "check" : "warning"),
+        h(
+          "div",
+          null,
+          h("strong", { text: r.approve ? "Assisted review: looks safe" : "Assisted review: needs your approval" }),
+          h("p", { text: r.rationale }),
+          r.model && h("small", { text: r.model }),
+        ),
+      ),
   );
   card.append(
     h(

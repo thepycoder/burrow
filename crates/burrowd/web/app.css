@@ -397,6 +397,9 @@ mark.hl.unread.end::after {
 .typing i:nth-child(3) { animation-delay: 0.4s; }
 
 /* Checkpoint branch points (SPEC §6.2b). */
+.reply-acts { display: flex; margin: -6px 0 0 -6px; }
+.reply-acts .fork { color: var(--text3); }
+.reply-acts .fork:hover { color: var(--text2); }
 .cps { display: flex; align-items: flex-start; gap: 8px; color: var(--text3); }
 .cps > .i { margin-top: 9px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
@@ -424,6 +427,25 @@ mark.hl.unread.end::after {
 .ask-head { display: flex; align-items: center; gap: 8px; }
 .ask-head .i { color: var(--accent); }
 .ask-sum { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--raised); font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text2); }
+.ask-why { margin: 0; }
+.ask-reason { color: var(--text3); }
+.ask-call { display: flex; flex-direction: column; gap: 6px; }
+.ask-call summary { display: flex; gap: 8px; cursor: pointer; list-style: none; }
+.ask-call summary::-webkit-details-marker { display: none; }
+.ask-call summary::after { content: "›"; margin-left: auto; color: var(--text3); transition: transform 0.15s; }
+.ask-call[open] summary::after { transform: rotate(90deg); }
+.ask-call summary:hover { background: var(--hover); }
+.ask-call .ask-whole, .ask-call[open] .ask-line { display: none; }
+.ask-call[open] .ask-whole { display: inline; color: var(--text3); font-family: inherit; }
+.ask-review {
+  --tone: var(--danger); display: flex; gap: 8px; padding: 8px 10px; border-radius: 8px;
+  background: color-mix(in srgb, var(--tone) 8%, transparent); border: 1px solid color-mix(in srgb, var(--tone) 35%, transparent);
+}
+.ask-review.ok { --tone: var(--accent); }
+.ask-review > .i { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--tone); }
+.ask-review strong { color: var(--tone); }
+.ask-review p { margin: 2px 0; }
+.ask-review small { color: var(--text3); }
 .q { display: flex; flex-direction: column; gap: 7px; }
 .q p { margin: 0; }
 .q .cap { width: auto; padding: 0; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 650; font-size: 11px; }

@@ -1142,6 +1142,39 @@ fn checkpoint_after(tr: &crate::Transcript, a: &burrow_protocol::Anchor) -> Opti
         .map(|m| m.uuid.clone())
 }
 
+/// The replies of `thread` that a checkpoint branch can start after: the
+/// last assistant text message of each turn, except a turn still running.
+pub fn reply_fork_points(model: &Model, thread: &str) -> std::collections::HashSet<String> {
+    use burrow_protocol::{MessageKind, Role};
+    let mut out = std::collections::HashSet::new();
+    let Some(tr) = model.transcript(thread) else {
+        return out;
+    };
+    let running = model.thread(thread).is_some_and(|t| {
+        matches!(
+            t.state,
+            burrow_protocol::ThreadState::Running | burrow_protocol::ThreadState::NeedsInput
+        )
+    });
+    let msgs = tr.messages();
+    let last_turn = msgs.last().map(|m| m.turn);
+    let mut seen = std::collections::HashSet::new();
+    for m in msgs.iter().rev() {
+        if m.role != Role::Assistant
+            || m.kind != MessageKind::Text
+            || !m.is_anchorable()
+            || m.uuid.starts_with(crate::SEED)
+            || (running && Some(m.turn) == last_turn)
+        {
+            continue;
+        }
+        if seen.insert(m.turn) {
+            out.insert(m.uuid.clone());
+        }
+    }
+    out
+}
+
 /// Checkpoint branches of `thread`, grouped by the message after which
 /// their branch point is drawn (SPEC addition: "checkpoints"). Children whose
 /// anchor message isn't in the loaded transcript are keyed by `""` (draw
@@ -1694,6 +1727,34 @@ mod tests {
     }
 
     #[test]
+    fn reply_fork_points_end_each_finished_turn() {
+        use burrow_protocol::Message;
+        let mut m = model();
+        let at = |uuid: &str, role: Role, turn: u32| Message {
+            turn,
+            ..text(uuid, role, "x")
+        };
+        m.apply_event(&ServerEvent::Transcript {
+            thread: "root".into(),
+            messages: vec![
+                at("u1", Role::User, 0),
+                at("r1a", Role::Assistant, 0),
+                at("r1b", Role::Assistant, 0),
+                at("u2", Role::User, 1),
+                at("r2", Role::Assistant, 1),
+            ],
+        });
+        let mut got: Vec<String> = reply_fork_points(&m, "root").into_iter().collect();
+        got.sort();
+        assert_eq!(got, ["r1b", "r2"]);
+        let mut t = m.thread("root").unwrap().clone();
+        t.state = ThreadState::Running;
+        put(&mut m, t);
+        let got: Vec<String> = reply_fork_points(&m, "root").into_iter().collect();
+        assert_eq!(got, ["r1b"], "not the turn still running");
+    }
+
+    #[test]
     fn highlight_styles() {
         let m = model();
         let h = highlights(&m, "root");
@@ -1736,11 +1797,17 @@ mod tests {
         assert_eq!(window_title(&m), "Burrow");
         let active: Vec<String> = active_rows(&m).into_iter().map(|r| r.thread_id).collect();
         assert_eq!(active, ["b"]);
-        let cards: Vec<String> = right_bar_cards(&m, "root").into_iter().map(|c| c.child_id).collect();
+        let cards: Vec<String> = right_bar_cards(&m, "root")
+            .into_iter()
+            .map(|c| c.child_id)
+            .collect();
         assert_eq!(cards, ["b"]);
         let rows = archived_rows(&m);
         assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].thread_id.as_str(), rows[0].context.as_str()), ("a", "title root"));
+        assert_eq!(
+            (rows[0].thread_id.as_str(), rows[0].context.as_str()),
+            ("a", "title root")
+        );
         assert!(is_archived(&m, m.thread("c").unwrap()));
         // Its highlight stays in the parent's text, faintly, with no dot.
         let h = highlights(&m, "root");

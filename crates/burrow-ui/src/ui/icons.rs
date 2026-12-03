@@ -69,6 +69,16 @@ outline!(
     r#"<path d="m6.5 9.5 5.5 5.5 5.5-5.5"/>"#
 );
 outline!(
+    MAXIMIZE,
+    "maximize",
+    r#"<path d="M14 4.5h5.5V10M10 19.5H4.5V14M19.5 4.5l-6 6M4.5 19.5l6-6"/>"#
+);
+outline!(
+    MINIMIZE,
+    "minimize",
+    r#"<path d="M14.5 4.5v5h5M9.5 19.5v-5h-5M14.5 9.5l5-5M9.5 14.5l-5 5"/>"#
+);
+outline!(
     STOP,
     "stop",
     r#"<rect x="7" y="7" width="10" height="10" rx="2.2" fill="currentColor"/>"#

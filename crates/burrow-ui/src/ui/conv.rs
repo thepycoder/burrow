@@ -167,6 +167,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
     }
     let hl = view::highlights(&s.model, thread);
     let checkpoints = view::checkpoints(&s.model, thread);
+    let fork_points = view::reply_fork_points(&s.model, thread);
     let tr = s.model.transcript(thread);
     let serif = s.model.setting(REPLY_FONT) == "serif";
     let reply_md = th::markdown(&t, serif);
@@ -254,6 +255,9 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                             message(s, thread, m, spans, md, &t)
                         })
                     });
+                    if fork_points.contains(&m.uuid) {
+                        conv = conv.child(reply_actions(thread, &m.uuid, &t));
+                    }
                     if let Some(kids) = checkpoints.get(&m.uuid) {
                         conv = conv.child(checkpoint_row(s, &m.uuid, kids, dark));
                     }
@@ -312,7 +316,13 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             conv = conv.child(if p.is_question {
                 question_card(s, thread, p, dark)
             } else {
-                permission_card(thread, p, dark)
+                permission_card(
+                    thread,
+                    p,
+                    th.backend == burrow_protocol::backends::COPILOT,
+                    s.open_permission.as_deref() == Some(&p.id),
+                    dark,
+                )
             });
         }
         if let Some(e) = &error_text {
@@ -1114,6 +1124,27 @@ fn on_selection(s: &mut State, thread: &str, uuid: &str, ch: &SelectionChange) {
     }
 }
 
+/// Under the reply that ends a turn: branch from there (a checkpoint branch
+/// of that turn, whatever came after it).
+fn reply_actions(thread: &str, reply: &str, t: &th::Theme) -> El {
+    let (thr, uuid) = (thread.to_string(), reply.to_string());
+    let fork = el()
+        .key(format!("fork-{reply}"))
+        .size(26.0, 26.0)
+        .radius(7.0)
+        .center()
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label("Branch from this reply")
+        .child(icon(&icons::BRANCH, 15.0).color(t.text3))
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.start_reply_fork(&thr, &uuid, tx));
+    row()
+        .key(format!("reply-actions-{reply}"))
+        .w_full()
+        .child(fork)
+}
+
 /// Branch point after a turn: one chip per checkpoint branch forked there.
 fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
     let t = th::theme(dark);
@@ -1171,11 +1202,20 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
         .child(chips)
 }
 
-fn permission_card(thread: &str, p: &PermissionRequest, dark: bool) -> El {
+/// The tool call waiting for approval: what the agent says it is for, the
+/// call (unfolding to the whole command), what exactly is asked, and the
+/// agent's own review of it (Copilot's Assisted mode).
+fn permission_card(
+    thread: &str,
+    p: &PermissionRequest,
+    copilot: bool,
+    open: bool,
+    dark: bool,
+) -> El {
     let t = th::theme(dark);
     let (a, d) = (thread.to_string(), thread.to_string());
     let (ida, idd) = (p.id.clone(), p.id.clone());
-    col()
+    let mut card = col()
         .key("permission")
         .gap(10.0)
         .padding(14.0)
@@ -1188,51 +1228,133 @@ fn permission_card(thread: &str, p: &PermissionRequest, dark: bool) -> El {
                 .center_y()
                 .child(icon(&icons::TOOL, 16.0).color(t.accent))
                 .child(
-                    text("Claude wants to run a tool")
-                        .font(ty::UI_STRONG)
-                        .color(t.text),
+                    text(if copilot {
+                        "Copilot wants to run a tool"
+                    } else {
+                        "Claude wants to run a tool"
+                    })
+                    .font(ty::UI_STRONG)
+                    .color(t.text),
                 ),
-        )
+        );
+    if let Some(i) = &p.context.intention {
+        card = card.child(text(i.clone()).font(ty::UI).color(t.text).wrap());
+    }
+    let shown = match (&p.detail, open) {
+        (Some(full), true) => full.clone(),
+        _ => p.summary.clone(),
+    };
+    let mut call = row()
+        .key("perm-call")
+        .gap(6.0)
+        .padding(8.0)
+        .px(10.0)
+        .radius(8.0)
+        .fill(t.raised)
         .child(
-            text(p.summary.clone())
+            text(shown)
                 .font(ty::MONO)
                 .color(t.text_secondary)
                 .wrap()
+                .shrink()
+                .min_w(0.0),
+        );
+    if p.detail.is_some() {
+        let id = p.id.clone();
+        call = call
+            .cursor(Cursor::Pointer)
+            .hover_fill(t.hover)
+            .role("button")
+            .label(if open {
+                "Hide the whole command"
+            } else {
+                "Show the whole command"
+            })
+            .on_press(move |s: &mut State| {
+                s.open_permission = if s.open_permission.as_deref() == Some(&id) {
+                    None
+                } else {
+                    Some(id.clone())
+                };
+            })
+            .child(
+                icon(
+                    if open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    14.0,
+                )
+                .color(t.text3),
+            );
+    }
+    card = card.child(call);
+    if let Some(r) = &p.context.reason {
+        card = card.child(text(r.clone()).font(ty::SMALL).color(t.text3).wrap());
+    }
+    if let Some(r) = &p.context.review {
+        let (glyph, tone, verdict) = if r.approve {
+            (&icons::CHECK, t.accent, "Assisted review: looks safe")
+        } else {
+            (
+                &icons::WARNING,
+                t.danger,
+                "Assisted review: needs your approval",
+            )
+        };
+        let mut body = col()
+            .gap(3.0)
+            .shrink()
+            .min_w(0.0)
+            .child(text(verdict).font(ty::UI_STRONG).color(tone))
+            .child(text(r.rationale.clone()).font(ty::UI).color(t.text).wrap());
+        if let Some(m) = &r.model {
+            body = body.child(text(m.clone()).font(ty::SMALL).color(t.text3));
+        }
+        card = card.child(
+            row()
+                .key("perm-review")
+                .gap(8.0)
                 .padding(8.0)
                 .px(10.0)
                 .radius(8.0)
-                .fill(t.raised),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .child(
-                    th::primary("Allow", Some(&icons::CHECK), "perm-allow", &t).on_press(
-                        move |s: &mut State| {
-                            s.send(ClientMsg::AnswerPermission {
-                                thread: a.clone(),
-                                req_id: ida.clone(),
-                                allow: true,
-                                updated_input: None,
-                                message: None,
-                            });
-                        },
-                    ),
-                )
-                .child(
-                    th::secondary("Deny", Some(&icons::CLOSE), "perm-deny", &t).on_press(
-                        move |s: &mut State| {
-                            s.send(ClientMsg::AnswerPermission {
-                                thread: d.clone(),
-                                req_id: idd.clone(),
-                                allow: false,
-                                updated_input: None,
-                                message: None,
-                            });
-                        },
-                    ),
+                .fill(tone.alpha(0.08))
+                .border(1.0, tone.alpha(0.35))
+                .child(icon(glyph, 15.0).color(tone))
+                .child(body),
+        );
+    }
+    card.child(
+        row()
+            .gap(8.0)
+            .child(
+                th::primary("Allow", Some(&icons::CHECK), "perm-allow", &t).on_press(
+                    move |s: &mut State| {
+                        s.send(ClientMsg::AnswerPermission {
+                            thread: a.clone(),
+                            req_id: ida.clone(),
+                            allow: true,
+                            updated_input: None,
+                            message: None,
+                        });
+                    },
                 ),
-        )
+            )
+            .child(
+                th::secondary("Deny", Some(&icons::CLOSE), "perm-deny", &t).on_press(
+                    move |s: &mut State| {
+                        s.send(ClientMsg::AnswerPermission {
+                            thread: d.clone(),
+                            req_id: idd.clone(),
+                            allow: false,
+                            updated_input: None,
+                            message: None,
+                        });
+                    },
+                ),
+            ),
+    )
 }
 
 /// One AskUserQuestion question as the tool sends it.

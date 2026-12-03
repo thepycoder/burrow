@@ -2807,14 +2807,28 @@ impl Daemon {
                 request_id,
                 tool,
                 input,
+                mut context,
                 ..
             } => {
+                use burrow_adapter::tool_summary::{full_tool_detail, summarize_tool_input};
+                if context.intention.is_none()
+                    && matches!(tool.as_str(), "Bash" | "bash" | "powershell")
+                {
+                    context.intention = input
+                        .get("description")
+                        .and_then(|d| d.as_str())
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_string);
+                }
                 let req = PermissionRequest {
                     id: request_id,
-                    summary: burrow_adapter::tool_summary::summarize_tool_input(&tool, &input),
+                    summary: summarize_tool_input(&tool, &input),
+                    detail: full_tool_detail(&tool, &input),
                     is_question: tool == "AskUserQuestion",
                     tool,
                     input,
+                    context,
                 };
                 self.update(id, |t| {
                     t.state = ThreadState::NeedsInput;

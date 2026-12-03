@@ -400,7 +400,13 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
             .children(f)
             .any(|c| c.anchor.is_some() && !c.archived)
     });
-    if !narrow && has_branches && s.new_root.is_none() {
+    // Not while a new session is composed or opening: the focus is still
+    // the previous thread until the daemon answers.
+    let new_session = s.new_root.is_some()
+        || s.opening
+            .as_ref()
+            .is_some_and(|o| matches!(o.retry, crate::Retry::NewRoot { .. }));
+    if !narrow && has_branches && !new_session {
         main = main.child(right::bar(s, cx, dark));
     }
     let mut root = el().key("root").w_full().h_full().child(main);
@@ -480,7 +486,7 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
                     )
                     .child(text(cwd.clone()).font(ty::SMALL).color(t.text3).truncate().shrink().min_w(0.0)),
             )
-            .child(
+            .children((!s.composer_max).then(|| {
                 col()
                     .grow(1.0)
                     .min_h(0.0)
@@ -506,9 +512,9 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
                             .wrap()
                             .max_w(460.0),
                     )
-                    .child(link("Cancel", "new-root-cancel", dark).on_press(|s: &mut State| s.cancel_new_root())),
-            )
-            .child(composer::composer(s, None, dark, narrow));
+                    .child(link("Cancel", "new-root-cancel", dark).on_press(|s: &mut State| s.cancel_new_root()))
+            }))
+            .child(composer::composer(s, cx, None, dark, narrow));
     }
     if let Some(o) = &s.opening {
         return c
@@ -573,9 +579,12 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
             .child(el().w(1.0).h_full().fill(t.separator));
     }
     panes = panes.child(conv::pane(s, cx, &focus, conv::PaneRole::Focused, dark));
-    takes_dropped_files(c)
-        .child(panes)
-        .child(composer::composer(s, Some(&focus), dark, narrow))
+    // Collapsed rather than dropped, so the conversation keeps its scroll.
+    if s.composer_max {
+        panes = panes.grow(0.0).h(0.0);
+    }
+    let composer = composer::composer(s, cx, Some(&focus), dark, narrow);
+    takes_dropped_files(c).child(panes).child(composer)
 }
 
 fn header_bar(dark: bool) -> El {

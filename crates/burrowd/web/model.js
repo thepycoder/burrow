@@ -140,7 +140,8 @@ export const S = {
 
   focus: null,
   /** A branch waiting for its first message: {parent, uuid, start, end,
-   * quote} for a passage, {parent, checkpoint: true} for a checkpoint. */
+   * quote} for a passage, {parent, checkpoint: true, at?} for a checkpoint
+   * (`at`: a reply ending the turn to branch after; none: the latest). */
   branch: null,
   /** A new session being written: its folder, and the options picked
    * (model/effort null: the Settings defaults). */
@@ -403,6 +404,26 @@ export function checkpoints(thread) {
     const v = out.get(after) || [];
     v.push(k);
     out.set(after, v);
+  }
+  return out;
+}
+
+/** The replies a checkpoint branch can start after: the last assistant
+ * text of each turn, except a turn still running (view::reply_fork_points). */
+export function replyForkPoints(thread) {
+  const tr = S.transcripts.get(thread);
+  const out = new Set();
+  if (!tr) return out;
+  const state = S.threads.get(thread)?.state;
+  const busy = state === "running" || state === "needs_input";
+  const lastTurn = tr.messages.at(-1)?.turn;
+  const seen = new Set();
+  for (let i = tr.messages.length - 1; i >= 0; i--) {
+    const m = tr.messages[i];
+    if (m.role !== "assistant" || m.kind !== "text" || m.unanchorable != null) continue;
+    if ((busy && m.turn === lastTurn) || seen.has(m.turn)) continue;
+    seen.add(m.turn);
+    out.add(m.uuid);
   }
   return out;
 }

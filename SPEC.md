@@ -209,6 +209,7 @@ Dark theme first. All text in conversations is rendered Markdown (code with synt
 - Runs of thinking and tool calls fold into one collapsible activity row per run ("Used 3 tools · …"), each step with its result.
 - The composer has attach, a model and effort picker (exact versions per family), Branch from here, Stop and Send.
 - Each thread (and the New session page) keeps its own draft: text, attachments and a pending branch typed but not sent stay with it when you switch to another thread, and come back when you return. Drafts live in the client, not the daemon.
+- A long prompt scrolls inside the input once it reaches 40% of the window height. Past that point, a Maximize button lets the composer fill the centre column. The conversation is collapsed, keeping its scroll position, and it is restored when the message is sent or the button is pressed again.
 - Links in messages open in the browser.
 
 ### 6.1 Layout (desktop)
@@ -239,8 +240,8 @@ Opening a child: **split** (parent left, child right of it) or **full screen**, 
 
 ### 6.2b Checkpoint branches (D13)
 
-1. **⑂ Branch from here** next to the composer starts a pending checkpoint branch of the current thread. The composer says so ("New branch from the end of this conversation — this thread stays as it is"); Cancel drops it.
-2. On send, the child forks at the end of the parent's latest turn. Its anchor records a text message of that turn and `checkpoint = 1`. If that turn is still running, the fork waits for it to end, as a passage fork does (§5.3). The first message is the question as typed: there is no quote.
+1. **⑂ Branch from here** next to the composer starts a pending checkpoint branch of the current thread. The composer says so ("New branch from the end of this conversation — this thread stays as it is"); Cancel drops it. A **⑂ icon** under the last reply of each finished turn does the same from the end of that turn, even after later turns ("New branch after “…” — this thread stays as it is").
+2. On send, the child forks at the end of the parent's latest turn (or the chosen turn). Its anchor records a text message of that turn and `checkpoint = 1`. If that turn is still running, the fork waits for it to end, as a passage fork does (§5.3). The first message is the question as typed: there is no quote.
 3. In the parent, a **branch-point row** after that turn shows one chip per checkpoint branch, in creation order. A chip shows the state or colour dot, the question, and the unread dot; clicking it opens the branch. Checkpoint branches also get right-bar cards (after the highlights of that turn), Active rows and tree entries, labelled "⑂ question".
 4. In the child, a pinned line ("⑂ Checkpoint branch — continues from the end of …") takes the place of the quote.
 5. Checkpoints never overlap passages, so highlights in the same turn are unaffected.

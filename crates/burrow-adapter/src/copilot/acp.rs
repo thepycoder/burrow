@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::events::{TEXT_BLOCK, THINKING_BLOCK, task_complete_summary};
 use crate::{AgentEvent, BlockKind, LiveSession, PermissionAnswer, Prompt, SessionControl};
+use burrow_protocol::{PermissionContext, PermissionReview};
 
 const STDERR_TAIL_LINES: usize = 30;
 /// Ids of live option changes (models, effort), as for the Claude adapter.
@@ -39,8 +40,11 @@ pub const MODE_AGENT: &str = "https://agentclientprotocol.com/protocol/session-m
 pub const MODE_PLAN: &str = "https://agentclientprotocol.com/protocol/session-modes#plan";
 pub const MODE_AUTOPILOT: &str = "https://agentclientprotocol.com/protocol/session-modes#autopilot";
 /// The runtime events Copilot sends besides ACP's own updates: a written
-/// `assistant.message` lets the daemon read the session file at once.
-const COPILOT_EVENTS: &[&str] = &["assistant.message"];
+/// `assistant.message` lets the daemon read the session file at once, and
+/// `permission.requested` (sent just before ACP's permission request)
+/// carries what ACP leaves out: the whole command, its intention and the
+/// Assisted review's verdict.
+const COPILOT_EVENTS: &[&str] = &["assistant.message", "permission.requested"];
 
 /// How the session is opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +128,11 @@ struct Shared {
     next_id: AtomicU64,
     pending: Mutex<HashMap<String, Pending>>,
     permissions: Mutex<HashMap<String, Permission>>,
+    /// The tool name and input of each running call, by `toolCallId`: a
+    /// permission request names only what it asks about (a path, a URL).
+    calls: Mutex<HashMap<String, (String, Value)>>,
+    /// The latest `permission.requested` event's data, by `toolCallId`.
+    asked: Mutex<HashMap<String, Value>>,
     /// The id of a `session/load` whose replayed updates are skipped.
     replaying: Mutex<Option<String>>,
     stream: Mutex<Stream>,
@@ -289,6 +298,8 @@ impl Shared {
                 error: result.err().map(|e| e.message),
             }),
             Pending::Prompt => {
+                self.calls.lock().unwrap().clear();
+                self.asked.lock().unwrap().clear();
                 self.end_stream();
                 self.emit(turn_complete(result));
             }
@@ -307,6 +318,18 @@ impl Shared {
             }
             "github.com/copilot/sessionEvent" => {
                 let sub = params.get("agentId").is_some_and(|a| !a.is_null());
+                let ty = params.get("type").and_then(Value::as_str);
+                if ty == Some("permission.requested") {
+                    let data = params.get("data").cloned().unwrap_or(Value::Null);
+                    let call = ["/permissionRequest/toolCallId", "/promptRequest/toolCallId"]
+                        .iter()
+                        .find_map(|p| data.pointer(p).and_then(Value::as_str))
+                        .map(str::to_string);
+                    if let Some(call) = call {
+                        self.asked.lock().unwrap().insert(call, data);
+                    }
+                    return;
+                }
                 if !sub && params.get("type").and_then(Value::as_str) == Some("assistant.message") {
                     // Written to events.jsonl: the daemon can read it.
                     self.emit(AgentEvent::MessageComplete {
@@ -344,6 +367,10 @@ impl Shared {
             "tool_call" => {
                 let id = str_of(u, "toolCallId");
                 let input = u.get("rawInput").cloned().unwrap_or(Value::Null);
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), (tool_name(u), input.clone()));
                 let mut st = self.stream.lock().unwrap();
                 self.close_block(&mut st);
                 if is_task_complete(u, &input) {
@@ -366,6 +393,8 @@ impl Shared {
                 let status = u.get("status").and_then(Value::as_str);
                 if matches!(status, Some("completed" | "failed")) {
                     let tool_use_id = str_of(u, "toolCallId");
+                    self.calls.lock().unwrap().remove(&tool_use_id);
+                    self.asked.lock().unwrap().remove(&tool_use_id);
                     let reply = self
                         .stream
                         .lock()
@@ -421,18 +450,52 @@ impl Shared {
                 options,
             },
         );
-        let mut input = call.get("rawInput").cloned().unwrap_or(Value::Null);
-        if !input.is_object() {
-            input = json!({ "title": call.get("title").cloned().unwrap_or(Value::Null) });
-        }
+        let tool_use_id = call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let asked = tool_use_id
+            .as_ref()
+            .and_then(|c| self.asked.lock().unwrap().remove(c));
+        let known = tool_use_id
+            .as_ref()
+            .and_then(|c| self.calls.lock().unwrap().get(c).cloned());
+        let mut context = asked.as_ref().map(permission_context).unwrap_or_default();
+        // The request's own tool is what it asks about (a shell command's
+        // path asks as `read`): show the call itself, and that as the reason.
+        let (tool, input) = match known.filter(|(_, i)| i.is_object()) {
+            Some((tool, input)) => {
+                if context.reason.is_none() && tool != tool_name(call) {
+                    context.reason = call
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                (tool, input)
+            }
+            None => {
+                let full = asked
+                    .as_ref()
+                    .and_then(|a| a.pointer("/permissionRequest/fullCommandText"))
+                    .and_then(Value::as_str);
+                match full {
+                    Some(c) => ("bash".to_string(), json!({ "command": c })),
+                    None => {
+                        let mut input = call.get("rawInput").cloned().unwrap_or(Value::Null);
+                        if !input.is_object() {
+                            input = json!({ "title": call.get("title").cloned().unwrap_or(Value::Null) });
+                        }
+                        (tool_name(call), input)
+                    }
+                }
+            }
+        };
         self.emit(AgentEvent::PermissionRequest {
             request_id,
-            tool: tool_name(call),
+            tool,
             input,
-            tool_use_id: call
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            tool_use_id,
+            context,
         });
     }
 
@@ -474,6 +537,36 @@ impl Shared {
                 Pending::Prompt => {}
             }
         }
+    }
+}
+
+/// What a `permission.requested` event says about the call: its
+/// intention, what exactly is asked, and the Assisted review's verdict.
+fn permission_context(data: &Value) -> PermissionContext {
+    let text = |p: &str| {
+        data.pointer(p)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let review = (text("/assistedApprovalAssessment/status").as_deref() == Some("completed"))
+        .then(|| {
+            let rationale = text("/assistedApprovalAssessment/rationale")
+                .or_else(|| text("/promptRequest/assistedApproval/reason"))?;
+            Some(PermissionReview {
+                approve: text("/assistedApprovalAssessment/recommendation").as_deref()
+                    == Some("approve"),
+                rationale,
+                model: text("/promptRequest/assistedApproval/model"),
+            })
+        })
+        .flatten();
+    PermissionContext {
+        intention: text("/permissionRequest/intention")
+            .or_else(|| text("/promptRequest/intention")),
+        reason: text("/promptRequest/_permissionPromptNotification/message"),
+        review,
     }
 }
 
@@ -764,6 +857,8 @@ pub async fn launch(plan: LaunchPlan) -> anyhow::Result<LiveSession> {
         next_id: AtomicU64::new(1),
         pending: Mutex::new(HashMap::new()),
         permissions: Mutex::new(HashMap::new()),
+        calls: Mutex::new(HashMap::new()),
+        asked: Mutex::new(HashMap::new()),
         replaying: Mutex::new(None),
         stream: Mutex::new(Stream::default()),
         accept_edits: AtomicBool::new(options.accept_edits),
@@ -950,6 +1045,8 @@ mod tests {
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             permissions: Mutex::new(HashMap::new()),
+            calls: Mutex::new(HashMap::new()),
+            asked: Mutex::new(HashMap::new()),
             replaying: Mutex::new(None),
             stream: Mutex::new(Stream::default()),
             accept_edits: AtomicBool::new(false),
@@ -1156,6 +1253,7 @@ mod tests {
             tool,
             input: inp,
             tool_use_id,
+            ..
         } = &evs[0]
         else {
             panic!("{evs:?}")
@@ -1218,6 +1316,72 @@ mod tests {
         );
         let reply: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
         assert_eq!(reply["error"]["code"], -32601);
+    }
+
+    /// Copilot asks about part of a shell command (a path, as `read`);
+    /// the request shows the command itself, with the `permission.requested`
+    /// event's intention, reason and Assisted review (shapes from 1.0.118).
+    #[test]
+    fn permission_requests_carry_the_call_and_its_review() {
+        let (s, mut ev, _input) = shared();
+        let cmd = "sudo rm -rf /opt/x && echo done";
+        s.on_line(&json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "t1", "title": cmd, "kind": "execute", "status": "pending",
+            "rawInput": {"command": cmd, "description": "Remove the test directory"}}}}).to_string());
+        s.on_line(&json!({"jsonrpc": "2.0", "method": "github.com/copilot/sessionEvent", "params": {
+            "sessionId": "S", "type": "permission.requested", "data": {
+                "permissionRequest": {"kind": "shell", "toolCallId": "t1", "fullCommandText": cmd,
+                    "intention": "Remove the test directory"},
+                "promptRequest": {"kind": "path", "toolCallId": "t1",
+                    "assistedApproval": {"recommendation": "requireApproval", "reason": "Recursive deletion.", "model": "gpt-6-luna"},
+                    "_permissionPromptNotification": {"message": "Path permission needed: /opt/x"}},
+                "assistedApprovalAssessment": {"status": "completed", "recommendation": "requireApproval",
+                    "rationale": "Recursive deletion may destroy data."}}}}).to_string());
+        drain(&mut ev);
+        s.on_line(&json!({"jsonrpc": "2.0", "id": 5, "method": "session/request_permission", "params": {
+            "sessionId": "S", "options": [],
+            "toolCall": {"toolCallId": "t1", "title": "Access paths outside trusted directories", "kind": "read",
+                "rawInput": {"path": "/opt/x"}}}}).to_string());
+        let evs = drain(&mut ev);
+        let AgentEvent::PermissionRequest {
+            tool,
+            input,
+            context,
+            ..
+        } = &evs[0]
+        else {
+            panic!("{evs:?}")
+        };
+        assert_eq!(tool, "bash");
+        assert_eq!(input["command"], cmd);
+        assert_eq!(
+            context,
+            &PermissionContext {
+                intention: Some("Remove the test directory".into()),
+                reason: Some("Path permission needed: /opt/x".into()),
+                review: Some(PermissionReview {
+                    approve: false,
+                    rationale: "Recursive deletion may destroy data.".into(),
+                    model: Some("gpt-6-luna".into()),
+                }),
+            }
+        );
+
+        // Without the event, the ACP title says what is asked.
+        s.on_line(
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "session/request_permission", "params": {
+            "sessionId": "S", "options": [],
+            "toolCall": {"toolCallId": "t1", "title": "Fetch URL", "kind": "fetch",
+                "rawInput": {"url": "http://x"}}}})
+            .to_string(),
+        );
+        let evs = drain(&mut ev);
+        let AgentEvent::PermissionRequest { tool, context, .. } = &evs[0] else {
+            panic!("{evs:?}")
+        };
+        assert_eq!(tool, "bash");
+        assert_eq!(context.reason.as_deref(), Some("Fetch URL"));
+        assert_eq!(context.review, None);
     }
 
     #[test]

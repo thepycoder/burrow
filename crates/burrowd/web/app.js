@@ -581,6 +581,12 @@ conv.el.addEventListener("click", (e) => {
     S.editing = [S.focus, edit.dataset.edit];
     return invalidate("conv");
   }
+  const fork = t.closest("[data-fork]");
+  if (fork) {
+    S.branch = { parent: S.focus, checkpoint: true, at: fork.dataset.fork };
+    composer.render();
+    return composer.focus();
+  }
   // A link opens; the rest of its highlight opens the branch.
   if (t.closest("a[href]")) return;
   const hit = t.closest("[data-child]");

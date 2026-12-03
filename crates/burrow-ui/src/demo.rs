@@ -110,9 +110,20 @@ pub fn threads() -> Vec<Thread> {
     needs.pending = Some(PermissionRequest {
         id: "perm-1".into(),
         tool: "Bash".into(),
-        input: serde_json::json!({"command": "grep -rn burrow_tree src"}),
+        input: serde_json::json!({"command": "grep -rn burrow_tree src\nrm -rf target/tmp"}),
         summary: "Bash: grep -rn burrow_tree src".into(),
+        detail: Some("grep -rn burrow_tree src\nrm -rf target/tmp".into()),
         is_question: false,
+        context: burrow_protocol::PermissionContext {
+            intention: Some("Find the tree tool's uses, then clear the scratch folder".into()),
+            reason: None,
+            review: Some(burrow_protocol::PermissionReview {
+                approve: false,
+                rationale: "Recursive removal goes beyond the read-only search that was asked for."
+                    .into(),
+                model: Some("gpt-6-luna".into()),
+            }),
+        },
     });
     let mut err = anchored(
         thread("c-error", Some("root"), ThreadState::Error, None, true),
