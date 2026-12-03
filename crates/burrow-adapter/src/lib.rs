@@ -100,6 +100,12 @@ pub enum AgentEvent {
         api_id: String,
         index: u32,
     },
+    /// A streamed block is not to be shown after all, and gets no record:
+    /// it was a Copilot subagent's.
+    BlockWithdrawn {
+        api_id: String,
+        index: u32,
+    },
     /// A completed record was emitted (and written to the session store).
     MessageComplete {
         uuid: Option<String>,

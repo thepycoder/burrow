@@ -45,6 +45,9 @@ pub const MODE_AUTOPILOT: &str = "https://agentclientprotocol.com/protocol/sessi
 /// carries what ACP leaves out: the whole command, its intention and the
 /// Assisted review's verdict.
 const COPILOT_EVENTS: &[&str] = &["assistant.message", "permission.requested"];
+/// The fewest non-blank characters a streamed block and a subagent's saved
+/// message must share for the block to count as the subagent's.
+const MATCH_MIN: usize = 16;
 
 /// How the session is opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +121,12 @@ struct Stream {
     /// `task_complete` calls: shown as the turn's reply (read from the
     /// session file), not as a running tool.
     task_completes: HashSet<String>,
+    /// The text each block streamed this turn, whitespace left out: a
+    /// subagent's saved message is matched against it (see
+    /// [`Shared::hide_subagent_blocks`]).
+    streamed: HashMap<(String, u32), String>,
+    /// Message ids found to be a subagent's: their chunks are not shown.
+    subagent_ids: HashSet<String>,
 }
 
 struct Shared {
@@ -209,6 +218,9 @@ impl Shared {
     /// A streamed chunk of block `index` of message `api_id`.
     fn chunk(&self, api_id: Option<&str>, index: u32, kind: BlockKind, text: String) {
         let mut st = self.stream.lock().unwrap();
+        if api_id.is_some_and(|a| st.subagent_ids.contains(a)) {
+            return;
+        }
         let api_id = match api_id {
             Some(a) => a.to_string(),
             None => match &st.open {
@@ -231,6 +243,10 @@ impl Shared {
             });
             st.open = Some((api_id.clone(), index));
         }
+        st.streamed
+            .entry((api_id.clone(), index))
+            .or_default()
+            .extend(text.chars().filter(|c| !c.is_whitespace()));
         drop(st);
         self.emit(match kind {
             BlockKind::Thinking => AgentEvent::ThinkingDelta {
@@ -249,6 +265,47 @@ impl Shared {
     fn end_stream(&self) {
         let mut st = self.stream.lock().unwrap();
         self.close_block(&mut st);
+        st.streamed.clear();
+    }
+
+    /// A subagent wrote a message (`data` of its `assistant.message`).
+    /// ACP streams subagents' text and reasoning like the main agent's,
+    /// under ids their saved messages don't carry, and the transcript hides
+    /// them: the blocks that streamed this message's text are withdrawn,
+    /// and later chunks under their ids (a subagent keeps its ids across
+    /// its messages) are not shown.
+    fn hide_subagent_blocks(&self, data: &Value) {
+        let squeeze = |k: &str| -> String {
+            data.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
+        let saved = [squeeze("reasoningText"), squeeze("content")];
+        let mut st = self.stream.lock().unwrap();
+        let theirs: Vec<(String, u32)> = st
+            .streamed
+            .iter()
+            .filter(|(_, s)| {
+                saved.iter().any(|t| {
+                    // Not on a few characters that any text could hold.
+                    let (s, t) = (s.as_str(), t.as_str());
+                    (t.len() >= MATCH_MIN && s.contains(t))
+                        || (s.len() >= MATCH_MIN && t.contains(s))
+                })
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (api_id, index) in theirs {
+            st.streamed.remove(&(api_id.clone(), index));
+            if st.open.as_ref() == Some(&(api_id.clone(), index)) {
+                st.open = None;
+            }
+            st.subagent_ids.insert(api_id.clone());
+            self.emit(AgentEvent::BlockWithdrawn { api_id, index });
+        }
     }
 
     fn on_line(&self, line: &str) {
@@ -330,7 +387,10 @@ impl Shared {
                     }
                     return;
                 }
-                if !sub && params.get("type").and_then(Value::as_str) == Some("assistant.message") {
+                if sub && ty == Some("assistant.message") {
+                    self.hide_subagent_blocks(params.get("data").unwrap_or(&Value::Null));
+                }
+                if !sub && ty == Some("assistant.message") {
                     // Written to events.jsonl: the daemon can read it.
                     self.emit(AgentEvent::MessageComplete {
                         uuid: None,
@@ -1211,6 +1271,43 @@ mod tests {
         // Without a summary it is an ordinary tool.
         s.on_line(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c8", "title": "task_complete", "rawInput": {}})));
         assert!(matches!(drain(&mut ev)[0], AgentEvent::ToolUse { .. }));
+    }
+
+    /// Background subagents' reasoning streams interleaved with the main
+    /// agent's, under ids no saved message carries. A subagent's saved
+    /// message withdraws the blocks that streamed it, and their later
+    /// chunks are not shown; the main agent's stay.
+    #[test]
+    fn a_subagents_streamed_blocks_are_withdrawn() {
+        let (s, mut ev, _input) = shared();
+        let thought = |id: &str, text: &str| {
+            update(
+                json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": text}, "messageId": id}),
+            )
+        };
+        s.on_line(&thought("SUB", "I'm checking whether the PLC "));
+        s.on_line(&thought("MAIN", "Waiting for the two subagents to finish."));
+        s.on_line(&thought("SUB", "verifies the PC connection."));
+        drain(&mut ev);
+        s.on_line(&json!({"jsonrpc": "2.0", "method": "github.com/copilot/sessionEvent", "params": {
+            "type": "assistant.message", "agentId": "ag1",
+            "data": {"messageId": "saved-1", "content": "", "reasoningText": "I'm checking whether the PLC verifies\nthe PC connection."},
+        }}).to_string());
+        assert_eq!(
+            drain(&mut ev),
+            vec![AgentEvent::BlockWithdrawn {
+                api_id: "SUB".into(),
+                index: THINKING_BLOCK,
+            }]
+        );
+        // The subagent's next message streams under the same id: hidden.
+        s.on_line(&thought("SUB", "Next I'll read the telegram handler."));
+        assert_eq!(drain(&mut ev), vec![]);
+        s.on_line(&thought("MAIN", " Still waiting."));
+        assert!(matches!(
+            &drain(&mut ev)[..],
+            [.., AgentEvent::ThinkingDelta { api_id, .. }] if api_id == "MAIN"
+        ));
     }
 
     #[test]

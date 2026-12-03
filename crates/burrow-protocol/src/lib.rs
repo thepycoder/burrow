@@ -1076,7 +1076,9 @@ pub enum ServerEvent {
     /// answer to `OpenThread`, or a resync's fresh copy), when blocks were
     /// streaming as it was read: those blocks with their text so far, which
     /// the `Delta`s after it continue. It replaces the thread's live blocks,
-    /// so a reply that streams across a reconnect is whole.
+    /// so a reply that streams across a reconnect is whole. Also sent, to
+    /// every client, when a block is withdrawn (a Copilot subagent's): then
+    /// `blocks` are those left.
     Streaming {
         thread: ThreadId,
         blocks: Vec<StreamingBlock>,

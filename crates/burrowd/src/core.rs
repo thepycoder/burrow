@@ -2841,6 +2841,27 @@ impl Daemon {
                 }
                 self.schedule_refresh(id);
             }
+            AgentEvent::BlockWithdrawn { api_id, index } => {
+                let live_id = proto::live_id(&api_id, index);
+                // Under the lock, as deltas (see `State::streaming`). The
+                // `Streaming` event replaces what clients hold of the
+                // thread's live blocks.
+                let mut st = self.0.st.lock().unwrap();
+                let blocks = match st.streaming.get_mut(id) {
+                    Some(blocks) => {
+                        blocks.retain(|b| b.live_id != live_id);
+                        blocks.clone()
+                    }
+                    None => Vec::new(),
+                };
+                if blocks.is_empty() {
+                    st.streaming.remove(id);
+                }
+                self.emit(ServerEvent::Streaming {
+                    thread: id.to_string(),
+                    blocks,
+                });
+            }
             AgentEvent::MessageComplete { .. } => self.schedule_refresh(id),
             AgentEvent::ToolUse { name, input, .. } => self.emit(ServerEvent::ToolEvent {
                 thread: id.to_string(),

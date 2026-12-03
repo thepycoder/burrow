@@ -622,7 +622,10 @@ impl Shared {
             input,
             tool_use_id: item_id,
             context: burrow_protocol::PermissionContext {
-                intention: reason.as_str().filter(|r| !r.is_empty()).map(str::to_string),
+                intention: reason
+                    .as_str()
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_string),
                 ..Default::default()
             },
         });
