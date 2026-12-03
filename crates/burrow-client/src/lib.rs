@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use burrow_protocol::{
     BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode, ImportableProject, Message,
-    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, settings,
+    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, UiIntent, settings,
 };
 
 /// Uuid prefix of a prompt shown before its record arrives
@@ -289,9 +289,17 @@ pub struct Model {
     pub connected: bool,
     /// Optional daemon capabilities from the Snapshot (`burrow_protocol::features`).
     pub features: Vec<String>,
+    /// UI intents the daemon routed to this window (`ServerEvent::Intent`),
+    /// oldest first; the UI takes them with [`Model::take_intents`].
+    pub intents: Vec<UiIntent>,
 }
 
 impl Model {
+    /// The intents received since the last call.
+    pub fn take_intents(&mut self) -> Vec<UiIntent> {
+        std::mem::take(&mut self.intents)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -581,6 +589,7 @@ impl Model {
                     });
                 }
             }
+            ServerEvent::Intent { intent } => self.intents.push(intent.clone()),
             ServerEvent::Importable { projects } => self.importable = Some(projects.clone()),
             ServerEvent::Settings { settings } => self.settings = settings.clone(),
             ServerEvent::Ack { req, thread } => {
@@ -612,6 +621,9 @@ impl Model {
                     req: *req,
                 });
             }
+            // The review window keeps its own state (burrow-ui's `review`).
+            #[allow(unreachable_patterns)]
+            _ => {}
         }
         cues
     }

@@ -272,6 +272,16 @@ async fn run() -> anyhow::Result<()> {
             let stt = dictation::from_env(file.dictation.as_ref());
             tracing::info!("dictation: {}", dictation::describe(&stt));
             cfg.dictation = stt.ok();
+            // A desktop daemon (with its tray icon) may open windows for
+            // intents no window takes (REVIEW-SPEC §7).
+            if tray && listen.port() != 0 {
+                let ip = if listen.ip().is_unspecified() {
+                    std::net::IpAddr::from([127, 0, 0, 1])
+                } else {
+                    listen.ip()
+                };
+                cfg.ui_addr = Some(SocketAddr::new(ip, listen.port()).to_string());
+            }
             let daemon = Daemon::start(cfg).await?;
             let status = daemon.check_backends().await;
             for p in &status.problems {

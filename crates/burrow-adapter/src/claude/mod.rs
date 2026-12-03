@@ -233,6 +233,15 @@ impl ClaudeAdapter {
         for d in &opts.add_dirs {
             a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
         }
+        // Path rules: `//` starts an absolute path. Deny rules hold in every
+        // permission mode, bypass included.
+        for d in &opts.deny_write {
+            let p = d.to_string_lossy();
+            let p = p.trim_end_matches('/');
+            for tool in ["Edit", "Write", "NotebookEdit"] {
+                a.extend(["--disallowedTools".into(), format!("{tool}(/{p}/**)")]);
+            }
+        }
         // Route permission prompts to us over stdio, except in modes that
         // never prompt (SPEC §5.2).
         let never_prompts = matches!(
@@ -526,12 +535,17 @@ mod tests {
             &RunOpts {
                 ultracode: true,
                 add_dirs: vec!["/data/uploads".into(), "/other".into()],
+                deny_write: vec!["/r/wt/".into()],
                 ..Default::default()
             },
         );
         let joined = args.join(" ");
         assert!(
             joined.contains(r#"--settings {"ultracode":true}"#),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--disallowedTools Edit(//r/wt/**) --disallowedTools Write(//r/wt/**)"),
             "{joined}"
         );
         assert!(

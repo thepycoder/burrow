@@ -4,7 +4,6 @@
 //! its menu also stops the daemon.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use ksni::TrayMethods;
@@ -18,35 +17,20 @@ struct BurrowTray {
 
 impl BurrowTray {
     /// Always a new window, never a raise of an open one (SPEC D16).
-    fn open_window(&self) {
+    /// `review`: a review window (`--review`, REVIEW-SPEC R4).
+    fn open_window(&self, review: bool) {
         // On Wayland a new window only takes focus with the activation token
         // of the click; KDE may deliver it just after the event.
         let token = ksni::current_xdg_activation_token().or_else(|| {
             std::thread::sleep(std::time::Duration::from_millis(1));
             ksni::current_xdg_activation_token()
         });
-        let mut cmd = std::process::Command::new(ui_bin());
-        cmd.arg("--addr").arg(&self.addr);
-        if let Some(t) = token {
-            cmd.env("XDG_ACTIVATION_TOKEN", t);
+        let mut args = vec!["--addr".to_string(), self.addr.clone()];
+        if review {
+            args.push("--review".into());
         }
-        match cmd.spawn() {
-            // Reaped on its own thread, so a closed window leaves no zombie.
-            Ok(mut child) => {
-                std::thread::spawn(move || child.wait());
-            }
-            Err(e) => tracing::warn!("tray: can't start burrow-ui: {e}"),
-        }
+        burrowd::launch::open_window(&args, token);
     }
-}
-
-/// burrow-ui next to this binary (where the installer puts both), else PATH.
-fn ui_bin() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join("burrow-ui")))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| "burrow-ui".into())
 }
 
 impl ksni::Tray for BurrowTray {
@@ -72,7 +56,7 @@ impl ksni::Tray for BurrowTray {
         }
     }
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.open_window();
+        self.open_window(false);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::{MenuItem, StandardItem};
@@ -80,7 +64,15 @@ impl ksni::Tray for BurrowTray {
             StandardItem {
                 label: "Open Burrow".into(),
                 icon_name: "window-new".into(),
-                activate: Box::new(|this: &mut Self| this.open_window()),
+                activate: Box::new(|this: &mut Self| this.open_window(false)),
+                ..Default::default()
+            }
+            .into(),
+            #[cfg(feature = "review")]
+            StandardItem {
+                label: "New review window".into(),
+                icon_name: "document-preview".into(),
+                activate: Box::new(|this: &mut Self| this.open_window(true)),
                 ..Default::default()
             }
             .into(),

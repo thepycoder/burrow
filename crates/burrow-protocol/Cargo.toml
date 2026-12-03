@@ -9,3 +9,7 @@ repository.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+# Burrow Review (docs/REVIEW-SPEC.md): the review window's messages.
+review = []

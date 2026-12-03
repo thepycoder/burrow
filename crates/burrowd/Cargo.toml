@@ -54,6 +54,12 @@ libc = "0.2"
 # The tray icon (`serve --tray`): StatusNotifierItem over D-Bus, pure Rust.
 ksni = "0.3"
 
+[features]
+default = ["review"]
+# Burrow Review (docs/REVIEW-SPEC.md, SPEC D18): the review window's daemon
+# side. Experimental; building without it leaves the rest of Burrow as is.
+review = ["burrow-protocol/review"]
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

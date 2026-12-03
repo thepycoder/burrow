@@ -41,7 +41,7 @@
 //!                     before waiting for the answers, in any order
 //!   [[thinking]]      emit a thinking block first
 //!   [[long]]          reply with long Markdown (paragraphs, list, code, table)
-//!   [[reply:TEXT]]    reply with exactly TEXT (to the end of the line)
+//!   [[reply:TEXT]]    reply with exactly TEXT (to the next `]]`; `\n` is a newline)
 //!   [[error]]         end the turn with an API error
 //!   [[crash]]         exit(3) in the middle of streaming
 //!   [[settings]]      reply with the process's current options and launch
@@ -90,6 +90,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--mcp-config",
     "--settings",
     "--add-dir",
+    "--disallowedTools",
 ];
 const BOOL_FLAGS: &[&str] = &[
     "-p",
@@ -981,7 +982,7 @@ impl Session {
         }
 
         let text = if let Some(t) = directive("reply") {
-            t
+            t.replace("\\n", "\n")
         } else if has("[[settings]]") {
             self.settings_line()
         } else if has("[[long]]") {

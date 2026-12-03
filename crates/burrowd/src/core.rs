@@ -23,8 +23,8 @@ use burrow_adapter::{
 use burrow_protocol::{
     self as proto, Anchor, BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode,
     ImportableProject, ImportableSession, Message, MessageKind, PermissionRequest, QueuedMessage,
-    Role, ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, backends, palette,
-    settings,
+    Role, ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, UiIntent,
+    WindowKind, backends, palette, settings,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -65,6 +65,10 @@ pub struct DaemonConfig {
     /// (`dictation::from_env`); nothing else reads the environment, so tests
     /// never pick up a developer's API keys.
     pub dictation: Option<dictation::Provider>,
+    /// The address a `burrow-ui` started by the daemon connects to (an
+    /// intent no window can take opens one, REVIEW-SPEC §7). `None`: the
+    /// daemon never starts windows (tests, remote hosts).
+    pub ui_addr: Option<String>,
 }
 
 impl DaemonConfig {
@@ -79,6 +83,7 @@ impl DaemonConfig {
             mirror_sessions: true,
             reap_interval: Duration::from_secs(15),
             dictation: None,
+            ui_addr: None,
         }
     }
 }
@@ -91,7 +96,7 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -109,7 +114,7 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 /// Options of a new session. A missing model or effort falls back to the
 /// settings; an empty one is Claude Code's own default.
@@ -121,6 +126,39 @@ pub struct NewOptions {
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
     pub ultracode: bool,
+    /// Limits for every thread of the new tree (see [`Sandbox`]).
+    pub sandbox: Option<Sandbox>,
+}
+
+/// What a tree's agents may write, beyond their permission mode: a review
+/// tree may not edit the reviewed code but may write in its scratch dir
+/// (REVIEW-SPEC R6). Kept in memory by tree id; whoever sets one sets it
+/// again after a restart ([`Daemon::set_sandbox`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sandbox {
+    /// Edits under these are denied where the backend can express it.
+    pub deny_write: Vec<PathBuf>,
+    /// Readable (and, under the agent's mode, writable) without asking.
+    pub add_dirs: Vec<PathBuf>,
+}
+
+/// A window that said what it is ([`ClientMsg::WindowFocused`]).
+struct Window {
+    conn: u64,
+    kind: WindowKind,
+    review: Option<String>,
+    /// Larger: focused more recently.
+    focused: u64,
+    tx: mpsc::UnboundedSender<ServerEvent>,
+}
+
+#[derive(Default)]
+struct Windows {
+    list: Vec<Window>,
+    clock: u64,
+    /// Intents that no window could take; the next window of their kind to
+    /// say what it is gets them (the daemon opened one for them).
+    pending: Vec<UiIntent>,
 }
 
 struct Live {
@@ -436,12 +474,34 @@ fn watched_changes(projects: &Path, ev: notify::Event) -> Vec<Option<PathBuf>> {
 /// (see [`Subscriptions::wants`]). Dropping it closes them all.
 pub struct Subscriptions {
     daemon: Daemon,
+    /// Numbers connections, for routing intents to one window.
+    conn: u64,
+    /// This connection's own channel (intents go there).
+    direct: Option<mpsc::UnboundedSender<ServerEvent>>,
+    /// Reviews this connection has open: it gets their updates.
+    #[cfg_attr(not(feature = "review"), allow(dead_code))]
+    reviews: HashSet<String>,
     /// Each open thread → the bus position of the transcript the connection
     /// was sent. Transcript events from before it are already in that copy.
     open: HashMap<ThreadId, u64>,
 }
 
 impl Subscriptions {
+    /// Where events meant for this connection alone go: intents routed to
+    /// its window.
+    pub fn set_direct(&mut self, tx: mpsc::UnboundedSender<ServerEvent>) {
+        self.direct = Some(tx);
+    }
+
+    /// Follow a review's updates (or stop).
+    #[cfg(feature = "review")]
+    pub fn open_review(&mut self, id: &str, open: bool) {
+        if open {
+            self.reviews.insert(id.to_string());
+        } else {
+            self.reviews.remove(id);
+        }
+    }
     /// Opens `id` (again, if it is open: a fresh copy) and returns its
     /// `Transcript`, and the blocks streaming then (`Streaming`), if any.
     /// Events this connection gets from the bus build on them from
@@ -494,6 +554,10 @@ impl Subscriptions {
     /// events only for threads it has open, and only those that build on
     /// the copy it was sent.
     pub fn wants(&self, m: &ServerMsg) -> bool {
+        #[cfg(feature = "review")]
+        if let ServerEvent::Review(r) = &m.event {
+            return r.review_id().is_none_or(|id| self.reviews.contains(id));
+        }
         match transcript_thread(&m.event) {
             None => true,
             Some(t) => self.open.get(t).is_some_and(|&since| m.seq >= since),
@@ -503,6 +567,13 @@ impl Subscriptions {
 
 impl Drop for Subscriptions {
     fn drop(&mut self) {
+        self.daemon
+            .0
+            .windows
+            .lock()
+            .unwrap()
+            .list
+            .retain(|w| w.conn != self.conn);
         for id in self.open.keys() {
             self.daemon.release_view(id);
         }
@@ -533,10 +604,32 @@ struct Inner {
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
     /// Transcript images recently sent to clients.
     images: Mutex<ImageCache>,
+    /// Called with the thread whenever a turn ends (see
+    /// [`Daemon::on_turn_end`]).
+    turn_hooks: Mutex<Vec<TurnHook>>,
+    /// By tree id (see [`Sandbox`]).
+    sandboxes: Mutex<HashMap<ThreadId, Sandbox>>,
+    windows: Mutex<Windows>,
+    next_conn: AtomicU64,
+    /// Burrow Review (docs/REVIEW-SPEC.md).
+    #[cfg(feature = "review")]
+    review: std::sync::OnceLock<Arc<crate::review::Reviews>>,
 }
 
 #[derive(Clone)]
 pub struct Daemon(Arc<Inner>);
+
+type TurnHook = Box<dyn Fn(&str) + Send + Sync>;
+
+/// A [`Daemon`] that doesn't keep it alive (for its own background tasks).
+#[derive(Clone)]
+pub struct WeakDaemon(std::sync::Weak<Inner>);
+
+impl WeakDaemon {
+    pub fn upgrade(&self) -> Option<Daemon> {
+        self.0.upgrade().map(Daemon)
+    }
+}
 
 /// Least time between two task progress updates of a thread sent to
 /// clients (a workflow's agents report every tool call); starts and ends
@@ -791,7 +884,20 @@ impl Daemon {
             problems: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
             images: Mutex::new(ImageCache::default()),
+            turn_hooks: Mutex::new(Vec::new()),
+            sandboxes: Mutex::new(HashMap::new()),
+            windows: Mutex::new(Windows::default()),
+            next_conn: AtomicU64::new(1),
+            #[cfg(feature = "review")]
+            review: std::sync::OnceLock::new(),
         }));
+        #[cfg(feature = "review")]
+        match crate::review::Reviews::start(&d) {
+            Ok(r) => {
+                let _ = d.0.review.set(r);
+            }
+            Err(e) => tracing::warn!("Burrow Review is off: {e:#}"),
+        }
         // Fill in derived fields (question, last answer) from the transcripts.
         // Mirrored roots need neither, and parsing hundreds of them would
         // make startup slow: the mirror sync keeps their metadata.
@@ -959,6 +1065,9 @@ impl Daemon {
     pub fn subscriptions(&self) -> Subscriptions {
         Subscriptions {
             daemon: self.clone(),
+            conn: self.0.next_conn.fetch_add(1, Ordering::Relaxed),
+            direct: None,
+            reviews: HashSet::new(),
             open: HashMap::new(),
         }
     }
@@ -966,6 +1075,11 @@ impl Daemon {
     /// Sends an event to every connection. Events report changes already
     /// made to the state a Snapshot holds (see [`Self::bus_position`]).
     fn emit(&self, event: ServerEvent) {
+        if let ServerEvent::TurnComplete { thread, .. } = &event {
+            for hook in self.0.turn_hooks.lock().unwrap().iter() {
+                hook(thread);
+            }
+        }
         let msg = ServerMsg {
             seq: self.0.seq.fetch_add(1, Ordering::Release),
             event,
@@ -1046,6 +1160,10 @@ impl Daemon {
         }
         if self.has_backend(backends::CODEX) {
             features.push(proto::features::CODEX.to_string());
+        }
+        #[cfg(feature = "review")]
+        if self.0.review.get().is_some() {
+            features.push(proto::features::REVIEW.to_string());
         }
         features
     }
@@ -1179,6 +1297,159 @@ impl Daemon {
         Ok(())
     }
 
+    // ------------------------------------------------------------ extensions
+
+    /// Calls `hook` with the thread each time a turn ends (as clients hear
+    /// `TurnComplete`). It runs under the daemon's locks: it must return at
+    /// once (spawn any work).
+    pub fn on_turn_end(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        self.0.turn_hooks.lock().unwrap().push(Box::new(hook));
+    }
+
+    pub fn downgrade(&self) -> WeakDaemon {
+        WeakDaemon(Arc::downgrade(&self.0))
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.0.cfg.data_dir
+    }
+
+    /// Burrow Review's daemon side, when it started.
+    #[cfg(feature = "review")]
+    pub fn reviews(&self) -> Option<Arc<crate::review::Reviews>> {
+        self.0.review.get().cloned()
+    }
+
+    /// Sets the limits of tree `tree_id`'s agents, for processes started
+    /// from now on.
+    pub fn set_sandbox(&self, tree_id: &str, sandbox: Sandbox) {
+        self.0
+            .sandboxes
+            .lock()
+            .unwrap()
+            .insert(tree_id.to_string(), sandbox);
+    }
+
+    pub fn sandbox(&self, tree_id: &str) -> Option<Sandbox> {
+        self.0.sandboxes.lock().unwrap().get(tree_id).cloned()
+    }
+
+    /// Thread `id`'s transcript as clients see it (a branch: from its fork
+    /// point on).
+    pub async fn transcript(&self, id: &str) -> ApiResult<Vec<Message>> {
+        let t = self
+            .thread(id)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        Ok(self.read_view(&t).await?)
+    }
+
+    /// Renames a thread.
+    pub fn set_title(&self, id: &str, title: &str) -> ApiResult<()> {
+        self.update(id, |t| t.title = Some(title.to_string()))
+            .map(|_| ())
+            .ok_or_else(|| ApiError::not_found("thread"))
+    }
+
+    /// Sends an event to every connection that [`Subscriptions::wants`] it.
+    pub fn broadcast(&self, event: ServerEvent) {
+        self.emit(event);
+    }
+
+    /// A connection's window says what it is, or got the focus.
+    fn window_focused(
+        &self,
+        subs: &Subscriptions,
+        kind: WindowKind,
+        review: Option<String>,
+        focused: bool,
+    ) {
+        let Some(tx) = subs.direct.clone() else {
+            return;
+        };
+        let pending = {
+            let mut w = self.0.windows.lock().unwrap();
+            w.clock += 1;
+            let clock = w.clock;
+            match w.list.iter_mut().find(|x| x.conn == subs.conn) {
+                Some(x) => {
+                    x.kind = kind;
+                    x.review = review;
+                    if focused {
+                        x.focused = clock;
+                    }
+                }
+                None => w.list.push(Window {
+                    conn: subs.conn,
+                    kind,
+                    review,
+                    // A new window is the one the user just opened.
+                    focused: clock,
+                    tx: tx.clone(),
+                }),
+            }
+            let (mine, rest): (Vec<UiIntent>, Vec<UiIntent>) =
+                w.pending.drain(..).partition(|i| i.window() == kind);
+            w.pending = rest;
+            mine
+        };
+        for intent in pending {
+            let _ = tx.send(ServerEvent::Intent { intent });
+        }
+    }
+
+    /// Sends `intent` to the most recently focused window that handles it
+    /// (a `Reveal`: preferably one showing a review of that repo). When
+    /// there is none, opens one if the daemon may, and keeps the intent for
+    /// it (REVIEW-SPEC §7).
+    pub fn route_intent(&self, intent: UiIntent) {
+        let kind = intent.window();
+        let matches_repo = |review: Option<&str>| -> bool {
+            #[cfg(feature = "review")]
+            if let (UiIntent::Reveal { repo, .. }, Some(r), Some(id)) =
+                (&intent, self.0.review.get(), review)
+            {
+                return r.matches_repo(id, repo);
+            }
+            let _ = review;
+            false
+        };
+        let sent = {
+            let mut w = self.0.windows.lock().unwrap();
+            w.list.retain(|x| !x.tx.is_closed());
+            let best = w
+                .list
+                .iter()
+                .filter(|x| x.kind == kind)
+                .max_by_key(|x| (matches_repo(x.review.as_deref()), x.focused));
+            match best {
+                Some(x) => {
+                    x.tx.send(ServerEvent::Intent {
+                        intent: intent.clone(),
+                    })
+                    .is_ok()
+                }
+                None => {
+                    if self.0.cfg.ui_addr.is_some() {
+                        w.pending.push(intent.clone());
+                        // Only the latest few matter.
+                        let n = w.pending.len();
+                        if n > 8 {
+                            w.pending.drain(..n - 8);
+                        }
+                    }
+                    false
+                }
+            }
+        };
+        if !sent && let Some(addr) = &self.0.cfg.ui_addr {
+            let mut args = vec!["--addr".to_string(), addr.clone()];
+            if let UiIntent::Reveal { repo, .. } = &intent {
+                args.extend(["--review".to_string(), repo.clone()]);
+            }
+            crate::launch::open_window(&args, None);
+        }
+    }
+
     // ------------------------------------------------------------ requests
 
     /// Handles one client request from the connection whose open threads
@@ -1214,6 +1485,7 @@ impl Daemon {
                         effort,
                         permission_mode,
                         ultracode,
+                        sandbox: None,
                     },
                 )
                 .await
@@ -1351,6 +1623,23 @@ impl Daemon {
                 .import(&backend, &session_id)
                 .await
                 .map(|id| vec![ack(Some(id))]),
+            ClientMsg::Intent { intent } => {
+                self.route_intent(intent);
+                Ok(vec![ack(None)])
+            }
+            ClientMsg::WindowFocused {
+                kind,
+                review,
+                focused,
+            } => {
+                self.window_focused(subs, kind, review, focused);
+                Ok(vec![ack(None)])
+            }
+            #[cfg(feature = "review")]
+            ClientMsg::Review(m) => match self.0.review.get().cloned() {
+                Some(r) => r.handle(self, m, req, subs).await,
+                None => Err(ApiError::new(ErrorCode::Backend, "Burrow Review is off")),
+            },
             ClientMsg::GetSettings => Ok(vec![ServerEvent::Settings {
                 settings: self.settings(),
             }]),
@@ -1517,6 +1806,7 @@ impl Daemon {
             effort,
             permission_mode,
             ultracode,
+            sandbox,
         } = opts;
         let backend = match backend.filter(|b| !b.is_empty()) {
             Some(b) if backends::ALL.contains(&b.as_str()) => b,
@@ -1585,6 +1875,9 @@ impl Daemon {
             tasks: Vec::new(),
         };
         let session_id = Some(t.session_id.clone()).filter(|s| !s.is_empty());
+        if let Some(sb) = sandbox {
+            self.set_sandbox(&id, sb);
+        }
         self.insert_thread(t)?;
         if let Err(e) = self.spawn(&id, Launch::New, session_id).await {
             self.fail(&id, format!("{e:#}"));
@@ -2452,6 +2745,9 @@ impl Daemon {
         session_id: Option<String>,
     ) -> anyhow::Result<()> {
         let t = self.thread(id).context("thread vanished")?;
+        let sandbox = self.sandbox(&t.tree_id).unwrap_or_default();
+        let mut add_dirs = vec![self.0.uploads.clone()];
+        add_dirs.extend(sandbox.add_dirs);
         let opts = RunOpts {
             model: t.model.clone(),
             effort: t.effort.clone(),
@@ -2460,7 +2756,8 @@ impl Daemon {
             no_persist: false,
             session_id,
             ultracode: t.ultracode,
-            add_dirs: vec![self.0.uploads.clone()],
+            add_dirs,
+            deny_write: sandbox.deny_write,
         };
         let live = self
             .agent(&t.backend)?
@@ -4070,6 +4367,7 @@ impl Daemon {
             // A short summary, without tools: no multi-agent workflow.
             ultracode: false,
             add_dirs: vec![],
+            deny_write: vec![],
         };
         let launch = Launch::Fork {
             parent_session_id: child.session_id.clone(),

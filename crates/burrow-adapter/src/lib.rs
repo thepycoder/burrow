@@ -48,6 +48,10 @@ pub struct RunOpts {
     /// Directories Claude may read without asking (`--add-dir`), such as the
     /// daemon's uploads folder.
     pub add_dirs: Vec<PathBuf>,
+    /// Directories the agent must not edit (a reviewed worktree): deny
+    /// rules where the backend can express them (Claude Code's
+    /// `--disallowedTools` path rules); other backends ignore it.
+    pub deny_write: Vec<PathBuf>,
 }
 
 /// How to launch a live session.

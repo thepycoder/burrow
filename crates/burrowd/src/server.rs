@@ -402,6 +402,7 @@ async fn connection(
     // Answers to slow requests (dictation, uploads), which run off this loop
     // so events keep flowing meanwhile.
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<ServerEvent>();
+    conn.subs.set_direct(direct_tx.clone());
     let snapshot = Cow::Owned(conn.daemon.snapshot());
     if conn.out.feed(snapshot).await.is_err() || conn.out.flush().await.is_err() {
         return;
@@ -466,6 +467,12 @@ async fn connection(
 /// upload): handled in their own task, answered through the connection's
 /// direct channel.
 fn is_slow(msg: &ClientMsg) -> bool {
+    #[cfg(feature = "review")]
+    if let ClientMsg::Review(r) = msg {
+        // Git and file reads; opening one changes the connection's
+        // subscriptions, so it runs in line.
+        return crate::review::is_slow(r);
+    }
     matches!(msg, ClientMsg::Transcribe { .. } | ClientMsg::Upload { .. })
 }
 

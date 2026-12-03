@@ -32,6 +32,8 @@
 
 pub mod palette;
 pub mod remote;
+#[cfg(feature = "review")]
+pub mod review;
 pub mod tasks;
 
 pub use tasks::{AgentState, BackgroundTask, TaskAgent, TaskKind, TaskPhase, TaskStatus};
@@ -481,6 +483,8 @@ pub mod features {
     //! Optional capabilities the daemon lists in `Snapshot::features`.
     /// Speech to text is configured: offer a dictation button.
     pub const DICTATION: &str = "dictation";
+    /// The daemon was built with Burrow Review (`review` cargo feature).
+    pub const REVIEW: &str = "review";
     /// The daemon accepts `Upload`.
     pub const UPLOAD: &str = "upload";
     /// Claude Code isn't installed where the daemon runs, and another
@@ -779,6 +783,46 @@ pub fn strip_fork_prompt<'a>(text: &'a str, quote: &str) -> Option<&'a str> {
     text.strip_prefix(head.as_str())
 }
 
+// ---------------------------------------------------------------- UI intents
+
+fn yes() -> bool {
+    true
+}
+
+/// What a window is, for routing [`UiIntent`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowKind {
+    Chat,
+    Review,
+}
+
+/// Generic requests one window makes of another (REVIEW-SPEC §7, R11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UiIntent {
+    /// A chat window opens this thread.
+    FocusThread { thread: ThreadId },
+    /// A review window on `repo` (a repo or worktree path on the daemon's
+    /// machine) shows `path` (relative to `repo`, or absolute), at `line`.
+    Reveal {
+        repo: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+    },
+}
+
+impl UiIntent {
+    /// The kind of window that handles it.
+    pub fn window(&self) -> WindowKind {
+        match self {
+            UiIntent::FocusThread { .. } => WindowKind::Chat,
+            UiIntent::Reveal { .. } => WindowKind::Review,
+        }
+    }
+}
+
 // ---------------------------------------------------------------- client → daemon
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1022,6 +1066,25 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_px: Option<u32>,
     },
+    /// Asks the daemon to pass a UI intent to the right window (SPEC D18,
+    /// REVIEW-SPEC §7): it is broadcast as [`ServerEvent::Intent`] to the
+    /// most recently focused window of the kind that handles it.
+    Intent {
+        intent: UiIntent,
+    },
+    /// This connection's window got the focus (or says what it is, on
+    /// connect with `focused: false`). The daemon routes intents with it.
+    WindowFocused {
+        kind: WindowKind,
+        /// Review windows: the review on screen.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<String>,
+        #[serde(default = "yes")]
+        focused: bool,
+    },
+    /// A review window's request (docs/REVIEW-SPEC.md).
+    #[cfg(feature = "review")]
+    Review(review::ReviewClientMsg),
 }
 
 /// Largest recording [`ClientMsg::Transcribe`] accepts, in bytes (decoded).
@@ -1157,6 +1220,13 @@ pub enum ServerEvent {
         media_type: String,
         data: String,
     },
+    /// A UI intent for this window (see [`ClientMsg::Intent`]).
+    Intent {
+        intent: UiIntent,
+    },
+    /// Review window updates and answers (docs/REVIEW-SPEC.md).
+    #[cfg(feature = "review")]
+    Review(review::ReviewServerMsg),
     /// Answer to a request that carried `req`. `thread` is set for requests
     /// that create one (NewSession, Fork, Import).
     Ack {
