@@ -364,6 +364,10 @@ pub fn offered_backends(m: &Model) -> Vec<&'static str> {
     if m.has_feature(features::CODEX) {
         out.push(backends::CODEX);
     }
+    // Not installed there (a remote host, say): the others only.
+    if m.has_feature(features::NO_CLAUDE) && out.len() > 1 {
+        out.remove(0);
+    }
     out
 }
 
@@ -376,14 +380,16 @@ pub fn next_backend(m: &Model, current: &str) -> &'static str {
 }
 
 /// The backend a new session gets: the `default_backend` setting, when the
-/// daemon offers it.
+/// daemon offers it, else the first it offers.
 pub fn default_backend(m: &Model) -> &'static str {
     use burrow_protocol::{backends, settings};
     let want = m.setting(settings::DEFAULT_BACKEND);
-    offered_backends(m)
-        .into_iter()
+    let offered = offered_backends(m);
+    offered
+        .iter()
+        .copied()
         .find(|b| *b == want)
-        .unwrap_or(backends::CLAUDE)
+        .unwrap_or(offered.first().copied().unwrap_or(backends::CLAUDE))
 }
 
 /// "Opus 5.5", "Opus (latest)" for the bare alias, "Default model" for none.
@@ -1472,6 +1478,14 @@ mod tests {
             .retain(|f| f != burrow_protocol::features::COPILOT);
         assert_eq!(next_backend(&m, "claude"), "codex");
         assert_eq!(next_backend(&m, "copilot"), "claude");
+        // A host without Claude Code: only what it has, the setting aside.
+        m.features.push(burrow_protocol::features::NO_CLAUDE.into());
+        m.settings.clear();
+        assert_eq!(offered_backends(&m), ["codex"]);
+        assert_eq!(default_backend(&m), "codex");
+        // ...but never nothing.
+        m.features.retain(|f| f != burrow_protocol::features::CODEX);
+        assert_eq!(offered_backends(&m), ["claude"]);
         for (f, alias) in MODEL_FAMILIES {
             assert!(MODELS.iter().any(|m| m.family == *f));
             assert_eq!(model_label(Some(alias)), format!("{f} (latest)"));

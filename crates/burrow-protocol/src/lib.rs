@@ -478,6 +478,10 @@ pub mod features {
     pub const DICTATION: &str = "dictation";
     /// The daemon accepts `Upload`.
     pub const UPLOAD: &str = "upload";
+    /// Claude Code isn't installed where the daemon runs, and another
+    /// backend is: don't offer it for new sessions. (A negative, so older
+    /// daemons, which don't send it, keep Claude Code offered.)
+    pub const NO_CLAUDE: &str = "no_claude";
     /// GitHub Copilot is available as a backend: offer the choice.
     pub const COPILOT: &str = "copilot";
     /// OpenAI Codex is available as a backend: offer the choice.

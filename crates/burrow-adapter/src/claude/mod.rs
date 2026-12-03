@@ -373,10 +373,15 @@ impl AgentAdapter for ClaudeAdapter {
                     ));
                 }
             }
-            _ => st.problems.push(format!(
-                "could not run `{} --version`; install Claude Code or set BURROW_CLAUDE_BIN",
-                self.cfg.bin.display()
-            )),
+            _ => {
+                // Not installed (or not runnable): its help and sign-in
+                // can't say more, and every flag would read as missing.
+                st.problems.push(format!(
+                    "could not run `{} --version`; install Claude Code or set BURROW_CLAUDE_BIN",
+                    self.cfg.bin.display()
+                ));
+                return st;
+            }
         }
         if let Some((_, help)) = self.run_capture(&["--help"]).await {
             st.missing_flags = REQUIRED_FLAGS

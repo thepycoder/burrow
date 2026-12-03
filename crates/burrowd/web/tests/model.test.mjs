@@ -143,6 +143,12 @@ test("Codex is a third agent: pill order, defaults, labels and modes (view::offe
   snapshot(["codex"]);
   assert.equal(m.nextBackend("claude"), "codex");
   assert.equal(m.nextBackend("copilot"), "claude");
+  // A host without Claude Code offers only what it has, never nothing.
+  snapshot(["no_claude", "codex"]);
+  assert.deepEqual(m.offeredBackends(), ["codex"]);
+  assert.equal(m.defaultBackend(), "codex");
+  snapshot(["no_claude"]);
+  assert.deepEqual(m.offeredBackends(), ["claude"]);
   assert.equal(m.backendLabel("codex"), "Codex");
   assert.equal(m.backendShortLabel("codex"), "Codex");
   assert.equal(m.backendShortLabel("claude"), "Claude");

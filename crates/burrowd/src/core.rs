@@ -869,6 +869,24 @@ impl Daemon {
         }
     }
 
+    /// Whether new sessions may start on `backend`: [`Self::has_backend`],
+    /// and for Claude Code (always there for the threads it has), its CLI
+    /// installed too.
+    fn offers(&self, backend: &str) -> bool {
+        match backend {
+            backends::CLAUDE => burrow_adapter::installed(&self.0.adapter.cfg.bin),
+            b => self.has_backend(b),
+        }
+    }
+
+    /// The backends new sessions may start on, Claude Code first.
+    fn offered(&self) -> Vec<&'static str> {
+        [backends::CLAUDE, backends::COPILOT, backends::CODEX]
+            .into_iter()
+            .filter(|b| self.offers(b))
+            .collect()
+    }
+
     /// The adapter that runs threads of `backend`.
     fn agent(&self, backend: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
         match backend {
@@ -886,32 +904,39 @@ impl Daemon {
     }
 
     /// The backend new sessions get unless they ask for one.
+    ///
+    /// The `default_backend` setting when it's offered, else the first that
+    /// is (Claude Code unless it isn't installed here), else Claude Code.
     fn default_backend(&self) -> String {
-        match self.setting(settings::DEFAULT_BACKEND).as_str() {
-            b @ (backends::COPILOT | backends::CODEX) if self.has_backend(b) => b.into(),
-            _ => backends::CLAUDE.into(),
-        }
+        let want = self.setting(settings::DEFAULT_BACKEND);
+        let offered = self.offered();
+        offered
+            .iter()
+            .find(|b| **b == want)
+            .or(offered.first())
+            .copied()
+            .unwrap_or(backends::CLAUDE)
+            .into()
     }
 
     /// Checks the default backend's installation (version, sign-in) and
     /// keeps its problems for clients that connect (see [`Self::problems`]).
     ///
     /// The other backends that are installed are checked too, and their
-    /// problems kept with the default's (one that isn't installed is simply
-    /// not offered, see [`Self::has_backend`]). The status returned is the
-    /// default backend's, with every problem.
+    /// problems kept with the default's. One that isn't installed is simply
+    /// not offered (see [`Self::offers`]), and not a problem unless none is:
+    /// then the default's check says what's missing. The status returned is
+    /// the default backend's, with every problem.
     pub async fn check_backends(&self) -> burrow_adapter::BackendStatus {
         let default = self.default_backend();
         let mut st = match self.agent(&default) {
             Ok(a) => a.check().await,
             Err(_) => self.0.adapter.check().await,
         };
-        let others = [backends::CLAUDE, backends::COPILOT, backends::CODEX]
+        let others = self
+            .offered()
             .into_iter()
-            .filter(|b| *b != default && self.has_backend(b))
-            .filter(|b| {
-                *b != backends::CLAUDE || burrow_adapter::installed(&self.0.adapter.cfg.bin)
-            })
+            .filter(|b| *b != default)
             .filter_map(|b| self.agent(b).ok());
         for a in others {
             st.problems.extend(a.check().await.problems);
@@ -1009,6 +1034,9 @@ impl Daemon {
         }
         if self.has_backend(backends::COPILOT) {
             features.push(proto::features::COPILOT.to_string());
+        }
+        if !self.offers(backends::CLAUDE) && !self.offered().is_empty() {
+            features.push(proto::features::NO_CLAUDE.to_string());
         }
         if self.has_backend(backends::CODEX) {
             features.push(proto::features::CODEX.to_string());

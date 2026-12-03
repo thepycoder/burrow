@@ -659,12 +659,12 @@ export function modelLabel(id) {
 }
 
 /** The agents new sessions can run on, in the order the composer's pill
- * cycles through them (view::offered_backends). */
-export const offeredBackends = () => [
-  "claude",
-  ...(hasFeature("copilot") ? ["copilot"] : []),
-  ...(hasFeature("codex") ? ["codex"] : []),
-];
+ * cycles through them (view::offered_backends). Claude Code is left out on
+ * a host that doesn't have it (`no_claude`), unless nothing else is there. */
+export const offeredBackends = () => {
+  const others = [...(hasFeature("copilot") ? ["copilot"] : []), ...(hasFeature("codex") ? ["codex"] : [])];
+  return hasFeature("no_claude") && others.length ? others : ["claude", ...others];
+};
 /** The agent after `b` on the pill, back to the first after the last
  * (view::next_backend). */
 export function nextBackend(b) {
@@ -672,10 +672,12 @@ export function nextBackend(b) {
   const i = all.indexOf(b);
   return all[i < 0 ? 0 : (i + 1) % all.length];
 }
-/** The agent new sessions run on (view::default_backend). */
+/** The agent new sessions run on: the setting when offered, else the first
+ * offered (view::default_backend). */
 export const defaultBackend = () => {
   const want = setting("default_backend");
-  return offeredBackends().includes(want) ? want : "claude";
+  const all = offeredBackends();
+  return all.includes(want) ? want : all[0];
 };
 export const backendLabel = (b) => (b === "copilot" ? "GitHub Copilot" : b === "codex" ? "Codex" : "Claude Code");
 /** "Claude", "Copilot", "Codex" (backends::short_label). */
