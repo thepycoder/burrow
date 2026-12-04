@@ -11,38 +11,28 @@ use super::theme::{self as th, ty};
 use crate::State;
 use crate::comments::{Comment, comment_key};
 
-/// The comments' marker-pen colour (amber, apart from the branch colours'
-/// fills, which are paler and per thread).
-pub fn ink(dark: bool) -> Color {
-    if dark {
-        Color {
-            r: 0.95,
-            g: 0.74,
-            b: 0.25,
-            a: 1.0,
-        }
-    } else {
-        Color {
-            r: 0.93,
-            g: 0.64,
-            b: 0.05,
-            a: 1.0,
-        }
+/// The comments' colour: the grey wash of archived branches' highlights,
+/// so a comment reads as a quiet note, not a branch.
+fn archived() -> view::HighlightStyle {
+    view::HighlightStyle {
+        kind: view::HighlightKind::Archived,
+        color: None,
+        dot: false,
+        below: view::Below::default(),
     }
 }
 
-/// A comment's highlight in its message: a tint, stronger with a ring
-/// while its popover is open.
+pub fn ink(dark: bool) -> Color {
+    super::rgb(archived().paint(dark).fill)
+}
+
+/// A comment's highlight in its message: the archived wash, stronger with
+/// a ring while its popover is open.
 pub fn highlight(id: u64, open: bool, dark: bool) -> Highlight {
-    let c = ink(dark);
-    let mut h = Highlight::new()
-        .bg(c.alpha(match (open, dark) {
-            (true, _) => 0.42,
-            (false, true) => 0.22,
-            (false, false) => 0.26,
-        }))
-        .radius(2.0)
-        .key(comment_key(id));
+    let p = archived().paint(dark);
+    let c = super::rgb(p.fill);
+    let alpha = if open { 0x38 } else { p.fill_alpha } as f32 / 255.0;
+    let mut h = Highlight::new().bg(c.alpha(alpha)).key(comment_key(id));
     if open {
         h = h.ring(c, 1.5);
     }
@@ -102,37 +92,64 @@ pub fn badges(s: &State, cx: &mut Cx<State>, thread: &str, c: [f32; 4], dark: bo
 
 const POPOVER_W: f32 = 340.0;
 
-/// The open comment's popover: the passage, the remark being written, and
-/// Remove / Cancel / Done. Under its highlight, or above the composer when
-/// the passage isn't marked (or not drawn).
+/// The open comment's popover in `thread`'s conversation column (layout
+/// `c`), under its passage (above it near the end), so it scrolls with
+/// the text.
+pub fn anchored(
+    s: &State,
+    cx: &mut Cx<State>,
+    thread: &str,
+    c: [f32; 4],
+    dark: bool,
+) -> Option<El> {
+    let e = s.comment_edit.as_ref()?;
+    let cm = s.comments.iter().find(|x| x.id == e.id)?;
+    if cm.at.as_ref()?.thread != thread {
+        return None;
+    }
+    let r = cx.layout(&comment_key(cm.id))?;
+    let h = cx
+        .layout_size("comment-popover")
+        .map(|s| s[1])
+        .unwrap_or(150.0);
+    let w = POPOVER_W.min(c[2] - 16.0);
+    let x = (r[0] - c[0]).clamp(8.0, (c[2] - w - 8.0).max(8.0));
+    let below = r[1] + r[3] - c[1] + 6.0;
+    let y = if below + h > c[3] {
+        (r[1] - c[1] - h - 6.0).max(0.0)
+    } else {
+        below
+    };
+    Some(body(s, e, cm, dark).absolute(x, y).w(w))
+}
+
+/// The open comment's popover over the window, above the composer: for a
+/// comment whose passage isn't marked (or not on screen).
 pub fn popover(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
     let e = s.comment_edit.as_ref()?;
     let c = s.comments.iter().find(|c| c.id == e.id)?;
-    let t = th::theme(dark);
+    if c.at.is_some() && cx.layout(&comment_key(c.id)).is_some() {
+        return None;
+    }
     let win = cx.layout("root").unwrap_or([0.0, 0.0, 1280.0, 800.0]);
     let h = cx
         .layout_size("comment-popover")
         .map(|s| s[1])
         .unwrap_or(150.0);
     let w = POPOVER_W.min(win[2] - 8.0);
-    let marked = c.at.as_ref().and(cx.layout(&comment_key(c.id)));
-    let (x, y) = match marked {
-        Some(r) => {
-            let below = r[1] + r[3] + 8.0;
-            let y = if below + h > win[3] - 4.0 {
-                r[1] - h - 8.0
-            } else {
-                below
-            };
-            (r[0], y)
-        }
-        None => match cx.layout("composer-card") {
-            Some(r) => (r[0] + 12.0, r[1] - h - 8.0),
-            None => ((win[2] - w) / 2.0, win[3] / 2.0),
-        },
+    let (x, y) = match cx.layout("composer-card") {
+        Some(r) => (r[0] + 12.0, r[1] - h - 8.0),
+        None => ((win[2] - w) / 2.0, win[3] / 2.0),
     };
     let x = x.clamp(4.0, (win[2] - w - 4.0).max(4.0));
     let y = y.clamp(4.0, (win[3] - h - 4.0).max(4.0));
+    Some(body(s, e, c, dark).absolute(x, y).w(w))
+}
+
+/// The popover itself: the passage, the remark being written, and
+/// Remove / Cancel / Done.
+fn body(s: &State, e: &crate::comments::CommentEdit, c: &Comment, dark: bool) -> El {
+    let t = th::theme(dark);
     let id = c.id;
     let quote = row()
         .gap(8.0)
@@ -184,21 +201,17 @@ pub fn popover(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
             th::primary("Done", None, "comment-done", &t)
                 .on_press_tx(|s: &mut State, tx: &mut Tx| s.comment_done(tx)),
         );
-    Some(
-        col()
-            .key("comment-popover")
-            .absolute(x, y)
-            .w(w)
-            .gap(8.0)
-            .padding(10.0)
-            .radius(12.0)
-            .fill(t.card)
-            .border(1.0, t.card_border)
-            .shadow(6.0, 18.0, t.shadow)
-            .child(quote)
-            .child(input)
-            .child(controls),
-    )
+    col()
+        .key("comment-popover")
+        .gap(8.0)
+        .padding(10.0)
+        .radius(12.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(6.0, 18.0, t.shadow)
+        .child(quote)
+        .child(input)
+        .child(controls)
 }
 
 /// The composer's comment pills: the remark (or the passage), × to remove;

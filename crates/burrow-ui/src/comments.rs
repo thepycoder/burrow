@@ -106,6 +106,8 @@ impl State {
         self.selection_hint = None;
         tx.clear_text_selection();
         tx.focus("comment-input", false);
+        // Under a passage low on screen it would start out of view.
+        tx.scroll_into_view("comment-popover");
     }
 
     /// Opens comment `id`'s popover (its highlight, badge or pill was

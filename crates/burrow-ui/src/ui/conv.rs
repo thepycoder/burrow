@@ -378,6 +378,8 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         && let Some(c) = cx.layout(&ckey)
     {
         conv = conv.children(super::comments::badges(s, cx, thread, c, dark));
+        // The open one's popover last, over the text.
+        conv = conv.children(super::comments::anchored(s, cx, thread, c, dark));
     }
     let mut scroll = col()
         .grow(1.0)
