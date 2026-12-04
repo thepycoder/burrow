@@ -1269,6 +1269,61 @@ async fn interrupt_is_not_an_error() {
     assert!(!c.wait_turn(&root).await);
 }
 
+/// Send now on a queued message stops the running turn (not an error) and
+/// sends that message next; the rest stay queued behind it, in order.
+#[tokio::test]
+async fn a_queued_message_can_be_sent_now() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "go [[slow]]", "auto").await;
+    c.wait_for(|e| matches!(e, ServerEvent::Delta { thread, .. } if *thread == root))
+        .await;
+    for text in ["one", "two", "three"] {
+        c.request(ClientMsg::SendMessage {
+            attachments: Vec::new(),
+            thread: root.clone(),
+            text: text.into(),
+        })
+        .await;
+    }
+    let t = c.wait_thread(&root, |t| t.queued.len() == 3).await;
+    let three = t.queued[2].id.clone();
+    match c
+        .request(ClientMsg::SendQueuedNow {
+            thread: root.clone(),
+            id: three.clone(),
+        })
+        .await
+    {
+        ServerEvent::Ack { .. } => {}
+        other => panic!("expected Ack, got {other:?}"),
+    }
+    // The interrupted turn, then one turn per queued message.
+    for _ in 0..4 {
+        assert!(!c.wait_turn(&root).await, "an interrupt is not an error");
+    }
+    let t = c.wait_thread(&root, |t| t.state == ThreadState::Idle).await;
+    assert!(t.queued.is_empty() && t.error.is_none());
+    let msgs = c.open(&root).await;
+    let prompts: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .map(|m| m.markdown.as_str())
+        .collect();
+    assert_eq!(prompts, ["go [[slow]]", "three", "one", "two"]);
+    // Gone already: refused.
+    match c
+        .request(ClientMsg::SendQueuedNow {
+            thread: root.clone(),
+            id: three,
+        })
+        .await
+    {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::NotFound),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+}
+
 /// Messages sent mid-turn wait on the thread, where clients see them and
 /// can take one back before it goes out; the rest go out in order, one turn
 /// each.

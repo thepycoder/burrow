@@ -2997,6 +2997,15 @@ fn queued_replies_show_above_the_composer_and_can_be_taken_back() {
     assert!(rt.find("queued-q1").is_some() && rt.find("queued-q2").is_some());
     let _ = text_rect(&rt, "Second queued");
 
+    click(&mut rt, "queued-now-q2");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SendQueuedNow {
+            thread: "root".into(),
+            id: "q2".into()
+        })
+    );
+
     click(&mut rt, "queued-cancel-q2");
     assert_eq!(
         sent(&rt).last(),

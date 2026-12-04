@@ -909,6 +909,14 @@ pub enum ClientMsg {
         thread: ThreadId,
         id: String,
     },
+    /// Sends queued message `id` now: it moves to the front of
+    /// [`Thread::queued`] and the running turn is stopped, so it goes out
+    /// next (the rest stay queued behind it). `NotFound` once it has gone
+    /// out.
+    SendQueuedNow {
+        thread: ThreadId,
+        id: String,
+    },
     /// Branch from a passage (SPEC §6.2). `start`/`end` are byte offsets into
     /// the `markdown` of message `message_uuid` in `parent`'s transcript.
     /// The daemon recomputes `quote`/`prefix`/`suffix` from its own copy and

@@ -206,7 +206,8 @@ function cancelBranch() {
 
 /** Replies sent during the turn, waiting for it to end: each goes out as a
  * turn of its own, in order. Edit takes one back into the composer; × drops
- * it. Both only once the daemon confirms it hasn't gone out yet. */
+ * it, both only once the daemon confirms it hasn't gone out yet. Send now
+ * stops the turn so that one goes out next. */
 function renderQueue(t) {
   const list = (!S.newRoot && t?.queued) || [];
   $("cqueue").replaceChildren(
@@ -218,6 +219,7 @@ function renderQueue(t) {
         h("span", { text: words(q.text, 40) || filesNote(q.attachments), title: q.text }),
         q.text && q.attachments?.length && h("small", { text: filesNote(q.attachments) }),
         h("button.ib.sm", { type: "button", "aria-label": "Edit", onclick: () => takeBack(t.id, q, true) }, icon("pencil")),
+        h("button.ib.sm", { type: "button", "aria-label": "Send now", title: "Send now", onclick: () => sendNow(t.id, q) }, icon("send")),
         h("button.ib.sm", { type: "button", "aria-label": "Don't send", onclick: () => takeBack(t.id, q, false) }, icon("close")),
       ),
     ),
@@ -230,6 +232,12 @@ function takeBack(thread, q, edit) {
       if (edit && S.focus === thread) restore([q.text], q.attachments);
     },
     (err) => toast(err.code === "not_found" ? "Already sent." : err.message),
+  );
+}
+
+function sendNow(thread, q) {
+  request({ type: "send_queued_now", thread, id: q.id }).catch((err) =>
+    toast(err.code === "not_found" ? "Already sent." : err.message),
   );
 }
 

@@ -1277,6 +1277,9 @@ impl Daemon {
             ClientMsg::RemoveQueued { thread, id } => {
                 self.remove_queued(&thread, &id).map(|_| vec![ack(None)])
             }
+            ClientMsg::SendQueuedNow { thread, id } => {
+                self.send_queued_now(&thread, &id).map(|_| vec![ack(None)])
+            }
             ClientMsg::Fork {
                 parent,
                 message_uuid,
@@ -2345,6 +2348,41 @@ impl Daemon {
         }
         if self.take_queued(id, |q| q.id == queued_id).is_empty() {
             return Err(ApiError::not_found("queued message (already sent?)"));
+        }
+        Ok(())
+    }
+
+    /// Sends queued message `queued_id` next, cutting the running turn
+    /// short: it moves to the front of the queue and the turn is stopped
+    /// (an interrupt that keeps the queue), so [`Self::deliver_held`] sends
+    /// it as the turn ends. With no turn running (the thread is held by
+    /// something else), it just goes out first once that clears.
+    pub fn send_queued_now(&self, id: &str, queued_id: &str) -> ApiResult<()> {
+        let control = {
+            let mut st = self.0.st.lock().unwrap();
+            let Some(t) = st.threads.get_mut(id) else {
+                return Err(ApiError::not_found("thread"));
+            };
+            let Some(pos) = t.queued.iter().position(|q| q.id == queued_id) else {
+                return Err(ApiError::not_found("queued message (already sent?)"));
+            };
+            let entry = t.queued.remove(pos);
+            t.queued.insert(0, entry);
+            // Under the lock, so queue changes go out in the order they're made.
+            self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+            let control = st
+                .live
+                .get(id)
+                .filter(|l| l.turn_running)
+                .map(|l| l.control.clone());
+            if control.is_some() {
+                st.interrupting.insert(id.to_string());
+            }
+            control
+        };
+        if let Some(c) = control {
+            c.interrupt()
+                .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
         }
         Ok(())
     }

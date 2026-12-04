@@ -13,15 +13,23 @@ use super::theme::{self as th, ty};
 use super::{effort_row, icons, model_rows, swatch_rgb};
 use crate::{PendingBranch, State};
 
-/// A queued reply above the input: "Queued", its text, Edit and cancel.
+/// A queued reply above the input: "Queued", its text, Edit, Send now
+/// (stops the turn so it goes out next) and cancel.
 fn queued_card(thread: &str, q: &QueuedMessage, narrow: bool, t: &th::Theme) -> El {
     let (edit_thread, edit_q) = (thread.to_string(), q.clone());
+    let (now_thread, now_id) = (thread.to_string(), q.id.clone());
     let (cancel_thread, cancel_id) = (thread.to_string(), q.id.clone());
     let edit_key = format!("queued-edit-{}", q.id);
     let edit = if narrow {
         th::icon_button(&icons::PENCIL, "Edit", edit_key, t)
     } else {
         th::ghost("Edit", Some(&icons::PENCIL), edit_key, t)
+    };
+    let now_key = format!("queued-now-{}", q.id);
+    let now = if narrow {
+        th::icon_button(&icons::SEND, "Send now", now_key, t)
+    } else {
+        th::ghost("Send now", Some(&icons::SEND), now_key, t)
     };
     row()
         .key(format!("queued-{}", q.id))
@@ -50,6 +58,12 @@ fn queued_card(thread: &str, q: &QueuedMessage, narrow: bool, t: &th::Theme) -> 
                 .color(t.text3)
         }))
         .child(edit.on_press(move |s: &mut State| s.edit_queued(&edit_thread, edit_q.clone())))
+        .child(now.on_press(move |s: &mut State| {
+            s.send(ClientMsg::SendQueuedNow {
+                thread: now_thread.clone(),
+                id: now_id.clone(),
+            });
+        }))
         .child(
             th::icon_button(
                 &icons::CLOSE,
