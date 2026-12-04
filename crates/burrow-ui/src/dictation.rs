@@ -168,6 +168,32 @@ impl State {
         }
     }
 
+    /// The Branch button's mic part: the pending branch opens as with
+    /// Branch, and recording starts for its question.
+    pub fn branch_by_voice(&mut self, tx: &mut Tx) {
+        self.start_branch(tx);
+        if self.branch.is_some() {
+            self.dictate_now(tx);
+        }
+    }
+
+    /// The Comment button's mic part: the passage is quoted into the
+    /// composer as with Comment, and recording starts for the remark
+    /// (typed in below the quote, at the caret).
+    pub fn comment_by_voice(&mut self, tx: &mut Tx) {
+        if self.selected_text.is_some() {
+            self.comment(tx);
+            self.dictate_now(tx);
+        }
+    }
+
+    /// Starts recording unless one is already going.
+    fn dictate_now(&mut self, tx: &mut Tx) {
+        if matches!(self.dictation, Dictation::Idle) {
+            self.start_dictation(tx.clock());
+        }
+    }
+
     /// Send (the arrow or Enter) while dictating: stops the recording and
     /// sends the message once its words are in. False when not dictating,
     /// so an ordinary send goes ahead.

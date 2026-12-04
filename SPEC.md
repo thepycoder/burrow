@@ -241,7 +241,7 @@ Opening a child: **split** (parent left, child right of it) or **full screen**, 
 
 ### 6.2 Making a fork
 
-1. Select text (any message, assistant or user). A floating **Branch** button appears near the selection (Rune `Cx::selection_rects()`), plus **Explain this**.
+1. Select text (any message, assistant or user). A floating **Branch** button appears near the selection (Rune `Cx::selection_rects()`), plus **Comment** (2b). Where dictation works, each has a narrow mic part on its right end: the same action, then recording starts for the branch's question or the comment's remark (stopped like any dictation; Send while recording sends once the words are in). The web client still shows **Explain this** instead.
 2. If the selection overlaps an existing highlight, no Branch button; the existing highlight flashes.
 2b. **Comment** (any selected text, even where Branch isn't offered) puts the text into the current composer as a Markdown quote (`> ` lines), after the draft, with the cursor on a blank line below it for the remark. Nothing is sent and no branch starts, so notes on several passages can be gathered into one message.
 3. Branch opens the child view: quote pinned at the top, cursor in the composer. The composer is **the same full composer as any session** (model, attachments, slash commands, everything) — never a reduced "branch box".

@@ -1,4 +1,4 @@
-//! Things drawn over the layout: the floating Branch / Explain this / Comment toolbar
+//! Things drawn over the layout: the floating Branch / Comment toolbar
 //! at a selection (SPEC §6.2), and the modal pages — New session (§6.5),
 //! Import (§6.5) and Settings (§7).
 
@@ -40,24 +40,60 @@ pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
         .border(1.0, t.card_border)
         .shadow(6.0, 18.0, t.shadow);
     // Branching needs a passage it can anchor to; a comment takes any text.
+    // Each has a narrow mic part: the same action, then dictation.
+    let voice = s.can_dictate();
     if s.selection.is_some() {
-        bar = bar
-            .child(
-                th::primary("Branch", Some(&icons::BRANCH), "branch-btn", &t)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.start_branch(tx)),
-            )
-            .child(
-                th::ghost("Explain this", Some(&icons::SPARK), "explain-btn", &t)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.explain(tx)),
-            );
+        let main = th::primary("Branch", Some(&icons::BRANCH), "branch-btn", &t)
+            .corners(if voice { [8.0, 0.0, 0.0, 8.0] } else { [8.0; 4] })
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.start_branch(tx));
+        bar = bar.child(if voice {
+            let mic = voice_part("branch-voice", "Branch by voice", t.on_accent, 8.0)
+                .fill(t.accent)
+                .hover_fill(t.accent_hover)
+                .on_press_tx(|s: &mut State, tx: &mut Tx| s.branch_by_voice(tx));
+            split(main, mic, Color { a: 0.35, ..t.on_accent })
+        } else {
+            main
+        });
     }
     if s.selected_text.is_some() {
-        bar = bar.child(
-            th::ghost("Comment", Some(&icons::COMMENT), "comment-btn", &t)
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.comment(tx)),
-        );
+        let main = th::ghost("Comment", Some(&icons::COMMENT), "comment-btn", &t)
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.comment(tx));
+        bar = bar.child(if voice {
+            let mic = voice_part("comment-voice", "Comment by voice", t.text_secondary, 7.0)
+                .hover_fill(t.hover)
+                .on_press_tx(|s: &mut State, tx: &mut Tx| s.comment_by_voice(tx));
+            split(main.corners([7.0, 0.0, 0.0, 7.0]), mic, t.card_border)
+        } else {
+            main
+        });
     }
     Some(bar)
+}
+
+/// A toolbar button and its mic part, joined by a hairline into one.
+fn split(main: El, side: El, line: Color) -> El {
+    row()
+        .items_stretch()
+        .child(main)
+        .child(el().w(1.0).fill(line))
+        .child(side)
+}
+
+/// The mic end of a split button, rounded on the right only.
+fn voice_part(key: &'static str, label: &str, ink: Color, r: f32) -> El {
+    let shortcut = crate::dictation::SHORTCUT.label();
+    el().key(key)
+        .w(26.0)
+        .center()
+        .corners([0.0, r, r, 0.0])
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(label.to_string())
+        .help(format!(
+            "{label}: then talk; the mic or {shortcut} to stop, Enter to send"
+        ))
+        .child(rune::icon(&icons::MIC, 14.0).color(ink))
 }
 
 pub fn modal(s: &State, o: Overlay, dark: bool) -> El {

@@ -268,11 +268,13 @@ fn drag_selection_maps_to_source_and_offers_branch() {
         sel.end <= demo::REPLY.find("computed at click time").unwrap(),
         "stops before the highlight"
     );
-    // The floating toolbar appears; Explain this sends the fork at once.
-    assert!(rt.find("branch-btn").is_some(), "Branch button shown");
-    let (x, y) = rt.find("explain-btn").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
+    // The floating toolbar appears; Branch opens the branch, Enter sends it.
+    assert!(rt.find("explain-btn").is_none(), "no Explain this");
+    click(&mut rt, "branch-btn");
+    rt.update(|s, tx| {
+        s.composer = rune::TextEdit::new("Why points?");
+        s.submit(tx);
+    });
     rt.frame(1.0 / 60.0);
     let sent: Vec<ClientMsg> = rt
         .state
@@ -295,7 +297,7 @@ fn drag_selection_maps_to_source_and_offers_branch() {
             assert_eq!(parent, "root");
             assert_eq!(message_uuid, "m-reply");
             assert_eq!(quote, &sel.quote);
-            assert_eq!(text, burrow_protocol::EXPLAIN_THIS);
+            assert_eq!(text, "Why points?");
         }
         other => panic!("expected a Fork, got {other:?}"),
     }
@@ -2059,6 +2061,86 @@ fn a_plain_stop_only_types_the_words() {
     );
     assert!(rt.state.composer.text.contains("just words"));
     assert!(!matches!(sent(&rt).last(), Some(ClientMsg::SendMessage { .. })));
+}
+
+/// Selects part of the demo reply, where Branch and Comment both show.
+fn select_reply(rt: &mut Runtime<State>) {
+    let r = text_rect(rt, "points");
+    let y = r[1] + r[3] / 2.0;
+    drag(rt, (r[0] + 1.0, y), (r[0] + 90.0, y));
+    assert!(rt.state.selection.is_some());
+}
+
+#[test]
+fn the_toolbar_has_voice_parts_only_with_dictation() {
+    let mut rt = runtime();
+    select_reply(&mut rt);
+    assert!(rt.find("branch-btn").is_some());
+    assert!(rt.find("branch-voice").is_none(), "no recorder: no mic part");
+    let (mut rt, _) = dictation_runtime("toolbar");
+    select_reply(&mut rt);
+    assert!(rt.find("branch-voice").is_some());
+    assert!(rt.find("comment-voice").is_some());
+}
+
+#[test]
+fn branch_by_voice_opens_the_branch_and_records_its_question() {
+    let (mut rt, audio) = dictation_runtime("branch-voice");
+    select_reply(&mut rt);
+    let quote = rt.state.selection.as_ref().unwrap().quote.clone();
+    click(&mut rt, "branch-voice");
+    assert!(rt.state.branch.is_some(), "the branch is pending");
+    recorded(&rt, audio.len());
+    click(&mut rt, "send");
+    let Dictation::Transcribing { req, .. } = rt.state.dictation else {
+        panic!("not transcribing: {:?}", rt.state.dictation);
+    };
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcription {
+            req: Some(req),
+            text: "Why is that?".into(),
+        },
+    );
+    match sent(&rt).last() {
+        Some(ClientMsg::Fork { quote: q, text, .. }) => {
+            assert_eq!(q, &quote);
+            assert_eq!(text, "Why is that?");
+        }
+        other => panic!("expected a Fork, got {other:?}"),
+    }
+}
+
+#[test]
+fn comment_by_voice_types_the_remark_under_the_quote() {
+    let (mut rt, audio) = dictation_runtime("comment-voice");
+    select_reply(&mut rt);
+    click(&mut rt, "comment-voice");
+    assert!(rt.state.composer.text.starts_with("> "), "quoted");
+    let req = dictate_stop(&mut rt, &audio);
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcription {
+            req: Some(req),
+            text: "This is wrong.".into(),
+        },
+    );
+    assert!(
+        rt.state.composer.text.ends_with("\n\nThis is wrong."),
+        "{:?}",
+        rt.state.composer.text
+    );
+    assert!(!matches!(sent(&rt).last(), Some(ClientMsg::Fork { .. } | ClientMsg::SendMessage { .. })));
+}
+
+/// Stops a recording already started (the mic): returns the Transcribe's req.
+fn dictate_stop(rt: &mut Runtime<State>, audio: &[u8]) -> u64 {
+    recorded(rt, audio.len());
+    click(rt, "dictate");
+    match &rt.state.dictation {
+        Dictation::Transcribing { req, .. } => *req,
+        other => panic!("expected to be transcribing, got {other:?}"),
+    }
 }
 
 #[test]

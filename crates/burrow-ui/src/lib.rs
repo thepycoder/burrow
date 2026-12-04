@@ -1110,18 +1110,6 @@ impl State {
         tx.focus("composer-input", false);
     }
 
-    /// Explain this: fork immediately with the fixed question.
-    pub fn explain(&mut self, tx: &mut Tx) {
-        if let Some(sel) = self.selection.take() {
-            let req = selection::fork_request(&self.model, &sel, None);
-            let r = self.send(req);
-            self.pending_nav.push((r, AfterAck::ForkSent));
-            let prompt = burrow_protocol::EXPLAIN_THIS.to_string();
-            self.open_branch(r, PendingBranch::Passage(sel), prompt, Vec::new());
-            tx.clear_text_selection();
-        }
-    }
-
     /// Starts editing a sent message: its text goes into an inline editor.
     pub fn start_edit(&mut self, thread: &str, uuid: &str, tx: &mut Tx) {
         let text = self
