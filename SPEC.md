@@ -296,6 +296,7 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 
 - Breadcrumb from tree root to current thread, each crumb tinted with its colour; **Up** button/shortcut goes to the parent, scrolled to this thread's highlight.
 - Up/breadcrumb shows a count of done & unread descendants.
+- **What waits below shows on the way to it.** A branch whose descendants (not itself) need input or are done & unread carries a grey cue in its parent: a ring (something needs input) or a dot (something new) after its highlight or checkpoint chip, and "needs input below" / "n new below" on its right-bar card. Every level repeats it, so the cues lead from any thread down to the one that needs you. In the left bar's open trees a done & unread branch shows a dot in its colour. Archived branches show none.
 - Window/tab title `(n) Burrow` with n = done & unread threads.
 - Optional subtle sound when a thread finishes or needs input and is not the focused one. Never the only cue. Setting to disable.
 - No OS notifications in v1.

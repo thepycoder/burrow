@@ -164,7 +164,42 @@ pub fn threads() -> Vec<Thread> {
         thread("c-cp-run", Some("root"), ThreadState::Running, None, false),
         "Draft the reply to the author",
     );
+    // A level down: what waits there shows on the way to it (SPEC §6.7).
+    let deep = |id: &str, parent: &str, state, color: Option<&str>, unread, question: &str| {
+        let mut t = thread(id, Some(parent), state, color, unread);
+        t.anchor = Some(Anchor {
+            parent_id: parent.into(),
+            message_uuid: format!("{parent}-reply"),
+            fork_at_uuid: None,
+            start: 0,
+            end: 4,
+            quote: "deep".into(),
+            prefix: String::new(),
+            suffix: String::new(),
+            checkpoint: false,
+        });
+        t.question = Some(question.into());
+        t
+    };
+    let read_deep = deep(
+        "c-read-deep",
+        "c-read",
+        ThreadState::Idle,
+        Some("yellow"),
+        true,
+        "And with WAL mode?",
+    );
+    let cp_deep = deep(
+        "c-cp-deep",
+        "c-cp-done",
+        ThreadState::NeedsInput,
+        None,
+        false,
+        "Which table first?",
+    );
     vec![
+        read_deep,
+        cp_deep,
         root,
         done_unread,
         done_read,

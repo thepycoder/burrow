@@ -341,15 +341,29 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
             ));
         }
     }
-    // Unread dots at the end of done & unread highlights (SPEC §6.3).
+    // Unread dots at the end of done & unread highlights (SPEC §6.3), and
+    // after them a grey cue for what waits further down the branch (§6.7):
+    // a ring if something there needs input, else a dot.
     if let Some(c) = cx.layout(&ckey) {
         for spans in hl.values() {
-            for h in spans.iter().filter(|h| h.style.dot) {
-                if let Some(r) = cx.layout(&highlight_key(&h.child_id)) {
+            for h in spans.iter().filter(|h| h.style.dot || h.style.below.any()) {
+                let Some(r) = cx.layout(&highlight_key(&h.child_id)) else {
+                    continue;
+                };
+                let (mut x, y) = (r[0] + r[2] - c[0] - 1.0, r[1] - c[1] - 4.0);
+                if h.style.dot {
                     conv = conv.child(
                         dot(rgb(h.style.paint(dark).fill), 7.0)
-                            .absolute(r[0] + r[2] - c[0] - 1.0, r[1] - c[1] - 4.0)
+                            .absolute(x, y)
                             .key(format!("dot-{}", h.child_id)),
+                    );
+                    x += 9.0;
+                }
+                if h.style.below.any() {
+                    conv = conv.child(
+                        below_mark(h.style.below, &t)
+                            .absolute(x, y)
+                            .key(format!("below-{}", h.child_id)),
                     );
                 }
             }
@@ -1179,12 +1193,25 @@ fn reply_actions(thread: &str, reply: &str, t: &th::Theme) -> El {
         .child(fork)
 }
 
+/// Something waits further down a branch (SPEC §6.7): a grey ring if a
+/// descendant needs input, else a grey dot for done & unread ones.
+pub(crate) fn below_mark(b: view::Below, t: &th::Theme) -> El {
+    let m = if b.needs_input {
+        el().size(7.0, 7.0)
+            .radius(3.5)
+            .border(1.5, t.text_secondary)
+    } else {
+        dot(t.text_secondary, 7.0)
+    };
+    m.help(b.label())
+}
+
 /// Branch point after a turn: one chip per checkpoint branch forked there.
 fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
     let t = th::theme(dark);
     let mut chips = row().gap(6.0).flex_wrap().grow(1.0).min_w(0.0);
     for k in kids {
-        let style = view::HighlightStyle::for_thread(k);
+        let style = view::HighlightStyle::in_model(&s.model, k);
         let archived = style.kind == HighlightKind::Archived;
         let mut c = if archived {
             t.separator
@@ -1224,6 +1251,11 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
         }
         if style.dot {
             chip = chip.child(dot(c, 6.0));
+        }
+        if style.below.any() {
+            chip = chip
+                .child(below_mark(style.below, &t))
+                .help(style.below.label());
         }
         chips = chips.child(menu::on_thread(chip, &k.id));
     }

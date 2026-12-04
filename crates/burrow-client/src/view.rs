@@ -33,6 +33,53 @@ pub struct HighlightStyle {
     pub color: Option<String>,
     /// Done & unread: small dot at the end of the highlight.
     pub dot: bool,
+    /// What waits further down the branch, so the way to it shows at
+    /// every level (SPEC §6.7). Empty from [`HighlightStyle::for_thread`].
+    pub below: Below,
+}
+
+/// What waits in a thread's descendants (not the thread itself), archived
+/// branches left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Below {
+    /// A descendant needs input (a permission or a question).
+    pub needs_input: bool,
+    /// Done & unread descendants.
+    pub unread: usize,
+}
+
+impl Below {
+    pub fn any(&self) -> bool {
+        self.needs_input || self.unread > 0
+    }
+    /// "needs input below", "2 new below", or "" when nothing waits.
+    pub fn label(&self) -> String {
+        if self.needs_input {
+            "needs input below".into()
+        } else if self.unread > 0 {
+            format!("{} new below", self.unread)
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// What waits below `thread`: the cue a parent shows on the branch that
+/// leads to it.
+pub fn below(model: &Model, thread: &str) -> Below {
+    fn walk(model: &Model, thread: &str, out: &mut Below, depth: usize) {
+        if depth > 256 {
+            return; // cycle guard
+        }
+        for c in model.children(thread).filter(|c| !c.archived) {
+            out.needs_input |= c.state == ThreadState::NeedsInput;
+            out.unread += usize::from(c.is_done_unread());
+            walk(model, &c.id, out, depth + 1);
+        }
+    }
+    let mut out = Below::default();
+    walk(model, thread, &mut out, 0);
+    out
 }
 
 /// Concrete paint values for a style. The UI maps these onto its
@@ -66,6 +113,19 @@ impl HighlightStyle {
             kind,
             color: t.color.clone(),
             dot: kind == HighlightKind::Done && t.unread,
+            below: Below::default(),
+        }
+    }
+
+    /// [`Self::for_thread`] plus what waits below it.
+    pub fn in_model(model: &Model, t: &Thread) -> Self {
+        Self {
+            below: if t.archived {
+                Below::default()
+            } else {
+                below(model, &t.id)
+            },
+            ..Self::for_thread(t)
         }
     }
 
@@ -149,7 +209,7 @@ pub fn highlights(model: &Model, thread: &str) -> HashMap<String, Vec<HighlightS
                 child_id: c.id.clone(),
                 start: a.start,
                 end: a.end,
-                style: HighlightStyle::for_thread(c),
+                style: HighlightStyle::in_model(model, c),
             });
     }
     for v in out.values_mut() {
@@ -1177,7 +1237,7 @@ pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
                 Card {
                     child_id: c.id.clone(),
                     message_uuid: a.message_uuid.clone(),
-                    style: HighlightStyle::for_thread(c),
+                    style: HighlightStyle::in_model(model, c),
                     question: c.question.clone().unwrap_or_else(|| words(&a.quote, 12)),
                     checkpoint: a.checkpoint,
                     answer_line: c.last_answer_line.clone(),
@@ -1832,6 +1892,55 @@ mod tests {
         assert_eq!(done.paint(true).fill, palette::swatch("red").unwrap().dark);
         assert_eq!(highlight_at(&m, "root", "m2", 6).as_deref(), Some("a"));
         assert_eq!(highlight_at(&m, "root", "m2", 9), None, "end is exclusive");
+    }
+
+    #[test]
+    fn what_waits_below_shows_on_the_way_down() {
+        // root → a (new) → c (new): a's highlight and card in root carry c.
+        let mut m = model();
+        let h = highlights(&m, "root");
+        let a = &h["m2"][0].style;
+        assert!(a.dot, "a itself is new");
+        assert_eq!(
+            a.below,
+            Below {
+                needs_input: false,
+                unread: 1
+            }
+        );
+        assert_eq!(a.below.label(), "1 new below");
+        assert!(!h["m1"][0].style.below.any(), "nothing below b");
+        let card = right_bar_cards(&m, "root")
+            .into_iter()
+            .find(|c| c.child_id == "a");
+        assert_eq!(card.unwrap().style.below.unread, 1);
+
+        // Three levels down: c → d needs input; root sees it through a.
+        let mut d = child("d", "c", "y", 0, 1, "deeper");
+        d.state = ThreadState::NeedsInput;
+        put(&mut m, d);
+        let b = below(&m, "a");
+        assert!(b.needs_input && b.any());
+        assert_eq!(b.label(), "needs input below");
+        assert!(highlights(&m, "root")["m2"][0].style.below.needs_input);
+
+        // Opening c (read) leaves only d's question below a.
+        let mut c = m.thread("c").unwrap().clone();
+        c.unread = false;
+        put(&mut m, c);
+        assert_eq!(
+            below(&m, "a"),
+            Below {
+                needs_input: true,
+                unread: 0
+            }
+        );
+
+        // An archived branch keeps its cues to itself.
+        let mut c = m.thread("c").unwrap().clone();
+        c.archived = true;
+        put(&mut m, c);
+        assert!(!below(&m, "a").any());
     }
 
     #[test]

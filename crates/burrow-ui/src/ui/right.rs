@@ -57,6 +57,19 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                 t.text_secondary
             }));
         }
+        if card.style.below.any() {
+            meta = meta.child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(super::conv::below_mark(card.style.below, &t))
+                    .child(
+                        text(card.style.below.label())
+                            .font(ty::SMALL)
+                            .color(t.text_secondary),
+                    ),
+            );
+        }
         let mut body = col()
             .gap(4.0)
             .grow(1.0)

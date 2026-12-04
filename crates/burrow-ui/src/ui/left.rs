@@ -6,7 +6,7 @@ use burrow_client::view::{self, Swatch};
 use burrow_protocol::ThreadState;
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
-use super::{MARKER, dot, icons, link, marker, menu, state_color};
+use super::{MARKER, dot, icons, link, marker, menu, state_color, thread_color};
 use crate::{Overlay, State};
 
 fn section(label: &str, dark: bool) -> El {
@@ -722,6 +722,11 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, touch: bool, dark: b
     } else if node.any_todo && !open {
         // Collapsed: a branch below is marked; a ring says it's not this one.
         r = r.child(todo_badge(false, &t).help("A branch below is marked to do"));
+    }
+    // Done & unread itself: its colour's dot, so an open tree shows which
+    // branch is new, not only that something below is (SPEC §6.7).
+    if th.is_done_unread() && !th.archived {
+        r = r.child(dot(thread_color(th, dark), 6.0).help("New"));
     }
     if node.unread_descendants > 0 && !open {
         r = r.child(
