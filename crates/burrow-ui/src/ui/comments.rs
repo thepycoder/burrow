@@ -11,11 +11,12 @@ use super::theme::{self as th, ty};
 use crate::State;
 use crate::comments::{Comment, comment_key};
 
-/// The comments' colour: the grey wash of archived branches' highlights,
-/// so a comment reads as a quiet note, not a branch.
-fn archived() -> view::HighlightStyle {
+/// The comments' colour: the grey of a branch still on its first turn
+/// (before it gets its colour), ringed in the text colour (white in the
+/// dark theme) so it stands apart from the branches.
+fn first_turn() -> view::HighlightStyle {
     view::HighlightStyle {
-        kind: view::HighlightKind::Archived,
+        kind: view::HighlightKind::Running,
         color: None,
         dot: false,
         below: view::Below::default(),
@@ -23,20 +24,22 @@ fn archived() -> view::HighlightStyle {
 }
 
 pub fn ink(dark: bool) -> Color {
-    super::rgb(archived().paint(dark).fill)
+    super::rgb(first_turn().paint(dark).fill)
 }
 
-/// A comment's highlight in its message: the archived wash, stronger with
-/// a ring while its popover is open.
+/// A comment's highlight in its message: that grey wash (steady, no
+/// pulse) with a thin ring, both stronger while its popover is open.
 pub fn highlight(id: u64, open: bool, dark: bool) -> Highlight {
-    let p = archived().paint(dark);
-    let c = super::rgb(p.fill);
-    let alpha = if open { 0x38 } else { p.fill_alpha } as f32 / 255.0;
-    let mut h = Highlight::new().bg(c.alpha(alpha)).key(comment_key(id));
-    if open {
-        h = h.ring(c, 1.5);
-    }
-    h
+    let t = th::theme(dark);
+    let p = first_turn().paint(dark);
+    let fill = super::rgb(p.fill).alpha(if open { 0x60 } else { p.fill_alpha } as f32 / 255.0);
+    Highlight::new()
+        .bg(fill)
+        .ring(
+            t.text.alpha(if open { 0.95 } else { 0.7 }),
+            if open { 1.5 } else { 1.0 },
+        )
+        .key(comment_key(id))
 }
 
 /// What a comment's badge and pill say on hover.

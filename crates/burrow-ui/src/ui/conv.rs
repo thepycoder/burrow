@@ -754,7 +754,8 @@ fn message(
                         s.hover_msg = None;
                     }
                 });
-            if !spans.is_empty() {
+            // Clicks look for a highlight under them: a branch's or a comment's.
+            if !spans.is_empty() || !s.comments_in(thread, &m.uuid).is_empty() {
                 let (uuid3, thr3) = (m.uuid.clone(), thread.to_string());
                 wrap = wrap
                     .on_press_tx(move |s: &mut State, tx: &mut Tx| on_press(s, &thr2, &uuid2, tx))

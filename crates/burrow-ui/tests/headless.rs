@@ -3757,3 +3757,24 @@ fn a_refused_message_goes_back_to_the_composer() {
     assert!(rt.find(&format!("sending-{r}")).is_none());
     assert_eq!(rt.state.composer.text, "And the tests?");
 }
+
+/// A comment in a message without branches still opens on a click.
+#[test]
+fn clicking_a_comment_opens_it_without_branches_in_the_message() {
+    let mut rt = runtime();
+    // The prompt has no branches (its text, not the left bar's row).
+    let r = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.contains("md-m-prompt") && e.text.is_some())
+        .expect("the prompt's text")
+        .rect;
+    let y = r[1] + r[3] / 2.0;
+    drag(&mut rt, (r[0] + 1.0, y), (r[0] + 60.0, y));
+    click(&mut rt, "comment-btn");
+    click(&mut rt, "comment-done");
+    let id = rt.state.comments[0].id;
+    let (x, y) = rt.find(&format!("cm-{id}")).unwrap();
+    click_at(&mut rt, x, y);
+    assert_eq!(rt.state.comment_edit.as_ref().map(|e| e.id), Some(id));
+}
