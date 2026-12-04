@@ -30,7 +30,7 @@ serde_json = "1"
 # Pinned Rune dev revision. Bump rune, rune-kit and EVERY [patch.crates-io]
 # entry together (docs/RUNE-NOTES.md §1, §7).
 rune = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c", features = ["markdown"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c", features = ["markdown", "math"] }
 
 # Dictation recordings and images go to and from burrowd as base64.
 base64 = "0.22"

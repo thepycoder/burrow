@@ -252,8 +252,11 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                             dark,
                             serif,
                         );
-                        rune::memo(format!("msg-{thread}-{}", m.uuid), version, || {
-                            message(s, thread, m, spans, md, &t)
+                        // And its equations, as they finish rendering.
+                        let key = format!("msg-{thread}-{}", m.uuid);
+                        let version = (version, rune_kit::math::version(&key));
+                        rune::memo(key.clone(), version, || {
+                            rune_kit::math::collect(&key, || message(s, thread, m, spans, md, &t))
                         })
                     });
                     if fork_points.contains(&m.uuid) {

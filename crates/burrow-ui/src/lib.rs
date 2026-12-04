@@ -159,6 +159,9 @@ pub struct State {
     pub task_second: i64,
     /// Prompts' images, and the attachments' thumbnails.
     pub images: images::Images,
+    /// This window's part in LaTeX math: rendered off the UI thread, it
+    /// wakes the window when an equation is ready.
+    pub math: rune_kit::math::Client,
     /// Model picker menu is open.
     pub model_menu: bool,
     /// The composer fills the centre column (for long prompts), until sent.
@@ -343,6 +346,7 @@ impl Default for State {
             tasks_open: HashMap::new(),
             task_second: 0,
             images: images::Images::default(),
+            math: rune_kit::math::Client::default(),
             opening: None,
             left_open: true,
             status: "connecting…".into(),
@@ -1508,6 +1512,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.tick_dictation(now, tx);
     #[cfg(target_arch = "wasm32")]
     let mut changed = false;
+    // Equations that finished rendering draw their messages again.
+    changed |= s.math.changed();
     if let Some((_, at)) = &s.flash {
         let age = rune::time::now().duration_since(*at);
         if age >= FLASH {
@@ -1698,6 +1704,7 @@ fn demo_remote_connecting_scene(s: &mut State) {
 /// Startup work kept out of `State::default`, so headless tests start
 /// without it: finding a recorder for dictation (unless a scene set one).
 fn setup(s: &mut State, wake: rune::Waker) {
+    s.math.set_waker(wake.clone());
     s.images.set_waker(wake);
     #[cfg(not(target_arch = "wasm32"))]
     if s.recorder.is_none() {
