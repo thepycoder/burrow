@@ -139,7 +139,14 @@ pub enum Dictation {
     /// `req`. `on_socket`: it has gone out on a connection, so that
     /// connection dropping loses the answer. Sent while disconnected, it
     /// waits in the outbox and goes out first on the next connection.
-    Transcribing { req: u64, on_socket: bool },
+    /// `send_to`: Send was pressed while recording or transcribing, so the
+    /// words go out as soon as they're typed in, if the composer still
+    /// belongs to this draft (`State::draft_key`) by then.
+    Transcribing {
+        req: u64,
+        on_socket: bool,
+        send_to: Option<String>,
+    },
 }
 
 impl State {
@@ -153,8 +160,25 @@ impl State {
     pub fn toggle_dictation(&mut self, tx: &mut Tx) {
         match self.dictation {
             Dictation::Idle => self.start_dictation(tx.clock()),
-            Dictation::Recording { .. } => self.finish_dictation(),
+            Dictation::Recording { .. } => self.finish_dictation(false),
             Dictation::Transcribing { .. } => {}
+        }
+    }
+
+    /// Send (the arrow or Enter) while dictating: stops the recording and
+    /// sends the message once its words are in. False when not dictating,
+    /// so an ordinary send goes ahead.
+    pub fn send_after_dictation(&mut self) -> bool {
+        match &mut self.dictation {
+            Dictation::Idle => false,
+            Dictation::Recording { .. } => {
+                self.finish_dictation(true);
+                true
+            }
+            Dictation::Transcribing { send_to, .. } => {
+                *send_to = Some(self.draft_key.clone());
+                true
+            }
         }
     }
 
@@ -196,8 +220,9 @@ impl State {
         }
     }
 
-    /// Stops the recorder and sends what it recorded to be transcribed.
-    fn finish_dictation(&mut self) {
+    /// Stops the recorder and sends what it recorded to be transcribed;
+    /// `then_send`: the message goes out once the words are in.
+    fn finish_dictation(&mut self, then_send: bool) {
         let Dictation::Recording {
             mut child, path, ..
         } = std::mem::take(&mut self.dictation)
@@ -213,7 +238,12 @@ impl State {
                 // The daemon tells Ogg from WAV (or a custom recorder's
                 // format) by the first bytes.
                 let req = self.send(ClientMsg::Transcribe { audio, mime: None });
-                self.dictation = Dictation::Transcribing { req, on_socket };
+                let send_to = then_send.then(|| self.draft_key.clone());
+                self.dictation = Dictation::Transcribing {
+                    req,
+                    on_socket,
+                    send_to,
+                };
             }
             Err(e) => self.error = Some(e),
         }
@@ -223,17 +253,28 @@ impl State {
     /// caret; an error for it (shown by the banner) ends the wait. Answers to
     /// a cancelled request are ignored.
     pub(crate) fn dictation_reply(&mut self, ev: &ServerEvent, tx: &mut Tx) {
-        let Dictation::Transcribing { req, on_socket } = &mut self.dictation else {
+        let Dictation::Transcribing {
+            req, on_socket, ..
+        } = &mut self.dictation
+        else {
             return;
         };
         let req = *req;
         match ev {
             ServerEvent::Transcription { req: Some(r), text } if *r == req => {
-                self.dictation = Dictation::Idle;
+                let Dictation::Transcribing { send_to, .. } = std::mem::take(&mut self.dictation)
+                else {
+                    return;
+                };
                 let words = text.trim();
                 if !words.is_empty() {
                     insert_words(&mut self.composer, words);
                     tx.focus("composer-input", false);
+                }
+                // Not if another thread's composer is showing by now: the
+                // words wait there, typed in, for a look before sending.
+                if send_to.is_some_and(|k| k == self.draft_key) {
+                    self.submit(tx);
                 }
             }
             ServerEvent::Error { req: Some(r), .. } if *r == req => {
@@ -290,7 +331,7 @@ impl State {
         let elapsed = (now - *since).max(0.0);
         let size = std::fs::metadata(&*path).map_or(0, |m| m.len());
         if elapsed >= MAX_SECS || size >= MAX_FILE_BYTES {
-            self.finish_dictation();
+            self.finish_dictation(false);
             return true;
         }
         let shown = elapsed as u64;
@@ -302,7 +343,7 @@ impl State {
     /// else say why (its last line of stderr).
     fn recorder_ended(&mut self, status: ExitStatus) {
         if status.success() {
-            self.finish_dictation();
+            self.finish_dictation(false);
             return;
         }
         if let Dictation::Recording {

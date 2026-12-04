@@ -919,6 +919,9 @@ impl State {
     /// Composer submit: a new root, a branch's first question, or a message
     /// to the focused thread.
     pub fn submit(&mut self, tx: &mut Tx) {
+        if self.send_after_dictation() {
+            return;
+        }
         let text = self.composer.text.trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;

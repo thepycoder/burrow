@@ -2000,6 +2000,68 @@ fn a_transcription_is_typed_at_the_caret() {
 }
 
 #[test]
+fn send_while_dictating_sends_once_the_words_are_in() {
+    let (mut rt, audio) = dictation_runtime("then-send");
+    assert!(rt.state.focused().is_some(), "the demo focuses a thread");
+    rt.update(|s, _| s.composer = rune::TextEdit::new(""));
+    // Send is live while recording, with an empty composer.
+    click(&mut rt, "dictate");
+    recorded(&rt, audio.len());
+    click(&mut rt, "send");
+    let req = match &rt.state.dictation {
+        Dictation::Transcribing {
+            req,
+            send_to: Some(_),
+            ..
+        } => *req,
+        other => panic!("expected to transcribe then send, got {other:?}"),
+    };
+    assert!(matches!(sent(&rt).last(), Some(ClientMsg::Transcribe { .. })));
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcription {
+            req: Some(req),
+            text: "Run the tests".into(),
+        },
+    );
+    assert!(matches!(rt.state.dictation, Dictation::Idle));
+    match sent(&rt).last() {
+        Some(ClientMsg::SendMessage { text, .. }) => assert_eq!(text, "Run the tests"),
+        other => panic!("expected the message sent, got {other:?}"),
+    }
+    assert_eq!(rt.state.composer.text, "", "the composer is cleared");
+
+    // Send pressed while transcribing (the mic stopped it) also sends.
+    let req = dictate(&mut rt, &audio);
+    click(&mut rt, "send");
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcription {
+            req: Some(req),
+            text: "And commit".into(),
+        },
+    );
+    assert!(
+        matches!(sent(&rt).last(), Some(ClientMsg::SendMessage { text, .. }) if text == "And commit")
+    );
+}
+
+#[test]
+fn a_plain_stop_only_types_the_words() {
+    let (mut rt, audio) = dictation_runtime("no-send");
+    let req = dictate(&mut rt, &audio);
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcription {
+            req: Some(req),
+            text: "just words".into(),
+        },
+    );
+    assert!(rt.state.composer.text.contains("just words"));
+    assert!(!matches!(sent(&rt).last(), Some(ClientMsg::SendMessage { .. })));
+}
+
+#[test]
 fn an_error_ends_the_transcription() {
     let (mut rt, audio) = dictation_runtime("error");
     let req = dictate(&mut rt, &audio);

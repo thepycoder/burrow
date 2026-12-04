@@ -488,8 +488,15 @@ pub fn composer(
             controls = controls.child(stop.on_press(move |s: &mut State| s.stop(&id)));
         }
     }
-    let can_send = !s.composer.text.trim().is_empty() || !s.attachments.is_empty();
+    // While dictating, Send stops the recording and sends once the words
+    // are in.
+    let dictating = !matches!(s.dictation, crate::dictation::Dictation::Idle);
+    let can_send =
+        dictating || !s.composer.text.trim().is_empty() || !s.attachments.is_empty();
     let mut send = th::send_button(can_send, &t);
+    if dictating {
+        send = send.help("Stop, transcribe and send (Enter)");
+    }
     if can_send {
         send = send.on_press_tx(|s: &mut State, tx: &mut Tx| s.submit(tx));
     }
@@ -637,14 +644,18 @@ fn mic(s: &State, t: &th::Theme) -> Option<El> {
                 .child(icon(&icons::MIC, 17.0).color(t.on_accent))
                 .on_press_tx(toggle),
         ),
-        Dictation::Transcribing { .. } => (
+        Dictation::Transcribing { send_to, .. } => (
             Some(
                 status("dictation-busy")
                     .children((0..3).map(|i| {
                         super::dot(t.text3, 5.0).looping(super::WAITING.delayed(i as f32 * 0.2))
                     }))
                     .child(
-                        text("Transcribing\u{2026}")
+                        text(if send_to.is_some() {
+                            "Transcribing, then sending\u{2026}"
+                        } else {
+                            "Transcribing\u{2026}"
+                        })
                             .font(ty::SMALL)
                             .color(t.text_secondary),
                     )
@@ -663,7 +674,7 @@ fn mic(s: &State, t: &th::Theme) -> Option<El> {
 fn recording_hint(s: &State) -> Option<String> {
     matches!(s.dictation, crate::dictation::Dictation::Recording { .. }).then(|| {
         format!(
-            "Recording \u{00b7} the mic or {} to transcribe \u{00b7} Esc to cancel",
+            "Recording \u{00b7} the mic or {} to transcribe \u{00b7} Enter to send \u{00b7} Esc to cancel",
             crate::dictation::SHORTCUT.label()
         )
     })
