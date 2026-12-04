@@ -743,6 +743,7 @@ pub(crate) mod fixtures {
             tree_id: "root".into(),
             parent_id: parent.map(Into::into),
             title: Some(format!("title {id}")),
+            title_source: Default::default(),
             color: None,
             state: ThreadState::Idle,
             unread: false,

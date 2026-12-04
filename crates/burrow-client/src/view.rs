@@ -1027,7 +1027,7 @@ pub fn active_rows(model: &Model) -> Vec<ActiveRow> {
                 _ => Swatch::State(t.state),
             };
             let label = match &t.anchor {
-                Some(a) if !a.checkpoint => words(&a.quote, 6),
+                Some(a) if !a.checkpoint && t.title_source.is_derived() => words(&a.quote, 6),
                 Some(_) => label(t, 6),
                 None => t.title.clone().unwrap_or_default(),
             };
@@ -1112,10 +1112,22 @@ pub fn archived_rows(model: &Model) -> Vec<ArchivedRow> {
         .collect()
 }
 
-/// How a thread is named in rows, crumbs and trees: a branch by a few words
-/// of its quote (in quotes), a checkpoint branch by its question (with the
-/// branch sign), a root by its title.
+/// How a thread is named in rows, crumbs and trees: by the name its agent
+/// or the user gave it (a checkpoint branch with the branch sign); else a
+/// branch by a few words of its quote (in quotes), a checkpoint branch by
+/// its question (with the branch sign), a root by its title.
 pub fn label(t: &Thread, n: usize) -> String {
+    if let Some(title) = t
+        .title
+        .as_deref()
+        .filter(|s| !t.title_source.is_derived() && !s.trim().is_empty())
+    {
+        let w = words(title, n + 1);
+        return match &t.anchor {
+            Some(a) if a.checkpoint => format!("\u{2442} {w}"),
+            _ => w,
+        };
+    }
     match &t.anchor {
         Some(a) if a.checkpoint => format!(
             "\u{2442} {}",
@@ -1850,6 +1862,28 @@ mod tests {
             label(m.thread("a").unwrap(), 3),
             "\u{201c}beta gamma\u{201d}"
         );
+    }
+
+    #[test]
+    fn a_named_thread_goes_by_its_name() {
+        use burrow_protocol::TitleSource;
+        let m = model();
+        let mut a = m.thread("a").unwrap().clone();
+        a.title = Some("Greek Letter Order".into());
+        assert_eq!(
+            label(&a, 3),
+            "\u{201c}beta gamma\u{201d}",
+            "derived: the quote"
+        );
+        a.title_source = TitleSource::Generated;
+        assert_eq!(label(&a, 3), "Greek Letter Order");
+        a.title_source = TitleSource::User;
+        a.anchor.as_mut().unwrap().checkpoint = true;
+        assert_eq!(label(&a, 3), "\u{2442} Greek Letter Order");
+        let mut root = m.thread("root").unwrap().clone();
+        root.title = Some("one two three four five six".into());
+        root.title_source = TitleSource::Generated;
+        assert_eq!(label(&root, 3), "one two three four…");
     }
 
     #[test]

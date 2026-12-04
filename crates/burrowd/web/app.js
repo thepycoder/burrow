@@ -646,7 +646,7 @@ wide.addEventListener("change", () => {
   invalidate(...ALL);
 });
 
-/** Rename, re-roll the colour, bring back, continue in a terminal, mark to
+/** Rename, re-roll the colour, regenerate the name, bring back, continue in a terminal, mark to
  * do, and archive or restore. */
 function threadMenu(body) {
   const t = S.threads.get(S.focus);
@@ -659,6 +659,7 @@ function threadMenu(body) {
   body.append(
     item("pencil", "Rename", () => A.sheet("Rename", rename)),
     t.color && item("refresh", "New colour", close(() => send({ type: "reroll_color", thread: t.id }))),
+    t.session_id && item("refresh", "Regenerate name", close(() => send({ type: "regenerate_title", thread: t.id }))),
     t.parent_id &&
       item(
         "back",

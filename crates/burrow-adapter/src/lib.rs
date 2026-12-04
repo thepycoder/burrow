@@ -10,6 +10,7 @@ pub mod claude;
 pub mod codex;
 pub mod copilot;
 pub mod testing;
+pub mod title;
 pub mod tool_summary;
 
 use std::path::{Path, PathBuf};
@@ -290,6 +291,13 @@ impl BackendStatus {
 #[async_trait]
 pub trait AgentAdapter: Send + Sync {
     fn backend(&self) -> &'static str;
+    /// A title of a few words for a conversation (`digest`: its text, see
+    /// [`title::INSTRUCTIONS`]), from the backend's own small model, in a
+    /// one-off run that keeps no session.
+    async fn title(&self, digest: &str) -> anyhow::Result<String> {
+        let _ = digest;
+        anyhow::bail!("this agent can't name conversations")
+    }
     /// Version, required flags, sign-in.
     async fn check(&self) -> BackendStatus;
     /// For the import browser.

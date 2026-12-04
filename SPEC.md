@@ -95,6 +95,7 @@ CREATE TABLE thread (
   tree_id       TEXT NOT NULL,         -- id of root thread
   parent_id     TEXT REFERENCES thread(id),  -- NULL for roots
   title         TEXT,
+  title_source  TEXT,                  -- derived (first prompt / quote) | generated | user
   color         TEXT,                  -- palette key, assigned when first done; NULL while not yet done
   state         TEXT NOT NULL,         -- idle | running | needs_input | error
   unread        INTEGER NOT NULL DEFAULT 0, -- finished since last viewed
@@ -184,6 +185,13 @@ The child starts with the parent history (via `--resume-session-at`) and then re
 ```
 
 "Explain this" sends a fixed question ("Explain this passage in more depth, in the context of the conversation so far.").
+
+### 5.4b Thread names
+
+- A thread starts out named after its first message (a branch: after its quote). After its first finished turn, its own agent's small model names it in 2–4 words, in a one-off run that keeps no session: Claude Code `claude -p --model haiku`, Codex `codex exec --ephemeral -m gpt-6-luna`, Copilot `copilot -p --model claude-haiku-5.5` (whose session is deleted after). A model the account can't use falls back to the agent's default. There is no cross-agent fallback: a Copilot-only machine never needs Claude Code.
+- The model sees the branch's quote and the thread's text (the first two messages and the last four, cut short).
+- Rows, crumbs and trees show that name; until it arrives, a branch shows its quote. A name typed by the user is never replaced, except by "Regenerate name" in the thread menu (right-click), which renames from what the thread says now. Mirrored roots keep their backend's title unless the user asks.
+- Naming doesn't count as activity: the thread keeps its place in the lists.
 
 ### 5.5 Session JSONL reading / import
 

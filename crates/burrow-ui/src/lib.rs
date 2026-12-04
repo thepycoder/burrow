@@ -285,7 +285,8 @@ pub struct ThreadMenu {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
-    /// Right-click on a thread: open, bring back, archive.
+    /// Right-click on a thread: open, bring back, regenerate its name,
+    /// archive.
     Thread,
     /// Right-click on a message's text off any highlight: just Copy.
     Text,

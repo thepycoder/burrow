@@ -55,6 +55,43 @@ pub type RecordUuid = String;
 
 // ---------------------------------------------------------------- threads
 
+/// Where a thread's [`Thread::title`] comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleSource {
+    /// Taken from its first message (a branch: from its quote), or from the
+    /// backend's own store. Lists name a branch by its quote instead.
+    #[default]
+    Derived,
+    /// Named by the thread's agent's small model after its first turn, or
+    /// when the user asked for a new name.
+    Generated,
+    /// Typed by the user.
+    User,
+}
+
+impl TitleSource {
+    pub fn is_derived(&self) -> bool {
+        *self == Self::Derived
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Derived => "derived",
+            Self::Generated => "generated",
+            Self::User => "user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "generated" => Self::Generated,
+            "user" => Self::User,
+            _ => Self::Derived,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadState {
@@ -142,6 +179,8 @@ pub struct Thread {
     pub parent_id: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "TitleSource::is_derived")]
+    pub title_source: TitleSource,
     /// Palette key (see [`palette`]); `None` until the thread first finishes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
@@ -957,6 +996,11 @@ pub enum ClientMsg {
         thread: ThreadId,
         title: String,
     },
+    /// Have the thread's agent name it again from what it says now (its
+    /// title changes when the name arrives; see [`TitleSource::Generated`]).
+    RegenerateTitle {
+        thread: ThreadId,
+    },
     /// Model for the thread's next turns (`None`: Claude Code's default).
     /// Branches started from it later inherit it.
     SetModel {
@@ -1359,6 +1403,7 @@ mod tests {
             tree_id: "t".into(),
             parent_id: None,
             title: None,
+            title_source: Default::default(),
             color: None,
             state: ThreadState::Idle,
             unread: false,

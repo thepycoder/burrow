@@ -302,6 +302,10 @@ impl CopilotAdapter {
             let Ok(parsed) = self.reader.parse(&events) else {
                 continue;
             };
+            // A run naming a conversation, about to be deleted.
+            if is_title_run(&parsed) {
+                continue;
+            }
             let summary = summarize(&session_dir, &events, &parsed, &ws);
             cache.insert(
                 events,
@@ -330,6 +334,33 @@ impl CopilotAdapter {
             && (file == "events.jsonl" || file == "workspace.yaml"))
             .then_some(id)
     }
+}
+
+/// The model that names conversations.
+pub const TITLE_MODEL: &str = "claude-haiku-5.5";
+
+/// `copilot -p` for naming a conversation: the prompt, only the answer
+/// printed, no questions back.
+pub fn title_args(prompt: &str, model: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "-p".into(),
+        prompt.into(),
+        "-s".into(),
+        "--no-auto-update".into(),
+        "--no-ask-user".into(),
+    ];
+    if let Some(m) = model {
+        a.extend(["--model".into(), m.into()]);
+    }
+    a
+}
+
+/// A session Burrow made to name a conversation ([`crate::title::MARKER`]).
+fn is_title_run(parsed: &ParsedSession) -> bool {
+    parsed
+        .title
+        .as_deref()
+        .is_some_and(|t| t.starts_with(crate::title::MARKER))
 }
 
 /// The list entry of one session.
@@ -457,6 +488,43 @@ impl AgentAdapter for CopilotAdapter {
 
     async fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
         Ok(self.scan_sessions())
+    }
+
+    /// `copilot -p` on [`TITLE_MODEL`] (on its default model when that one
+    /// is refused). Copilot keeps every session, so the one this made is
+    /// deleted afterwards; until then the scan skips it.
+    async fn title(&self, digest: &str) -> anyhow::Result<String> {
+        let prompt = crate::title::prompt(digest);
+        let dir = self.sessions_dir();
+        let before: std::collections::HashSet<std::ffi::OsString> = std::fs::read_dir(&dir)
+            .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        let run = |model: Option<&str>| {
+            let mut cmd = self.base_command();
+            cmd.args(title_args(&prompt, model))
+                .current_dir(std::env::temp_dir());
+            crate::title::run(cmd, "")
+        };
+        let out = match run(Some(TITLE_MODEL)).await {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                tracing::debug!("copilot title on {TITLE_MODEL}: {e:#}; trying its default model");
+                run(None).await
+            }
+        };
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if before.contains(&e.file_name()) {
+                    continue;
+                }
+                let mine = std::fs::read_to_string(e.path().join("events.jsonl"))
+                    .is_ok_and(|raw| raw.contains(crate::title::MARKER));
+                if mine && let Err(err) = std::fs::remove_dir_all(e.path()) {
+                    tracing::warn!("deleting title session {}: {err}", e.path().display());
+                }
+            }
+        }
+        out
     }
 
     fn locate(&self, session_id: &str, _cwd_hint: Option<&Path>) -> Option<PathBuf> {

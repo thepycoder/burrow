@@ -6,6 +6,8 @@ use rune::{Cx, El, PointerPress, Tx};
 use rune_kit::{Menu, MenuItem};
 
 use super::{icons, theme};
+use burrow_protocol::ClientMsg;
+
 use crate::{MenuKind, State, ThreadMenu};
 
 /// Menu and item keys, for tests.
@@ -140,6 +142,19 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                         .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                             s.thread_menu = None;
                             s.bring_back_and_archive(&b, tx);
+                        }),
+                );
+            }
+            if !th.session_id.is_empty() {
+                let name_id = id.clone();
+                v.push(
+                    item("Regenerate name", "regenerate-name")
+                        .icon(&icons::REFRESH)
+                        .on_select(move |s: &mut State| {
+                            s.thread_menu = None;
+                            s.send(ClientMsg::RegenerateTitle {
+                                thread: name_id.clone(),
+                            });
                         }),
                 );
             }

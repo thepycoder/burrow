@@ -797,6 +797,33 @@ pub fn permissions(value: Option<&str>) -> app_server::Permissions {
     }
 }
 
+/// The model that names conversations.
+pub const TITLE_MODEL: &str = "gpt-6-luna";
+
+/// `codex exec` for naming a conversation (the prompt on stdin): low
+/// effort, read-only, no MCP servers, no session kept.
+pub fn title_args(model: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "exec",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "-c",
+        "model_reasoning_effort=\"low\"",
+        "-c",
+        "mcp_servers={}",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(m) = model {
+        a.extend(["--model".into(), m.into()]);
+    }
+    a.push("-".into());
+    a
+}
+
 #[async_trait]
 impl AgentAdapter for CodexAdapter {
     fn backend(&self) -> &'static str {
@@ -846,6 +873,25 @@ impl AgentAdapter for CodexAdapter {
 
     async fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
         Ok(self.scan_sessions())
+    }
+
+    /// `codex exec` on [`TITLE_MODEL`]; on the account's default model when
+    /// that one is refused (its plan may not have it).
+    async fn title(&self, digest: &str) -> anyhow::Result<String> {
+        let prompt = crate::title::prompt(digest);
+        let run = |model: Option<&str>| {
+            let mut cmd = self.base_command();
+            cmd.args(title_args(model))
+                .current_dir(std::env::temp_dir());
+            crate::title::run(cmd, &prompt)
+        };
+        match run(Some(TITLE_MODEL)).await {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                tracing::debug!("codex title on {TITLE_MODEL}: {e:#}; trying its default model");
+                run(None).await
+            }
+        }
     }
 
     fn locate(&self, session_id: &str, _cwd_hint: Option<&Path>) -> Option<PathBuf> {

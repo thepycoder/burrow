@@ -23,8 +23,8 @@ use burrow_adapter::{
 use burrow_protocol::{
     self as proto, Anchor, BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode,
     ImportableProject, ImportableSession, Message, MessageKind, PermissionRequest, QueuedMessage,
-    Role, ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, backends, palette,
-    settings,
+    Role, ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, TitleSource,
+    backends, palette, settings,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -244,6 +244,9 @@ struct State {
     /// a request no card shows.
     asks: HashMap<ThreadId, VecDeque<PermissionRequest>>,
     refresh_pending: HashSet<ThreadId>,
+    /// Threads named, or being named, by their agent since the daemon
+    /// started (see [`Daemon::name_after_turn`]): each is tried once.
+    titled: HashSet<ThreadId>,
     /// Branches whose bring-back summary is being written: asking again
     /// waits for the same one (one card per branch in the parent).
     bringing_back: HashSet<ThreadId>,
@@ -692,6 +695,41 @@ fn context(src: &str, start: usize, end: usize) -> (String, String) {
 
 /// The thread as shown: forks only show what comes after their fork point,
 /// and their first prompt loses the quote (pinned by the UI instead).
+/// What a thread's agent is shown to name it: the passage a branch was
+/// started from, then the conversation's text (the first two messages and
+/// the last four, each cut short), within a few thousand characters.
+pub fn title_digest(t: &Thread, messages: &[Message]) -> String {
+    let mut out = String::new();
+    if let Some(a) = t.anchor.as_ref().filter(|a| !a.quote.trim().is_empty()) {
+        out.push_str("The user selected this passage of an earlier answer to ask about it:\n> ");
+        out.push_str(&excerpt(&a.quote, 400));
+        out.push_str("\n\n");
+    }
+    let texts: Vec<&Message> = messages
+        .iter()
+        .filter(|m| m.kind == MessageKind::Text && m.role != Role::System)
+        .filter(|m| !m.markdown.trim().is_empty())
+        .collect();
+    let n = texts.len();
+    let mut last = None;
+    for (i, m) in texts.iter().enumerate() {
+        if i >= 2 && i + 4 < n {
+            continue;
+        }
+        if last.is_some_and(|l| l + 1 != i) {
+            out.push_str("[…]\n\n");
+        }
+        last = Some(i);
+        let who = if m.role == Role::User {
+            "User"
+        } else {
+            "Assistant"
+        };
+        out.push_str(&format!("{who}: {}\n\n", excerpt(&m.markdown, 600)));
+    }
+    burrow_adapter::tool_summary::truncate_chars(out.trim_end(), 6000)
+}
+
 pub fn thread_view(t: &Thread, parsed: &burrow_adapter::ParsedSession) -> Vec<Message> {
     let mut msgs = match &t.anchor {
         None => parsed.messages_after(None).unwrap_or_default(),
@@ -1292,9 +1330,19 @@ impl Daemon {
                 self.set_effort(&thread, effort).map(|_| vec![ack(None)])
             }
             ClientMsg::SetTitle { thread, title } => self
-                .update(&thread, |t| t.title = Some(title))
+                .update(&thread, |t| {
+                    t.title = Some(title);
+                    t.title_source = TitleSource::User;
+                })
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
+            ClientMsg::RegenerateTitle { thread } => match self.thread(&thread) {
+                Some(_) => {
+                    self.name_thread(&thread, true);
+                    Ok(vec![ack(None)])
+                }
+                None => Err(ApiError::not_found("thread")),
+            },
             ClientMsg::SetUltracode { thread, on } => {
                 self.set_ultracode(&thread, on).map(|_| vec![ack(None)])
             }
@@ -1563,6 +1611,7 @@ impl Daemon {
             tree_id: id.clone(),
             parent_id: None,
             title: Some(prompt_title(text, attachments, 80)),
+            title_source: TitleSource::Derived,
             color: None,
             state: ThreadState::Running,
             unread: false,
@@ -1941,6 +1990,7 @@ impl Daemon {
             tree_id: parent.tree_id.clone(),
             parent_id: Some(parent_id.to_string()),
             title: Some(excerpt(quote, 60)),
+            title_source: TitleSource::Derived,
             color: None,
             state: ThreadState::Running,
             unread: false,
@@ -2066,6 +2116,7 @@ impl Daemon {
             tree_id: parent.tree_id.clone(),
             parent_id: Some(parent_id.to_string()),
             title: Some(prompt_title(question, attachments, 60)),
+            title_source: TitleSource::Derived,
             color: None,
             state: ThreadState::Running,
             unread: false,
@@ -3171,6 +3222,9 @@ impl Daemon {
             thread: id.to_string(),
             is_error: failed,
         });
+        if !failed {
+            self.name_after_turn(id);
+        }
         self.start_deferred_forks(id).await;
         self.deliver_held(id).await;
     }
@@ -3342,6 +3396,71 @@ impl Daemon {
         self.agent(&t.backend)?
             .read_session(&t.session_id, Some(Path::new(&t.cwd)))
             .await
+    }
+
+    /// After a finished turn: a thread still named after its first message
+    /// or quote gets a name from its agent, once. Mirrored roots keep the
+    /// title their backend gives them.
+    fn name_after_turn(&self, id: &str) {
+        let Some(t) = self.thread(id) else {
+            return;
+        };
+        if !t.title_source.is_derived() || is_mirrored(&t) {
+            return;
+        }
+        if self.0.st.lock().unwrap().titled.insert(id.to_string()) {
+            self.name_thread(id, false);
+        }
+    }
+
+    /// Has the thread's agent name it, in the background. `asked`: the user
+    /// asked, so the new name replaces any title, theirs too; otherwise it
+    /// only replaces a derived one (they may rename it meanwhile).
+    fn name_thread(&self, id: &str, asked: bool) {
+        let d = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            match d.generate_title(&id).await {
+                Ok(title) => d.set_generated_title(&id, title, asked),
+                Err(e) => tracing::warn!(thread = %id, "naming the thread: {e:#}"),
+            }
+        });
+    }
+
+    async fn generate_title(&self, id: &str) -> anyhow::Result<String> {
+        let t = self
+            .thread(id)
+            .ok_or_else(|| anyhow::anyhow!("no such thread"))?;
+        let agent = self.agent(&t.backend)?;
+        let messages = self.read_view(&t).await?;
+        let digest = title_digest(&t, &messages);
+        if digest.trim().is_empty() {
+            anyhow::bail!("nothing to name it by yet");
+        }
+        let reply = agent.title(&digest).await?;
+        burrow_adapter::title::clean(&reply)
+            .ok_or_else(|| anyhow::anyhow!("the model gave no title: {reply:?}"))
+    }
+
+    /// Like [`Self::update`], but a name isn't activity: `updated_at`
+    /// stays, so the thread keeps its place in the lists.
+    fn set_generated_title(&self, id: &str, title: String, asked: bool) {
+        let t = {
+            let mut st = self.0.st.lock().unwrap();
+            let Some(t) = st.threads.get_mut(id) else {
+                return;
+            };
+            if !asked && !t.title_source.is_derived() {
+                return;
+            }
+            t.title = Some(title);
+            t.title_source = TitleSource::Generated;
+            t.clone()
+        };
+        if let Err(e) = self.0.store.lock().unwrap().update_thread(&t) {
+            tracing::error!(thread = %id, "persist thread: {e:#}");
+        }
+        self.emit(ServerEvent::ThreadUpdated { thread: t });
     }
 
     fn view_from(&self, t: &Thread, parsed: &burrow_adapter::ParsedSession) -> Vec<Message> {
@@ -3746,6 +3865,7 @@ impl Daemon {
                             tree_id: id,
                             parent_id: None,
                             title: Some(s.title),
+                            title_source: TitleSource::Derived,
                             color: None,
                             state: ThreadState::Idle,
                             unread: false,
@@ -3805,6 +3925,7 @@ impl Daemon {
                             && t.title.as_deref() != Some(s.title.as_str())
                         {
                             t.title = Some(s.title.clone());
+                            t.title_source = TitleSource::Derived;
                             dirty = true;
                         }
                         if s.updated_at > t.updated_at {
@@ -3967,6 +4088,7 @@ impl Daemon {
             tree_id: id.clone(),
             parent_id: None,
             title: parsed.title.clone(),
+            title_source: TitleSource::Derived,
             color: None,
             state: ThreadState::Idle,
             unread: false,
@@ -4297,6 +4419,7 @@ mod tests {
             tree_id: id.into(),
             parent_id: None,
             title: None,
+            title_source: Default::default(),
             color: None,
             state: ThreadState::Idle,
             unread: false,

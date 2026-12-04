@@ -344,6 +344,32 @@ impl ClaudeAdapter {
     }
 }
 
+/// The model that names conversations.
+pub const TITLE_MODEL: &str = "haiku";
+
+/// `claude -p` for naming a conversation (the prompt on stdin): the small
+/// model, no tools, no MCP servers, no settings, no session kept.
+pub fn title_args() -> Vec<String> {
+    [
+        "-p",
+        "--model",
+        TITLE_MODEL,
+        "--no-session-persistence",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--output-format",
+        "text",
+        "--system-prompt",
+        crate::title::INSTRUCTIONS,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
 #[async_trait]
 impl AgentAdapter for ClaudeAdapter {
     fn backend(&self) -> &'static str {
@@ -407,6 +433,13 @@ impl AgentAdapter for ClaudeAdapter {
 
     async fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
         Ok(self.scan_sessions())
+    }
+
+    async fn title(&self, digest: &str) -> anyhow::Result<String> {
+        let mut cmd = self.base_command();
+        // Away from any project, so no CLAUDE.md comes along.
+        cmd.args(title_args()).current_dir(std::env::temp_dir());
+        crate::title::run(cmd, &crate::title::prompt(digest)).await
     }
 
     fn locate(&self, session_id: &str, cwd_hint: Option<&Path>) -> Option<PathBuf> {

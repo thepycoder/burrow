@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use burrow_protocol::{
     ClientEnvelope, ClientMsg, ErrorCode, Message, MessageKind, Role, ServerEvent, ServerMsg,
-    Thread, ThreadState,
+    Thread, ThreadState, TitleSource,
 };
 use burrowd::{Daemon, DaemonConfig};
 use futures::{SinkExt, StreamExt};
@@ -3673,5 +3673,57 @@ async fn a_turn_cut_off_by_a_restart_can_continue() {
     assert!(
         msgs.iter()
             .any(|m| m.role == Role::User && m.markdown == burrow_protocol::CONTINUE_PROMPT)
+    );
+}
+
+#[tokio::test]
+async fn threads_are_named_after_their_first_turn() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let named = |t: &Thread| t.title_source == TitleSource::Generated;
+
+    let root = new_root(
+        &mut c,
+        &h,
+        "Explain rust lifetimes [[reply:They tie a reference to what it borrows from.]]",
+        "auto",
+    )
+    .await;
+    let t = c.wait_thread(&root, named).await;
+    assert_eq!(t.title.as_deref(), Some("Explain rust lifetimes Topic"));
+
+    // A branch is named after its passage.
+    let msgs = c.open(&root).await;
+    let reply = msgs
+        .iter()
+        .find(|m| m.role == Role::Assistant && m.kind == MessageKind::Text)
+        .unwrap()
+        .clone();
+    let child = c
+        .ack_thread(fork_msg(&root, &reply, "a reference to what", "Which one?"))
+        .await;
+    let b = c.wait_thread(&child, named).await;
+    assert_eq!(b.title.as_deref(), Some("a reference to Topic"));
+
+    // A name of the user's own is kept; asking for a new one replaces it.
+    c.request(ClientMsg::SetTitle {
+        thread: root.clone(),
+        title: "Mine".into(),
+    })
+    .await;
+    let t = c
+        .wait_thread(&root, |t| t.title_source == TitleSource::User)
+        .await;
+    assert_eq!(t.title.as_deref(), Some("Mine"));
+    c.request(ClientMsg::RegenerateTitle {
+        thread: root.clone(),
+    })
+    .await;
+    let t = c.wait_thread(&root, named).await;
+    assert_eq!(t.title.as_deref(), Some("Explain rust lifetimes Topic"));
+    assert_eq!(
+        h.daemon.thread(&root).unwrap().title_source,
+        TitleSource::Generated,
+        "and it is stored"
     );
 }

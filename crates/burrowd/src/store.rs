@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use burrow_adapter::SessionSummary;
 use burrow_adapter::claude::{CachedSummary, SummaryChanges};
-use burrow_protocol::{Anchor, Thread, ThreadState};
+use burrow_protocol::{Anchor, Thread, ThreadState, TitleSource};
 use rusqlite::{Connection, OptionalExtension, params};
 
 const SCHEMA: &str = r#"
@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS thread (
   created_at    INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   ultracode     INTEGER NOT NULL DEFAULT 0,
   archived      INTEGER NOT NULL DEFAULT 0,
-  todo          INTEGER NOT NULL DEFAULT 0
+  todo          INTEGER NOT NULL DEFAULT 0,
+  title_source  TEXT                  -- NULL/'derived' | 'generated' | 'user'
 );
 CREATE INDEX IF NOT EXISTS thread_session ON thread(backend, session_id);
 CREATE INDEX IF NOT EXISTS thread_tree ON thread(tree_id);
@@ -86,6 +87,12 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         tree_id: r.get("tree_id")?,
         parent_id: r.get("parent_id")?,
         title: r.get("title")?,
+        title_source: r
+            .get::<_, Option<String>>("title_source")
+            .ok()
+            .flatten()
+            .map(|s| TitleSource::parse(&s))
+            .unwrap_or_default(),
         color: r.get("color")?,
         state: ThreadState::parse(&state).unwrap_or(ThreadState::Idle),
         unread: r.get::<_, i64>("unread")? != 0,
@@ -166,6 +173,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has_column(conn, "thread", "todo")? {
         conn.execute_batch("ALTER TABLE thread ADD COLUMN todo INTEGER NOT NULL DEFAULT 0;")?;
     }
+    if !has_column(conn, "thread", "title_source")? {
+        conn.execute_batch("ALTER TABLE thread ADD COLUMN title_source TEXT;")?;
+    }
     // One thread per passage (D11), but any number of checkpoints per turn.
     conn.execute_batch(
         "DROP INDEX IF EXISTS one_thread_per_passage;
@@ -179,8 +189,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
                              model, effort, permission_mode, imported, created_at, updated_at, ultracode,
-                             archived, todo)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                             archived, todo, title_source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
     )?
     .execute(params![
             t.id,
@@ -201,7 +211,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
             t.updated_at,
             t.ultracode as i64,
             t.archived as i64,
-            t.todo as i64
+            t.todo as i64,
+            t.title_source.as_str()
         ],
     )?;
     Ok(())
@@ -211,7 +222,7 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
     conn.prepare_cached(
         "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
                            model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
-                           ultracode = ?11, archived = ?12, todo = ?13
+                           ultracode = ?11, archived = ?12, todo = ?13, title_source = ?14
          WHERE id = ?1",
     )?
     .execute(params![
@@ -227,7 +238,8 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         t.updated_at,
         t.ultracode as i64,
         t.archived as i64,
-        t.todo as i64
+        t.todo as i64,
+        t.title_source.as_str()
     ])?;
     Ok(())
 }
@@ -472,6 +484,7 @@ mod tests {
             tree_id: parent.map(|_| "root").unwrap_or(id).into(),
             parent_id: parent.map(Into::into),
             title: Some("t".into()),
+            title_source: Default::default(),
             color: None,
             state: ThreadState::Running,
             unread: false,

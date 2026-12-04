@@ -26,6 +26,7 @@ fn thread(
         } else {
             id.into()
         }),
+        title_source: Default::default(),
         color: color.map(Into::into),
         state,
         unread,

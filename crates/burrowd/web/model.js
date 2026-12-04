@@ -375,14 +375,19 @@ export function highlights(thread) {
   return out;
 }
 
-/** How a thread is named: a branch by its quote, a checkpoint branch by its
- * question, a root by its title (view::label). */
+/** How a thread is named: by the name its agent or the user gave it; else a
+ * branch by its quote, a checkpoint branch by its question, a root by its
+ * title (view::label). */
 export function label(t, n) {
   const a = t?.anchor;
+  if (named(t)) return a?.checkpoint ? `⑂ ${words(t.title, n + 1)}` : words(t.title, n + 1);
   if (a?.checkpoint) return `⑂ ${words(t.question || t.title || "checkpoint", n)}`;
   if (a) return `“${words(a.quote, n)}”`;
   return t?.title ? words(t.title, n + 1) : "Untitled";
 }
+
+/** Named by its agent or the user, not after its first message or quote. */
+const named = (t) => !!t?.title?.trim() && !!t.title_source && t.title_source !== "derived";
 
 const byCreation = (a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1);
 
@@ -612,7 +617,7 @@ export function activeRows() {
     .sort((a, b) => b.updated_at - a.updated_at)
     .map((t) => ({
       t,
-      label: t.anchor && !t.anchor.checkpoint ? words(t.anchor.quote, 6) : t.anchor ? label(t, 6) : t.title || "",
+      label: t.anchor && !t.anchor.checkpoint && !named(t) ? words(t.anchor.quote, 6) : t.anchor ? label(t, 6) : t.title || "",
       tree: S.threads.get(t.tree_id)?.title || "Untitled",
     }));
 }

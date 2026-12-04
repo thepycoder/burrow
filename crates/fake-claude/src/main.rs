@@ -1028,6 +1028,18 @@ fn workflow_rows(state: &str) -> Value {
 
 const LONG_REPLY: &str = "## Overview\n\nThis reply exercises the renderer: **bold**, *italic*, `inline code` and a [link](https://example.com).\n\nA second paragraph that is long enough to wrap across several lines in a typical conversation column, so selections can span line breaks and still map back to exact byte offsets in the Markdown source.\n\n- First point, with a nested list:\n  - nested a\n  - nested b\n- Second point\n- Third point\n\n1. Ordered one\n2. Ordered two\n\n```rust\nfn main() {\n    println!(\"hello, burrow\");\n}\n```\n\n| Column | Meaning |\n|---|---|\n| fork | a new session from a passage |\n| anchor | the highlighted passage |\n\n> A blockquote to close.\n";
 
+/// A title for a conversation digest: three words of the branch's quote
+/// (its `> ` line), else of the first user message, plus "Topic".
+fn fake_title(digest: &str) -> String {
+    let line = digest
+        .lines()
+        .find_map(|l| l.strip_prefix("> "))
+        .or_else(|| digest.lines().find_map(|l| l.strip_prefix("User: ")))
+        .unwrap_or("nothing");
+    let words: Vec<&str> = line.split_whitespace().take(3).collect();
+    format!("**Title:** \"{} Topic\".", words.join(" "))
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(log) = std::env::var_os("FAKE_CLAUDE_LOG")
@@ -1060,6 +1072,22 @@ fn main() {
             return;
         }
         _ => {}
+    }
+    // Naming a conversation (`burrow_adapter::claude::title_args`): the
+    // prompt on stdin, a title on stdout, with the noise a model may add.
+    if argv.iter().any(|a| a == "--no-session-persistence")
+        && argv
+            .windows(2)
+            .any(|w| w[0] == "--output-format" && w[1] == "text")
+    {
+        if std::env::var_os("FAKE_CLAUDE_TITLE_FAIL").is_some() {
+            eprintln!("title model unavailable");
+            std::process::exit(1);
+        }
+        let mut input = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+        println!("{}", fake_title(&input));
+        return;
     }
     let args = match parse_args(&argv) {
         Ok(a) => a,
