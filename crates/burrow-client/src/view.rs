@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use burrow_protocol::palette::{self, ERROR_DARK, ERROR_LIGHT, PENDING_DARK, PENDING_LIGHT};
-use burrow_protocol::{Thread, ThreadId, ThreadState};
+use burrow_protocol::{Anchor, Thread, ThreadId, ThreadState};
 
 use crate::Model;
 
@@ -1216,10 +1216,27 @@ pub struct Card {
     pub child_id: ThreadId,
     pub message_uuid: String,
     pub style: HighlightStyle,
+    /// The branch's name, else the start of its question.
     pub question: String,
     pub answer_line: Option<String>,
     /// A checkpoint branch (no highlight; shown at a branch point).
     pub checkpoint: bool,
+}
+
+/// Words a card's line keeps of a question with no name yet: a dictated
+/// question can run to a page.
+pub const CARD_WORDS: usize = 24;
+
+/// What a card says: the branch's name once it has one, else the start of
+/// its question (or of its quote).
+fn card_text(c: &Thread, a: &Anchor) -> String {
+    match c.title.as_deref() {
+        Some(t) if !c.title_source.is_derived() && !t.trim().is_empty() => t.to_string(),
+        _ => match c.question.as_deref() {
+            Some(q) => words(q, CARD_WORDS),
+            None => words(&a.quote, 12),
+        },
+    }
 }
 
 /// Cards for the children of `thread`, in document order of their highlights.
@@ -1250,7 +1267,7 @@ pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
                     child_id: c.id.clone(),
                     message_uuid: a.message_uuid.clone(),
                     style: HighlightStyle::in_model(model, c),
-                    question: c.question.clone().unwrap_or_else(|| words(&a.quote, 12)),
+                    question: card_text(c, a),
                     checkpoint: a.checkpoint,
                     answer_line: c.last_answer_line.clone(),
                 },
@@ -1862,6 +1879,34 @@ mod tests {
             label(m.thread("a").unwrap(), 3),
             "\u{201c}beta gamma\u{201d}"
         );
+    }
+
+    #[test]
+    fn cards_say_the_name_else_a_short_question() {
+        use burrow_protocol::TitleSource;
+        let mut m = model();
+        let long = "word ".repeat(200);
+        let mut a = m.thread("a").unwrap().clone();
+        a.question = Some(long);
+        put(&mut m, a.clone());
+        let card = |m: &Model| {
+            right_bar_cards(m, "root")
+                .into_iter()
+                .find(|c| c.child_id == "a")
+                .unwrap()
+                .question
+        };
+        let q = card(&m);
+        assert_eq!(
+            q.split_whitespace().count(),
+            CARD_WORDS,
+            "a dictated question is cut: {q}"
+        );
+        assert!(q.ends_with('…'));
+        a.title = Some("Cheat Sheet Habits".into());
+        a.title_source = TitleSource::Generated;
+        put(&mut m, a);
+        assert_eq!(card(&m), "Cheat Sheet Habits");
     }
 
     #[test]
