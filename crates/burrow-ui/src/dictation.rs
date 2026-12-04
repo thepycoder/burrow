@@ -53,8 +53,11 @@ const WAV_HEADER: u64 = 44;
 
 /// Runs a recorder under coreutils' `timeout`, so it never outlives a
 /// crashed or killed window by much more than [`MAX_SECS`]. SIGINT, like a
-/// normal stop, so the WAV header is still finished.
-const GUARD: [&str; 4] = ["timeout", "-s", "INT", "3610"];
+/// normal stop, so the WAV header is still finished. `--foreground`: timeout
+/// passes a signal on to its child alone, not again to the whole group, so
+/// the recorder gets one SIGINT. ffmpeg takes a second one as "exit now" and
+/// drops what it hasn't written, which can be the whole recording.
+const GUARD: [&str; 5] = ["timeout", "--foreground", "-s", "INT", "3610"];
 
 /// A recorder command line; `{file}` stands for the WAV file to write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,8 +103,8 @@ impl Recorder {
         self.argv[0].rsplit('/').next().unwrap_or_default()
     }
 
-    /// Starts recording into `file`. In its own process group, so stopping
-    /// reaches whatever it runs (a script's recorder, `timeout`'s child).
+    /// Starts recording into `file`. In its own process group, so a stop
+    /// that doesn't finish in time can kill whatever it runs.
     fn spawn(&self, file: &Path) -> std::io::Result<Child> {
         let file = file.to_string_lossy();
         let guard = GUARD.iter().filter(|_| self.guarded).map(|a| a.to_string());
@@ -189,9 +192,14 @@ impl State {
             mut child, path, ..
         } = std::mem::take(&mut self.dictation)
         {
-            stop(&mut child);
+            stop(&mut child, self.guarded());
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// The recorder runs under [`GUARD`].
+    fn guarded(&self) -> bool {
+        self.recorder.as_ref().is_some_and(|r| r.guarded)
     }
 
     fn start_dictation(&mut self, now: f64) {
@@ -229,7 +237,7 @@ impl State {
         else {
             return;
         };
-        stop(&mut child);
+        stop(&mut child, self.guarded());
         let audio = encode(&path);
         let _ = std::fs::remove_file(&path);
         match audio {
@@ -424,15 +432,18 @@ fn recording_file() -> std::io::Result<PathBuf> {
     }
 }
 
-/// Interrupts the recorder (SIGINT lets it finish the WAV header), and
-/// kills it if it hasn't ended within a second.
-fn stop(child: &mut Child) {
+/// Interrupts the recorder (SIGINT lets it finish the file), and kills its
+/// process group if it hasn't ended within a second. Each process gets one
+/// SIGINT: under [`GUARD`] it goes to `timeout`, which passes it on;
+/// otherwise to the group, so a script and the recorder it runs both stop.
+fn stop(child: &mut Child, guarded: bool) {
     if let Ok(Some(_)) = child.try_wait() {
         return;
     }
-    let group = format!("-{}", child.id());
+    let leader = child.id().to_string();
+    let group = format!("-{leader}");
     let signalled = Command::new("kill")
-        .args(["-INT", "--", &group])
+        .args(["-INT", "--", if guarded { &leader } else { &group }])
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
