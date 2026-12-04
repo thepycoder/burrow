@@ -639,7 +639,10 @@ async function record() {
   let rec;
   try {
     const opus = "audio/webm;codecs=opus";
-    rec = new MediaRecorder(stream, MediaRecorder.isTypeSupported(opus) ? { mimeType: opus } : undefined);
+    // 32 kbit/s: plenty for speech, and an hour (~14 MB) fits under
+    // MAX_AUDIO_BYTES; browsers default to several times that.
+    const opts = { audioBitsPerSecond: 32000 };
+    rec = new MediaRecorder(stream, MediaRecorder.isTypeSupported(opus) ? { ...opts, mimeType: opus } : opts);
     rec.start(1000);
   } catch (e) {
     release();
@@ -647,11 +650,17 @@ async function record() {
     return toast(`Can't record: ${e.message}`);
   }
   const chunks = [];
-  rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-  // A forgotten microphone stops at two minutes.
+  let bytes = 0;
+  rec.ondataavailable = (e) => {
+    if (!e.data.size) return;
+    chunks.push(e.data);
+    bytes += e.data.size;
+  };
+  // Stops (and sends) at an hour, which also catches a forgotten microphone,
+  // or just short of the size the daemon takes.
   const t0 = Date.now();
   const tick = setInterval(() => {
-    if (Date.now() - t0 >= 120000) rec.stop();
+    if (rec.state === "recording" && (Date.now() - t0 >= 3600000 || bytes >= MAX_AUDIO_BYTES - 512 * 1024)) rec.stop();
     renderDictation();
   }, 250);
   rec.onstop = () => {

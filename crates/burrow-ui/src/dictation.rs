@@ -1,5 +1,6 @@
 //! Dictation: the composer's microphone button. A command-line recorder
-//! writes 16 kHz mono WAV to a file only the user can read; stopping sends it to
+//! writes Ogg/Opus (ffmpeg) or 16 kHz mono WAV to a file only the user can
+//! read; stopping sends it to
 //! burrowd (`ClientMsg::Transcribe`), and the words it answers with are
 //! typed into the composer at the caret.
 //!
@@ -26,13 +27,22 @@ pub const SHORTCUT: Chord = Chord::new(ChordKey::Char(' '))
     .with(ChordMod::Primary)
     .with(ChordMod::Shift);
 
-/// A recording stops and is sent at this length (seconds): enough for a
-/// long prompt, and a cap on what a forgotten microphone records.
-const MAX_SECS: f64 = 120.0;
+/// A recording stops and is sent at this length (seconds): room for a long
+/// spoken monologue, well inside what the providers transcribe in one
+/// request (Voxtral reads ~87 min), and a cap on a forgotten microphone.
+const MAX_SECS: f64 = 3600.0;
 
-/// Recorders looked for on PATH, in order. All write 16 kHz mono 16-bit
-/// WAV, what speech-to-text models take without resampling (~32 KB/s).
-const RECORDERS: [&str; 3] = [
+/// A recording stops and is sent once its file reaches this size, short of
+/// [`MAX_AUDIO_BYTES`]: a WAV recorder gets there after ~12 minutes.
+const MAX_FILE_BYTES: u64 = MAX_AUDIO_BYTES as u64 - 512 * 1024;
+
+/// Recorders looked for on PATH, in order. ffmpeg encodes Opus as it
+/// records (24 kbit/s, ~11 MB an hour), so an hour fits under
+/// [`MAX_AUDIO_BYTES`]; `-f ogg` because the file is named `.wav` for the
+/// others. They write 16 kHz mono 16-bit WAV, what speech-to-text models
+/// take without resampling (~32 KB/s, ~12 minutes under the size limit).
+const RECORDERS: [&str; 4] = [
+    "ffmpeg -nostdin -loglevel error -y -f pulse -i default -ac 1 -ar 16000 -c:a libopus -b:a 24k -application voip -f ogg {file}",
     "pw-record --rate 16000 --channels 1 --format s16 {file}",
     "parecord --rate=16000 --channels=1 --format=s16le --file-format=wav {file}",
     "arecord -q -f S16_LE -r 16000 -c 1 -t wav {file}",
@@ -44,7 +54,7 @@ const WAV_HEADER: u64 = 44;
 /// Runs a recorder under coreutils' `timeout`, so it never outlives a
 /// crashed or killed window by much more than [`MAX_SECS`]. SIGINT, like a
 /// normal stop, so the WAV header is still finished.
-const GUARD: [&str; 4] = ["timeout", "-s", "INT", "130"];
+const GUARD: [&str; 4] = ["timeout", "-s", "INT", "3610"];
 
 /// A recorder command line; `{file}` stands for the WAV file to write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +66,7 @@ pub struct Recorder {
 
 impl Recorder {
     /// `BURROW_RECORDER` (a command line with `{file}`), else the first of
-    /// pw-record, parecord and arecord on PATH; guarded where `timeout` is
+    /// ffmpeg, pw-record, parecord and arecord on PATH; guarded where `timeout` is
     /// installed.
     pub fn detect() -> Option<Recorder> {
         let template = rune::env::var("BURROW_RECORDER").or_else(|| {
@@ -200,10 +210,9 @@ impl State {
         match audio {
             Ok(audio) => {
                 let on_socket = self.model.connected;
-                let req = self.send(ClientMsg::Transcribe {
-                    audio,
-                    mime: Some("audio/wav".into()),
-                });
+                // The daemon tells Ogg from WAV (or a custom recorder's
+                // format) by the first bytes.
+                let req = self.send(ClientMsg::Transcribe { audio, mime: None });
                 self.dictation = Dictation::Transcribing { req, on_socket };
             }
             Err(e) => self.error = Some(e),
@@ -262,11 +271,14 @@ impl State {
     }
 
     /// From `poll` while recording: advances the timer once a second, sends
-    /// at the length cap, and notices a recorder that stopped by itself (no
+    /// at the length or size cap, and notices a recorder that stopped by itself (no
     /// microphone, device busy). True when something visible changed.
     pub(crate) fn tick_dictation(&mut self, now: f64, tx: &mut Tx) -> bool {
         let Dictation::Recording {
-            since, secs, child, ..
+            since,
+            secs,
+            child,
+            path,
         } = &mut self.dictation
         else {
             return false;
@@ -276,7 +288,8 @@ impl State {
             return true;
         }
         let elapsed = (now - *since).max(0.0);
-        if elapsed >= MAX_SECS {
+        let size = std::fs::metadata(&*path).map_or(0, |m| m.len());
+        if elapsed >= MAX_SECS || size >= MAX_FILE_BYTES {
             self.finish_dictation();
             return true;
         }

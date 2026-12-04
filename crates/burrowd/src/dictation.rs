@@ -55,9 +55,10 @@ const KNOWN: [Known; 2] = [
 /// the name most of them accept.
 const GENERIC_MODEL: &str = "whisper-1";
 
-/// A whole transcription, upload included. A minute of speech is well under
-/// a megabyte, and the APIs answer in a second or two.
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// A whole transcription, upload included. Recordings run up to an hour
+/// (~11 MB as Opus, 24 MB at most); short ones come back in a second or two,
+/// an hour's can take a minute or more.
+const TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Largest answer read from the API: a transcript is a few KiB.
