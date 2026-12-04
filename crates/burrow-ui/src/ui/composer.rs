@@ -267,6 +267,11 @@ pub fn composer(
         }
     }
 
+    // Comments on passages, sent before the text.
+    if let Some(p) = super::comments::pills(s, dark) {
+        card = card.child(p);
+    }
+
     // Attached files, as removable chips; images with a thumbnail.
     if !s.attachments.is_empty() {
         let mut files = row().gap(6.0).flex_wrap();
@@ -505,8 +510,10 @@ pub fn composer(
     // While dictating, Send stops the recording and sends once the words
     // are in.
     let dictating = !matches!(s.dictation, crate::dictation::Dictation::Idle);
-    let can_send =
-        dictating || !s.composer.text.trim().is_empty() || !s.attachments.is_empty();
+    let can_send = dictating
+        || !s.composer.text.trim().is_empty()
+        || !s.attachments.is_empty()
+        || !s.comments.is_empty();
     let mut send = th::send_button(can_send, &t);
     if dictating {
         send = send.help("Stop, transcribe and send (Enter)");
@@ -670,8 +677,8 @@ fn mic(s: &State, t: &th::Theme) -> Option<El> {
                         } else {
                             "Transcribing\u{2026}"
                         })
-                            .font(ty::SMALL)
-                            .color(t.text_secondary),
+                        .font(ty::SMALL)
+                        .color(t.text_secondary),
                     )
                     .child(cancel),
             ),

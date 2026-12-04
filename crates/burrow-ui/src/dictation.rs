@@ -177,14 +177,32 @@ impl State {
         }
     }
 
-    /// The Comment button's mic part: the passage is quoted into the
-    /// composer as with Comment, and recording starts for the remark
-    /// (typed in below the quote, at the caret).
+    /// The Comment button's mic part: the passage is marked and its popover
+    /// opens as with Comment, and recording starts for the remark.
     pub fn comment_by_voice(&mut self, tx: &mut Tx) {
         if self.selected_text.is_some() {
             self.comment(tx);
             self.dictate_now(tx);
         }
+    }
+
+    /// Done in a comment's popover while dictating: stops the recording
+    /// (if it still runs), and the popover closes once the words are in.
+    /// False when not dictating.
+    pub(crate) fn stop_dictation_for_comment(&mut self) -> bool {
+        match self.dictation {
+            Dictation::Idle => return false,
+            Dictation::Recording { .. } => self.finish_dictation(false),
+            Dictation::Transcribing { .. } => {}
+        }
+        if matches!(self.dictation, Dictation::Idle) {
+            // The recording couldn't be sent (the banner says why).
+            return false;
+        }
+        if let Some(e) = &mut self.comment_edit {
+            e.done_after_words = true;
+        }
+        true
     }
 
     /// Starts recording unless one is already going.
@@ -287,10 +305,7 @@ impl State {
     /// caret; an error for it (shown by the banner) ends the wait. Answers to
     /// a cancelled request are ignored.
     pub(crate) fn dictation_reply(&mut self, ev: &ServerEvent, tx: &mut Tx) {
-        let Dictation::Transcribing {
-            req, on_socket, ..
-        } = &mut self.dictation
-        else {
+        let Dictation::Transcribing { req, on_socket, .. } = &mut self.dictation else {
             return;
         };
         let req = *req;
@@ -301,6 +316,18 @@ impl State {
                     return;
                 };
                 let words = text.trim();
+                // An open comment's popover takes them, as its remark.
+                if let Some(e) = &mut self.comment_edit {
+                    if !words.is_empty() {
+                        insert_words(&mut e.text, words);
+                    }
+                    if e.done_after_words {
+                        self.comment_done(tx);
+                    } else {
+                        tx.focus("comment-input", false);
+                    }
+                    return;
+                }
                 if !words.is_empty() {
                     insert_words(&mut self.composer, words);
                     tx.focus("composer-input", false);

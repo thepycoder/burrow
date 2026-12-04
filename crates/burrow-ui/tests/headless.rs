@@ -321,12 +321,11 @@ fn selection_over_an_existing_highlight_flashes_it() {
 }
 
 /// Comment takes any selected text, even over a highlight that can't be
-/// branched again: it goes into the composer as a quote, after the draft,
-/// and nothing is sent.
+/// branched again: the passage is marked in the text, a popover takes the
+/// remark, and the composer shows it as a pill. Nothing is sent.
 #[test]
-fn comment_quotes_the_selection_into_the_composer() {
+fn comment_marks_the_passage_and_shows_a_pill() {
     let mut rt = runtime();
-    rt.update(|s, _| s.composer = rune::TextEdit::new("Notes:"));
     let r = text_rect(&rt, "moves session storage");
     let y = r[1] + 10.0;
     drag(&mut rt, (r[0] + 1.0, y), (r[0] + r[2] - 2.0, y));
@@ -335,12 +334,118 @@ fn comment_quotes_the_selection_into_the_composer() {
     let quote = rt.state.selected_text.clone().expect("selected text");
     let before = rt.state.outbox.len();
     click(&mut rt, "comment-btn");
+    assert!(rt.find("branch-toolbar").is_none(), "toolbar gone");
+    assert!(rt.find("comment-popover").is_some(), "the popover opens");
+    let c = rt.state.comments[0].clone();
+    assert_eq!(c.quote, quote.trim());
+    assert!(c.at.is_some(), "the passage is located in its message");
+    assert!(
+        rt.find(&format!("cm-{}", c.id)).is_some(),
+        "marked in the text"
+    );
+    assert!(
+        rt.find(&format!("comment-badge-{}", c.id)).is_some(),
+        "badge in the margin"
+    );
+    rt.update(|s, _| s.comment_edit.as_mut().unwrap().text = rune::TextEdit::new("Why SQLite?"));
+    click(&mut rt, "comment-done");
+    assert!(rt.find("comment-popover").is_none());
+    assert_eq!(rt.state.comments[0].remark, "Why SQLite?");
+    assert!(
+        rt.find(&format!("comment-pill-{}", c.id)).is_some(),
+        "a pill in the composer"
+    );
     assert_eq!(
-        rt.state.composer.text,
-        format!("Notes:\n\n> {}\n\n", quote.trim())
+        rt.state.composer.text, "",
+        "the composer's text is left alone"
     );
     assert_eq!(rt.state.outbox.len(), before, "nothing sent");
-    assert!(rt.find("branch-toolbar").is_none(), "toolbar gone");
+}
+
+/// The comments go out before the typed text: each passage quoted, its
+/// remark under it; then they are gone.
+#[test]
+fn comments_are_sent_before_the_text() {
+    let mut rt = runtime();
+    select_reply(&mut rt);
+    let quote = rt.state.selected_text.clone().unwrap();
+    click(&mut rt, "comment-btn");
+    rt.update(|s, _| s.comment_edit.as_mut().unwrap().text = rune::TextEdit::new("Is this right?"));
+    click(&mut rt, "comment-done");
+    rt.update(|s, _| s.composer = rune::TextEdit::new("And the rest looks fine."));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    match sent(&rt).last() {
+        Some(ClientMsg::SendMessage { text, .. }) => assert_eq!(
+            text,
+            &format!(
+                "{}\n\nIs this right?\n\nAnd the rest looks fine.",
+                burrow_ui::quote_block(&quote)
+            )
+        ),
+        other => panic!("expected a SendMessage, got {other:?}"),
+    }
+    assert!(rt.state.comments.is_empty());
+    assert!(rt.find("comment-pills").is_none());
+}
+
+/// Comments alone can be sent; Escape on a fresh one drops it; a pill's ×
+/// removes its comment; clicking the marked passage opens it again.
+#[test]
+fn comments_open_cancel_and_remove() {
+    let mut rt = runtime();
+    select_reply(&mut rt);
+    click(&mut rt, "comment-btn");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.comments.is_empty(), "Escape drops a fresh comment");
+    assert!(rt.find("comment-popover").is_none());
+
+    select_reply(&mut rt);
+    click(&mut rt, "comment-btn");
+    click(&mut rt, "comment-done");
+    let id = rt.state.comments[0].id;
+    assert!(rt.find("send").is_some());
+    // Clicking the marked passage opens its popover again.
+    let (x, y) = rt.find(&format!("cm-{id}")).unwrap();
+    click_at(&mut rt, x, y);
+    assert_eq!(rt.state.comment_edit.as_ref().map(|e| e.id), Some(id));
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.comments.len(), 1, "Escape keeps a saved comment");
+    click(&mut rt, &format!("comment-pill-remove-{id}"));
+    assert!(rt.state.comments.is_empty());
+    assert!(rt.find(&format!("cm-{id}")).is_none(), "unmarked");
+}
+
+/// A thread's comments stay with its draft when another thread is shown.
+#[test]
+fn comments_stay_with_their_draft() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.open("root", tx));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    select_reply(&mut rt);
+    click(&mut rt, "comment-btn");
+    click(&mut rt, "comment-done");
+    rt.update(|s, tx| s.open_child("c-read", tx));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.comments.is_empty());
+    assert!(rt.find("comment-pills").is_none());
+    rt.update(|s, tx| s.open("root", tx));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.comments.len(), 1, "back with the root's draft");
 }
 
 #[test]
@@ -2018,7 +2123,10 @@ fn send_while_dictating_sends_once_the_words_are_in() {
         } => *req,
         other => panic!("expected to transcribe then send, got {other:?}"),
     };
-    assert!(matches!(sent(&rt).last(), Some(ClientMsg::Transcribe { .. })));
+    assert!(matches!(
+        sent(&rt).last(),
+        Some(ClientMsg::Transcribe { .. })
+    ));
     server(
         &mut rt,
         burrow_protocol::ServerEvent::Transcription {
@@ -2060,7 +2168,10 @@ fn a_plain_stop_only_types_the_words() {
         },
     );
     assert!(rt.state.composer.text.contains("just words"));
-    assert!(!matches!(sent(&rt).last(), Some(ClientMsg::SendMessage { .. })));
+    assert!(!matches!(
+        sent(&rt).last(),
+        Some(ClientMsg::SendMessage { .. })
+    ));
 }
 
 /// Selects part of the demo reply, where Branch and Comment both show.
@@ -2076,7 +2187,10 @@ fn the_toolbar_has_voice_parts_only_with_dictation() {
     let mut rt = runtime();
     select_reply(&mut rt);
     assert!(rt.find("branch-btn").is_some());
-    assert!(rt.find("branch-voice").is_none(), "no recorder: no mic part");
+    assert!(
+        rt.find("branch-voice").is_none(),
+        "no recorder: no mic part"
+    );
     let (mut rt, _) = dictation_runtime("toolbar");
     select_reply(&mut rt);
     assert!(rt.find("branch-voice").is_some());
@@ -2112,11 +2226,11 @@ fn branch_by_voice_opens_the_branch_and_records_its_question() {
 }
 
 #[test]
-fn comment_by_voice_types_the_remark_under_the_quote() {
+fn comment_by_voice_types_the_remark_in_the_popover() {
     let (mut rt, audio) = dictation_runtime("comment-voice");
     select_reply(&mut rt);
     click(&mut rt, "comment-voice");
-    assert!(rt.state.composer.text.starts_with("> "), "quoted");
+    assert!(rt.find("comment-popover").is_some(), "the popover opens");
     let req = dictate_stop(&mut rt, &audio);
     server(
         &mut rt,
@@ -2125,12 +2239,43 @@ fn comment_by_voice_types_the_remark_under_the_quote() {
             text: "This is wrong.".into(),
         },
     );
-    assert!(
-        rt.state.composer.text.ends_with("\n\nThis is wrong."),
-        "{:?}",
-        rt.state.composer.text
+    assert_eq!(
+        rt.state.comment_edit.as_ref().map(|e| e.text.text.as_str()),
+        Some("This is wrong.")
     );
-    assert!(!matches!(sent(&rt).last(), Some(ClientMsg::Fork { .. } | ClientMsg::SendMessage { .. })));
+    assert_eq!(rt.state.composer.text, "", "not in the composer");
+    click(&mut rt, "comment-done");
+    assert_eq!(rt.state.comments[0].remark, "This is wrong.");
+    assert!(!matches!(
+        sent(&rt).last(),
+        Some(ClientMsg::Fork { .. } | ClientMsg::SendMessage { .. })
+    ));
+}
+
+/// Done while still recording: the popover closes once the words are in.
+#[test]
+fn comment_done_while_dictating_waits_for_the_words() {
+    let (mut rt, audio) = dictation_runtime("comment-done-voice");
+    select_reply(&mut rt);
+    click(&mut rt, "comment-voice");
+    recorded(&rt, audio.len());
+    click(&mut rt, "comment-done");
+    let Dictation::Transcribing { req, .. } = rt.state.dictation else {
+        panic!("not transcribing: {:?}", rt.state.dictation);
+    };
+    assert!(
+        rt.find("comment-popover").is_some(),
+        "open until the words are in"
+    );
+    server(
+        &mut rt,
+        burrow_protocol::ServerEvent::Transcription {
+            req: Some(req),
+            text: "Check this.".into(),
+        },
+    );
+    assert!(rt.find("comment-popover").is_none());
+    assert_eq!(rt.state.comments[0].remark, "Check this.");
 }
 
 /// Stops a recording already started (the mic): returns the Transcribe's req.

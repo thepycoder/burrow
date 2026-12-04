@@ -11,6 +11,7 @@
 //! Below [`crate::NARROW_W`] (phone, SPEC §6.10) there is no right bar and
 //! the left bar is a drawer opened from the header.
 
+mod comments;
 mod composer;
 mod conv;
 pub(crate) mod icons;
@@ -414,13 +415,22 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     // `on_key` takes them when nothing has focus).
     #[cfg(not(target_arch = "wasm32"))]
     {
-        root = root.on_key_preview(crate::dictation::on_key);
+        root = root.on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            crate::dictation::on_key(s, ev, tx) || comments::on_key(s, ev, tx)
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        root = root.on_key_preview(comments::on_key);
     }
     if narrow && s.drawer {
         root = root.child(drawer(s, dark, touch));
     }
     if let Some(tb) = overlays::branch_toolbar(s, cx, dark) {
         root = root.child(tb);
+    }
+    if let Some(p) = comments::popover(s, cx, dark) {
+        root = root.child(p);
     }
     if let Some(o) = s.overlay {
         root = root.child(overlays::modal(s, o, dark));

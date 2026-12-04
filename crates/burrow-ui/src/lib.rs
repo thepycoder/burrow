@@ -12,6 +12,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod chime;
+pub mod comments;
 pub mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dictation;
@@ -198,6 +199,14 @@ pub struct State {
     /// The text last selected in a conversation, for the Copy of a menu
     /// opened over it (that menu replaces the text's own).
     pub selected_text: Option<String>,
+    /// Where that text is in its message's source, when it could be
+    /// mapped back: (thread, message, byte range). A comment marks it.
+    pub selected_at: Option<(ThreadId, String, std::ops::Range<usize>)>,
+    /// Comments for the next message (see `comments`), and the one whose
+    /// popover is open.
+    pub comments: Vec<comments::Comment>,
+    pub comment_edit: Option<comments::CommentEdit>,
+    pub next_comment: u64,
     /// Scroll to do once a thread's transcript has arrived: to a child's
     /// highlight, or (None) to the latest message.
     pub pending_scroll: Option<(ThreadId, Option<ThreadId>)>,
@@ -229,6 +238,7 @@ pub struct Draft {
     pub text: TextEdit,
     pub attachments: Vec<String>,
     pub branch: Option<PendingBranch>,
+    pub comments: Vec<comments::Comment>,
 }
 
 /// A new session or branch whose request is on its way: the centre shows
@@ -388,6 +398,10 @@ impl Default for State {
             archived_open: false,
             thread_menu: None,
             selected_text: None,
+            selected_at: None,
+            comments: Vec::new(),
+            comment_edit: None,
+            next_comment: 0,
             pending_scroll: None,
             narrow: Cell::new(false),
             items: RefCell::new(Vec::new()),
@@ -540,15 +554,18 @@ impl State {
         if key == self.draft_key {
             return;
         }
+        self.close_comment();
         let old = std::mem::replace(&mut self.draft_key, key);
         let draft = Draft {
             text: std::mem::replace(&mut self.composer, TextEdit::new("")),
             attachments: std::mem::take(&mut self.attachments),
             branch: self.branch.take(),
+            comments: std::mem::take(&mut self.comments),
         };
         if draft.text.text.trim().is_empty()
             && draft.attachments.is_empty()
             && draft.branch.is_none()
+            && draft.comments.is_empty()
         {
             self.drafts.remove(&old);
         } else {
@@ -558,6 +575,7 @@ impl State {
             self.composer = d.text;
             self.attachments = d.attachments;
             self.branch = d.branch;
+            self.comments = d.comments;
         }
     }
 
@@ -841,6 +859,7 @@ impl State {
                 text: TextEdit::new(""),
                 attachments: Vec::new(),
                 branch: None,
+                comments: Vec::new(),
             });
             let draft = d.text.text.trim();
             let text = if draft.is_empty() {
@@ -926,7 +945,8 @@ impl State {
         if self.send_after_dictation() {
             return;
         }
-        let text = self.composer.text.trim().to_string();
+        self.close_comment();
+        let text = comments::compose(&self.comments, &self.composer.text);
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
@@ -934,6 +954,7 @@ impl State {
             self.error = Some("Wait a moment: the attached files are still on their way.".into());
             return;
         }
+        self.comments.clear();
         // Paths on the daemon's machine (this one, or uploads): it sends images
         // to the model as images and lists the other files after the text.
         let attachments = std::mem::take(&mut self.attachments);
@@ -1283,25 +1304,6 @@ impl State {
         }
     }
 
-    /// Comment: the selected passage goes into the composer as a quote,
-    /// after what is there, with the caret below it for the remark.
-    pub fn comment(&mut self, tx: &mut Tx) {
-        let Some(sel) = self.selected_text.take() else {
-            return;
-        };
-        let mut txt = self.composer.text.trim_end().to_string();
-        if !txt.is_empty() {
-            txt.push_str("\n\n");
-        }
-        txt.push_str(&quote_block(&sel));
-        txt.push_str("\n\n");
-        self.composer = TextEdit::new(txt);
-        self.selection = None;
-        self.selection_hint = None;
-        tx.clear_text_selection();
-        tx.focus("composer-input", false);
-    }
-
     /// Puts a summary into the composer, after what is there; nothing is sent.
     pub fn insert_summary(&mut self, body: &str) {
         let mut txt = self.composer.text.clone();
@@ -1557,6 +1559,37 @@ fn demo_scene(s: &mut State) {
     demo::load(s);
 }
 
+/// Two comments on the demo reply, the second one's popover open.
+fn demo_comments_scene(s: &mut State) {
+    demo::load(s);
+    let mut add = |needle: &str, remark: &str| {
+        let start = demo::REPLY.find(needle).expect("in the reply");
+        s.next_comment += 1;
+        s.comments.push(comments::Comment {
+            id: s.next_comment,
+            at: Some(comments::CommentAt {
+                thread: "root".into(),
+                message: "m-reply".into(),
+                range: start..start + needle.len(),
+            }),
+            quote: needle.into(),
+            remark: remark.into(),
+        });
+    };
+    add(
+        "correct but untested for running turns",
+        "Which test would catch this?",
+    );
+    add("the parser deserves a second look", "");
+    s.comment_edit = Some(comments::CommentEdit {
+        id: 2,
+        text: TextEdit::new("Look at the error path too"),
+        fresh: false,
+        done_after_words: false,
+    });
+    s.composer = TextEdit::new("Thanks, a few remarks:");
+}
+
 fn demo_split_scene(s: &mut State) {
     demo::load(s);
     s.model.apply_event(&ServerEvent::Transcript {
@@ -1707,6 +1740,7 @@ pub fn spec() -> AppSpec<State> {
             ("demo-split", demo_split_scene),
             ("demo-permission", demo_permission_scene),
             ("demo-dictation", demo_dictation_scene),
+            ("demo-comments", demo_comments_scene),
             ("demo-opening", demo_opening_scene),
             ("demo-bringing", demo_bringing_scene),
             ("demo-settings", demo_settings_scene),

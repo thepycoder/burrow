@@ -251,6 +251,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                             (!m.images.is_empty()).then_some(s.images.generation),
                             dark,
                             serif,
+                            s.comments_in(thread, &m.uuid),
                         );
                         // And its equations, as they finish rendering.
                         let key = format!("msg-{thread}-{}", m.uuid);
@@ -371,6 +372,12 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                 }
             }
         }
+    }
+    // Badges in the margin beside commented passages.
+    if !s.comments.is_empty()
+        && let Some(c) = cx.layout(&ckey)
+    {
+        conv = conv.children(super::comments::badges(s, cx, thread, c, dark));
     }
     let mut scroll = col()
         .grow(1.0)
@@ -664,6 +671,12 @@ fn message(
                     }
                     (h.start..h.end, hl)
                 })
+                .chain(
+                    s.comments_in(thread, &m.uuid)
+                        .into_iter()
+                        .filter(|(_, r, _)| r.end <= m.markdown.len())
+                        .map(|(id, r, open)| (r, super::comments::highlight(id, open, dark))),
+                )
                 .collect();
             if m.role == Role::User
                 && s.editing
@@ -1041,10 +1054,10 @@ fn on_press(s: &mut State, thread: &str, uuid: &str, tx: &mut Tx) {
         uuid,
         (p.window_x, p.window_y),
         tx,
-        |s, child, tx| {
-            if let Some(child) = child {
-                s.open_child(&child, tx);
-            }
+        |s, hit, tx| match hit {
+            Some(Hit::Branch(child)) => s.open_child(&child, tx),
+            Some(Hit::Comment(id)) => s.open_comment(id, tx),
+            None => {}
         },
     );
 }
@@ -1055,11 +1068,20 @@ fn on_press(s: &mut State, thread: &str, uuid: &str, tx: &mut Tx) {
 fn on_secondary_press(s: &mut State, thread: &str, uuid: &str, p: PointerPress, tx: &mut Tx) {
     let _ = s;
     let at = (p.x, p.y);
-    highlight_at(thread, uuid, at, tx, move |s, child, _tx| match child {
-        Some(child) => menu::open(s, &child, at, MenuKind::Thread),
+    highlight_at(thread, uuid, at, tx, move |s, hit, tx| match hit {
+        Some(Hit::Branch(child)) => menu::open(s, &child, at, MenuKind::Thread),
+        Some(Hit::Comment(id)) => s.open_comment(id, tx),
         None if s.selected_text.is_some() => menu::open(s, "", at, MenuKind::Text),
         None => {}
     });
+}
+
+/// What a click on a message's text landed on.
+enum Hit {
+    /// A branch's highlight: its child thread.
+    Branch(String),
+    /// A comment's mark.
+    Comment(u64),
 }
 
 /// The child whose highlight in message `uuid` is at window point
@@ -1072,7 +1094,7 @@ fn highlight_at(
     uuid: &str,
     (x, y): (f32, f32),
     tx: &mut Tx,
-    then: impl Fn(&mut State, Option<String>, &mut Tx) + 'static,
+    then: impl Fn(&mut State, Option<Hit>, &mut Tx) + 'static,
 ) {
     let key = md_key(uuid);
     let (thread, uuid) = (thread.to_string(), uuid.to_string());
@@ -1082,6 +1104,16 @@ fn highlight_at(
             .iter()
             .filter(|e| !e.exiting && e.path.contains(&key) && inside(e.rect))
             .collect();
+        // A comment's mark (keyed `cm-{id}`) takes the click before a
+        // branch's under it.
+        if let Some(id) = under
+            .iter()
+            .filter_map(|e| e.key.as_deref()?.strip_prefix("cm-")?.parse::<u64>().ok())
+            .find(|id| s.comments.iter().any(|c| c.id == *id))
+        {
+            then(s, Some(Hit::Comment(id)), tx);
+            return;
+        }
         // Rune draws each highlight line as a mark element keyed by the
         // highlight's key: that names the child directly.
         if let Some(child) = under
@@ -1089,7 +1121,7 @@ fn highlight_at(
             .filter_map(|e| e.key.as_deref()?.strip_prefix("hl-"))
             .find(|c| s.model.thread(c).is_some())
         {
-            then(s, Some(child.to_string()), tx);
+            then(s, Some(Hit::Branch(child.to_string())), tx);
             return;
         }
         // Otherwise hit-test the text and look the source offset up.
@@ -1120,9 +1152,14 @@ fn highlight_at(
                 };
                 let hint = locate::block_index_from_path(&path, &key)
                     .and_then(|i| locate::top_level_blocks(&src).get(i).map(|r| r.start));
-                let child = locate::locate_point(&src, &el_text, off, hint)
-                    .and_then(|at| view::highlight_at(&s.model, &thread, &uuid, at));
-                then(s, child, tx);
+                let hit = locate::locate_point(&src, &el_text, off, hint).and_then(|at| {
+                    s.comment_at(&thread, &uuid, at)
+                        .map(Hit::Comment)
+                        .or_else(|| {
+                            view::highlight_at(&s.model, &thread, &uuid, at).map(Hit::Branch)
+                        })
+                });
+                then(s, hit, tx);
             },
         );
     });
@@ -1137,9 +1174,11 @@ fn on_selection(s: &mut State, thread: &str, uuid: &str, ch: &SelectionChange) {
         s.selection = None;
         s.selection_hint = None;
         s.selected_text = None;
+        s.selected_at = None;
         return;
     };
     s.selected_text = Some(sel.text().to_string()).filter(|t| !t.trim().is_empty());
+    s.selected_at = None;
     let Some(src) = s
         .model
         .transcript(thread)
@@ -1158,6 +1197,10 @@ fn on_selection(s: &mut State, thread: &str, uuid: &str, ch: &SelectionChange) {
         s.selection = None;
         return;
     };
+    let (a, b) = selection::trim(&src, range.start, range.end);
+    if a < b {
+        s.selected_at = Some((thread.to_string(), uuid.to_string(), a..b));
+    }
     match selection::check(&s.model, thread, uuid, range.start, range.end) {
         Ok(v) => {
             s.selection = Some(v);
