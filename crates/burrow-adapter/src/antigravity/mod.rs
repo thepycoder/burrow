@@ -37,9 +37,9 @@ use crate::{AgentAdapter, BackendStatus, Launch, LiveSession, RunOpts, SessionSu
 /// The backend name in Burrow's threads and protocol.
 pub const BACKEND: &str = "antigravity";
 
-/// Oldest `agy` this is written for: `session/fork` over ACP (1.5.23) and
-/// `--resume` (1.5.16).
-pub const MIN_VERSION: (u32, u32, u32) = (1, 5, 23);
+/// Oldest `agy` this works with: tools named in ACP updates (1.5.19).
+/// Tested on 1.5.21. Branching needs `session/fork` (1.5.23).
+pub const MIN_VERSION: (u32, u32, u32) = (1, 5, 19);
 
 /// The CLI's app data folder under the Gemini home.
 pub const APP_DIR: &str = "antigravity-cli";
@@ -379,7 +379,13 @@ impl AntigravityAdapter {
                     continue;
                 }
                 let log = self.transcript_path(&id);
-                if log.is_file() {
+                // A conversation deleted with `agy conversations clean`
+                // keeps its log: only those with a database are the CLI's.
+                let db = self
+                    .app_dir()
+                    .join("conversations")
+                    .join(format!("{id}.db"));
+                if log.is_file() && db.is_file() {
                     found.push((id, log));
                 }
             }
@@ -420,6 +426,14 @@ impl AntigravityAdapter {
             let Ok(parsed) = transcript::parse_file(&log) else {
                 continue;
             };
+            // A run naming a conversation, about to be deleted.
+            if parsed
+                .title
+                .as_deref()
+                .is_some_and(|t| t.starts_with(crate::title::MARKER))
+            {
+                continue;
+            }
             let title = listed
                 .get(&id)
                 .and_then(|l| l.title.clone())
@@ -440,17 +454,90 @@ impl AntigravityAdapter {
         out
     }
 
-    /// Deletes a conversation's files (a throwaway fork).
-    fn delete_conversation(app: &Path, id: &str) {
+    /// Deletes a conversation Burrow made for itself, off the executor.
+    async fn forget(&self, id: String) {
+        let (bin, home, app) = (self.cfg.bin.clone(), self.cfg.home.clone(), self.app_dir());
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::delete_conversation(&bin, home.as_deref(), &app, &id)
+        })
+        .await;
+    }
+
+    /// Deletes a conversation (a throwaway fork, a naming run): with `agy conversations
+    /// clean`, which also drops it from the CLI's indexes, else its files.
+    /// Blocking.
+    fn delete_conversation(bin: &Path, home: Option<&Path>, app: &Path, id: &str) {
         if !Self::is_valid_id(id) {
             return;
         }
+        // `clean` has no flag for another Gemini home: there, the files.
+        let cleaned = home.is_none()
+            && std::process::Command::new(bin)
+                .args(["conversations", "clean", "--yes", id])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|o| o.status.success());
+        // `clean` leaves the conversation's brain folder (and its log).
         let _ = std::fs::remove_dir_all(app.join("brain").join(id));
+        if cleaned {
+            return;
+        }
         let conv = app.join("conversations");
         for ext in ["db", "db-wal", "db-shm"] {
             let _ = std::fs::remove_file(conv.join(format!("{id}.{ext}")));
         }
     }
+}
+
+/// The model that names conversations.
+pub const TITLE_MODEL: &str = "gemini-4-neon";
+
+/// `agy -p` for naming a conversation: the prompt, the answer as JSON (it
+/// names the conversation the run made, to delete), low effort.
+pub fn title_args(prompt: &str, model: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "-p".into(),
+        prompt.into(),
+        "--output-format".into(),
+        "json".into(),
+        "--effort".into(),
+        "low".into(),
+    ];
+    if let Some(m) = model {
+        a.extend(["--model".into(), m.into()]);
+    }
+    a
+}
+
+/// The reply and the conversation id of an `agy -p --output-format json`
+/// run.
+pub fn parse_print(out: &str) -> anyhow::Result<(String, Option<String>)> {
+    let v: Value = out
+        .lines()
+        .rev()
+        .find_map(|l| {
+            serde_json::from_str::<Value>(l.trim())
+                .ok()
+                .filter(Value::is_object)
+        })
+        .ok_or_else(|| anyhow::anyhow!("agy printed no JSON result"))?;
+    let id = v
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if v.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+        let why = v
+            .get("error")
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| v.to_string());
+        anyhow::bail!("agy -p failed: {why}");
+    }
+    let reply = v
+        .get("response")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok((reply, id))
 }
 
 /// A thread's permission mode as Antigravity's session mode; `None` leaves
@@ -566,6 +653,47 @@ impl AgentAdapter for AntigravityAdapter {
         st
     }
 
+    /// `agy -p` on [`TITLE_MODEL`] (on the default model when that one is
+    /// refused). Print mode keeps a conversation; it is deleted afterwards.
+    async fn title(&self, digest: &str) -> anyhow::Result<String> {
+        let prompt = crate::title::prompt(digest);
+        let run = |model: Option<&'static str>| {
+            let mut cmd = self.base_command();
+            cmd.args(title_args(&prompt, model))
+                .current_dir(std::env::temp_dir());
+            async move {
+                let out = crate::title::run(cmd, "").await?;
+                let (reply, id) = match parse_print(&out) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // Delete what a failed run made, too.
+                        if let Ok(v) = out
+                            .lines()
+                            .rev()
+                            .find_map(|l| serde_json::from_str::<Value>(l).ok())
+                            .ok_or(())
+                            && let Some(id) = v.get("conversation_id").and_then(Value::as_str)
+                        {
+                            self.forget(id.to_string()).await;
+                        }
+                        return Err(e);
+                    }
+                };
+                if let Some(id) = id {
+                    self.forget(id).await;
+                }
+                Ok(reply)
+            }
+        };
+        match run(Some(TITLE_MODEL)).await {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                tracing::debug!("agy title on {TITLE_MODEL}: {e:#}; trying its default model");
+                run(None).await
+            }
+        }
+    }
+
     async fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
         // Blocking: it may run `agy acp` to learn the folders.
         let me = self.clone();
@@ -639,9 +767,11 @@ impl AgentAdapter for AntigravityAdapter {
         };
         let on_exit: Option<Box<dyn FnOnce(String) + Send>> = if opts.no_persist {
             let app = self.app_dir();
+            let bin = self.cfg.bin.clone();
+            let home = self.cfg.home.clone();
             let throwaway = self.throwaway.clone();
             Some(Box::new(move |id: String| {
-                AntigravityAdapter::delete_conversation(&app, &id);
+                AntigravityAdapter::delete_conversation(&bin, home.as_deref(), &app, &id);
                 throwaway.lock().unwrap().remove(&id);
             }))
         } else {
@@ -748,6 +878,40 @@ mod tests {
         assert!(forkable_at(&p, "s2").is_ok());
         assert!(forkable_at(&p, "s1").is_err());
         assert!(forkable_at(&p, "s9").is_err());
+    }
+
+    #[test]
+    fn print_results() {
+        let ok = r#"{"conversation_id":"181948e3-e1a7-472e-ad64-72fd33cfcc11","status":"SUCCESS","response":"tiny title\n","num_turns":1}"#;
+        assert_eq!(
+            parse_print(&format!(
+                "noise
+{ok}
+"
+            ))
+            .unwrap(),
+            (
+                "tiny title\n".to_string(),
+                Some("181948e3-e1a7-472e-ad64-72fd33cfcc11".to_string())
+            )
+        );
+        assert!(
+            parse_print(r#"{"conversation_id":"x","status":"ERROR","error":"quota"}"#).is_err()
+        );
+        assert!(parse_print("not json").is_err());
+        assert_eq!(
+            title_args("p", Some(TITLE_MODEL)),
+            [
+                "-p",
+                "p",
+                "--output-format",
+                "json",
+                "--effort",
+                "low",
+                "--model",
+                TITLE_MODEL
+            ]
+        );
     }
 
     #[test]

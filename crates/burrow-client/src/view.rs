@@ -325,14 +325,19 @@ pub const CODEX_MODELS: &[(&str, &str)] = &[
     ("gpt-5.6-luna", "GPT-5.6 Luna"),
 ];
 
-/// Models Antigravity offers, as (id, label): ids seen working with
-/// Antigravity CLI 1.5.x and the 2.0 app (the level is part of the id).
-/// The CLI's own default (none picked) follows the account; which ones an
+/// Models Antigravity offers, as (id, label): the values of its `model`
+/// option, in the order Antigravity CLI 1.5.21 listed them (its default
+/// first). The thinking level is the effort, set apart. Which ones an
 /// account may use depends on its plan.
 pub const ANTIGRAVITY_MODELS: &[(&str, &str)] = &[
-    ("gemini-4-neon-high", "Gemini 4 Neon (high)"),
-    ("gemini-4-argon-high", "Gemini 4 Argon (high)"),
-    ("gemini-3.1-pro-low", "Gemini 3.1 Pro (low)"),
+    ("gemini-4-neon", "Gemini 4 Neon"),
+    ("gemini-4-carbon", "Gemini 4 Carbon"),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+    ("claude-opus-5-5", "Claude Opus 5.5"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
 ];
 
 /// Whether `backend` (a thread's, or the `default_backend` setting) is
@@ -417,19 +422,29 @@ pub fn codex_model_groups() -> Vec<ModelGroup> {
     vec![("GPT", items)]
 }
 
-/// [`ANTIGRAVITY_MODELS`] for a picker: one row of Gemini models.
+/// [`ANTIGRAVITY_MODELS`] for a picker: rows of Gemini, Orchestrator and
+/// Claude models.
 pub fn antigravity_model_groups() -> Vec<ModelGroup> {
-    let items = ANTIGRAVITY_MODELS
-        .iter()
-        .map(|(id, label)| {
-            (
-                *id,
-                label.strip_prefix("Gemini ").unwrap_or(label).to_string(),
-                *label,
-            )
-        })
-        .collect();
-    vec![("Gemini", items)]
+    const GROUPS: &[(&str, &str, &str)] = &[
+        ("Gemini", "gemini-4", "Gemini "),
+        ("Orchestrator", "gemini-pro-orchestrator", "Orchestrator "),
+        ("Claude", "claude-", "Claude "),
+    ];
+    let mut out: Vec<ModelGroup> = Vec::new();
+    for (id, label) in ANTIGRAVITY_MODELS {
+        let (caption, short) = GROUPS
+            .iter()
+            .find(|(_, prefix, _)| id.starts_with(prefix))
+            .map(|(c, _, lp)| (*c, label.strip_prefix(lp).unwrap_or(label)))
+            .unwrap_or(("Other", label));
+        let short = short.trim_start_matches('(').trim_end_matches(')');
+        let item = (*id, short.to_string(), *label);
+        match out.iter_mut().find(|(c, _)| *c == caption) {
+            Some((_, items)) => items.push(item),
+            None => out.push((caption, vec![item])),
+        }
+    }
+    out
 }
 
 /// The model rows of a picker for `backend` (Copilot, Codex or
@@ -1629,15 +1644,18 @@ mod tests {
             Some(&("xhigh", "Extra high"))
         );
         assert_eq!(agent_models("antigravity"), Some(ANTIGRAVITY_MODELS));
+        let agy = model_groups("antigravity");
         assert_eq!(
-            model_groups("antigravity")[0].1.len(),
-            ANTIGRAVITY_MODELS.len()
+            agy.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            ["Gemini", "Orchestrator", "Claude"]
         );
+        assert_eq!(
+            agy[0].1[0],
+            ("gemini-4-neon", "4 Neon".into(), "Gemini 4 Neon")
+        );
+        assert_eq!(agy[1].1[0].1, "Neon");
         assert!(!is_claude("antigravity"));
-        assert_eq!(
-            model_label(Some("gemini-4-argon-high")),
-            "Gemini 4 Argon (high)"
-        );
+        assert_eq!(model_label(Some("gemini-4-carbon")), "Gemini 4 Carbon");
         assert_eq!(model_label(Some("gpt-6-luna")), "GPT-6 Luna");
         assert_eq!(model_label(Some("gpt-5.6-luna")), "GPT-5.6 Luna");
         let codex = model_groups("codex");

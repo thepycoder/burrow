@@ -101,15 +101,35 @@ export const CODEX_MODELS = [
 export const codexGroups = () => [["GPT", CODEX_MODELS.map(([id, label]) => [id, label.replace(/^GPT-/, ""), label])]];
 /** [id, label]: the models Antigravity offers (view::ANTIGRAVITY_MODELS). */
 export const ANTIGRAVITY_MODELS = [
-  ["gemini-4-neon-high", "Gemini 4 Neon (high)"],
-  ["gemini-4-argon-high", "Gemini 4 Argon (high)"],
-  ["gemini-3.1-pro-low", "Gemini 3.1 Pro (low)"],
+  ["gemini-4-neon", "Gemini 4 Neon"],
+  ["gemini-4-carbon", "Gemini 4 Carbon"],
+  ["gemini-4-hydrogen", "Gemini 4 Hydrogen"],
+  ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)"],
+  ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
+  ["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
+  ["claude-opus-5-5", "Claude Opus 5.5"],
+  ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
 ];
-/** ANTIGRAVITY_MODELS for a picker: one row of Gemini models
- * (view::antigravity_model_groups). */
-export const antigravityGroups = () => [
-  ["Gemini", ANTIGRAVITY_MODELS.map(([id, label]) => [id, label.replace(/^Gemini /, ""), label])],
+/** [caption, id prefix, label prefix] (view::antigravity_model_groups). */
+const ANTIGRAVITY_GROUPS = [
+  ["Gemini", "gemini-4", "Gemini "],
+  ["Orchestrator", "gemini-pro-orchestrator", "Orchestrator "],
+  ["Claude", "claude-", "Claude "],
 ];
+/** ANTIGRAVITY_MODELS for a picker: rows of Gemini, Orchestrator and Claude
+ * models (view::antigravity_model_groups). */
+export function antigravityGroups() {
+  const out = [];
+  for (const [id, label] of ANTIGRAVITY_MODELS) {
+    const g = ANTIGRAVITY_GROUPS.find(([, p]) => id.startsWith(p));
+    const caption = g ? g[0] : "Other";
+    const short = (g && label.startsWith(g[2]) ? label.slice(g[2].length) : label).replace(/^\((.*)\)$/, "$1");
+    let row = out.find((r) => r[0] === caption);
+    if (!row) out.push((row = [caption, []]));
+    row[1].push([id, short, label]);
+  }
+  return out;
+}
 /** The model rows of a picker for a backend other than Claude Code
  * (view::model_groups); [] for Claude. */
 export const modelGroups = (backend) =>

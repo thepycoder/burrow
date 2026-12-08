@@ -955,7 +955,7 @@ async fn handshake(
         Open::Fork(parent) => {
             if !can_fork {
                 anyhow::bail!(
-                    "this Antigravity CLI cannot fork conversations over ACP (update agy to 1.5.23 or later)"
+                    "this Antigravity CLI can't branch a conversation: branching needs agy 1.5.23 or later (its ACP session/fork)"
                 );
             }
             params["sessionId"] = json!(parent);
@@ -985,8 +985,17 @@ async fn handshake(
     if let Some(opts) = opened.get("configOptions") {
         *shared.config_ids.lock().unwrap() = config_ids(opts);
     }
+    // The `model` option's value (`gemini-4-neon`), which is what Burrow
+    // sets; `models.currentModelId` adds the level (`gemini-4-neon-high`).
     let current_model = opened
-        .pointer("/models/currentModelId")
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|o| {
+            o.iter()
+                .find(|c| c.get("id").and_then(Value::as_str) == Some("model"))
+        })
+        .and_then(|c| c.get("currentValue"))
+        .or_else(|| opened.pointer("/models/currentModelId"))
         .and_then(Value::as_str)
         .map(str::to_string);
     shared.emit(AgentEvent::SessionIdAssigned {
