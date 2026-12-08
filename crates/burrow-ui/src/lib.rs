@@ -1639,7 +1639,7 @@ fn demo_bringing_scene(s: &mut State) {
     });
 }
 
-/// The Settings page, with the Copilot and Codex backends on (all of
+/// The Settings page, with the Copilot, Codex and Antigravity backends on (all of
 /// their settings).
 fn demo_settings_scene(s: &mut State) {
     demo::load(s);
@@ -1649,6 +1649,9 @@ fn demo_settings_scene(s: &mut State) {
     s.model
         .features
         .push(burrow_protocol::features::CODEX.into());
+    s.model
+        .features
+        .push(burrow_protocol::features::ANTIGRAVITY.into());
     // As the daemon sends them.
     burrow_protocol::settings::normalize(&mut s.model.settings);
     s.overlay = Some(Overlay::Settings);

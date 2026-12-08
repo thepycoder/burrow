@@ -99,10 +99,27 @@ export const CODEX_MODELS = [
 /** CODEX_MODELS for a picker, like copilotGroups: one row of GPT models
  * (view::codex_model_groups). */
 export const codexGroups = () => [["GPT", CODEX_MODELS.map(([id, label]) => [id, label.replace(/^GPT-/, ""), label])]];
+/** [id, label]: the models Antigravity offers (view::ANTIGRAVITY_MODELS). */
+export const ANTIGRAVITY_MODELS = [
+  ["gemini-4-neon-high", "Gemini 4 Neon (high)"],
+  ["gemini-4-argon-high", "Gemini 4 Argon (high)"],
+  ["gemini-3.1-pro-low", "Gemini 3.1 Pro (low)"],
+];
+/** ANTIGRAVITY_MODELS for a picker: one row of Gemini models
+ * (view::antigravity_model_groups). */
+export const antigravityGroups = () => [
+  ["Gemini", ANTIGRAVITY_MODELS.map(([id, label]) => [id, label.replace(/^Gemini /, ""), label])],
+];
 /** The model rows of a picker for a backend other than Claude Code
  * (view::model_groups); [] for Claude. */
 export const modelGroups = (backend) =>
-  backend === "copilot" ? copilotGroups() : backend === "codex" ? codexGroups() : [];
+  backend === "copilot"
+    ? copilotGroups()
+    : backend === "codex"
+      ? codexGroups()
+      : backend === "antigravity"
+        ? antigravityGroups()
+        : [];
 /** Claude Code's effort levels (view::EFFORTS). */
 export const EFFORTS = [
   ["low", "Low"],
@@ -112,8 +129,9 @@ export const EFFORTS = [
   ["max", "Max"],
 ];
 /** The effort levels a backend takes (backends::efforts): Codex adds
- * `ultra`. */
-export const effortsOf = (backend) => (backend === "codex" ? [...EFFORTS, ["ultra", "Ultra"]] : EFFORTS);
+ * `ultra`; Antigravity stops at `xhigh`. */
+export const effortsOf = (backend) =>
+  backend === "codex" ? [...EFFORTS, ["ultra", "Ultra"]] : backend === "antigravity" ? EFFORTS.slice(0, 4) : EFFORTS;
 
 /** Everything the client knows: daemon state, then UI state. */
 export const S = {
@@ -676,7 +694,10 @@ export function modelLabel(id) {
   if (!id) return "Default model";
   const m = MODELS.find((x) => x[0] === id);
   if (m) return `${m[1]} ${m[2]}`;
-  const c = COPILOT_MODELS.find((x) => x[0] === id) ?? CODEX_MODELS.find((x) => x[0] === id);
+  const c =
+    COPILOT_MODELS.find((x) => x[0] === id) ??
+    CODEX_MODELS.find((x) => x[0] === id) ??
+    ANTIGRAVITY_MODELS.find((x) => x[0] === id);
   if (c) return c[1];
   const f = FAMILIES.find((x) => x[1] === id.toLowerCase());
   return f ? `${f[0]} (latest)` : id;
@@ -686,7 +707,7 @@ export function modelLabel(id) {
  * cycles through them (view::offered_backends). Claude Code is left out on
  * a host that doesn't have it (`no_claude`), unless nothing else is there. */
 export const offeredBackends = () => {
-  const others = [...(hasFeature("copilot") ? ["copilot"] : []), ...(hasFeature("codex") ? ["codex"] : [])];
+  const others = ["copilot", "codex", "antigravity"].filter((b) => hasFeature(b));
   return hasFeature("no_claude") && others.length ? others : ["claude", ...others];
 };
 /** The agent after `b` on the pill, back to the first after the last
@@ -703,16 +724,18 @@ export const defaultBackend = () => {
   const all = offeredBackends();
   return all.includes(want) ? want : all[0];
 };
-export const backendLabel = (b) => (b === "copilot" ? "GitHub Copilot" : b === "codex" ? "Codex" : "Claude Code");
-/** "Claude", "Copilot", "Codex" (backends::short_label). */
-export const backendShortLabel = (b) => (b === "copilot" ? "Copilot" : b === "codex" ? "Codex" : "Claude");
+export const backendLabel = (b) =>
+  ({ copilot: "GitHub Copilot", codex: "Codex", antigravity: "Google Antigravity" })[b] ?? "Claude Code";
+/** "Claude", "Copilot", "Codex", "Antigravity" (backends::short_label). */
+export const backendShortLabel = (b) =>
+  ({ copilot: "Copilot", codex: "Codex", antigravity: "Antigravity" })[b] ?? "Claude";
 /** Whether the agent can rewind its session, so a prompt is edited in
  * place (backends::can_rewind). */
 export const canRewind = (b) => b === "claude" || b === "codex";
 /** The setting holding a backend's model for new sessions
  * (backends::model_setting). */
 export const modelSetting = (b) =>
-  b === "copilot" ? "copilot_default_model" : b === "codex" ? "codex_default_model" : "default_model";
+  ["copilot", "codex", "antigravity"].includes(b) ? `${b}_default_model` : "default_model";
 /** Each agent's permission modes, [value, label] (backends::permission_modes). */
 export const PERMISSION_MODES = {
   claude: [
@@ -736,6 +759,13 @@ export const PERMISSION_MODES = {
     ["auto-review", "Auto-review"],
     ["full-access", "Full access"],
   ],
+  antigravity: [
+    ["inherit", "Antigravity's default"],
+    ["default", "Ask"],
+    ["accept-edits", "Accept edits"],
+    ["auto", "Auto"],
+    ["plan", "Plan"],
+  ],
 };
 /** Copilot's agent modes, [value, label] (backends::COPILOT_AGENT_MODES). */
 export const COPILOT_AGENT_MODES = [
@@ -748,6 +778,6 @@ export const COPILOT_AGENT_MODES = [
 export const resumeCommand = (t) =>
   t.backend === "codex"
     ? `codex resume ${t.session_id}`
-    : `${t.backend === "copilot" ? "copilot" : "claude"} --resume ${t.session_id}`;
+    : `${{ copilot: "copilot", antigravity: "agy" }[t.backend] ?? "claude"} --resume ${t.session_id}`;
 
 export const effortLabel = (e) => effortsOf("codex").find((x) => x[0] === e)?.[1] ?? null;

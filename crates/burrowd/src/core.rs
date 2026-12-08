@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
+use burrow_adapter::antigravity::{AntigravityAdapter, AntigravityConfig};
 use burrow_adapter::claude::tasks::{Change as TaskChange, TaskBook};
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig, SUMMARY_FORMAT};
 use burrow_adapter::codex::{CodexAdapter, CodexConfig};
@@ -50,6 +51,9 @@ pub struct DaemonConfig {
     /// The Codex backend; `None` turns it off. Like Copilot's, only
     /// `burrowd serve` turns it on, so tests never touch ~/.codex.
     pub codex: Option<CodexConfig>,
+    /// The Google Antigravity backend; `None` turns it off. Like Copilot's,
+    /// only `burrowd serve` turns it on, so tests never touch ~/.gemini.
+    pub antigravity: Option<AntigravityConfig>,
     /// Executable for the tree MCP server (`<exe> mcp --thread <id> ...`).
     /// `None` disables `--mcp-config`.
     pub mcp_command: Option<PathBuf>,
@@ -74,6 +78,7 @@ impl DaemonConfig {
             claude: ClaudeConfig::default(),
             copilot: None,
             codex: None,
+            antigravity: None,
             mcp_command: None,
             watch_sessions: true,
             mirror_sessions: true,
@@ -517,6 +522,7 @@ struct Inner {
     adapter: Arc<ClaudeAdapter>,
     copilot: Option<Arc<CopilotAdapter>>,
     codex: Option<Arc<CodexAdapter>>,
+    antigravity: Option<Arc<AntigravityAdapter>>,
     /// Absolute `<data dir>/uploads`, readable by every session (`--add-dir`).
     uploads: PathBuf,
     /// One client for every dictation, so its connection is reused.
@@ -806,6 +812,10 @@ impl Daemon {
             .clone()
             .map(|c| Arc::new(CopilotAdapter::new(c)));
         let codex = cfg.codex.clone().map(|c| Arc::new(CodexAdapter::new(c)));
+        let antigravity = cfg
+            .antigravity
+            .clone()
+            .map(|c| Arc::new(AntigravityAdapter::new(c)));
         let dictation = cfg.dictation.clone().map(|p| Arc::new(Dictation::new(p)));
         let settings = store.settings()?;
         let d = Daemon(Arc::new(Inner {
@@ -813,6 +823,7 @@ impl Daemon {
             adapter,
             copilot,
             codex,
+            antigravity,
             uploads,
             dictation,
             store: Mutex::new(store),
@@ -866,6 +877,12 @@ impl Daemon {
         {
             tracing::info!("not watching Codex sessions: {e:#}");
         }
+        if d.0.cfg.watch_sessions
+            && let Some(c) = d.0.antigravity.clone()
+            && let Err(e) = d.start_antigravity_watcher(&c)
+        {
+            tracing::info!("not watching Antigravity conversations: {e:#}");
+        }
         if d.mirroring() {
             let d2 = d.clone();
             tokio::spawn(async move {
@@ -893,6 +910,11 @@ impl Daemon {
         self.0.codex.clone()
     }
 
+    /// The Antigravity adapter, when that backend is on.
+    pub fn antigravity(&self) -> Option<Arc<AntigravityAdapter>> {
+        self.0.antigravity.clone()
+    }
+
     /// Whether this daemon runs new threads on `backend`: Copilot and Codex
     /// when they're on and their CLI is installed (on a remote host, often
     /// only some are). Threads that exist keep their adapter regardless.
@@ -907,6 +929,11 @@ impl Daemon {
             backends::CODEX => self
                 .0
                 .codex
+                .as_ref()
+                .is_some_and(|c| burrow_adapter::installed(&c.cfg.bin)),
+            backends::ANTIGRAVITY => self
+                .0
+                .antigravity
                 .as_ref()
                 .is_some_and(|c| burrow_adapter::installed(&c.cfg.bin)),
             _ => false,
@@ -925,10 +952,15 @@ impl Daemon {
 
     /// The backends new sessions may start on, Claude Code first.
     fn offered(&self) -> Vec<&'static str> {
-        [backends::CLAUDE, backends::COPILOT, backends::CODEX]
-            .into_iter()
-            .filter(|b| self.offers(b))
-            .collect()
+        [
+            backends::CLAUDE,
+            backends::COPILOT,
+            backends::CODEX,
+            backends::ANTIGRAVITY,
+        ]
+        .into_iter()
+        .filter(|b| self.offers(b))
+        .collect()
     }
 
     /// The adapter that runs threads of `backend`.
@@ -942,6 +974,10 @@ impl Daemon {
             backends::CODEX => match &self.0.codex {
                 Some(c) => Ok(c.clone()),
                 None => anyhow::bail!("the Codex backend is off in this burrowd"),
+            },
+            backends::ANTIGRAVITY => match &self.0.antigravity {
+                Some(c) => Ok(c.clone()),
+                None => anyhow::bail!("the Google Antigravity backend is off in this burrowd"),
             },
             other => anyhow::bail!("unknown backend {other}"),
         }
@@ -1084,6 +1120,9 @@ impl Daemon {
         }
         if self.has_backend(backends::CODEX) {
             features.push(proto::features::CODEX.to_string());
+        }
+        if self.has_backend(backends::ANTIGRAVITY) {
+            features.push(proto::features::ANTIGRAVITY.to_string());
         }
         features
     }
@@ -1604,7 +1643,8 @@ impl Daemon {
         let t = Thread {
             id: id.clone(),
             backend: backend.clone(),
-            // Copilot and Codex assign the id of a new session themselves.
+            // Copilot, Codex and Antigravity assign the id of a new session
+            // themselves.
             session_id: if backends::assigns_session_ids(&backend) {
                 String::new()
             } else {
@@ -2526,6 +2566,15 @@ impl Daemon {
         if let Some(h) = self.0.cfg.codex.as_ref().and_then(|c| c.home.as_ref()) {
             args.extend(["--codex-home".into(), h.display().to_string()]);
         }
+        if let Some(h) = self
+            .0
+            .cfg
+            .antigravity
+            .as_ref()
+            .and_then(|c| c.home.as_ref())
+        {
+            args.extend(["--gemini-home".into(), h.display().to_string()]);
+        }
         let cfg = serde_json::json!({
             "mcpServers": { "burrow": { "type": "stdio", "command": cmd, "args": args } }
         });
@@ -2859,6 +2908,7 @@ impl Daemon {
         let hint = match self.thread(id).map(|t| t.backend).as_deref() {
             Some(backends::COPILOT) => burrow_adapter::copilot::SIGN_IN_PROBLEM,
             Some(backends::CODEX) => burrow_adapter::codex::SIGN_IN_PROBLEM,
+            Some(backends::ANTIGRAVITY) => burrow_adapter::antigravity::SIGN_IN_PROBLEM,
             _ => burrow_adapter::claude::SIGN_IN_PROBLEM,
         }
         .to_string();
@@ -3110,6 +3160,7 @@ impl Daemon {
                     let agent = match self.thread(id).map(|t| t.backend).as_deref() {
                         Some(backends::COPILOT) => "copilot",
                         Some(backends::CODEX) => "codex",
+                        Some(backends::ANTIGRAVITY) => "agy",
                         _ => "claude",
                     };
                     let mut msg = format!("{agent} exited unexpectedly (code {code:?})");
@@ -3810,6 +3861,60 @@ impl Daemon {
         Ok(())
     }
 
+    /// Watches Antigravity's conversation logs, as
+    /// [`Self::start_codex_watcher`] does Codex's rollouts.
+    fn start_antigravity_watcher(&self, c: &Arc<AntigravityAdapter>) -> anyhow::Result<()> {
+        use notify::event::{AccessKind, AccessMode, EventKind};
+        use notify::{RecursiveMode, Watcher};
+        let dir = c.brain_dir();
+        if !dir.is_dir() {
+            anyhow::bail!("{} does not exist", dir.display());
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let cw = c.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                let Ok(ev) = res else { return };
+                match ev.kind {
+                    EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
+                    EventKind::Access(_) => return,
+                    _ => {}
+                }
+                for p in ev.paths {
+                    if let Some(sid) = cw.session_of_path(&p) {
+                        let _ = tx.send(sid);
+                    }
+                }
+            })?;
+        watcher.watch(&dir, RecursiveMode::Recursive)?;
+        self.0.watchers.lock().unwrap().push(watcher);
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            while let Some(sid) = rx.recv().await {
+                let Some(inner) = weak.upgrade() else { return };
+                let d = Daemon(inner);
+                let ids: Vec<ThreadId> = {
+                    let st = d.0.st.lock().unwrap();
+                    st.threads
+                        .values()
+                        .filter(|t| t.backend == backends::ANTIGRAVITY && t.session_id == sid)
+                        .filter(|t| {
+                            !is_mirrored(t)
+                                || st.views.contains_key(&t.id)
+                                || st.opening.contains_key(&t.id)
+                        })
+                        .map(|t| t.id.clone())
+                        .collect()
+                };
+                for id in ids {
+                    d.schedule_refresh(&id);
+                }
+                d.schedule_sync();
+            }
+        });
+        Ok(())
+    }
+
     // ------------------------------------------------------------ mirror
 
     fn mirroring(&self) -> bool {
@@ -4049,6 +4154,14 @@ impl Daemon {
                     .await?
                     .into_iter()
                     .map(|s| (backends::CODEX, s)),
+            );
+        }
+        if let Some(agy) = self.0.antigravity.as_ref() {
+            sessions.extend(
+                agy.list_sessions()
+                    .await?
+                    .into_iter()
+                    .map(|s| (backends::ANTIGRAVITY, s)),
             );
         }
         Ok(sessions)

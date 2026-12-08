@@ -97,12 +97,22 @@ pub async fn backends(data_dir: &Path) -> Vec<Backend> {
         codex_cfg.bin = b;
     }
     let codex = burrow_adapter::codex::CodexAdapter::new(codex_cfg);
-    let (a, b, c) = tokio::join!(
+    let mut agy_cfg = burrow_adapter::antigravity::AntigravityConfig::default();
+    if let Some(b) = file
+        .as_ref()
+        .and_then(|f| f.antigravity.as_ref())
+        .and_then(|c| c.bin.clone())
+    {
+        agy_cfg.bin = b;
+    }
+    let agy = burrow_adapter::antigravity::AntigravityAdapter::new(agy_cfg);
+    let (a, b, c, d) = tokio::join!(
         report("claude", &claude.cfg.bin, &claude),
         report("copilot", &copilot.cfg.bin, &copilot),
         report("codex", &codex.cfg.bin, &codex),
+        report("antigravity", &agy.cfg.bin, &agy),
     );
-    vec![a, b, c]
+    vec![a, b, c, d]
 }
 
 async fn report(name: &str, bin: &Path, adapter: &dyn AgentAdapter) -> Backend {

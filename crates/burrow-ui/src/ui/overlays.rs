@@ -44,14 +44,25 @@ pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
     let voice = s.can_dictate();
     if s.selection.is_some() {
         let main = th::primary("Branch", Some(&icons::BRANCH), "branch-btn", &t)
-            .corners(if voice { [8.0, 0.0, 0.0, 8.0] } else { [8.0; 4] })
+            .corners(if voice {
+                [8.0, 0.0, 0.0, 8.0]
+            } else {
+                [8.0; 4]
+            })
             .on_press_tx(|s: &mut State, tx: &mut Tx| s.start_branch(tx));
         bar = bar.child(if voice {
             let mic = voice_part("branch-voice", "Branch by voice", t.on_accent, 8.0)
                 .fill(t.accent)
                 .hover_fill(t.accent_hover)
                 .on_press_tx(|s: &mut State, tx: &mut Tx| s.branch_by_voice(tx));
-            split(main, mic, Color { a: 0.35, ..t.on_accent })
+            split(
+                main,
+                mic,
+                Color {
+                    a: 0.35,
+                    ..t.on_accent
+                },
+            )
         } else {
             main
         });
@@ -641,7 +652,14 @@ fn settings_page(s: &State, dark: bool) -> El {
     };
     let copilot = m.has_feature(features::COPILOT);
     let codex = m.has_feature(features::CODEX);
-    let other_agents = copilot || codex;
+    let antigravity = m.has_feature(features::ANTIGRAVITY);
+    let other_agents = copilot || codex || antigravity;
+    // "A", "A and B", "A, B and C".
+    let listed = |names: Vec<&str>| match names.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    };
     let row = |label: &str, note: &str, options: &[(&str, &str)], key: &'static str| {
         setting_row(label, note, options, key, m.setting(key), dark, narrow)
     };
@@ -709,18 +727,21 @@ fn settings_page(s: &State, dark: bool) -> El {
             .into_iter()
             .map(|b| (b, backends::label(b)))
             .collect();
-        let note = match (copilot, codex) {
-            (true, true) => {
-                "Branches always run on their parent's agent. GitHub Copilot and Codex use your own sign-ins and models."
-            }
-            (true, false) => {
-                "Branches always run on their parent's agent. GitHub Copilot uses your Copilot sign-in and models."
-            }
-            _ => {
-                "Branches always run on their parent's agent. Codex uses your Codex sign-in and models."
-            }
-        };
-        new_sessions.push(row("Agent", note, &agents, settings::DEFAULT_BACKEND));
+        let others: Vec<&str> = [
+            (copilot, "GitHub Copilot"),
+            (codex, "Codex"),
+            (antigravity, "Google Antigravity"),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, n)| n)
+        .collect();
+        let note = format!(
+            "Branches always run on their parent's agent. {} {} your own sign-ins and models.",
+            listed(others.clone()),
+            if others.len() == 1 { "uses" } else { "use" }
+        );
+        new_sessions.push(row("Agent", &note, &agents, settings::DEFAULT_BACKEND));
     }
     // Each agent has its own permission modes, beside its model.
     new_sessions.push(row(
@@ -808,6 +829,28 @@ fn settings_page(s: &State, dark: bool) -> El {
             narrow,
         ));
     }
+    if antigravity {
+        new_sessions.push(row(
+            "Antigravity permissions",
+            "Antigravity's default follows the Antigravity CLI's own settings. Accept edits lets it change files without asking; Auto lets it decide what needs your approval; Plan drafts a plan before it changes anything. Branches inherit their parent's.",
+            backends::permission_modes(backends::ANTIGRAVITY),
+            settings::ANTIGRAVITY_PERMISSION_MODE,
+        ));
+        new_sessions.push(setting(
+            "Antigravity model",
+            "Which models you can use depends on your Google AI plan.",
+            model_rows(
+                Some(m.setting(settings::ANTIGRAVITY_DEFAULT_MODEL)),
+                "set-antigravity_default_model-",
+                dark,
+                backends::ANTIGRAVITY,
+                false,
+                pick(settings::ANTIGRAVITY_DEFAULT_MODEL),
+            ),
+            dark,
+            narrow,
+        ));
+    }
     new_sessions.push(setting(
         "Effort",
         "Higher effort thinks longer and uses more of your usage.",
@@ -826,12 +869,21 @@ fn settings_page(s: &State, dark: bool) -> El {
     let system = vec![
         settings_section("System", dark),
         row(
-            match (copilot, codex) {
-                (true, true) => "Show all Claude Code, Copilot and Codex sessions",
-                (true, false) => "Show all Claude Code and Copilot sessions",
-                (false, true) => "Show all Claude Code and Codex sessions",
-                (false, false) => "Show all Claude Code sessions",
-            },
+            &format!(
+                "Show all {} sessions",
+                listed(
+                    [
+                        (true, "Claude Code"),
+                        (copilot, "Copilot"),
+                        (codex, "Codex"),
+                        (antigravity, "Antigravity"),
+                    ]
+                    .into_iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, n)| n)
+                    .collect()
+                )
+            ),
             "Every session appears here, grouped by project, and stays in sync as you use it elsewhere.",
             &on_off,
             settings::MIRROR_SESSIONS,

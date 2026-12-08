@@ -530,6 +530,8 @@ pub mod features {
     pub const COPILOT: &str = "copilot";
     /// OpenAI Codex is available as a backend: offer the choice.
     pub const CODEX: &str = "codex";
+    /// Google Antigravity is available as a backend: offer the choice.
+    pub const ANTIGRAVITY: &str = "antigravity";
     /// The daemon accepts `EditMessage` for threads whose agent can rewind
     /// (Claude Code, Codex: see `backends::can_rewind`).
     pub const EDIT_IN_PLACE: &str = "edit_in_place";
@@ -543,13 +545,16 @@ pub mod backends {
     pub const COPILOT: &str = "copilot";
     /// OpenAI Codex CLI (`codex app-server`).
     pub const CODEX: &str = "codex";
-    pub const ALL: &[&str] = &[CLAUDE, COPILOT, CODEX];
+    /// Google Antigravity CLI (`agy acp`).
+    pub const ANTIGRAVITY: &str = "antigravity";
+    pub const ALL: &[&str] = &[CLAUDE, COPILOT, CODEX, ANTIGRAVITY];
 
     /// The agent's name, for the UI.
     pub fn label(backend: &str) -> &'static str {
         match backend {
             COPILOT => "GitHub Copilot",
             CODEX => "Codex",
+            ANTIGRAVITY => "Google Antigravity",
             _ => "Claude Code",
         }
     }
@@ -560,6 +565,7 @@ pub mod backends {
         match backend {
             COPILOT => "Copilot",
             CODEX => "Codex",
+            ANTIGRAVITY => "Antigravity",
             _ => "Claude",
         }
     }
@@ -569,6 +575,7 @@ pub mod backends {
         match backend {
             COPILOT => format!("copilot --resume {session_id}"),
             CODEX => format!("codex resume {session_id}"),
+            ANTIGRAVITY => format!("agy --resume {session_id}"),
             _ => format!("claude --resume {session_id}"),
         }
     }
@@ -582,11 +589,12 @@ pub mod backends {
     /// Whether the agent picks a new session's id itself (it reaches the
     /// daemon once the session is open); Claude Code takes one from Burrow.
     pub fn assigns_session_ids(backend: &str) -> bool {
-        matches!(backend, COPILOT | CODEX)
+        matches!(backend, COPILOT | CODEX | ANTIGRAVITY)
     }
 
     /// The reasoning efforts a session on `backend` takes, as (value,
-    /// label). Codex adds `ultra` to Claude Code's five.
+    /// label). Codex adds `ultra` to Claude Code's five; Antigravity's
+    /// `thought_level` has four.
     pub fn efforts(backend: &str) -> &'static [(&'static str, &'static str)] {
         const CLAUDE_EFFORTS: &[(&str, &str)] = &[
             ("low", "Low"),
@@ -603,8 +611,15 @@ pub mod backends {
             ("max", "Max"),
             ("ultra", "Ultra"),
         ];
+        const ANTIGRAVITY_EFFORTS: &[(&str, &str)] = &[
+            ("low", "Low"),
+            ("medium", "Medium"),
+            ("high", "High"),
+            ("xhigh", "Extra high"),
+        ];
         match backend {
             CODEX => CODEX_EFFORTS,
+            ANTIGRAVITY => ANTIGRAVITY_EFFORTS,
             _ => CLAUDE_EFFORTS,
         }
     }
@@ -632,6 +647,14 @@ pub mod backends {
                 ("auto", "Workspace"),
                 ("auto-review", "Auto-review"),
                 ("full-access", "Full access"),
+            ],
+            // Antigravity CLI's session modes (`session/set_mode`).
+            ANTIGRAVITY => &[
+                ("inherit", "Antigravity's default"),
+                ("default", "Ask"),
+                ("accept-edits", "Accept edits"),
+                ("auto", "Auto"),
+                ("plan", "Plan"),
             ],
             _ => &[
                 ("inherit", "Claude's default"),
@@ -687,6 +710,7 @@ pub mod backends {
         match backend {
             COPILOT => super::settings::COPILOT_DEFAULT_MODEL,
             CODEX => super::settings::CODEX_DEFAULT_MODEL,
+            ANTIGRAVITY => super::settings::ANTIGRAVITY_DEFAULT_MODEL,
             _ => super::settings::DEFAULT_MODEL,
         }
     }
@@ -696,6 +720,7 @@ pub mod backends {
         match backend {
             COPILOT => super::settings::COPILOT_PERMISSION_MODE,
             CODEX => super::settings::CODEX_PERMISSION_MODE,
+            ANTIGRAVITY => super::settings::ANTIGRAVITY_PERMISSION_MODE,
             _ => super::settings::DEFAULT_PERMISSION_MODE,
         }
     }
@@ -713,7 +738,7 @@ pub mod settings {
     pub const THEME: &str = "theme"; // "dark" | "light" | "system"
     pub const DEFAULT_MODEL: &str = "default_model"; // "" = claude's default
     /// The agent new sessions run on.
-    pub const DEFAULT_BACKEND: &str = "default_backend"; // "claude" | "copilot" | "codex"
+    pub const DEFAULT_BACKEND: &str = "default_backend"; // "claude" | "copilot" | "codex" | "antigravity"
     /// `default_model` for new Copilot sessions.
     pub const COPILOT_DEFAULT_MODEL: &str = "copilot_default_model"; // "" = Copilot's default
     /// `default_permission_mode` for new Copilot sessions: one of
@@ -727,6 +752,11 @@ pub mod settings {
     /// `default_permission_mode` for new Codex sessions: one of
     /// `backends::permission_modes("codex")`.
     pub const CODEX_PERMISSION_MODE: &str = "codex_permission_mode"; // "inherit" | mode
+    /// `default_model` for new Antigravity sessions.
+    pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "antigravity_default_model"; // "" = Antigravity's default
+    /// `default_permission_mode` for new Antigravity sessions: one of
+    /// `backends::permission_modes("antigravity")`.
+    pub const ANTIGRAVITY_PERMISSION_MODE: &str = "antigravity_permission_mode"; // "inherit" | mode
     pub const DEFAULT_EFFORT: &str = "default_effort"; // "" = claude's default
     /// Font for Claude's replies in the UI.
     pub const REPLY_FONT: &str = "reply_font"; // "sans" | "serif"
@@ -753,6 +783,8 @@ pub mod settings {
             (COPILOT_AGENT_MODE, ""),
             (CODEX_DEFAULT_MODEL, ""),
             (CODEX_PERMISSION_MODE, "inherit"),
+            (ANTIGRAVITY_DEFAULT_MODEL, ""),
+            (ANTIGRAVITY_PERMISSION_MODE, "inherit"),
             (MIRROR_SESSIONS, "true"),
             (REPLY_FONT, "sans"),
             (UI_FONT, "noto"),

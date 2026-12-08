@@ -307,7 +307,8 @@ export function settingsSheet(body) {
     const pick = (key) => (v) => A.setSetting(key, v ?? "");
     const copilot = hasFeature("copilot");
     const codex = hasFeature("codex");
-    const others = copilot || codex;
+    const antigravity = hasFeature("antigravity");
+    const others = copilot || codex || antigravity;
     // Grouped like the desktop Settings page. Font, Open branches and Sound
     // are desktop-only: the phone uses the system font, always opens a
     // branch full screen and plays no chime.
@@ -398,9 +399,23 @@ export function settingsSheet(body) {
           h("span", { text: "Codex model" }),
           ...modelRows(setting("codex_default_model"), pick("codex_default_model"), "codex"),
         ),
+      antigravity &&
+        choices(
+          "Antigravity permissions",
+          "antigravity_permission_mode",
+          PERMISSION_MODES.antigravity,
+          "Antigravity's default follows the Antigravity CLI's own settings. Accept edits lets it change files without asking; Auto lets it decide what needs your approval; Plan drafts a plan before it changes anything.",
+        ),
+      antigravity &&
+        h(
+          "div.set",
+          null,
+          h("span", { text: "Antigravity model" }),
+          ...modelRows(setting("antigravity_default_model"), pick("antigravity_default_model"), "antigravity"),
+        ),
       h("div.set", null, h("span", { text: "Effort" }), effortRow(setting("default_effort"), pick("default_effort"))),
       section("System"),
-      choices(`Show all ${listed(["Claude Code", copilot && "Copilot", codex && "Codex"])} sessions`, "mirror_sessions", ON_OFF),
+      choices(`Show all ${listed(["Claude Code", copilot && "Copilot", codex && "Codex", antigravity && "Antigravity"])} sessions`, "mirror_sessions", ON_OFF),
       choices("Stop idle Claude processes after", "idle_timeout_secs", IDLE_TIMEOUTS, "They resume on the next message."),
       h(
         "div.set",

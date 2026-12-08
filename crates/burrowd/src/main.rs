@@ -53,6 +53,14 @@ enum Cmd {
         /// ~/.codex).
         #[arg(long)]
         no_codex: bool,
+        /// `agy` binary (Google Antigravity CLI). Default: `agy` on PATH,
+        /// else ~/.local/bin/agy.
+        #[arg(long, env = "BURROW_AGY_BIN")]
+        agy_bin: Option<PathBuf>,
+        /// Turn the Google Antigravity backend off (no Antigravity sessions,
+        /// no mirroring of ~/.gemini/antigravity-cli).
+        #[arg(long)]
+        no_antigravity: bool,
         /// Don't give sessions the burrow_tree MCP tools.
         #[arg(long)]
         no_mcp: bool,
@@ -75,7 +83,7 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Check the `claude`, `copilot` and `codex` installations (version,
+    /// Check the `claude`, `copilot`, `codex` and `agy` installations (version,
     /// flags, sign-in) and dictation.
     Doctor {
         #[arg(long, env = "BURROW_CLAUDE_BIN")]
@@ -84,6 +92,8 @@ enum Cmd {
         copilot_bin: Option<PathBuf>,
         #[arg(long, env = "BURROW_CODEX_BIN")]
         codex_bin: Option<PathBuf>,
+        #[arg(long, env = "BURROW_AGY_BIN")]
+        agy_bin: Option<PathBuf>,
     },
     /// Make sure a daemon serves this host's configured address (starting
     /// one in the background if none does) and print, as one line of JSON,
@@ -100,6 +110,8 @@ enum Cmd {
         copilot_home: Option<PathBuf>,
         #[arg(long)]
         codex_home: Option<PathBuf>,
+        #[arg(long)]
+        gemini_home: Option<PathBuf>,
     },
 }
 
@@ -193,6 +205,8 @@ async fn run() -> anyhow::Result<()> {
         no_copilot: false,
         codex_bin: None,
         no_codex: false,
+        agy_bin: None,
+        no_antigravity: false,
         no_mcp: false,
         #[cfg(target_os = "linux")]
         tray: false,
@@ -203,6 +217,7 @@ async fn run() -> anyhow::Result<()> {
         claude_config_dir,
         copilot_home,
         codex_home,
+        gemini_home,
     } = cmd
     {
         // stdout is the MCP channel: no logging there.
@@ -212,6 +227,7 @@ async fn run() -> anyhow::Result<()> {
             claude_config_dir,
             copilot_home,
             codex_home,
+            gemini_home,
         );
         return server.run_stdio().await;
     }
@@ -233,6 +249,8 @@ async fn run() -> anyhow::Result<()> {
             no_copilot,
             codex_bin,
             no_codex,
+            agy_bin,
+            no_antigravity,
             no_mcp,
             #[cfg(target_os = "linux")]
             tray,
@@ -265,6 +283,15 @@ async fn run() -> anyhow::Result<()> {
                     c.bin = b;
                 }
                 cfg.codex = Some(c);
+            }
+            let section = file.antigravity.clone().unwrap_or_default();
+            if !no_antigravity && section.enabled != Some(false) {
+                let mut c = burrow_adapter::antigravity::AntigravityConfig::default();
+                // The flag (or BURROW_AGY_BIN), then config.toml, then PATH.
+                if let Some(b) = agy_bin.or(section.bin) {
+                    c.bin = b;
+                }
+                cfg.antigravity = Some(c);
             }
             if !no_mcp {
                 cfg.mcp_command = std::env::current_exe().ok();
@@ -330,6 +357,7 @@ async fn run() -> anyhow::Result<()> {
             claude_bin,
             copilot_bin,
             codex_bin,
+            agy_bin,
         } => {
             let mut cc = burrow_adapter::claude::ClaudeConfig::default();
             if let Some(b) = claude_bin {
@@ -411,6 +439,27 @@ async fn run() -> anyhow::Result<()> {
             println!("codex sessions : {}", x.sessions_dir().display());
             for p in &xs.problems {
                 println!("codex note     : {p}");
+            }
+            // And Antigravity.
+            let mut gc = burrow_adapter::antigravity::AntigravityConfig::default();
+            let section = config::load(&data_dir)
+                .ok()
+                .flatten()
+                .and_then(|f| f.antigravity)
+                .unwrap_or_default();
+            if let Some(b) = agy_bin.or(section.bin) {
+                gc.bin = b;
+            }
+            let g = burrow_adapter::antigravity::AntigravityAdapter::new(gc);
+            let gs = g.check().await;
+            println!(
+                "antigravity    : {} ({})",
+                gs.version.as_deref().unwrap_or("not found"),
+                g.cfg.bin.display()
+            );
+            println!("antigravity logs: {}", g.brain_dir().display());
+            for p in &gs.problems {
+                println!("antigravity note: {p}");
             }
             // Optional: never a problem, so it doesn't change the verdict.
             let file = config::load(&data_dir).unwrap_or_else(|e| {

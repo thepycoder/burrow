@@ -19,6 +19,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 - **Mirrors Claude Code.** Every Claude Code session (CLI or desktop app) shows up in Burrow, grouped by project, and stays in sync live. Switch between the two at any moment.
 - **GitHub Copilot CLI too.** Run any new session on Copilot instead (its models, your Copilot sign-in); branching works the same. See [docs/COPILOT.md](docs/COPILOT.md).
 - **And Codex.** Or run it on OpenAI's Codex CLI (its models, your ChatGPT or API sign-in), with branching, editing in place and mirroring of your Codex sessions. See [docs/CODEX.md](docs/CODEX.md).
+- **And Google Antigravity (experimental).** Or on Google's Antigravity CLI (`agy`, Gemini models, your Google sign-in), driven over `agy acp`. Not yet run against a real `agy`; branches start in a conversation's last turn only. See [docs/ANTIGRAVITY.md](docs/ANTIGRAVITY.md).
 - **Background work.** Branches keep running after you close the window; a tray icon shows the daemon is up. Claude's background commands and subagent workflows get their own panel.
 - **Phone client.** The daemon serves a light web client, so you can read, branch and reply from your phone over Tailscale.
 - **Remote machines.** Open a window on any machine you can `ssh` to: Burrow installs and starts its daemon there by itself, and your agents run on that machine.
@@ -58,7 +59,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 ## Requirements
 
 - Linux (developed on KDE Plasma under Wayland; GNOME works, the tray icon needs the AppIndicator extension).
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and logged in, and/or the [GitHub Copilot CLI](docs/COPILOT.md) or the [Codex CLI](docs/CODEX.md).
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and logged in, and/or the [GitHub Copilot CLI](docs/COPILOT.md) or the [Codex CLI](docs/CODEX.md), or the [Antigravity CLI](docs/ANTIGRAVITY.md).
 - A Rust toolchain (`rustup`; the UI pins its own version in `crates/burrow-ui/rust-toolchain.toml`).
 
 ## Install (Linux, with a desktop launcher)
@@ -97,12 +98,12 @@ The page keeps the token, so after the first visit you can add it to the home sc
 
 The server icon at the bottom of the left bar (or `burrow --remote <host>`) opens a window on another Linux machine over SSH. It lists the hosts in your `~/.ssh/config`, and you can type any `user@host`. The first time, Burrow uploads its daemon to `~/.local/share/burrow/bin/` on that machine and starts it. After that, each window reuses the running daemon, and replaces it when your build changes. The daemon only listens on that machine's loopback, and the window reaches it through an `ssh -L` tunnel that comes back by itself after sleep or a network change.
 
-The window lists which agents the machine has: Claude Code, GitHub Copilot and Codex, with their versions and whether they're signed in. It only offers the ones that are installed. Attachments and pasted screenshots are uploaded to the machine.
+The window lists which agents the machine has: Claude Code, GitHub Copilot, Codex and Antigravity, with their versions and whether they're signed in. It only offers the ones that are installed. Attachments and pasted screenshots are uploaded to the machine.
 
 What it needs:
 
 - Key-based SSH login. Burrow can't answer a password prompt, so `ssh <host>` must work without one. Accept a new host's key once in a terminal.
-- The agent CLIs installed and signed in on that machine (`claude`, `copilot`, `codex`). The daemon looks for them on the PATH of your login shell there, and in the usual places (`~/.local/bin`, nvm, npm, bun).
+- The agent CLIs installed and signed in on that machine (`claude`, `copilot`, `codex`, `agy`). The daemon looks for them on the PATH of your login shell there, and in the usual places (`~/.local/bin`, nvm, npm, bun).
 - A static build of `burrowd` for older machines. With the musl Rust target installed (`sudo pacman -S rust-musl musl`), `scripts/install-desktop.sh` builds one that runs on any x86_64 Linux. Without it, machines get this computer's `burrowd`, which needs a C library at least as new as yours.
 
 ## Voice dictation
@@ -120,7 +121,7 @@ api_key = "..."                    # or api_key_env = "MISTRAL_API_KEY"
 
 ## How it's built
 
-`burrowd` is a daemon that owns the session tree and drives one `claude -p` (or `copilot --acp`, or `codex app-server`) process per active thread. The desktop app and the phone client are thin clients over its WebSocket API.
+`burrowd` is a daemon that owns the session tree and drives one `claude -p` (or `copilot --acp`, `codex app-server` or `agy acp`) process per active thread. The desktop app and the phone client are thin clients over its WebSocket API.
 
 Workspace: `burrow-protocol` (wire types), `burrow-adapter` (Claude Code, Copilot and Codex drivers, session parsers), `burrowd` (daemon), `burrow-client` (UI-agnostic model), `burrow-debug` (CLI client), `fake-claude` (test double), and `crates/burrow-ui` (Rune app, separate workspace).
 

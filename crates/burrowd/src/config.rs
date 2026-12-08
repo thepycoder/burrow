@@ -1,5 +1,6 @@
 //! Data directory and `config.toml` (listen address, access token, and the
-//! optional `[dictation]`, `[copilot]` and `[codex]` sections).
+//! optional `[dictation]`, `[copilot]`, `[codex]` and `[antigravity]`
+//! sections).
 
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,10 @@ pub struct FileConfig {
     /// The Codex backend. Absent: on, with `codex` found on PATH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex: Option<CodexSection>,
+    /// The Google Antigravity backend. Absent: on, with `agy` found on PATH
+    /// (or in ~/.local/bin, where its installer puts it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<AntigravitySection>,
 }
 
 /// `[copilot]` in `config.toml`: where the daemon finds the GitHub Copilot
@@ -46,6 +51,18 @@ pub struct CodexSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// The `codex` binary; `BURROW_CODEX_BIN` and `--codex-bin` win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<PathBuf>,
+}
+
+/// `[antigravity]` in `config.toml`: where the daemon finds the
+/// Antigravity CLI (`agy`), or `enabled = false` to turn the backend off
+/// (as `[copilot]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravitySection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// The `agy` binary; `BURROW_AGY_BIN` and `--agy-bin` win.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<PathBuf>,
 }
@@ -161,6 +178,7 @@ pub fn load_or_create(data_dir: &Path) -> Result<(FileConfig, bool)> {
         dictation: None,
         copilot: None,
         codex: None,
+        antigravity: None,
     };
     save(data_dir, &cfg)?;
     Ok((cfg, true))

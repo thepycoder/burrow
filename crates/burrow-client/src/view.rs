@@ -325,6 +325,16 @@ pub const CODEX_MODELS: &[(&str, &str)] = &[
     ("gpt-5.6-luna", "GPT-5.6 Luna"),
 ];
 
+/// Models Antigravity offers, as (id, label): ids seen working with
+/// Antigravity CLI 1.5.x and the 2.0 app (the level is part of the id).
+/// The CLI's own default (none picked) follows the account; which ones an
+/// account may use depends on its plan.
+pub const ANTIGRAVITY_MODELS: &[(&str, &str)] = &[
+    ("gemini-4-neon-high", "Gemini 4 Neon (high)"),
+    ("gemini-4-argon-high", "Gemini 4 Argon (high)"),
+    ("gemini-3.1-pro-low", "Gemini 3.1 Pro (low)"),
+];
+
 /// Whether `backend` (a thread's, or the `default_backend` setting) is
 /// GitHub Copilot.
 pub fn is_copilot(backend: &str) -> bool {
@@ -336,10 +346,15 @@ pub fn is_codex(backend: &str) -> bool {
     backend == burrow_protocol::backends::CODEX
 }
 
+/// Whether `backend` is Google Antigravity.
+pub fn is_antigravity(backend: &str) -> bool {
+    backend == burrow_protocol::backends::ANTIGRAVITY
+}
+
 /// Whether `backend` is Claude Code (any other name is too: threads from
 /// before backends had one).
 pub fn is_claude(backend: &str) -> bool {
-    !is_copilot(backend) && !is_codex(backend)
+    !is_copilot(backend) && !is_codex(backend) && !is_antigravity(backend)
 }
 
 /// The models a picker offers for `backend` other than Claude Code (whose
@@ -349,6 +364,8 @@ pub fn agent_models(backend: &str) -> Option<&'static [(&'static str, &'static s
         Some(COPILOT_MODELS)
     } else if is_codex(backend) {
         Some(CODEX_MODELS)
+    } else if is_antigravity(backend) {
+        Some(ANTIGRAVITY_MODELS)
     } else {
         None
     }
@@ -400,13 +417,30 @@ pub fn codex_model_groups() -> Vec<ModelGroup> {
     vec![("GPT", items)]
 }
 
-/// The model rows of a picker for `backend` (Copilot or Codex); empty for
-/// Claude Code.
+/// [`ANTIGRAVITY_MODELS`] for a picker: one row of Gemini models.
+pub fn antigravity_model_groups() -> Vec<ModelGroup> {
+    let items = ANTIGRAVITY_MODELS
+        .iter()
+        .map(|(id, label)| {
+            (
+                *id,
+                label.strip_prefix("Gemini ").unwrap_or(label).to_string(),
+                *label,
+            )
+        })
+        .collect();
+    vec![("Gemini", items)]
+}
+
+/// The model rows of a picker for `backend` (Copilot, Codex or
+/// Antigravity); empty for Claude Code.
 pub fn model_groups(backend: &str) -> Vec<ModelGroup> {
     if is_copilot(backend) {
         copilot_model_groups()
     } else if is_codex(backend) {
         codex_model_groups()
+    } else if is_antigravity(backend) {
+        antigravity_model_groups()
     } else {
         Vec::new()
     }
@@ -423,6 +457,9 @@ pub fn offered_backends(m: &Model) -> Vec<&'static str> {
     }
     if m.has_feature(features::CODEX) {
         out.push(backends::CODEX);
+    }
+    if m.has_feature(features::ANTIGRAVITY) {
+        out.push(backends::ANTIGRAVITY);
     }
     // Not installed there (a remote host, say): the others only.
     if m.has_feature(features::NO_CLAUDE) && out.len() > 1 {
@@ -464,6 +501,7 @@ pub fn model_label(id: Option<&str>) -> String {
     if let Some((_, label)) = COPILOT_MODELS
         .iter()
         .chain(CODEX_MODELS)
+        .chain(ANTIGRAVITY_MODELS)
         .find(|(m, _)| *m == id)
     {
         return label.to_string();
@@ -1586,6 +1624,20 @@ mod tests {
         assert_eq!(effort_label(None), None);
         assert!(efforts("claude").iter().all(|(e, _)| *e != "ultra"));
         assert_eq!(efforts("codex").last(), Some(&("ultra", "Ultra")));
+        assert_eq!(
+            efforts("antigravity").last(),
+            Some(&("xhigh", "Extra high"))
+        );
+        assert_eq!(agent_models("antigravity"), Some(ANTIGRAVITY_MODELS));
+        assert_eq!(
+            model_groups("antigravity")[0].1.len(),
+            ANTIGRAVITY_MODELS.len()
+        );
+        assert!(!is_claude("antigravity"));
+        assert_eq!(
+            model_label(Some("gemini-4-argon-high")),
+            "Gemini 4 Argon (high)"
+        );
         assert_eq!(model_label(Some("gpt-6-luna")), "GPT-6 Luna");
         assert_eq!(model_label(Some("gpt-5.6-luna")), "GPT-5.6 Luna");
         let codex = model_groups("codex");
@@ -1615,6 +1667,12 @@ mod tests {
         assert_eq!(next_backend(&m, "claude"), "copilot");
         assert_eq!(next_backend(&m, "copilot"), "codex");
         assert_eq!(next_backend(&m, "codex"), "claude");
+        m.features
+            .push(burrow_protocol::features::ANTIGRAVITY.into());
+        assert_eq!(next_backend(&m, "codex"), "antigravity");
+        assert_eq!(next_backend(&m, "antigravity"), "claude");
+        m.features
+            .retain(|f| f != burrow_protocol::features::ANTIGRAVITY);
         m.features
             .retain(|f| f != burrow_protocol::features::COPILOT);
         assert_eq!(next_backend(&m, "claude"), "codex");

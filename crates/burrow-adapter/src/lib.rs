@@ -1,11 +1,13 @@
 //! Backend adapters (SPEC §5): [`claude::ClaudeAdapter`] (Claude Code),
 //! [`copilot::CopilotAdapter`] (GitHub Copilot CLI over ACP) and
-//! [`codex::CodexAdapter`] (Codex CLI's app-server).
+//! [`codex::CodexAdapter`] (Codex CLI's app-server) and
+//! [`antigravity::AntigravityAdapter`] (Google Antigravity CLI over ACP).
 //!
 //! An adapter knows how to list/read sessions in the backend's own store and
 //! how to run a live session (start, resume, fork) as a child process.
 //! Transcript content is never copied into Burrow's DB (D6).
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod copilot;

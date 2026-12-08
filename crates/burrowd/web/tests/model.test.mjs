@@ -209,6 +209,29 @@ test("Codex is a third agent: pill order, defaults, labels and modes (view::offe
   snapshot([]);
 });
 
+test("Antigravity is a fourth agent: pill order, labels, models and modes", async () => {
+  const m = await import("../model.js");
+  const snapshot = (features, settings = []) => apply({ type: "snapshot", threads: [], settings, features });
+  snapshot(["copilot", "codex", "antigravity"], [["default_backend", "antigravity"]]);
+  assert.deepEqual(m.offeredBackends(), ["claude", "copilot", "codex", "antigravity"]);
+  assert.equal(m.defaultBackend(), "antigravity");
+  assert.equal(m.nextBackend("codex"), "antigravity");
+  assert.equal(m.nextBackend("antigravity"), "claude");
+  assert.equal(m.backendLabel("antigravity"), "Google Antigravity");
+  assert.equal(m.backendShortLabel("antigravity"), "Antigravity");
+  assert.equal(m.resumeCommand({ backend: "antigravity", session_id: "s1" }), "agy --resume s1");
+  assert.equal(m.modelSetting("antigravity"), "antigravity_default_model");
+  assert.equal(m.modelLabel("gemini-4-neon-high"), "Gemini 4 Neon (high)");
+  assert.deepEqual(m.modelGroups("antigravity")[0][1][0], ["gemini-4-neon-high", "4 Neon (high)", "Gemini 4 Neon (high)"]);
+  assert.deepEqual(m.effortsOf("antigravity").at(-1), ["xhigh", "Extra high"]);
+  assert.deepEqual(
+    m.PERMISSION_MODES.antigravity.map(([v]) => v),
+    ["inherit", "default", "accept-edits", "auto", "plan"],
+  );
+  assert.equal(m.canRewind("antigravity"), false);
+  snapshot([]);
+});
+
 test("a prompt the daemon queued leaves the end of the transcript for the queue", () => {
   const tr = transcript("t");
   tr.sent = "later";
