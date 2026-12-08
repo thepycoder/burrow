@@ -121,6 +121,27 @@ fn prompt_bubbles_fit_their_text() {
         "a short prompt's bubble is {} wide",
         bubble[2]
     );
+    // An attachment's path has no spaces to break at. Its text box is
+    // clamped to the bubble either way, so the test looks at its lines: one
+    // line meant the glyphs ran out of the bubble's right side.
+    let path = "/home/vito/sonckv/.local/share/burrow/uploads/01M9AM593A32HBEYF4V2HADCFD/HANDOVER_synthetic_tracking_test.md";
+    let (bubble, text_bottom) = measure(
+        &mut rt,
+        &format!("Attached files (read them with your tools):\n- {path}"),
+    );
+    assert!(text_bottom <= bubble[1] + bubble[3]);
+    let height = |needle: &str| {
+        rt.elements()
+            .iter()
+            .find(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+            .unwrap()
+            .rect[3]
+    };
+    let (line, wrapped) = (height("Attached files"), height(path));
+    assert!(
+        wrapped > 1.5 * line,
+        "the path is {wrapped} tall, a line {line}: it did not wrap"
+    );
 }
 
 fn put_list_reply(s: &mut State, doc: &str) {

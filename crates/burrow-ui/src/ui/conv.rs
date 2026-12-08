@@ -687,8 +687,12 @@ fn message(
             {
                 return editor(s, thread, &m.uuid, t);
             }
+            // A path or URL longer than the line breaks inside itself,
+            // as CSS `overflow-wrap: anywhere`, instead of running out
+            // of the bubble or the column (an attachment's upload path).
             let mut md = Markdown::new(m.markdown.clone())
                 .selectable(true)
+                .wrap_anywhere(true)
                 .highlights(items);
             // A link handler turns off rune-kit's render cache: only where
             // there can be a link.
