@@ -2,7 +2,7 @@
 
 Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Claude Code. Each thread is a real Antigravity conversation, so it can also be continued with `agy --resume <id>`, and conversations you started in `agy` show up in Burrow.
 
-**Status: experimental, tested against Antigravity CLI 1.5.21** (new sessions, permission cards, transcript, live model and effort changes, resume, Burrow's MCP tools, mirroring, naming). Branching needs 1.5.23 or later, which adds ACP `session/fork`; on older versions it is refused with a message saying so.
+**Status: experimental, tested against Antigravity CLI 1.5.25** (new sessions, permission cards, transcript, live model and effort changes, resume, Burrow's MCP tools, branches, checkpoints, bring-back, mirroring, naming). Branching needs 1.5.23 or later, which adds ACP `session/fork`; on older versions it is refused with a message saying so.
 
 ## Setup
 
@@ -39,9 +39,9 @@ Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Cla
 |---|---|
 | New session | `session/new`; the CLI picks the conversation id, which reaches the daemon as `SessionIdAssigned`. |
 | Resume | `session/load`. Its replay of the history is skipped. |
-| Branch, checkpoint, bring-back | `session/fork` (CLI 1.5.23+; 1.5.21 has none), which copies the whole conversation. A branch can therefore only start in the conversation's **last turn**; an earlier passage is refused with a message saying so. Bring-back's throwaway fork is deleted when its process exits. |
+| Branch, checkpoint, bring-back | `session/fork` (CLI 1.5.23+; 1.5.21 has none), which copies the whole conversation. A branch can therefore only start in the conversation's **last turn**; an earlier passage is refused with a message saying so. The fork's log holds only its own steps, numbered on from the parent's, so a branch shows its own turns (the fork point isn't in its log; Burrow falls back to the turns since the branch was made). Bring-back's throwaway fork is deleted when its process exits. |
 | Send / turn end | `session/prompt`; its response (`stopReason`) ends the turn. Images go as ACP image blocks when the CLI says it takes them, else as paths. |
-| Streaming | `agent_message_chunk` (1.5.21 streams no thoughts; they show once the log has them). They carry no ids the log keeps, so live blocks are `agy-live-N` and are cleared once the turn's records arrive. |
+| Streaming | `agent_message_chunk` and `agent_thought_chunk` where the CLI sends them; thinking shows from the log either way. They carry no ids the log keeps, so live blocks are `agy-live-N` and are cleared once the turn's records arrive. |
 | Interrupt | `session/cancel`; waiting permission requests are answered "cancelled". |
 | Permission prompts | `session/request_permission` → Burrow's permission card (allow once / reject once). The card shows the call it belongs to, its arguments mapped to Burrow's names (`tools.rs`: `run_command`'s `CommandLine` → `command`, `TargetFile` → `path`, ...). Fixed-choice questions (`interaction_` call ids) are declined, so the agent asks in its reply. |
 | Permission mode | The session mode (`session/set_mode`), setting `antigravity_permission_mode`: **Antigravity's default** sets nothing; **Ask** (`default`), **Accept edits** (`accept-edits`), **Auto** (`auto`), **Plan** (`plan`). A mode the CLI doesn't advertise is reported and skipped. |
@@ -60,7 +60,7 @@ Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Cla
 - **Deny messages and edited input** don't reach the agent: ACP answers a permission request with an option only.
 - **No questions form** (as for Copilot).
 - **Ultracode** is Claude Code's; refused on Antigravity threads.
-- **Model list.** The pickers offer the ids 1.5.21's `model` config option lists (Gemini 4 Neon/Carbon/Hydrogen, the Gemini Pro orchestrators, Claude Opus/Sonnet 5.5; `view::ANTIGRAVITY_MODELS`, mirrored in `web/model.js`); "Antigravity's default" follows the account.
+- **Model list.** The pickers offer the base ids the `model` config option lists (1.5.21 to 1.5.25) (Gemini 4 Neon/Carbon/Hydrogen, the Gemini Pro orchestrators, Claude Opus/Sonnet 5.5; `view::ANTIGRAVITY_MODELS`, mirrored in `web/model.js`); "Antigravity's default" follows the account.
 - **No images from tool results** in the transcript yet (the log's `media` entries are ignored).
 
 `RUST_LOG=burrow_adapter=debug burrowd serve` logs the CLI's stderr.

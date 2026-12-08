@@ -19,7 +19,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 - **Mirrors Claude Code.** Every Claude Code session (CLI or desktop app) shows up in Burrow, grouped by project, and stays in sync live. Switch between the two at any moment.
 - **GitHub Copilot CLI too.** Run any new session on Copilot instead (its models, your Copilot sign-in); branching works the same. See [docs/COPILOT.md](docs/COPILOT.md).
 - **And Codex.** Or run it on OpenAI's Codex CLI (its models, your ChatGPT or API sign-in), with branching, editing in place and mirroring of your Codex sessions. See [docs/CODEX.md](docs/CODEX.md).
-- **And Google Antigravity (experimental).** Or on Google's Antigravity CLI (`agy`, Gemini models, your Google sign-in), driven over `agy acp`. Tested on agy 1.5.21; branching needs 1.5.23+ and starts in a conversation's last turn only. See [docs/ANTIGRAVITY.md](docs/ANTIGRAVITY.md).
+- **And Google Antigravity (experimental).** Or on Google's Antigravity CLI (`agy`, Gemini models, your Google sign-in), driven over `agy acp`. Tested on agy 1.5.25; branching needs 1.5.23+ and starts in a conversation's last turn only. See [docs/ANTIGRAVITY.md](docs/ANTIGRAVITY.md).
 - **Background work.** Branches keep running after you close the window; a tray icon shows the daemon is up. Claude's background commands and subagent workflows get their own panel.
 - **Phone client.** The daemon serves a light web client, so you can read, branch and reply from your phone over Tailscale.
 - **Remote machines.** Open a window on any machine you can `ssh` to: Burrow installs and starts its daemon there by itself, and your agents run on that machine.

@@ -38,7 +38,7 @@ use crate::{AgentAdapter, BackendStatus, Launch, LiveSession, RunOpts, SessionSu
 pub const BACKEND: &str = "antigravity";
 
 /// Oldest `agy` this works with: tools named in ACP updates (1.5.19).
-/// Tested on 1.5.21. Branching needs `session/fork` (1.5.23).
+/// Tested on 1.5.21 and 1.5.25. Branching needs `session/fork` (1.5.23).
 pub const MIN_VERSION: (u32, u32, u32) = (1, 5, 19);
 
 /// The CLI's app data folder under the Gemini home.

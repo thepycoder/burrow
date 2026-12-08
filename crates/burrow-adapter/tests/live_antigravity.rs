@@ -236,10 +236,23 @@ async fn real_agy_start_resume_mcp_branch_list() {
             Ok(mut live) => {
                 made(&live.session_id);
                 assert_ne!(live.session_id, sid);
-                live.control.send_user("Reply with the word forked and nothing else.").unwrap();
+                // The branch knows the parent's turns...
+                live.control
+                    .send_user("What was the probe word the burrow_probe tool gave? Answer with it only, without calling anything.")
+                    .unwrap();
                 let evs = turn(&mut live, true).await;
                 ok(&evs);
+                assert!(reply(&evs).contains("zanzibar-42"), "{evs:#?}");
                 live.control.shutdown();
+                // Its log holds only its own turns, numbered on from the
+                // parent's (Burrow shows a branch from its own turns), and
+                // the parent is unchanged.
+                let branch = adapter.read_session(&live.session_id, Some(&cwd)).await.unwrap();
+                let parent = adapter.read_session(&sid, Some(&cwd)).await.unwrap();
+                assert_eq!(parent.prompt_count(), 3);
+                assert_eq!(branch.prompt_count(), 1);
+                assert!(branch.chain.iter().all(|r| parent.index_of(&r.uuid).is_none()), "{:?}", branch.chain);
+                eprintln!("branched: {}", live.session_id);
             }
             Err(e) => {
                 let e = e.to_string();
