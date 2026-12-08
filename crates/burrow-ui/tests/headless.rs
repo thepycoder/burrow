@@ -3778,3 +3778,27 @@ fn clicking_a_comment_opens_it_without_branches_in_the_message() {
     click_at(&mut rt, x, y);
     assert_eq!(rt.state.comment_edit.as_ref().map(|e| e.id), Some(id));
 }
+
+/// A ```mermaid fence in a reply draws as a diagram, not as its source.
+#[test]
+fn mermaid_fences_render_as_diagrams() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        put_list_reply(
+            s,
+            "Here is the flow:\n\n```mermaid\nflowchart LR\n  Start --> Finish\n```\n",
+        )
+    });
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    let els = rt.elements();
+    assert!(
+        els.iter().any(|e| e.key.as_deref() == Some("diagram")),
+        "no diagram element"
+    );
+    assert!(
+        !els.iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains("-->"))),
+        "the diagram's source is drawn as text"
+    );
+}
