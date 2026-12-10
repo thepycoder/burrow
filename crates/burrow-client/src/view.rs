@@ -504,6 +504,21 @@ pub fn default_backend(m: &Model) -> &'static str {
         .unwrap_or(offered.first().copied().unwrap_or(backends::CLAUDE))
 }
 
+/// The backend a new session in `cwd` gets: that of the last session
+/// started there (archived ones count, imported ones don't: their agent
+/// wasn't picked here), when the daemon still offers it; else
+/// [`default_backend`].
+pub fn default_backend_in(m: &Model, cwd: &str) -> &'static str {
+    let norm = |p: &str| p.trim().trim_end_matches('/').to_string();
+    let cwd = norm(cwd);
+    let offered = offered_backends(m);
+    m.threads()
+        .filter(|t| t.parent_id.is_none() && !t.imported && norm(&t.cwd) == cwd)
+        .max_by_key(|t| t.created_at)
+        .and_then(|t| offered.iter().copied().find(|b| *b == t.backend))
+        .unwrap_or_else(|| default_backend(m))
+}
+
 /// "Opus 5.5", "Opus (latest)" for the bare alias, "Default model" for none.
 pub fn model_label(id: Option<&str>) -> String {
     let id = id.unwrap_or("").trim();
@@ -1703,6 +1718,29 @@ mod tests {
         // ...but never nothing.
         m.features.retain(|f| f != burrow_protocol::features::CODEX);
         assert_eq!(offered_backends(&m), ["claude"]);
+        // A folder's new session takes the agent last started there.
+        let mut m = Model::new();
+        m.features.push(burrow_protocol::features::CODEX.into());
+        m.features
+            .push(burrow_protocol::features::ANTIGRAVITY.into());
+        assert_eq!(default_backend_in(&m, "/w"), "claude");
+        let mut agy = thread("r1", None);
+        (agy.backend, agy.created_at) = ("antigravity".into(), 2);
+        let mut codex = thread("r2", None);
+        (codex.backend, codex.created_at) = ("codex".into(), 1);
+        let mut branch = thread("b", Some("r2"));
+        (branch.backend, branch.created_at) = ("codex".into(), 3);
+        let mut imported = thread("r3", None);
+        (imported.backend, imported.created_at, imported.imported) = ("codex".into(), 4, true);
+        for t in [agy, codex, branch, imported] {
+            put(&mut m, t);
+        }
+        assert_eq!(default_backend_in(&m, "/w/"), "antigravity");
+        assert_eq!(default_backend_in(&m, "/elsewhere"), "claude");
+        // No longer offered: the usual default.
+        m.features
+            .retain(|f| f != burrow_protocol::features::ANTIGRAVITY);
+        assert_eq!(default_backend_in(&m, "/w"), "claude");
         for (f, alias) in MODEL_FAMILIES {
             assert!(MODELS.iter().any(|m| m.family == *f));
             assert_eq!(model_label(Some(alias)), format!("{f} (latest)"));

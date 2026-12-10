@@ -737,7 +737,7 @@ fn settings_page(s: &State, dark: bool) -> El {
         .map(|(_, n)| n)
         .collect();
         let note = format!(
-            "Branches always run on their parent's agent. {} {} your own sign-ins and models.",
+            "A folder's new sessions start on the agent last used there; branches always run on their parent's. {} {} your own sign-ins and models.",
             listed(others.clone()),
             if others.len() == 1 { "uses" } else { "use" }
         );

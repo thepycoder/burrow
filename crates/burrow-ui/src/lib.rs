@@ -173,8 +173,8 @@ pub struct State {
     pub new_effort: Option<String>,
     /// Ultracode for the new root session being composed.
     pub new_ultracode: bool,
-    /// The agent for the new root session being composed; None: the
-    /// `default_backend` setting.
+    /// The agent for the new root session being composed; None: the one
+    /// last started in its folder, else the `default_backend` setting.
     pub new_backend: Option<String>,
     /// A file drag from another app is over the conversation (drop highlight).
     pub drop_hover: bool,
@@ -965,9 +965,9 @@ impl State {
             let effort = self.new_effort.take();
             let ultracode = std::mem::take(&mut self.new_ultracode);
             let picked = self.new_backend.take();
-            let backend = picked
-                .clone()
-                .unwrap_or_else(|| burrow_client::view::default_backend(&self.model).to_string());
+            let backend = picked.clone().unwrap_or_else(|| {
+                burrow_client::view::default_backend_in(&self.model, &cwd).to_string()
+            });
             let r = self.send(ClientMsg::NewSession {
                 attachments: attachments.clone(),
                 cwd: cwd.clone(),
@@ -1351,9 +1351,14 @@ impl State {
 
     /// The agent the new root session being composed runs on.
     pub fn new_session_backend(&self) -> String {
-        self.new_backend
-            .clone()
-            .unwrap_or_else(|| burrow_client::view::default_backend(&self.model).to_string())
+        use burrow_client::view;
+        self.new_backend.clone().unwrap_or_else(|| {
+            match &self.new_root {
+                Some(cwd) => view::default_backend_in(&self.model, cwd),
+                None => view::default_backend(&self.model),
+            }
+            .to_string()
+        })
     }
 
     /// Backend pill of a new session: the next agent the daemon offers
