@@ -108,6 +108,9 @@ struct Stream {
     open: Option<(String, u32)>,
     /// Numbers blocks whose chunks carry no `messageId`.
     synthetic: u64,
+    /// The text of the turn's latest reply block, while nothing has
+    /// followed it: the turn may end on an agy notice ([`agy_notice`]).
+    last_text: String,
 }
 
 struct Shared {
@@ -243,8 +246,18 @@ fn permission_reply(id: &Value, option: Option<String>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}})
 }
 
-/// The event a `session/prompt` response becomes.
-fn turn_complete(result: Result<Value, RpcError>) -> AgentEvent {
+/// The notice agy streams as reply text when a turn fails on its side
+/// (1.5.25: a used-up quota, HTTP 429), then ending the turn with
+/// `end_turn`: `"\n⚠ Individual quota reached. ... Resets in 2h38m28s.\n"`.
+/// The log doesn't keep it.
+fn agy_notice(text: &str) -> Option<String> {
+    let notice = text.strip_prefix('\n')?.strip_prefix('⚠')?.trim();
+    (!notice.is_empty()).then(|| notice.to_string())
+}
+
+/// The event a `session/prompt` response becomes; `last_text` is the
+/// turn's last reply block, if nothing followed it.
+fn turn_complete(result: Result<Value, RpcError>, last_text: &str) -> AgentEvent {
     match result {
         Ok(r) => {
             let reason = r
@@ -252,7 +265,9 @@ fn turn_complete(result: Result<Value, RpcError>) -> AgentEvent {
                 .and_then(Value::as_str)
                 .unwrap_or("end_turn")
                 .to_string();
+            let notice = agy_notice(last_text);
             let (is_error, result) = match reason.as_str() {
+                "end_turn" if notice.is_some() => (true, notice),
                 "end_turn" | "cancelled" => (false, None),
                 "max_tokens" => (true, Some("The reply hit the model's output limit.".into())),
                 "max_turn_requests" => (
@@ -350,6 +365,7 @@ impl Shared {
         };
         if st.open.as_ref() != Some(&(api_id.clone(), index)) {
             self.close_block(&mut st);
+            st.last_text.clear();
             self.emit(AgentEvent::MessageStart {
                 api_id: api_id.clone(),
             });
@@ -359,6 +375,9 @@ impl Shared {
                 kind,
             });
             st.open = Some((api_id.clone(), index));
+        }
+        if index == TEXT_BLOCK {
+            st.last_text.push_str(&text);
         }
         drop(st);
         self.emit(match kind {
@@ -428,12 +447,13 @@ impl Shared {
             Pending::Prompt => {
                 self.calls.lock().unwrap().clear();
                 self.end_stream();
+                let last_text = std::mem::take(&mut self.stream.lock().unwrap().last_text);
                 // The last steps are on disk by now.
                 self.emit(AgentEvent::MessageComplete {
                     uuid: None,
                     role: "assistant".into(),
                 });
-                self.emit(turn_complete(result));
+                self.emit(turn_complete(result, &last_text));
             }
         }
     }
@@ -478,6 +498,7 @@ impl Shared {
                     .insert(id.clone(), (name.clone(), input.clone()));
                 let mut st = self.stream.lock().unwrap();
                 self.close_block(&mut st);
+                st.last_text.clear();
                 drop(st);
                 self.emit(AgentEvent::ToolUse { id, name, input });
                 // The planner step that made the call is on disk.
@@ -653,6 +674,7 @@ impl AcpControl {
     fn prompt(&self, blocks: Vec<Value>) -> anyhow::Result<()> {
         let id = self.shared.alloc_id();
         let params = json!({"sessionId": self.shared.sid(), "prompt": blocks});
+        self.shared.stream.lock().unwrap().last_text.clear();
         self.shared
             .request(id, "session/prompt", params, Pending::Prompt)
     }
@@ -1164,6 +1186,52 @@ mod tests {
                 is_error: false,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn a_quota_notice_ends_the_turn_as_an_error() {
+        let (s, mut ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        // As agy 1.5.25 sends it: one reply chunk, then `end_turn`.
+        let notice = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h38m28s.\n";
+        for reply in ["Let me check.", notice] {
+            c.send_user("status?").unwrap();
+            let sent: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+            s.on_line(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Running view_file", "status": "pending", "rawInput": {}})));
+            s.on_line(&update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})));
+            s.on_line(
+                &json!({"jsonrpc": "2.0", "id": sent["id"], "result": {"stopReason": "end_turn"}})
+                    .to_string(),
+            );
+        }
+        let ends: Vec<_> = drain(&mut ev)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnComplete {
+                    is_error, result, ..
+                } => Some((is_error, result)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            vec![
+                (false, None),
+                (
+                    true,
+                    Some("Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h38m28s.".into())
+                ),
+            ]
+        );
+        // A reply of the model's own that starts with ⚠ is not the notice.
+        assert_eq!(agy_notice("⚠ careful"), None);
+        assert!(matches!(
+            turn_complete(Ok(json!({"stopReason": "end_turn"})), "Fine."),
+            AgentEvent::TurnComplete {
+                is_error: false,
+                ..
+            }
         ));
     }
 
