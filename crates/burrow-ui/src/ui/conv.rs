@@ -295,7 +295,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                 Markdown::new(l.text.clone())
                     .streaming(!l.done)
                     .selectable(true)
-                    .on_link_tx(open_link)
+                    .on_link_tx(open_link(thread))
                     .render(&reply_md)
             };
             conv = conv.child(body.key(format!("live-{}", l.live_id)));
@@ -335,7 +335,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         }
         if let Some(e) = &error_text {
             let resume = th.can_continue().then(|| thread.to_string());
-            conv = conv.child(error_block(e, resume, &t));
+            conv = conv.child(error_block(thread, e, resume, &t));
         }
         if (th.state == ThreadState::Running || sending_here)
             && tr.is_none_or(|t| t.live.is_empty())
@@ -697,7 +697,7 @@ fn message(
             // A link handler turns off rune-kit's render cache: only where
             // there can be a link.
             if may_link(&m.markdown) {
-                md = md.on_link_tx(open_link);
+                md = md.on_link_tx(open_link(thread));
             }
             let md = md.render(md_style).key(md_key(&m.uuid));
             let bubble = if m.role == Role::User {
@@ -789,9 +789,11 @@ fn message(
     }
 }
 
-/// Links in messages open in the browser.
-fn open_link(_s: &mut State, url: &str, tx: &mut Tx) {
-    let _ = tx.open_url(url);
+/// Links in `thread`'s messages: web links open in the browser, file
+/// links in the file's default app (see `links`).
+fn open_link(thread: &str) -> impl Fn(&mut State, &str, &mut Tx) + 'static {
+    let thread = thread.to_string();
+    move |s, url, tx| s.open_link(Some(&thread), url, tx)
 }
 
 /// Whether Markdown source can hold a link: an inline link or image
@@ -1020,7 +1022,7 @@ fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
 /// A failed turn: what happened and, when known, what to do. With
 /// `resume` (the thread, when its session can go on), a Continue button
 /// sends it a message so the agent picks up where it stopped.
-fn error_block(message: &str, resume: Option<String>, t: &th::Theme) -> El {
+fn error_block(thread: &str, message: &str, resume: Option<String>, t: &th::Theme) -> El {
     let mut block = row()
         .key("turn-error")
         .gap(10.0)
@@ -1032,7 +1034,7 @@ fn error_block(message: &str, resume: Option<String>, t: &th::Theme) -> El {
         .child(icon(&icons::WARNING, 17.0).color(t.danger))
         .child(
             Markdown::new(message.to_string())
-                .on_link_tx(open_link)
+                .on_link_tx(open_link(thread))
                 .render(&th::markdown(t, false))
                 .grow(1.0)
                 .min_w(0.0),

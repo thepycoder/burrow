@@ -18,6 +18,7 @@ pub mod demo;
 pub mod dictation;
 pub mod hosts;
 pub mod images;
+mod links;
 mod ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod uploads;
