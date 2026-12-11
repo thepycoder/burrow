@@ -519,6 +519,18 @@ pub fn default_backend_in(m: &Model, cwd: &str) -> &'static str {
         .unwrap_or_else(|| default_backend(m))
 }
 
+/// The permission mode a new `backend` session gets from Settings (as the
+/// daemon picks it): its permissions setting, with Copilot's agent mode;
+/// `inherit` for the agent's own default.
+pub fn default_permission_mode(m: &Model, backend: &str) -> String {
+    use burrow_protocol::{backends, settings};
+    let mut d = m.setting(backends::permission_setting(backend)).to_string();
+    if backend == backends::COPILOT {
+        d = backends::copilot_mode(m.setting(settings::COPILOT_AGENT_MODE), &d);
+    }
+    if d.is_empty() { "inherit".into() } else { d }
+}
+
 /// "Opus 5.5", "Opus (latest)" for the bare alias, "Default model" for none.
 pub fn model_label(id: Option<&str>) -> String {
     let id = id.unwrap_or("").trim();

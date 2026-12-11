@@ -36,7 +36,7 @@ Why: one answer usually raises several follow-up questions that go in different 
 | D7 | Build our own backend (not opencode). | opencode's Claude provider disables Claude Code's own tools/CLAUDE.md/skills/MCP/hooks and owns history in its DB; its API churns weekly. |
 | D8 | Claude driver: our own thin Rust adapter around `claude -p` stream-json. | No Rust Agent SDK; we need `--fork-session` / `--resume-session-at` / permission-over-stdio control. |
 | D9 | UI: **Rune** (anomalyco/rune) everywhere, decided after a 1-day prototype; fallback Tauri 2 + SolidJS with the same daemon. | Rune's Markdown already supports cross-block selection, source-range highlights, selection rects; targets Linux, web (WebGPU), Android. |
-| D10 | Permissions: forks inherit the parent's mode (user runs auto mode almost always). | User's call to loosen/tighten. |
+| D10 | Permissions: forks inherit the parent's mode (user runs auto mode almost always). The composer's model picker also changes a thread's mode, live from its next turn, on every agent (Claude Code `set_permission_mode`, Codex `turn/start` overrides, Copilot `session/set_config_option`, Antigravity `session/set_mode`); back to the agent's own default restarts the process. A mode the agent enters by itself (Claude Code leaving plan mode when its plan is approved) becomes the thread's. (Live changes added 2026-12-11.) | User's call to loosen/tighten. |
 | D11 | Any text (assistant's or user's own) can be highlighted. **One thread per passage**; overlapping selections are refused. | Keep UX simple; revisit if needed. |
 | D12 | No OS notifications. In-app cues + an optional subtle sound (never the only cue). | |
 | D14 | **Mirror Claude Code**: every Claude Code session shows in Burrow, grouped by project, and stays in sync (setting, on by default). (Added 2026-12-01.) | Switching between Claude Code and Burrow should be instant, with no import step. |
@@ -157,7 +157,7 @@ claude -p \
   --include-partial-messages \
   --permission-mode <inherited, default: user's default> \
   [--resume <session-id>] [--fork-session --resume-session-at <uuid>] \
-  [--permission-prompt-tool stdio]       # only if not in auto/bypass mode
+  --permission-prompt-tool stdio         # always: the mode can change live to one that asks
 ```
 
 - Run with the thread's `cwd` as working directory, the user's normal environment and `~/.claude` (do **not** pass `--strict-mcp-config`, `--tools ""`, `--safe-mode` etc. — the point is the full setup; contrast rabbithole's bridge, which isolates on purpose).
@@ -218,7 +218,7 @@ Dark theme first. All text in conversations is rendered Markdown (code with synt
 - One clean sans font throughout (Google's Noto Sans, else the bundled Inter); replies optionally in a serif. Prompts sit in a bubble.
 - One accent colour for primary actions: Send, Branch, Allow.
 - Runs of thinking and tool calls fold into one collapsible activity row per run ("Used 3 tools · …"), each step with its result.
-- The composer has attach, a model and effort picker (exact versions per family), Branch from here, Stop and Send.
+- The composer has attach, a model, effort and permissions picker (exact versions per family; the agent's own permission modes), Branch from here, Stop and Send.
 - Each thread (and the New session page) keeps its own draft: text, attachments and a pending branch typed but not sent stay with it when you switch to another thread, and come back when you return. Drafts live in the client, not the daemon.
 - A long prompt scrolls inside the input once it reaches 40% of the window height. Past that point, a Maximize button lets the composer fill the centre column. The conversation is collapsed, keeping its scroll position, and it is restored when the message is sent or the button is pressed again.
 - Links in messages open in the browser.

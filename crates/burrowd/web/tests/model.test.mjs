@@ -235,6 +235,32 @@ test("Antigravity is a fourth agent: pill order, labels, models and modes", asyn
   snapshot([]);
 });
 
+test("permission modes: the picker's values, defaults and pill labels", async () => {
+  const m = await import("../model.js");
+  const snapshot = (settings = []) => apply({ type: "snapshot", threads: [], settings, features: ["copilot", "codex"] });
+  snapshot([
+    ["copilot_agent_mode", "autopilot"],
+    ["copilot_permission_mode", "assisted"],
+    ["codex_permission_mode", "auto-review"],
+  ]);
+  assert.equal(m.defaultPermissionMode("copilot"), "autopilot+assisted");
+  assert.equal(m.defaultPermissionMode("codex"), "auto-review");
+  assert.equal(m.defaultPermissionMode("claude"), "inherit");
+  assert.equal(m.copilotMode("agent", "manual"), "manual");
+  assert.equal(m.copilotMode("plan", ""), "plan+inherit");
+  for (const [a] of m.COPILOT_AGENT_MODES)
+    for (const [p] of m.PERMISSION_MODES.copilot) assert.deepEqual(m.splitCopilotMode(m.copilotMode(a, p)), [a, p]);
+  assert.deepEqual(m.splitCopilotMode("autopilot"), ["autopilot", "allow-all"]);
+  assert.equal(m.permissionLabel("claude", "plan"), "Plan");
+  assert.equal(m.permissionLabel("claude", "inherit"), null);
+  assert.equal(m.permissionLabel("claude", null), null);
+  assert.equal(m.permissionLabel("codex", "auto"), "Workspace");
+  assert.equal(m.permissionLabel("copilot", "autopilot+assisted"), "Autopilot · Assisted");
+  assert.equal(m.permissionLabel("copilot", "plan+inherit"), "Plan");
+  assert.equal(m.permissionLabel("copilot", "allow-all"), "Allow all");
+  snapshot();
+});
+
 test("a prompt the daemon queued leaves the end of the transcript for the queue", () => {
   const tr = transcript("t");
   tr.sent = "later";

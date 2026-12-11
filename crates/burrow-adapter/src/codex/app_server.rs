@@ -178,6 +178,9 @@ struct Shared {
     stream: Mutex<Stream>,
     /// Options for the next `turn/start`.
     options: Mutex<ThreadOptions>,
+    /// Permission overrides for the next `turn/start` (a live change of
+    /// permission mode); Codex keeps them for the turns after it.
+    permission_overrides: Mutex<serde_json::Map<String, Value>>,
 }
 
 /// The map key of a JSON-RPC id.
@@ -706,6 +709,34 @@ pub fn turn_input(prompt: &Prompt) -> Vec<Value> {
     input
 }
 
+/// The `turn/start` overrides that take a thread from permissions `from`
+/// to `to`: `approvalPolicy`, `approvalsReviewer` and `sandboxPolicy` (a
+/// policy object there, where opening a thread takes the mode's name).
+pub fn permission_overrides(
+    from: &Permissions,
+    to: &Permissions,
+) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    if let Some(a) = to
+        .approval_policy
+        .filter(|_| to.approval_policy != from.approval_policy)
+    {
+        m.insert("approvalPolicy".into(), json!(a));
+    }
+    if let Some(r) = to.reviewer.filter(|_| to.reviewer != from.reviewer) {
+        m.insert("approvalsReviewer".into(), json!(r));
+    }
+    if let Some(s) = to.sandbox.filter(|_| to.sandbox != from.sandbox) {
+        let kind = match s {
+            "read-only" => "readOnly",
+            "danger-full-access" => "dangerFullAccess",
+            _ => "workspaceWrite",
+        };
+        m.insert("sandboxPolicy".into(), json!({ "type": kind }));
+    }
+    m
+}
+
 /// The thread-opening parameters every way of opening shares.
 fn open_params(cwd: &str, options: &ThreadOptions) -> serde_json::Map<String, Value> {
     let mut p = serde_json::Map::new();
@@ -767,6 +798,10 @@ impl SessionControl for AppServerControl {
         }
         if let Some(e) = &opts.effort {
             params["effort"] = json!(e);
+        }
+        let overrides = std::mem::take(&mut *self.shared.permission_overrides.lock().unwrap());
+        for (k, v) in overrides {
+            params[k] = v;
         }
         self.shared.stream.lock().unwrap().last_text = None;
         self.shared.in_turn.store(true, Ordering::Relaxed);
@@ -833,6 +868,19 @@ impl SessionControl for AppServerControl {
             _ => None,
         };
         Ok(self.answered(error))
+    }
+
+    /// Codex takes a permission mode with the next `turn/start`, as model
+    /// and effort: only what differs from what the thread runs with, so an
+    /// unchanged sandbox keeps the extras `config.toml` gives it (network
+    /// access, writable roots).
+    fn set_permission_mode(&self, mode: &str) -> anyhow::Result<Vec<String>> {
+        let want = super::permissions(Some(mode));
+        let mut opts = self.shared.options.lock().unwrap();
+        let mut overrides = self.shared.permission_overrides.lock().unwrap();
+        overrides.extend(permission_overrides(&opts.permissions, &want));
+        opts.permissions = want;
+        Ok(vec![self.answered(None)])
     }
 
     /// `thread/revert` to just before the turn of user message `target`.
@@ -992,6 +1040,7 @@ pub async fn launch(plan: LaunchPlan) -> anyhow::Result<LiveSession> {
         in_turn: AtomicBool::new(false),
         stream: Mutex::new(Stream::default()),
         options: Mutex::new(options.clone()),
+        permission_overrides: Mutex::default(),
     });
 
     let reader_shared = shared.clone();
@@ -1134,6 +1183,7 @@ mod tests {
             in_turn: AtomicBool::new(false),
             stream: Mutex::new(Stream::default()),
             options: Mutex::new(ThreadOptions::default()),
+            permission_overrides: Mutex::default(),
         });
         (s, ev_rx, stdin_rx)
     }
@@ -1343,6 +1393,47 @@ mod tests {
         assert_eq!(
             sent["params"]["input"][1],
             json!({"type": "localImage", "path": "/up/a.png"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permission_mode_goes_with_the_next_turn_only() {
+        let (s, mut ev, mut out) = shared();
+        s.options.lock().unwrap().permissions = crate::codex::permissions(Some("ask"));
+        let control = AppServerControl { shared: s.clone() };
+        // Ask → Workspace keeps the sandbox: only the approval policy.
+        let ids = control.set_permission_mode("auto").unwrap();
+        assert!(drain(&mut ev).iter().any(|e| matches!(
+            e,
+            AgentEvent::OptionAnswered { request_id, error: None } if *request_id == ids[0]
+        )));
+        control.send_user("one").unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert_eq!(sent["params"]["approvalPolicy"], "on-request");
+        assert!(sent["params"].get("sandboxPolicy").is_none());
+        assert!(sent["params"].get("approvalsReviewer").is_none());
+        // Sent once: Codex keeps it for the turns after.
+        control.send_user("two").unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert!(sent["params"].get("approvalPolicy").is_none());
+        // Read only, then full access before the next turn: the last wins.
+        control.set_permission_mode("read-only").unwrap();
+        control.set_permission_mode("full-access").unwrap();
+        control.send_user("three").unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert_eq!(sent["params"]["approvalPolicy"], "never");
+        assert_eq!(
+            sent["params"]["sandboxPolicy"],
+            json!({"type": "dangerFullAccess"})
+        );
+        control.set_permission_mode("auto-review").unwrap();
+        control.send_user("four").unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert_eq!(sent["params"]["approvalPolicy"], "on-request");
+        assert_eq!(sent["params"]["approvalsReviewer"], "auto_review");
+        assert_eq!(
+            sent["params"]["sandboxPolicy"],
+            json!({"type": "workspaceWrite"})
         );
     }
 

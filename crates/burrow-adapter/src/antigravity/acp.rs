@@ -527,7 +527,16 @@ impl Shared {
                     *self.config_ids.lock().unwrap() = config_ids(opts);
                 }
             }
-            // Our own prompt, plans, usage, modes, commands, titles.
+            // The session mode changed (also on our `session/set_mode`):
+            // its ids are Burrow's values.
+            "current_mode_update" => {
+                if let Some(mode) = u.get("currentModeId").and_then(Value::as_str) {
+                    self.emit(AgentEvent::PermissionModeReported {
+                        mode: mode.to_string(),
+                    });
+                }
+            }
+            // Our own prompt, plans, usage, commands, titles.
             _ => {}
         }
     }
@@ -742,6 +751,16 @@ impl SessionControl for AcpControl {
         let ids = self.shared.config_ids.lock().unwrap().clone();
         let (method, params) = model_request(&self.shared.sid(), &ids, model);
         self.send_option(method, params)
+    }
+
+    /// `session/set_mode` (verified live on 1.5.25: the next turn asks, or
+    /// doesn't, as the new mode has it).
+    fn set_permission_mode(&self, mode: &str) -> anyhow::Result<Vec<String>> {
+        let Some(mode) = super::session_mode(Some(mode)) else {
+            anyhow::bail!("no Antigravity session mode for {mode}");
+        };
+        let params = json!({"sessionId": self.shared.sid(), "modeId": mode});
+        Ok(vec![self.send_option("session/set_mode", params)?])
     }
 
     fn apply_settings(&self, settings: Value) -> anyhow::Result<String> {
@@ -1285,6 +1304,34 @@ mod tests {
         assert!(drain(&mut ev).is_empty());
         let reply: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
         assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn a_permission_mode_is_a_session_mode() {
+        let (s, mut ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        let ids = c.set_permission_mode("plan").unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(sent["method"], "session/set_mode");
+        assert_eq!(sent["params"]["modeId"], "plan");
+        assert_eq!(sent["id"], json!(ids[0]));
+        s.on_line(&json!({"jsonrpc": "2.0", "id": sent["id"], "result": {}}).to_string());
+        // The agent reports the switch (ours, or its own).
+        s.on_line(&update(
+            json!({"sessionUpdate": "current_mode_update", "currentModeId": "plan"}),
+        ));
+        assert_eq!(
+            drain(&mut ev),
+            vec![
+                AgentEvent::OptionAnswered {
+                    request_id: ids[0].clone(),
+                    error: None
+                },
+                AgentEvent::PermissionModeReported {
+                    mode: "plan".into()
+                }
+            ]
+        );
     }
 
     #[test]

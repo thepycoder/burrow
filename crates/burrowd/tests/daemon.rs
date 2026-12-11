@@ -1872,6 +1872,93 @@ async fn wait_thread_error(c: &mut Client, thread: &str, needle: &str) {
 }
 
 #[tokio::test]
+async fn the_permission_mode_changes_the_live_process() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    // Auto still routes prompts to Burrow, so a switch to Ask can ask.
+    let root = new_root(&mut c, &h, "first [[settings]]", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    let first = reported_settings(&mut c, &root).await;
+    assert_eq!(first["mode"], "auto");
+
+    let set = |mode: Option<&str>| ClientMsg::SetPermissionMode {
+        thread: root.clone(),
+        mode: mode.map(str::to_string),
+    };
+    c.request(set(Some("default"))).await;
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!(s["mode"], "default");
+    assert_eq!(s["pid"], first["pid"], "same process");
+    c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
+        thread: root.clone(),
+        text: "[[tool:touch x]]".into(),
+    })
+    .await;
+    c.wait_thread(&root, |t| t.state == ThreadState::NeedsInput)
+        .await;
+    c.request(ClientMsg::Interrupt {
+        thread: root.clone(),
+    })
+    .await;
+    c.wait_turn(&root).await;
+
+    // Plan; the agent leaving it by itself (an approved plan) shows on
+    // the thread.
+    c.request(set(Some("plan"))).await;
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!((s["mode"].as_str(), &s["pid"]), ("plan", &first["pid"]));
+    c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
+        thread: root.clone(),
+        text: "go [[leave-plan]]".into(),
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await);
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!(s["mode"], "default");
+    c.wait_thread(&root, |t| t.permission_mode.as_deref() == Some("default"))
+        .await;
+
+    // Only the agent's own modes.
+    match c.request(set(Some("allow-all"))).await {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+        other => panic!("expected an error, got {other:?}"),
+    }
+
+    // Back to Claude Code's own default: no live way, so a restart
+    // without `--permission-mode`.
+    c.request(set(Some("inherit"))).await;
+    assert_eq!(h.daemon.thread(&root).unwrap().permission_mode, None);
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!(s["mode"], "default");
+    assert_ne!(s["pid"], first["pid"], "restarted");
+}
+
+#[tokio::test]
+async fn a_refused_permission_mode_restarts_with_it() {
+    let h = Harness::with_config(|cfg| {
+        cfg.claude
+            .extra_env
+            .push(("FAKE_CLAUDE_REFUSE_CONTROL".into(), "1".into()))
+    })
+    .await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[settings]]", "default").await;
+    assert!(!c.wait_turn(&root).await);
+    let first = reported_settings(&mut c, &root).await;
+    c.request(ClientMsg::SetPermissionMode {
+        thread: root.clone(),
+        mode: Some("plan".into()),
+    })
+    .await;
+    wait_thread_error(&mut c, &root, "could not switch the permission mode").await;
+    let s = live_settings(&mut c, &root).await;
+    assert_eq!(s["mode"], "plan");
+    assert_ne!(s["pid"], first["pid"], "restarted with the flag");
+}
+
+#[tokio::test]
 async fn model_and_effort_change_the_live_process() {
     let h = Harness::new().await;
     // Without --model, claude takes the model in the user's settings.

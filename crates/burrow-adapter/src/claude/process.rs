@@ -74,6 +74,12 @@ impl SessionControl for ProcessControl {
         Ok(id)
     }
 
+    fn set_permission_mode(&self, mode: &str) -> anyhow::Result<Vec<String>> {
+        let id = self.option_request_id();
+        self.write(stream::set_permission_mode_request(&id, mode))?;
+        Ok(vec![id])
+    }
+
     fn rewind(&self, target: &str, last_seen: Option<&str>) -> anyhow::Result<String> {
         let n = self.next_req.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}{n}", stream::REWIND_REQUEST_PREFIX);

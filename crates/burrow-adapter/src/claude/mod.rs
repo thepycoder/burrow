@@ -233,15 +233,10 @@ impl ClaudeAdapter {
         for d in &opts.add_dirs {
             a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
         }
-        // Route permission prompts to us over stdio, except in modes that
-        // never prompt (SPEC §5.2).
-        let never_prompts = matches!(
-            opts.permission_mode.as_deref(),
-            Some("auto" | "bypassPermissions" | "dontAsk")
-        );
-        if !never_prompts {
-            a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
-        }
+        // Route permission prompts to us over stdio, also in modes that
+        // don't ask (auto): the mode can change live to one that does, and
+        // without the prompt tool `claude` would deny those requests itself.
+        a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
         match launch {
             Launch::New => {
                 if let Some(id) = &opts.session_id {
@@ -541,7 +536,10 @@ mod tests {
             joined.contains("--resume P --fork-session --resume-session-at U --session-id NEW")
         );
         assert!(joined.contains("--permission-mode auto"));
-        assert!(!joined.contains("--permission-prompt-tool"));
+        assert!(
+            joined.contains("--permission-prompt-tool stdio"),
+            "also in auto: the mode can change live to one that asks"
+        );
         let args = a.args(&Launch::New, &RunOpts::default());
         assert!(args.join(" ").contains("--permission-prompt-tool stdio"));
         assert!(

@@ -11,8 +11,12 @@ import {
   MAX_UPLOAD_BYTES,
   MODELS,
   S,
+  COPILOT_AGENT_MODES,
+  PERMISSION_MODES,
   backendLabel,
   backendShortLabel,
+  copilotMode,
+  defaultPermissionMode,
   effortLabel,
   effortsOf,
   hasFeature,
@@ -25,6 +29,8 @@ import {
   defaultBackend,
   nextBackend,
   offeredBackends,
+  permissionLabel,
+  splitCopilotMode,
   withQuote,
 } from "./model.js";
 import { renderTasks } from "./tasks.js";
@@ -111,7 +117,8 @@ export function focus() {
  * pending branch's parent (the branch inherits them) or the focused one. */
 const optionsThread = () => S.threads.get(S.branch?.parent ?? S.focus);
 
-/** Model, effort, ultracode and agent as the composer shows them. */
+/** Model, effort, permission mode, ultracode and agent as the composer
+ * shows them. */
 function options() {
   if (S.newRoot) {
     const o = S.newOpts;
@@ -120,11 +127,18 @@ function options() {
       backend,
       model: o.model ?? setting(modelSetting(backend)),
       effort: o.effort ?? setting("default_effort"),
+      permission_mode: o.permission_mode ?? defaultPermissionMode(backend),
       ultracode: o.ultracode && backend === "claude",
     };
   }
   const t = optionsThread();
-  return { backend: t?.backend ?? "claude", model: t?.model, effort: t?.effort, ultracode: !!t?.ultracode };
+  return {
+    backend: t?.backend ?? "claude",
+    model: t?.model,
+    effort: t?.effort,
+    permission_mode: t?.permission_mode,
+    ultracode: !!t?.ultracode,
+  };
 }
 
 /** The reply a checkpoint branch starts after, on one line. */
@@ -169,7 +183,8 @@ export function render() {
         : "Reply…";
   const o = options();
   const eff = effortLabel(o.effort);
-  $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "");
+  const perm = permissionLabel(o.backend, o.permission_mode);
+  $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "") + (perm ? ` · ${perm}` : "");
   $("ultra").setAttribute("aria-checked", String(o.ultracode));
   // Ultracode is a Claude Code mode; a new session picks its agent.
   $("ultra").hidden = o.backend !== "claude";
@@ -446,6 +461,7 @@ export function submit() {
       text,
       model: o.model ?? undefined,
       effort: o.effort ?? undefined,
+      permission_mode: o.permission_mode ?? undefined,
       ultracode: o.ultracode && backend === "claude",
       backend,
     };
@@ -512,6 +528,7 @@ function toggleBackend() {
   if (!S.newRoot) return;
   S.newOpts.backend = nextBackend(options().backend);
   S.newOpts.model = null;
+  S.newOpts.permission_mode = null; // each agent has its own modes
   S.newOpts.ultracode = false;
   render();
 }
@@ -569,6 +586,26 @@ export function modelRows(cur, pick, backend = "claude") {
   return rows;
 }
 
+/** The agent's permission modes under a heading, and for Copilot its
+ * agent modes before them; `pick(value)` gets a whole thread value
+ * ("inherit": the agent's own; for Copilot one keeping the other half). */
+export function permissionRows(cur, pick, backend = "claude") {
+  cur ||= "inherit";
+  const copilot = backend === "copilot";
+  const [agent, perms] = copilot ? splitCopilotMode(cur) : ["agent", cur];
+  const modes = PERMISSION_MODES[backend] ?? PERMISSION_MODES.claude;
+  return [
+    ...(copilot
+      ? [
+          h("h3", { text: "Agent mode" }),
+          h("div.chs", null, COPILOT_AGENT_MODES.map(([m, l]) => choice(l, agent === m, () => pick(copilotMode(m, perms))))),
+        ]
+      : []),
+    h("h3", { text: "Permissions" }),
+    h("div.chs", null, modes.map(([p, l]) => choice(l, perms === p, () => pick(copilot ? copilotMode(agent, p) : p)))),
+  ];
+}
+
 /** "Default" and the effort levels `backend` takes (backends::efforts). */
 export function effortRow(cur, pick, backend = "claude") {
   return h(
@@ -595,14 +632,26 @@ function modelSheet(body) {
       update();
       render();
     };
+    const setMode = (v) => {
+      if (S.newRoot) S.newOpts.permission_mode = v;
+      else {
+        const t = optionsThread();
+        if (!t) return;
+        t.permission_mode = v === "inherit" ? null : v; // ThreadUpdated confirms it
+        send({ type: "set_permission_mode", thread: t.id, mode: v });
+      }
+      update();
+      render();
+    };
     body.replaceChildren(
       ...modelRows(o.model, set("model", "set_model"), o.backend),
       h("h3", { text: "Effort" }),
       effortRow(o.effort, set("effort", "set_effort"), o.backend),
+      ...permissionRows(o.permission_mode, setMode, o.backend),
       h("p.note", {
         text: S.newRoot
-          ? "For this new session."
-          : "Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage.",
+          ? "For this new session. Permissions decide what the agent may do without asking you."
+          : "Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage. Permissions decide what the agent may do without asking you.",
       }),
     );
   });

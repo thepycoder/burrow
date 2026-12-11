@@ -336,6 +336,51 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
     rows
 }
 
+/// The permission modes `backend` offers, captioned "Permissions"; for
+/// Copilot also its agent modes, captioned "Agent". `current` is a thread's
+/// `permission_mode` (`None`: the agent's default); `pick` makes the
+/// handler for a whole new value (`inherit` for the default; for Copilot,
+/// a `backends::copilot_mode` value keeping the other half). Keys are
+/// `{prefix}{value}`, and `{prefix}agent-{mode}` for Copilot's agent modes.
+pub(crate) fn permission_rows<H: Fn(&mut State) + 'static>(
+    current: Option<&str>,
+    prefix: &str,
+    dark: bool,
+    backend: &str,
+    pick: impl Fn(String) -> H,
+) -> Vec<El> {
+    let current = current.filter(|c| !c.is_empty()).unwrap_or("inherit");
+    let mut rows = Vec::new();
+    let (agent_mode, perms) = if backend == backends::COPILOT {
+        backends::split_copilot_mode(current)
+    } else {
+        ("agent", current)
+    };
+    if backend == backends::COPILOT {
+        let choices = backends::COPILOT_AGENT_MODES
+            .iter()
+            .map(|(m, label)| {
+                choice(label, format!("{prefix}agent-{m}"), agent_mode == *m, dark)
+                    .on_press(pick(backends::copilot_mode(m, perms)))
+            })
+            .collect();
+        rows.push(choice_row(Some("Agent"), choices, dark));
+    }
+    let choices = backends::permission_modes(backend)
+        .iter()
+        .map(|(p, label)| {
+            let value = if backend == backends::COPILOT {
+                backends::copilot_mode(agent_mode, p)
+            } else {
+                p.to_string()
+            };
+            choice(label, format!("{prefix}{p}"), perms == *p, dark).on_press(pick(value))
+        })
+        .collect();
+    rows.push(choice_row(Some("Permissions"), choices, dark));
+    rows
+}
+
 /// "Default" and the effort levels `backend` accepts, after `caption`
 /// (`None`: none); keyed like [`model_rows`].
 pub(crate) fn effort_row<H: Fn(&mut State) + 'static>(

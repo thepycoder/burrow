@@ -826,6 +826,23 @@ impl SessionControl for AcpControl {
         self.set_option("model", model)
     }
 
+    /// The agent mode, then `allow_all` (switching to Autopilot turns
+    /// `allow_all` on, and back to Agent off, as at launch).
+    fn set_permission_mode(&self, mode: &str) -> anyhow::Result<Vec<String>> {
+        let p = super::permissions(Some(mode));
+        self.shared
+            .accept_edits
+            .store(p.accept_edits, Ordering::Relaxed);
+        let mut ids = Vec::new();
+        if let Some(m) = p.mode {
+            ids.push(self.set_option("mode", m)?);
+        }
+        if let Some(a) = p.allow_all {
+            ids.push(self.set_option("allow_all", a)?);
+        }
+        Ok(ids)
+    }
+
     fn apply_settings(&self, settings: Value) -> anyhow::Result<String> {
         if let Some(effort) = settings.get("effortLevel") {
             // No live way back to "the model's default": Copilot's is medium.
@@ -1479,6 +1496,35 @@ mod tests {
         assert_eq!(tool, "bash");
         assert_eq!(context.reason.as_deref(), Some("Fetch URL"));
         assert_eq!(context.review, None);
+    }
+
+    #[test]
+    fn a_permission_mode_sets_agent_mode_then_allow_all() {
+        let (s, _ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        let ids = c.set_permission_mode("autopilot+manual").unwrap();
+        assert_eq!(ids.len(), 2);
+        let sent: Vec<Value> = drain(&mut input)
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let set: Vec<(&str, &str)> = sent
+            .iter()
+            .map(|v| {
+                assert_eq!(v["method"], "session/set_config_option");
+                (
+                    v["params"]["configId"].as_str().unwrap(),
+                    v["params"]["value"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(set, [("mode", MODE_AUTOPILOT), ("allow_all", "off")]);
+        assert_eq!(json!(ids[0]), sent[0]["id"]);
+        // An older thread's accept-edits: Burrow approves edits itself.
+        c.set_permission_mode("accept-edits").unwrap();
+        assert!(s.accept_edits.load(Ordering::Relaxed));
+        c.set_permission_mode("assisted").unwrap();
+        assert!(!s.accept_edits.load(Ordering::Relaxed));
     }
 
     #[test]

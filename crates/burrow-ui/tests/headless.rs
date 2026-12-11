@@ -917,6 +917,40 @@ fn model_and_effort_picker() {
 }
 
 #[test]
+fn the_model_picker_sets_the_permission_mode() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    click(&mut rt, "model");
+    // The demo thread runs in auto mode.
+    assert!(chosen(&rt, "permission-auto"));
+    assert!(rt.find("permission-agent-plan").is_none(), "Copilot's only");
+    // The choices scroll under the header when the window is short.
+    let (x, y) = rt.find("model-menu-body").unwrap();
+    rt.wheel(x, y, 5000.0);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (_, done_y) = rt.find("model-done").unwrap();
+    let (_, plan_y) = rt.find("permission-plan").unwrap();
+    assert!(plan_y > done_y && plan_y < 1000.0, "in view: {plan_y}");
+    click(&mut rt, "permission-plan");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetPermissionMode {
+            thread: "root".into(),
+            mode: Some("plan".into())
+        })
+    );
+    click(&mut rt, "permission-inherit");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetPermissionMode {
+            thread: "root".into(),
+            mode: Some("inherit".into())
+        })
+    );
+}
+
+#[test]
 fn editing_a_prompt_sends_a_branch_and_keeps_the_original() {
     let mut rt = runtime();
     // The demo root's only prompt is its first: editing starts a new session.
@@ -1769,6 +1803,12 @@ fn a_new_session_can_run_on_copilot() {
         "no Claude Code ids"
     );
     click(&mut rt, "model-claude-haiku-5.5");
+    // Copilot's agent mode and permissions, from Settings until picked.
+    assert!(chosen(&rt, "permission-agent-agent"));
+    assert!(chosen(&rt, "permission-inherit"));
+    click(&mut rt, "permission-agent-autopilot");
+    click(&mut rt, "permission-assisted");
+    assert!(chosen(&rt, "permission-agent-autopilot"));
     rt.update(|s, _| s.composer = rune::TextEdit::new("hi"));
     rt.frame(1.0 / 60.0);
     click(&mut rt, "send");
@@ -1777,10 +1817,12 @@ fn a_new_session_can_run_on_copilot() {
             backend,
             model,
             ultracode,
+            permission_mode,
             ..
         }) => {
             assert_eq!(backend.as_deref(), Some("copilot"));
             assert_eq!(model.as_deref(), Some("claude-haiku-5.5"));
+            assert_eq!(permission_mode.as_deref(), Some("autopilot+assisted"));
             assert!(!ultracode);
         }
         other => panic!("expected a new session, got {other:?}"),

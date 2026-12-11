@@ -24,7 +24,10 @@
 //!   `system/init` events report the new model; answers `{"model": ...}`;
 //!   null picks the default, not the settings' `model`),
 //!   `apply_flag_settings` (`effortLevel`, `ultracode`; a null resets; no
-//!   answer body) and `get_settings` (`response.applied`).
+//!   answer body) and `get_settings` (`response.applied`); on 2.1.335
+//!   `set_permission_mode` (answers `{"mode": ...}`; `bypassPermissions`
+//!   is refused unless launched in it; later `system/init` events report
+//!   the new mode).
 //! * `rewind_conversation` (verified on 2.1.331): drops the chain from the
 //!   target prompt on, so the next prompt is parented where it was, in the
 //!   same session; the old records stay in the file. Writes a `last-prompt`
@@ -45,8 +48,10 @@
 //!   [[error]]         end the turn with an API error
 //!   [[crash]]         exit(3) in the middle of streaming
 //!   [[settings]]      reply with the process's current options and launch
-//!                     marker: `model=M effort=E ultracode=B add_dirs=A,B pid=P`
+//!                     marker: `model=M effort=E ultracode=B mode=P add_dirs=A,B pid=P`
 //!                     (proves a live change reached the same process)
+//!   [[leave-plan]]    leave plan mode for `default`, as an approved plan
+//!                     does (the next turn's init reports it)
 //!   [[background:MS]] start a background command and a workflow (the
 //!                     `system/task_*` events of 2.1.331), end the turn,
 //!                     then MS ms later end both and report in a turn of
@@ -58,8 +63,8 @@
 //!
 //! Env: CLAUDE_CONFIG_DIR, FAKE_CLAUDE_LOG (append argv as JSON lines),
 //! FAKE_CLAUDE_DELAY_MS (per streamed chunk, default 2), FAKE_CLAUDE_LOGGED_OUT=1,
-//! FAKE_CLAUDE_REFUSE_CONTROL=1 (answer `set_model` and `apply_flag_settings`
-//! with an error, like a CLI without them).
+//! FAKE_CLAUDE_REFUSE_CONTROL=1 (answer `set_model`, `apply_flag_settings`
+//! and `set_permission_mode` with an error, like a CLI without them).
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
@@ -382,13 +387,28 @@ impl Session {
         let subtype = req.get("subtype").and_then(Value::as_str).unwrap_or("");
         let refuse = std::env::var_os("FAKE_CLAUDE_REFUSE_CONTROL").is_some();
         match subtype {
-            "set_model" | "apply_flag_settings" if refuse => {
+            "set_model" | "apply_flag_settings" | "set_permission_mode" if refuse => {
                 Err(format!("Unsupported control request subtype: {subtype}"))
             }
             "set_model" => {
                 let model = req.get("model").and_then(Value::as_str);
                 self.model = model.unwrap_or(DEFAULT_MODEL).to_string();
                 Ok(json!({ "model": model }))
+            }
+            "set_permission_mode" => {
+                let mode = req.get("mode").and_then(Value::as_str).unwrap_or("");
+                let launched_bypass =
+                    self.args.permission_mode.as_deref() == Some("bypassPermissions");
+                match mode {
+                    "bypassPermissions" if !launched_bypass => Err(
+                        "Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions".into(),
+                    ),
+                    "default" | "acceptEdits" | "auto" | "plan" | "dontAsk" | "bypassPermissions" => {
+                        self.mode = mode.to_string();
+                        Ok(json!({ "mode": mode }))
+                    }
+                    _ => Err(format!("Invalid permission mode: {mode}")),
+                }
             }
             "apply_flag_settings" => {
                 let settings = req.get("settings").unwrap_or(&Value::Null);
@@ -504,10 +524,11 @@ impl Session {
             self.args.add_dirs.join(",")
         };
         format!(
-            "model={} effort={} ultracode={} add_dirs={add_dirs} pid={}",
+            "model={} effort={} ultracode={} mode={} add_dirs={add_dirs} pid={}",
             self.model,
             self.effort.as_deref().unwrap_or("none"),
             self.ultracode,
+            self.mode,
             std::process::id()
         )
     }
@@ -980,6 +1001,11 @@ impl Session {
             self.write_attachment("todo_reminder");
         }
 
+        // An approved plan: the real CLI leaves plan mode by itself (to
+        // `default`; verified on 2.1.335), which the next init reports.
+        if has("[[leave-plan]]") && self.mode == "plan" {
+            self.mode = "default".to_string();
+        }
         let text = if let Some(t) = directive("reply") {
             t
         } else if has("[[settings]]") {

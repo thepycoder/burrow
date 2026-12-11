@@ -10,7 +10,7 @@ use burrow_protocol::{ClientMsg, QueuedMessage, backends, features, settings};
 use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use super::theme::{self as th, ty};
-use super::{effort_row, icons, model_rows, swatch_rgb};
+use super::{effort_row, icons, model_rows, permission_rows, swatch_rgb};
 use crate::{PendingBranch, State};
 
 /// A queued reply above the input: "Queued", its text, Edit, Send now
@@ -87,6 +87,8 @@ fn files_note(n: usize) -> String {
 
 /// The input's height before it scrolls, at the least (a short window).
 const MIN_CAP: f32 = 120.0;
+/// The least the model menu's choices get before they scroll.
+const MENU_CAP: f32 = 240.0;
 
 /// `narrow`: the phone layout, where the controls show as icons.
 pub fn composer(
@@ -405,6 +407,14 @@ pub fn composer(
         Some(th_) => th_.backend.clone(),
         None => s.new_session_backend(),
     };
+    let permission = match options_thread {
+        Some(th_) => th_.permission_mode.clone(),
+        None => Some(
+            s.new_permission
+                .clone()
+                .unwrap_or_else(|| view::default_permission_mode(&s.model, &backend)),
+        ),
+    };
     let (model, effort) = match options_thread {
         Some(th_) => (th_.model.clone(), th_.effort.clone()),
         None => (
@@ -423,7 +433,9 @@ pub fn composer(
             options,
             model.as_deref(),
             effort.as_deref(),
+            permission.as_deref(),
             &backend,
+            cap.max(MENU_CAP),
             dark,
         ));
     }
@@ -445,6 +457,10 @@ pub fn composer(
     if let Some(e) = view::effort_label(effort.as_deref()) {
         pill_label.push_str(" \u{00b7} ");
         pill_label.push_str(e);
+    }
+    if let Some(p) = backends::permission_label(&backend, permission.as_deref()) {
+        pill_label.push_str(" \u{00b7} ");
+        pill_label.push_str(&p);
     }
     controls = controls.child(
         th::pill(&pill_label, Some(&icons::SPARK), "model", &t)
@@ -720,14 +736,17 @@ fn ultracode_pill(on: bool, help: &str, narrow: bool, t: &th::Theme) -> El {
         .on_press(|s: &mut State| s.toggle_ultracode())
 }
 
-/// The model and effort panel: one row per family with its versions, then
-/// the effort levels. Applies to `focus`'s next turns (branches started
-/// from it inherit it), or to the new session being written.
+/// The model, effort and permissions panel: one row per family with its
+/// versions, the effort levels, then the agent's permission modes. Applies
+/// to `focus`'s next turns (branches started from it inherit it), or to
+/// the new session being written.
 fn model_menu(
     focus: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    permission: Option<&str>,
     backend: &str,
+    cap: f32,
     dark: bool,
 ) -> El {
     let t = th::theme(dark);
@@ -761,6 +780,18 @@ fn model_menu(
             }
         }
     };
+    let set_permission = |value: String| {
+        let id = focus.map(str::to_string);
+        move |s: &mut State| match &id {
+            Some(thread) => {
+                s.send(ClientMsg::SetPermissionMode {
+                    thread: thread.clone(),
+                    mode: Some(value.clone()),
+                });
+            }
+            None => s.new_permission = Some(value.clone()),
+        }
+    };
     let panel = col()
         .key("model-menu")
         .w_full()
@@ -777,16 +808,32 @@ fn model_menu(
                     th::ghost("Done", None, "model-done", &t)
                         .on_press(|s: &mut State| s.model_menu = false),
                 ),
-        )
-        .children(model_rows(model, "model-", dark, backend, true, set_model));
+        );
     let efforts = effort_row(Some("Effort"), effort, "effort-", dark, backend, set_effort);
-    panel
+    // Taller than `cap` (a small window), the choices scroll under the
+    // header.
+    let body = col()
+        .key("model-menu-body")
+        .w_full()
+        .gap(8.0)
+        .max_h(cap)
+        .scroll(ScrollSpec::default())
+        .children(model_rows(model, "model-", dark, backend, true, set_model))
         .child(el().h(1.0).w_full().fill(t.separator))
         .child(efforts)
+        .child(el().h(1.0).w_full().fill(t.separator))
+        .children(permission_rows(
+            permission,
+            "permission-",
+            dark,
+            backend,
+            set_permission,
+        ))
         .child(
-            text("Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage.")
+            text("Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage. Permissions decide what the agent may do without asking you.")
                 .font(ty::SMALL)
                 .color(t.text3)
                 .wrap(),
-        )
+        );
+    panel.child(body)
 }

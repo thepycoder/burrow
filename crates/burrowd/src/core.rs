@@ -153,6 +153,7 @@ struct LiveOptions {
     model: Option<String>,
     effort: Option<String>,
     ultracode: bool,
+    permission_mode: Option<String>,
 }
 
 impl LiveOptions {
@@ -161,6 +162,7 @@ impl LiveOptions {
             model: t.model.clone(),
             effort: t.effort.clone(),
             ultracode: t.ultracode,
+            permission_mode: t.permission_mode.clone(),
         }
     }
 }
@@ -172,6 +174,7 @@ enum OptionChange {
     Effort,
     /// Turning ultracode on (`true`) or off.
     Ultracode(bool),
+    PermissionMode,
 }
 
 impl Live {
@@ -181,6 +184,11 @@ impl Live {
         // Back to no `--model`: claude's `set_model(null)` would pick the
         // account's default, not the `model` in its settings.
         if want.model.is_none() && self.options.model.is_some() {
+            self.restart = true;
+        }
+        // Back to the agent's own default mode: none of them has a live
+        // way, so it starts again without a mode.
+        if want.permission_mode.is_none() && self.options.permission_mode.is_some() {
             self.restart = true;
         }
         if self.restart {
@@ -193,25 +201,38 @@ impl Live {
             .as_deref()
             .filter(|_| want.model != self.options.model)
         {
-            sent.push((c.set_model(m), OptionChange::Model));
+            sent.push((c.set_model(m).map(|id| vec![id]), OptionChange::Model));
         }
         if want.effort != self.options.effort {
             let r = c.apply_settings(serde_json::json!({ "effortLevel": want.effort }));
-            sent.push((r, OptionChange::Effort));
+            sent.push((r.map(|id| vec![id]), OptionChange::Effort));
         }
         if want.ultracode != self.options.ultracode {
             let r = c.apply_settings(serde_json::json!({ "ultracode": want.ultracode }));
-            sent.push((r, OptionChange::Ultracode(want.ultracode)));
+            sent.push((
+                r.map(|id| vec![id]),
+                OptionChange::Ultracode(want.ultracode),
+            ));
+        }
+        if let Some(m) = want
+            .permission_mode
+            .as_deref()
+            .filter(|_| want.permission_mode != self.options.permission_mode)
+        {
+            sent.push((c.set_permission_mode(m), OptionChange::PermissionMode));
         }
         self.options = want.clone();
         let mut ids = Vec::new();
         for (r, change) in sent {
             match r {
-                Ok(id) => {
-                    self.unanswered.insert(id.clone(), change);
-                    ids.push(id);
+                Ok(sent_ids) => {
+                    for id in sent_ids {
+                        self.unanswered.insert(id.clone(), change);
+                        ids.push(id);
+                    }
                 }
-                // The process is gone or going: relaunch with flags.
+                // The process is gone or going, or can't make the change
+                // live: relaunch with flags.
                 Err(_) => self.restart = true,
             }
         }
@@ -1388,6 +1409,9 @@ impl Daemon {
             ClientMsg::SetUltracode { thread, on } => {
                 self.set_ultracode(&thread, on).map(|_| vec![ack(None)])
             }
+            ClientMsg::SetPermissionMode { thread, mode } => self
+                .set_permission_mode(&thread, mode)
+                .map(|_| vec![ack(None)]),
             ClientMsg::SetArchived { thread, archived } => self
                 .update(&thread, |t| t.archived = archived)
                 .map(|_| vec![ack(None)])
@@ -1578,6 +1602,9 @@ impl Daemon {
     /// setting (`inherit`: the agent's own default, no mode). Copilot's also
     /// holds its agent mode setting (`backends::copilot_mode`).
     fn default_permission_mode(&self, requested: Option<String>, backend: &str) -> Option<String> {
+        if requested.as_deref() == Some("inherit") {
+            return None;
+        }
         requested.filter(|m| !m.is_empty()).or_else(|| {
             let mut d = self.setting(backends::permission_setting(backend));
             if backend == backends::COPILOT {
@@ -2718,6 +2745,62 @@ impl Daemon {
         }
     }
 
+    /// Sets the permission mode for a thread's next turns, like
+    /// [`Self::set_model`]: a live process switches between turns, and back
+    /// to the agent's own default (`None` or `inherit`) it restarts. Only
+    /// the agent's own modes are accepted (`backends::is_permission_mode`).
+    pub fn set_permission_mode(&self, id: &str, mode: Option<String>) -> ApiResult<()> {
+        let mode = mode.map(|m| m.trim().to_string());
+        let backend = self
+            .thread(id)
+            .map(|t| t.backend)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        if let Some(m) = mode.as_deref().filter(|m| !m.is_empty())
+            && !backends::is_permission_mode(&backend, m)
+        {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!("unknown permission mode {m:?}"),
+            ));
+        }
+        let mode = mode.filter(|m| !m.is_empty() && m != "inherit");
+        self.update(id, |t| t.permission_mode = mode.clone())
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        self.sync_options(id);
+        Ok(())
+    }
+
+    /// The agent says which permission mode it runs in. One it entered by
+    /// itself (Claude Code leaves plan mode when its plan is approved)
+    /// becomes the thread's, so the picker shows it and a restart keeps it;
+    /// one the user has changed since (not sent yet, as a turn runs) wins.
+    fn permission_mode_reported(&self, id: &str, mode: String) {
+        let Some(t) = self.thread(id) else { return };
+        // A thread on the agent's default keeps it: the agent names it.
+        if t.permission_mode.is_none() || t.permission_mode.as_deref() == Some(mode.as_str()) {
+            return;
+        }
+        if !backends::is_permission_mode(&t.backend, &mode) || mode == "inherit" {
+            return;
+        }
+        {
+            let mut st = self.0.st.lock().unwrap();
+            let Some(live) = st.live.get_mut(id) else {
+                return;
+            };
+            let waiting = live
+                .unanswered
+                .values()
+                .any(|c| matches!(c, OptionChange::PermissionMode));
+            if waiting || live.options.permission_mode != t.permission_mode {
+                return;
+            }
+            live.options.permission_mode = Some(mode.clone());
+        }
+        tracing::info!(thread = %id, %mode, "agent changed its permission mode");
+        self.update(id, |t| t.permission_mode = Some(mode));
+    }
+
     /// Turns ultracode on or off for a thread's next turns, like
     /// [`Self::set_model`]. Branches started from it later inherit it.
     pub fn set_ultracode(&self, id: &str, on: bool) -> ApiResult<()> {
@@ -2816,6 +2899,7 @@ impl Daemon {
                 }
                 OptionChange::Model => restarts("model"),
                 OptionChange::Effort => restarts("effort"),
+                OptionChange::PermissionMode => restarts("permission mode"),
             };
             self.tell(id, message);
         }
@@ -2845,7 +2929,7 @@ impl Daemon {
         self.tell(
             id,
             format!(
-                "{agent} did not answer a model, effort or ultracode change in time; \
+                "{agent} did not answer a model, effort, permission mode or ultracode change in time; \
                  it restarts with them for the next message."
             ),
         );
@@ -2999,6 +3083,10 @@ impl Daemon {
             }
             AgentEvent::TurnStarted if current => self.turn_started(id),
             AgentEvent::TurnStarted => {}
+            AgentEvent::PermissionModeReported { mode } if current => {
+                self.permission_mode_reported(id, mode)
+            }
+            AgentEvent::PermissionModeReported { .. } => {}
             AgentEvent::Task(v) => {
                 let change = {
                     let mut st = self.0.st.lock().unwrap();
@@ -5101,6 +5189,11 @@ mod tests {
         assert_eq!(
             d.default_permission_mode(None, backends::CODEX).as_deref(),
             Some("auto-review")
+        );
+        // Picked in the composer: the agent's own default, over the setting.
+        assert_eq!(
+            d.default_permission_mode(Some("inherit".into()), backends::CODEX),
+            None
         );
         assert_eq!(copilot().as_deref(), Some("autopilot+inherit"));
         // What the six-way setting stored before the split.

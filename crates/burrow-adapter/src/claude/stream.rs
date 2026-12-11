@@ -52,19 +52,27 @@ impl StreamParser {
         let sub = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "system" => match s(&v, "subtype").as_deref() {
-                Some("init") if !self.saw_init => {
-                    self.saw_init = true;
-                    if let Some(id) = s(&v, "session_id") {
-                        out.events.push(AgentEvent::SessionIdAssigned {
-                            session_id: id,
-                            model: s(&v, "model"),
-                            permission_mode: s(&v, "permissionMode"),
-                        });
+                Some("init") => {
+                    if !self.saw_init {
+                        self.saw_init = true;
+                        if let Some(id) = s(&v, "session_id") {
+                            out.events.push(AgentEvent::SessionIdAssigned {
+                                session_id: id,
+                                model: s(&v, "model"),
+                                permission_mode: s(&v, "permissionMode"),
+                            });
+                        }
+                    } else {
+                        // Every turn starts with one; the first is the
+                        // process's first turn, which Burrow always starts.
+                        out.events.push(AgentEvent::TurnStarted);
+                    }
+                    // The mode can change between turns, also by itself
+                    // (an approved plan leaves plan mode).
+                    if let Some(mode) = s(&v, "permissionMode") {
+                        out.events.push(AgentEvent::PermissionModeReported { mode });
                     }
                 }
-                // Every turn starts with one; the first is the process's
-                // first turn, which Burrow always starts.
-                Some("init") => out.events.push(AgentEvent::TurnStarted),
                 Some(
                     "task_started"
                     | "task_progress"
@@ -275,6 +283,14 @@ pub fn set_model_request(request_id: &str, model: &str) -> Value {
     json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "set_model", "model": model } })
 }
 
+/// Switches the permission mode of a running process (`default`,
+/// `acceptEdits`, `auto`, `plan`; verified on 2.1.335). It answers
+/// `{"mode": ...}`, or an error for a mode it can't enter (e.g.
+/// `bypassPermissions` without `--dangerously-skip-permissions`).
+pub fn set_permission_mode_request(request_id: &str, mode: &str) -> Value {
+    json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "set_permission_mode", "mode": mode } })
+}
+
 /// Merges flag-level settings (`effortLevel`, `ultracode`, ...) into a
 /// running process.
 pub fn apply_settings_request(request_id: &str, settings: Value) -> Value {
@@ -373,6 +389,9 @@ mod tests {
                     session_id: "S1".into(),
                     model: Some("claude-opus-5-5".into()),
                     permission_mode: Some("auto".into())
+                },
+                AgentEvent::PermissionModeReported {
+                    mode: "auto".into()
                 },
                 AgentEvent::MessageStart {
                     api_id: "msg_1".into()

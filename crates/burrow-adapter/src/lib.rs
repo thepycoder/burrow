@@ -78,6 +78,13 @@ pub enum AgentEvent {
     /// A later `system/init`: a turn starts. One the agent starts by
     /// itself (a background task ended) arrives while no turn runs.
     TurnStarted,
+    /// The permission mode the session runs in now, as the agent reports
+    /// it (in Burrow's values: `backends::permission_modes`). It may have
+    /// changed it itself, e.g. Claude Code leaves plan mode when its plan
+    /// is approved.
+    PermissionModeReported {
+        mode: String,
+    },
     /// A background task event (`system/task_*`, `background_tasks_changed`;
     /// see [`claude::tasks`]), as sent.
     Task(serde_json::Value),
@@ -140,8 +147,9 @@ pub enum AgentEvent {
         result: Option<String>,
         cost_usd: Option<f64>,
     },
-    /// The process answered a live option change ([`SessionControl::set_model`]
-    /// or [`SessionControl::apply_settings`]). With `error` it refused and
+    /// The process answered a live option change ([`SessionControl::set_model`],
+    /// [`SessionControl::apply_settings`] or
+    /// [`SessionControl::set_permission_mode`]). With `error` it refused and
     /// still runs with its old options. Answers to other control requests
     /// are not reported.
     OptionAnswered {
@@ -242,6 +250,16 @@ pub trait SessionControl: Send + Sync {
     /// that setting). Returns the request's id; the answer arrives later as
     /// [`AgentEvent::OptionAnswered`].
     fn apply_settings(&self, settings: serde_json::Value) -> anyhow::Result<String>;
+    /// Switches the running session to permission mode `mode`: one of
+    /// `backends::permission_modes` for its agent (for Copilot, a
+    /// `backends::copilot_mode` value), never `inherit`. Returns the
+    /// requests' ids; each answer arrives later as
+    /// [`AgentEvent::OptionAnswered`]. Agents that can't switch live refuse
+    /// here, and the daemon restarts them with the mode as a flag.
+    fn set_permission_mode(&self, mode: &str) -> anyhow::Result<Vec<String>> {
+        let _ = mode;
+        anyhow::bail!("this agent can't change its permission mode live")
+    }
     /// Rewinds the conversation to just before user message `target`, in
     /// the same session, so the next message takes its place (editing a
     /// prompt). `last_seen` is the latest prompt the user has seen: later

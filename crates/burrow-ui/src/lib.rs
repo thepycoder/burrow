@@ -171,6 +171,9 @@ pub struct State {
     /// defaults, "" for Claude Code's own (picked in the menu).
     pub new_model: Option<String>,
     pub new_effort: Option<String>,
+    /// Permission mode for a new root session: None for the Settings
+    /// default, `inherit` for the agent's own (picked in the menu).
+    pub new_permission: Option<String>,
     /// Ultracode for the new root session being composed.
     pub new_ultracode: bool,
     /// The agent for the new root session being composed; None: the one
@@ -315,6 +318,7 @@ pub enum Retry {
         cwd: String,
         model: Option<String>,
         effort: Option<String>,
+        permission: Option<String>,
         ultracode: bool,
         backend: Option<String>,
     },
@@ -385,6 +389,7 @@ impl Default for State {
             composer_max: false,
             new_model: None,
             new_effort: None,
+            new_permission: None,
             new_ultracode: false,
             new_backend: None,
             drop_hover: false,
@@ -963,6 +968,7 @@ impl State {
             // None: the Settings defaults; "": Claude Code's, as picked.
             let model = self.new_model.take();
             let effort = self.new_effort.take();
+            let permission = self.new_permission.take();
             let ultracode = std::mem::take(&mut self.new_ultracode);
             let picked = self.new_backend.take();
             let backend = picked.clone().unwrap_or_else(|| {
@@ -974,7 +980,7 @@ impl State {
                 text: text.clone(),
                 model: model.clone(),
                 effort: effort.clone(),
-                permission_mode: None,
+                permission_mode: permission.clone(),
                 ultracode: ultracode && burrow_client::view::is_claude(&backend),
                 backend: Some(backend),
             });
@@ -989,6 +995,7 @@ impl State {
                     cwd,
                     model,
                     effort,
+                    permission,
                     ultracode,
                     backend: picked,
                 },
@@ -1259,12 +1266,14 @@ impl State {
                 cwd,
                 model,
                 effort,
+                permission,
                 ultracode,
                 backend,
             } => {
                 self.new_root = Some(cwd);
                 self.new_model = model;
                 self.new_effort = effort;
+                self.new_permission = permission;
                 self.new_ultracode = ultracode;
                 self.new_backend = backend;
                 self.composer = TextEdit::new(o.prompt);
@@ -1344,6 +1353,7 @@ impl State {
         // Fresh options: a cancelled session's choices don't carry over.
         self.new_model = None;
         self.new_effort = None;
+        self.new_permission = None;
         self.new_ultracode = false;
         self.new_backend = None;
         tx.focus("composer-input", false);
@@ -1368,6 +1378,8 @@ impl State {
         let next = burrow_client::view::next_backend(&self.model, &self.new_session_backend());
         self.new_backend = Some(next.to_string());
         self.new_model = None;
+        // Each agent has its own modes.
+        self.new_permission = None;
         self.new_ultracode = false;
     }
 

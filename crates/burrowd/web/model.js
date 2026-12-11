@@ -793,6 +793,41 @@ export const COPILOT_AGENT_MODES = [
   ["plan", "Plan"],
   ["autopilot", "Autopilot"],
 ];
+/** A Copilot thread's permission mode: agent mode and permissions in one
+ * value (backends::copilot_mode). */
+export const copilotMode = (agent, perms) => {
+  perms ||= "inherit";
+  return !agent || agent === "agent" ? perms : `${agent}+${perms}`;
+};
+/** [agent mode, permissions] of a Copilot value (backends::split_copilot_mode). */
+export function splitCopilotMode(v) {
+  if (!v) return ["agent", "inherit"];
+  if (v === "plan") return ["plan", "manual"];
+  if (v === "autopilot") return ["autopilot", "allow-all"];
+  const i = v.indexOf("+");
+  return i < 0 ? ["agent", v] : [v.slice(0, i), v.slice(i + 1)];
+}
+/** The mode a new session on `backend` gets from Settings, as the daemon
+ * picks it ("inherit": the agent's own; view::default_permission_mode). */
+export function defaultPermissionMode(backend) {
+  const key = ["copilot", "codex", "antigravity"].includes(backend)
+    ? `${backend}_permission_mode`
+    : "default_permission_mode";
+  let d = setting(key);
+  if (backend === "copilot") d = copilotMode(setting("copilot_agent_mode"), d);
+  return d || "inherit";
+}
+/** A permission mode as the composer's pill shows it ("Plan", "Autopilot ·
+ * Assisted"), null for the agent's own default (backends::permission_label). */
+export function permissionLabel(backend, v) {
+  const modes = PERMISSION_MODES[backend] ?? PERMISSION_MODES.claude;
+  const of = (p) => (p && p !== "inherit" ? (modes.find((m) => m[0] === p)?.[1] ?? null) : null);
+  if (backend !== "copilot") return of(v);
+  const [agent, perms] = splitCopilotMode(v);
+  const a = agent !== "agent" ? (COPILOT_AGENT_MODES.find((m) => m[0] === agent)?.[1] ?? null) : null;
+  const p = of(perms);
+  return a && p ? `${a} · ${p}` : (a ?? p);
+}
 /** The command that continues a session in a terminal
  * (backends::resume_command). */
 export const resumeCommand = (t) =>

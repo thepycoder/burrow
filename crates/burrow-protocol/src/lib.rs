@@ -705,6 +705,46 @@ pub mod backends {
         }
     }
 
+    /// Whether `value` is a permission mode a `backend` thread can run in:
+    /// one of [`permission_modes`], or for Copilot an agent mode and one of
+    /// those ([`copilot_mode`]). `inherit` is; an empty value isn't.
+    pub fn is_permission_mode(backend: &str, value: &str) -> bool {
+        let known = |v: &str| permission_modes(backend).iter().any(|(m, _)| *m == v);
+        if backend != COPILOT {
+            return known(value);
+        }
+        if value.is_empty() {
+            return false;
+        }
+        let (agent_mode, perms) = split_copilot_mode(value);
+        COPILOT_AGENT_MODES.iter().any(|(m, _)| *m == agent_mode) && known(perms)
+    }
+
+    /// A thread's permission mode as the composer's pill shows it, e.g.
+    /// "Plan" or (Copilot) "Autopilot · Assisted"; `None` for the agent's
+    /// own default.
+    pub fn permission_label(backend: &str, value: Option<&str>) -> Option<String> {
+        let value = value.unwrap_or("");
+        let label = |v: &str| {
+            permission_modes(backend)
+                .iter()
+                .find(|(m, _)| *m == v && v != "inherit")
+                .map(|(_, l)| *l)
+        };
+        if backend != COPILOT {
+            return label(value).map(str::to_string);
+        }
+        let (agent_mode, perms) = split_copilot_mode(value);
+        let agent = COPILOT_AGENT_MODES
+            .iter()
+            .find(|(m, _)| *m == agent_mode && agent_mode != "agent")
+            .map(|(_, l)| *l);
+        match (agent, label(perms)) {
+            (Some(a), Some(p)) => Some(format!("{a} \u{00b7} {p}")),
+            (a, p) => a.or(p).map(str::to_string),
+        }
+    }
+
     /// The setting holding `backend`'s default model for new sessions.
     pub fn model_setting(backend: &str) -> &'static str {
         match backend {
@@ -1055,6 +1095,15 @@ pub enum ClientMsg {
         #[serde(default)]
         effort: Option<String>,
     },
+    /// Permission mode for the thread's next turns: one of
+    /// `backends::permission_modes` for its agent (for Copilot, a
+    /// `backends::copilot_mode` value); `None` or `inherit`: the agent's
+    /// own default. Branches started from it later inherit it.
+    SetPermissionMode {
+        thread: ThreadId,
+        #[serde(default)]
+        mode: Option<String>,
+    },
     /// Ultracode on or off for the thread's next turns: Claude Code's
     /// standing multi-agent workflow mode (its `ultracode` settings key).
     /// Branches started from it later inherit it.
@@ -1325,6 +1374,55 @@ mod tests {
         // An agent mode chosen since wins over the old value's.
         assert_eq!(norm("autopilot", Some("agent")), pair("agent", "allow-all"));
         assert_eq!(norm("assisted", Some("plan")), pair("plan", "assisted"));
+    }
+
+    #[test]
+    fn permission_modes_are_checked_and_labelled() {
+        use backends::{CLAUDE, CODEX, COPILOT, is_permission_mode, permission_label};
+        assert!(is_permission_mode(CLAUDE, "plan"));
+        assert!(is_permission_mode(CLAUDE, "inherit"));
+        assert!(!is_permission_mode(CLAUDE, "bypassPermissions"));
+        assert!(!is_permission_mode(CODEX, "plan"));
+        assert!(is_permission_mode(CODEX, "auto-review"));
+        assert!(is_permission_mode(COPILOT, "autopilot+assisted"));
+        assert!(is_permission_mode(COPILOT, "manual"));
+        assert!(!is_permission_mode(COPILOT, "autopilot+full-access"));
+        assert!(!is_permission_mode(COPILOT, ""));
+
+        assert_eq!(
+            permission_label(CLAUDE, Some("plan")).as_deref(),
+            Some("Plan")
+        );
+        assert_eq!(permission_label(CLAUDE, Some("inherit")), None);
+        assert_eq!(permission_label(CLAUDE, None), None);
+        assert_eq!(
+            permission_label(CODEX, Some("auto")).as_deref(),
+            Some("Workspace")
+        );
+        assert_eq!(
+            permission_label(COPILOT, Some("autopilot+assisted")).as_deref(),
+            Some("Autopilot \u{00b7} Assisted")
+        );
+        assert_eq!(
+            permission_label(COPILOT, Some("plan+inherit")).as_deref(),
+            Some("Plan")
+        );
+        assert_eq!(
+            permission_label(COPILOT, Some("allow-all")).as_deref(),
+            Some("Allow all")
+        );
+        assert_eq!(permission_label(COPILOT, Some("inherit")), None);
+
+        let m: ClientMsg =
+            serde_json::from_str(r#"{"type":"set_permission_mode","thread":"t","mode":"plan"}"#)
+                .unwrap();
+        assert_eq!(
+            m,
+            ClientMsg::SetPermissionMode {
+                thread: "t".into(),
+                mode: Some("plan".into())
+            }
+        );
     }
 
     #[test]
