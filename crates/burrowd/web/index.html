@@ -44,9 +44,14 @@
     <footer id="composer" hidden>
       <div id="selbar" hidden>
         <span id="sel-hint"></span>
-        <button id="sel-branch" class="btn primary" type="button" data-i="branch">Branch</button>
-        <button id="sel-explain" class="btn" type="button" data-i="spark">Explain this</button>
-        <button id="sel-comment" class="btn" type="button" data-i="comment">Comment</button>
+        <div id="sel-branch-split" class="split">
+          <button id="sel-branch" class="btn primary" type="button" data-i="branch">Branch</button>
+          <button id="sel-branch-voice" class="btn primary voice" type="button" aria-label="Branch by voice" title="Branch by voice" data-i="mic"></button>
+        </div>
+        <div id="sel-comment-split" class="split">
+          <button id="sel-comment" class="btn" type="button" data-i="comment">Comment</button>
+          <button id="sel-comment-voice" class="btn voice" type="button" aria-label="Comment by voice" title="Comment by voice" data-i="mic"></button>
+        </div>
       </div>
       <div id="dict" hidden><i class="rec-dot"></i><span id="dict-label"></span><button id="dict-cancel" class="ib sm" type="button" aria-label="Cancel dictation" data-i="close"></button></div>
       <div class="card">

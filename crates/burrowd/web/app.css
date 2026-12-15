@@ -392,6 +392,8 @@ mark.hl.unread.end::after {
 .st-res { display: flex; gap: 6px; color: var(--text3); }
 .st-res .i { width: 14px; height: 14px; margin-top: 1px; }
 .st-res.err { color: var(--danger); }
+/* The whole command, its line breaks kept. */
+.st-detail { white-space: pre-wrap; }
 .st-think { color: var(--text2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .thinking { display: flex; flex-direction: column; gap: 3px; color: var(--text2); font-size: 14px; }
 .th-head { display: flex; align-items: center; gap: 7px; }
@@ -561,6 +563,11 @@ mark.hl.unread.end::after {
   padding: 5px; border-radius: 14px; background: var(--card); border: 1px solid var(--border);
   box-shadow: 0 8px 28px var(--shadow);
 }
+/* A button and its mic part, joined by a hairline into one. */
+.split { display: flex; }
+.split .btn:has(+ .voice:not([hidden])) { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.split .voice { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left-color: var(--border); margin-left: -1px; padding: 0 12px; }
+.split .voice.primary { border-left-color: color-mix(in srgb, var(--on-accent) 35%, var(--accent)); }
 #sel-hint { padding: 4px 8px; font-size: 13px; color: var(--text2); }
 .wide-only { display: none; }
 @media (min-width: 600px) { .wide-only { display: inline; } }

@@ -2890,11 +2890,13 @@ fn the_theme_redraws_messages() {
 fn an_activity_follows_its_tool_results() {
     use burrow_protocol::{MessageKind, Role, ServerEvent};
     let mut rt = runtime();
+    let command = format!("ls src\n{}echo the end", "echo one more line\n".repeat(60));
     let mut call = demo::messages()[1].clone();
     call.uuid = "m-call".into();
     call.kind = MessageKind::ToolUse {
         tool_use_id: "tu-1".into(),
         name: "Bash".into(),
+        detail: Some(command.clone()),
     };
     call.markdown = "Bash: ls src".into();
     let mut msgs = demo::messages();
@@ -2906,7 +2908,7 @@ fn an_activity_follows_its_tool_results() {
             messages: msgs,
         },
     );
-    text_rect(&rt, "Bash \u{00b7} ls src");
+    text_rect(&rt, "Bash \u{00b7} ls src echo one more line");
     let mut result = demo::messages()[1].clone();
     result.uuid = "m-result".into();
     result.role = Role::User;
@@ -2923,8 +2925,10 @@ fn an_activity_follows_its_tool_results() {
         },
     );
     text_rect(&rt, "Used 1 tool \u{00b7} Bash");
-    // Opened, it shows the result.
+    // Opened, it shows the whole command, line by line, and the result.
     click(&mut rt, "activity-m-call");
+    let shown = text_rect(&rt, &command);
+    assert!(shown[3] > 62.0 * 12.0, "all 62 lines have room: {shown:?}");
     text_rect(&rt, "lib.rs main.rs");
 }
 
@@ -3485,6 +3489,7 @@ fn tool_result_images_show_under_the_activity() {
     call.kind = MessageKind::ToolUse {
         tool_use_id: "tu-1".into(),
         name: "Read".into(),
+        detail: None,
     };
     call.markdown = "Read: shot.png".into();
     let mut result = demo::messages()[1].clone();

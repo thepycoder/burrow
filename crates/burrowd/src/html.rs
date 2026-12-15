@@ -707,6 +707,7 @@ mod tests {
                     MessageKind::ToolUse {
                         tool_use_id: "x".into(),
                         name: "Bash".into(),
+                        detail: None,
                     },
                     "Bash: ls",
                 ),

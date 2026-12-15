@@ -298,6 +298,10 @@ pub enum MessageKind {
     ToolUse {
         tool_use_id: String,
         name: String,
+        /// The whole command (or path, query, …) when the summary leaves
+        /// part of it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     /// `markdown` holds a truncated preview of the output.
     ToolResult {
@@ -1476,6 +1480,7 @@ mod tests {
             kind: MessageKind::ToolUse {
                 tool_use_id: "x".into(),
                 name: "Bash".into(),
+                detail: None,
             },
             markdown: "Bash: ls".into(),
             turn: 0,
@@ -1490,6 +1495,7 @@ mod tests {
         assert_eq!(v["kind"], "tool_use");
         assert_eq!(v["name"], "Bash");
         assert!(v.get("is_fork_prompt").is_none());
+        assert!(v.get("detail").is_none());
         assert_eq!(serde_json::from_value::<Message>(v).unwrap(), m);
     }
 

@@ -462,7 +462,7 @@ function steps(a) {
             "div.step",
             null,
             h("div.st-head", null, h("strong", { text: s.tool }), s.server && h("small", { text: s.server })),
-            s.detail && h("code.st-detail", { text: oneLine(s.detail, 300) }),
+            s.detail && h("code.st-detail", { text: s.detail }),
             s.result
               ? h(
                   s.result[1] ? "div.st-res.err" : "div.st-res",

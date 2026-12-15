@@ -11,12 +11,12 @@ import { pendingPrompt } from "./images.js";
 import { rangeToPassage } from "./marks.js";
 import {
   A,
-  EXPLAIN_THIS,
   S,
   apply,
   breadcrumb,
   colorVar,
   editTarget,
+  hasFeature,
   kids,
   label,
   resumeCommand,
@@ -539,38 +539,41 @@ function setSelection(sel, hint, comment = "") {
   bar.hidden = !sel && !hint && !commentText;
   $("sel-hint").textContent = hint || "";
   $("sel-hint").hidden = !hint;
-  $("sel-branch").hidden = $("sel-explain").hidden = !sel;
-  $("sel-comment").hidden = !commentText;
+  $("sel-branch-split").hidden = !sel;
+  $("sel-comment-split").hidden = !commentText;
+  // Each has a narrow mic part: the same action, then dictation.
+  $("sel-branch-voice").hidden = $("sel-comment-voice").hidden = !hasFeature("dictation");
 }
 
 $("selbar").addEventListener("pointerdown", (e) => e.preventDefault()); // keep the selection
-$("sel-branch").onclick = () => {
+
+/** Branch: the passage becomes the composer's pending branch. By voice,
+ * recording starts for its question instead of the keyboard coming up. */
+function branchSelection(voice) {
   if (!S.selection) return;
   S.branch = S.selection;
   getSelection().removeAllRanges();
   setSelection(null);
   composer.render();
-  composer.focus();
-};
-$("sel-explain").onclick = () => {
-  if (!S.selection) return;
-  const sel = S.selection;
-  const msg = composer.forkMsg(sel, EXPLAIN_THIS);
-  getSelection().removeAllRanges();
-  setSelection(null);
-  const o = A.opensBranch()
-    ? A.opening({ title: "New branch", prompt: EXPLAIN_THIS, quote: sel.quote, restore: () => show(sel.parent, { mode: "none" }) })
-    : null;
-  A.afterSend("fork", request(msg), null, o);
-};
+  if (voice) composer.dictate();
+  else composer.focus();
+}
 
-$("sel-comment").onclick = () => {
+/** Comment: the passage is quoted into the composer, for a remark typed or
+ * dictated below it. */
+function commentSelection(voice) {
   const text = commentText;
   if (!text) return;
   getSelection().removeAllRanges();
   setSelection(null);
-  composer.insertQuote(text);
-};
+  composer.insertQuote(text, !voice);
+  if (voice) composer.dictate();
+}
+
+$("sel-branch").onclick = () => branchSelection(false);
+$("sel-branch-voice").onclick = () => branchSelection(true);
+$("sel-comment").onclick = () => commentSelection(false);
+$("sel-comment-voice").onclick = () => commentSelection(true);
 
 // -- the conversation's controls
 

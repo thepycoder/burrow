@@ -36,7 +36,7 @@ use serde_json::Value;
 
 use crate::claude::incremental::LineFeed;
 use crate::claude::transcript::{ChainRecord, ParsedSession, RecKind};
-use crate::tool_summary::{summarize_tool_input, truncate_chars};
+use crate::tool_summary::{full_tool_detail, summarize_tool_input, truncate_chars};
 
 /// Separates an item id from the part of it a record shows: a tool call's
 /// result is `<item id>:out`.
@@ -531,6 +531,7 @@ impl RolloutLines {
             rtype: rtype.to_string(),
             kind,
             text,
+            detail: None,
             api_id: None,
             block_index: None,
             timestamp,
@@ -721,7 +722,8 @@ impl RolloutLines {
                 };
                 let (output, is_error) = item_result(item);
                 let summary = summarize_tool_input(&name, &input);
-                self.push(rec(
+                let detail = full_tool_detail(&name, &input);
+                let mut r = rec(
                     id.clone(),
                     "assistant",
                     RecKind::ToolUse {
@@ -729,7 +731,9 @@ impl RolloutLines {
                         name,
                     },
                     summary,
-                ));
+                );
+                r.detail = detail;
+                self.push(r);
                 self.push(rec(
                     format!("{id}{PART_SEP}out"),
                     "user",
@@ -789,16 +793,19 @@ impl RolloutLines {
                 };
                 let tool_use_id = call_id.unwrap_or_else(|| self.legacy_id(line));
                 let summary = summarize_tool_input(&name, &input);
+                let detail = full_tool_detail(&name, &input);
                 let id = self.legacy_id(line);
                 if t != "web_search_call" {
                     self.legacy_calls.insert(tool_use_id.clone());
                 }
-                self.push(rec(
+                let mut r = rec(
                     id,
                     "assistant",
                     RecKind::ToolUse { tool_use_id, name },
                     summary,
-                ));
+                );
+                r.detail = detail;
+                self.push(r);
             }
             "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
                 let Some(call_id) = call_id.filter(|c| self.legacy_calls.remove(c)) else {
@@ -1073,7 +1080,8 @@ pub(crate) mod tests {
             msgs[8].kind,
             MessageKind::ToolUse {
                 tool_use_id: "exec-3".into(),
-                name: "mcp__burrow__burrow_tree".into()
+                name: "mcp__burrow__burrow_tree".into(),
+                detail: None,
             }
         );
         assert_eq!(

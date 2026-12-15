@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use crate::claude::incremental::LineFeed;
 use crate::claude::transcript::{ChainRecord, ParsedSession, RecKind};
-use crate::tool_summary::{summarize_tool_input, truncate_chars};
+use crate::tool_summary::{full_tool_detail, summarize_tool_input, truncate_chars};
 
 /// Separates an `assistant.message` event id from the part of it a record
 /// shows (`<event id>:think`, `<event id>:tool<n>`); the text part has the
@@ -173,6 +173,7 @@ impl EventLines {
             rtype: rtype.to_string(),
             kind,
             text,
+            detail: None,
             api_id: None,
             block_index: None,
             timestamp,
@@ -257,6 +258,7 @@ impl EventLines {
                         continue;
                     }
                     let summary = summarize_copilot_tool(&name, args);
+                    let detail = full_tool_detail(&name, args);
                     let mut r = rec(
                         uuid,
                         "assistant",
@@ -266,6 +268,7 @@ impl EventLines {
                         },
                         summary,
                     );
+                    r.detail = detail;
                     r.block_index = Some(FIRST_TOOL_BLOCK + i as u32);
                     parts.push(r);
                 }
@@ -543,7 +546,8 @@ pub(crate) mod tests {
             shape[2].2,
             MessageKind::ToolUse {
                 tool_use_id: "c1".into(),
-                name: "bash".into()
+                name: "bash".into(),
+                detail: None,
             }
         );
         assert_eq!(shape[2].3, "bash: cat note.txt");

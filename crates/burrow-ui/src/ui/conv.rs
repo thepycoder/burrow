@@ -972,7 +972,7 @@ fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
                         let mut c = col().gap(3.0).child(title);
                         if !detail.is_empty() {
                             c = c.child(
-                                text(view::one_line(detail, 300))
+                                text(detail.clone())
                                     .font(ty::MONO)
                                     .color(t.text_secondary)
                                     .wrap(),

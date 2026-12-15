@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use super::tools::normalize;
 use crate::claude::transcript::{ChainRecord, ParsedSession, RecKind};
-use crate::tool_summary::{summarize_tool_input, truncate_chars};
+use crate::tool_summary::{full_tool_detail, summarize_tool_input, truncate_chars};
 
 /// Between a record's step and its part.
 pub const PART_SEP: char = ':';
@@ -117,6 +117,7 @@ pub fn parse(raw: &str) -> ParsedSession {
             rtype: rtype.to_string(),
             kind,
             text,
+            detail: None,
             api_id: None,
             block_index: None,
             timestamp,
@@ -161,7 +162,7 @@ pub fn parse(raw: &str) -> ParsedSession {
                     let (name, input) = normalize(name, c.get("args").unwrap_or(&Value::Null));
                     let id = format!("{step}{PART_SEP}t{n}");
                     waiting.push_back(id.clone());
-                    out.chain.push(rec(
+                    let mut r = rec(
                         id.clone(),
                         "assistant",
                         RecKind::ToolUse {
@@ -169,7 +170,9 @@ pub fn parse(raw: &str) -> ParsedSession {
                             name: name.clone(),
                         },
                         summarize_tool_input(&name, &input),
-                    ));
+                    );
+                    r.detail = full_tool_detail(&name, &input);
+                    out.chain.push(r);
                 }
             }
             "GENERIC" => {

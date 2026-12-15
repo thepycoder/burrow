@@ -684,7 +684,9 @@ pub enum Step {
         name: String,
         /// The MCP server, for `mcp__<server>__<tool>`.
         server: Option<String>,
-        /// What it was called with (the summary minus the name).
+        /// What it was called with, whole: the command with its line
+        /// breaks, a path, a query. (Only the summary's line of it from a
+        /// daemon that sends no more.)
         detail: String,
         /// Result preview (whitespace collapsed) and whether it failed;
         /// `None` while the tool runs.
@@ -816,15 +818,20 @@ pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item> {
                 },
                 None,
             ),
-            MessageKind::ToolUse { tool_use_id, name } => {
+            MessageKind::ToolUse {
+                tool_use_id,
+                name,
+                detail,
+            } => {
                 let (server, tool) = tool_name(name);
-                let detail = m
-                    .markdown
-                    .strip_prefix(name.as_str())
-                    .map(|r| r.strip_prefix(':').unwrap_or(r))
-                    .unwrap_or(&m.markdown)
-                    .trim()
-                    .to_string();
+                let detail = detail.clone().unwrap_or_else(|| {
+                    m.markdown
+                        .strip_prefix(name.as_str())
+                        .map(|r| r.strip_prefix(':').unwrap_or(r))
+                        .unwrap_or(&m.markdown)
+                        .trim()
+                        .to_string()
+                });
                 (
                     Step::Tool {
                         name: tool,
@@ -1511,6 +1518,7 @@ mod tests {
                 MessageKind::ToolUse {
                     tool_use_id: "a".into(),
                     name: "mcp__kagi__kagi_search".into(),
+                    detail: None,
                 },
                 "mcp__kagi__kagi_search: Shelly 1PM kopen",
             ),
@@ -1519,8 +1527,9 @@ mod tests {
                 MessageKind::ToolUse {
                     tool_use_id: "b".into(),
                     name: "Bash".into(),
+                    detail: Some("ls -la\n  | wc".into()),
                 },
-                "Bash: ls",
+                "Bash: ls -la",
             ),
             mk(
                 "r2",
@@ -1544,6 +1553,7 @@ mod tests {
                 MessageKind::ToolUse {
                     tool_use_id: "c".into(),
                     name: "Read".into(),
+                    detail: None,
                 },
                 "Read",
             ),
@@ -1576,6 +1586,10 @@ mod tests {
         );
         assert!(
             matches!(&a.steps[2], Step::Tool { result: Some((r, true)), .. } if r == "no such file")
+        );
+        assert!(
+            matches!(&a.steps[2], Step::Tool { detail, .. } if detail == "ls -la\n  | wc"),
+            "the whole command, not the summary's first line"
         );
         assert_eq!(
             a.summary(),

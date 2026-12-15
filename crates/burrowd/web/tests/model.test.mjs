@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, canContinue, editCutsBranches, editTarget, replyForkPoints, transcript, withQuote } from "../model.js";
+import { S, apply, canContinue, editCutsBranches, editTarget, items, replyForkPoints, transcript, withQuote } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -333,4 +333,11 @@ test("each finished turn's last reply is a fork point", () => {
   assert.deepEqual([...replyForkPoints("f")].sort(), ["a2", "b1"]);
   apply({ type: "thread_updated", thread: { id: "f", state: "running" } });
   assert.deepEqual([...replyForkPoints("f")], ["b1"], "not the turn still running");
+});
+
+test("a tool step has the whole command, or the summary's line of it", () => {
+  const call = (extra) => items([msg("c", { kind: "tool_use", name: "Bash", tool_use_id: "t", markdown: "Bash: cd /w", ...extra })])[0].steps[0].detail;
+  const whole = `cd /w\necho ${"x".repeat(5000)}`;
+  assert.equal(call({ detail: whole }), whole);
+  assert.equal(call({}), "cd /w");
 });

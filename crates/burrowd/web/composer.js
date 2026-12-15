@@ -354,11 +354,12 @@ export function insertSummary(parent, child) {
 }
 
 /** Comment: the selected text goes in as a quote, after the draft, with
- * the caret below it for the remark; nothing is sent. */
-export function insertQuote(text) {
+ * the caret below it for the remark (and the keyboard up, with `type`);
+ * nothing is sent. */
+export function insertQuote(text, type = true) {
   input.value = withQuote(input.value, text);
   render();
-  input.focus({ preventScroll: true });
+  if (type) focus();
   input.setSelectionRange(input.value.length, input.value.length);
 }
 
@@ -430,7 +431,7 @@ async function upload(a, f) {
 
 /** The Fork request for a passage (selection::fork_request); prefix and
  * suffix are ~32 characters of context. */
-export function forkMsg(b, text) {
+function forkMsg(b, text) {
   const md = S.transcripts.get(b.parent)?.messages.find((m) => m.uuid === b.uuid)?.markdown || "";
   const bytes = utf8.encode(md);
   // 160 bytes hold at least 40 characters, so the 32 kept are whole.
@@ -674,6 +675,11 @@ function mic() {
     toast("Recording in the page needs HTTPS (tailscale serve); using your phone's recorder.");
   }
   audio.click();
+}
+
+/** Starts dictating unless a dictation is already going. */
+export function dictate() {
+  if (dict.state === "idle") mic();
 }
 
 /** One recording at a time: taps while the browser asks for the

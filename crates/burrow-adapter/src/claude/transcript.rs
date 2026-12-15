@@ -28,7 +28,7 @@ use super::clean::clean_text;
 use super::fxhash::FxHashMap;
 use super::record::Head;
 use super::uuids::{NONE, Uuids};
-use crate::tool_summary::{summarize_tool_input, truncate_chars};
+use crate::tool_summary::{full_tool_detail, summarize_tool_input, truncate_chars};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecKind {
@@ -66,6 +66,8 @@ pub struct ChainRecord {
     pub kind: RecKind,
     /// Display text (cleaned for user prompts, verbatim for assistant text).
     pub text: String,
+    /// A tool call's whole command where `text` shows only part of it.
+    pub detail: Option<String>,
     pub api_id: Option<String>,
     pub block_index: Option<u32>,
     pub timestamp: Option<i64>,
@@ -512,6 +514,12 @@ impl LineState {
             let parent_node = parent.map_or(NONE, |p| self.node(p));
             self.parent_of[node as usize] = parent_node;
             let (kind, text) = classify(&v);
+            let detail = match &kind {
+                RecKind::ToolUse { name, .. } => v
+                    .pointer("/message/content/0/input")
+                    .and_then(|input| full_tool_detail(name, input)),
+                _ => None,
+            };
             let images = match kind {
                 RecKind::UserPrompt | RecKind::ToolResult { .. } => record_images(&v)
                     .into_iter()
@@ -559,6 +567,7 @@ impl LineState {
                 rtype: rtype.to_string(),
                 kind,
                 text,
+                detail,
                 api_id: api_id.map(str::to_string),
                 block_index,
                 timestamp,
@@ -792,6 +801,7 @@ impl ParsedSession {
                     MessageKind::ToolUse {
                         tool_use_id: tool_use_id.clone(),
                         name: name.clone(),
+                        detail: r.detail.clone(),
                     },
                     Some(Unanchorable::NotText),
                 ),
@@ -955,6 +965,34 @@ mod tests {
             p.fork_point("nope", false),
             Err(ForkError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn a_long_command_is_kept_whole() {
+        let cmd = format!("cd /w\necho {}", "x".repeat(5000));
+        let line = |uuid: &str, cmd: &str| {
+            serde_json::json!({
+                "type": "assistant", "uuid": uuid, "parentUuid": null,
+                "message": {"id": uuid, "content": [{
+                    "type": "tool_use", "id": "t", "name": "Bash",
+                    "input": {"command": cmd, "description": "Say x"},
+                }]},
+            })
+            .to_string()
+        };
+        let call = |cmd: &str| {
+            let msgs = ParsedSession::parse_str(&line("a", cmd))
+                .messages_after(None)
+                .unwrap();
+            (msgs[0].markdown.clone(), msgs[0].kind.clone())
+        };
+        let kind = |detail: Option<&str>| MessageKind::ToolUse {
+            tool_use_id: "t".into(),
+            name: "Bash".into(),
+            detail: detail.map(str::to_string),
+        };
+        assert_eq!(call(&cmd), ("Bash: cd /w".to_string(), kind(Some(&cmd))));
+        assert_eq!(call("ls"), ("Bash: ls".to_string(), kind(None)));
     }
 
     #[test]

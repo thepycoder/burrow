@@ -4,8 +4,6 @@
 
 import { oneLine, words } from "./util.js";
 
-export const EXPLAIN_THIS =
-  "Explain this passage in more depth, in the context of the conversation so far.";
 /** `text` as a Markdown blockquote: every line behind `> ` (quote_block). */
 export const quoteBlock = (text) =>
   text
@@ -537,8 +535,9 @@ export function items(messages) {
     if (m.kind === "thinking") step = { text: m.markdown };
     else {
       const [server, tool] = toolName(m.name);
-      let d = m.markdown;
-      if (d.startsWith(m.name)) d = d.slice(m.name.length).replace(/^:/, "");
+      // The summary holds one line of a long command; `detail` all of it.
+      let d = m.detail ?? m.markdown;
+      if (m.detail == null && d.startsWith(m.name)) d = d.slice(m.name.length).replace(/^:/, "");
       step = { tool, server, detail: d.trim(), result: null };
       id = m.tool_use_id;
     }
