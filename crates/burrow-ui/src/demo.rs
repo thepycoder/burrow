@@ -266,6 +266,7 @@ pub fn load(s: &mut State) {
             burrow_protocol::features::DICTATION.into(),
         ],
         topics: vec![],
+        statuses: vec![],
     };
     s.model.apply_event(&snapshot);
     s.model.apply_event(&ServerEvent::Transcript {
@@ -394,6 +395,60 @@ pub fn load_topics(s: &mut State) {
     t.title = Some("From another app".into());
     t.imported = true;
     put(t);
+    let status = |topic: &str, day_end: i64, left_out, lines: &[(StatusKind, &str, &str)]| {
+        let line = |l: &(StatusKind, &str, &str)| StatusLine {
+            kind: l.0,
+            text: l.1.into(),
+            thread: l.2.into(),
+        };
+        TopicStatus {
+            topic: topic.into(),
+            lines: lines.iter().map(line).collect(),
+            by: "claude".into(),
+            written_at: now - HOUR,
+            day_end,
+            left_out,
+        }
+    };
+    use StatusKind::{Done, Next, Now, Ongoing};
+    s.model.apply_event(&ServerEvent::TopicStatuses {
+        statuses: vec![
+            status(
+                "storage",
+                now + HOUR,
+                0,
+                &[
+                    (Done, "Review found torn writes in the journal", "root"),
+                    (Now, "PR works, one blocking bug left", "root"),
+                    (Ongoing, "Migration plan waits for your answer", "root"),
+                    (Next, "Reproduce the torn write in a test", "root"),
+                ],
+            ),
+            status(
+                "voice",
+                now + HOUR,
+                1,
+                &[
+                    (
+                        Done,
+                        "Enclosure lid redrawn with 2 mm more clearance, ready to print",
+                        "v1",
+                    ),
+                    (Next, "Print the lid in olive PETG", "v1"),
+                ],
+            ),
+            status(
+                "garden",
+                now - 5 * HOUR,
+                0,
+                &[
+                    (Done, "Planting calendar made", "g1"),
+                    (Next, "Sow the beans in May", "g1"),
+                ],
+            ),
+        ],
+        writing: vec!["garden".into()],
+    });
 }
 
 /// Background tasks for the demo thread (see `demo-tasks`): a workflow in

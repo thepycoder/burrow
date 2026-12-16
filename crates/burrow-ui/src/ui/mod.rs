@@ -592,7 +592,7 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
             )
             .child(conv::opening(s, o, dark));
     }
-    if s.focused().is_none() && s.model.connected && s.model.threads().next().is_some() {
+    if s.overview_shows() {
         return overview::page(s, cx, c, dark, narrow);
     }
     let Some(focus) = s.focused().map(str::to_string) else {

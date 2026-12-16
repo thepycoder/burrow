@@ -269,6 +269,47 @@ pub struct Topic {
     pub named_by: Option<String>,
 }
 
+/// Where a topic stands, in a few short lines by an agent's small model.
+/// Written while a client shows the topics ([`ClientMsg::WatchStatuses`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicStatus {
+    pub topic: TopicId,
+    /// At most one of each kind, in their order.
+    pub lines: Vec<StatusLine>,
+    /// The agent that wrote it. Agents that mayn't read that one aren't
+    /// shown it ([`backends::may_read`]).
+    pub by: String,
+    /// Unix milliseconds.
+    pub written_at: i64,
+    /// The end of the day [`StatusKind::Done`] is about (the last active
+    /// one), unix milliseconds.
+    pub day_end: i64,
+    /// Recent sessions in the topic that `by` mayn't read, so it says
+    /// nothing of them.
+    #[serde(default)]
+    pub left_out: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusLine {
+    pub kind: StatusKind,
+    pub text: String,
+    /// The session it comes from.
+    pub thread: ThreadId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusKind {
+    /// Finished on the last active day.
+    Done,
+    /// Where the topic stands.
+    Now,
+    /// Started, or waiting for the user.
+    Ongoing,
+    Next,
+}
+
 /// Where a thread's agent is working, worked out from its tool calls
 /// (agents move to other worktrees and repositories than the thread's
 /// `cwd`). Absolute paths on the daemon's machine.
@@ -599,6 +640,8 @@ pub mod features {
     pub const EDIT_IN_PLACE: &str = "edit_in_place";
     /// The daemon groups sessions by topic (`Snapshot::topics`).
     pub const TOPICS: &str = "topics";
+    /// The daemon writes the topics' statuses (`ClientMsg::WatchStatuses`).
+    pub const TOPIC_STATUS: &str = "topic_status";
 }
 
 pub mod backends {
@@ -1219,6 +1262,11 @@ pub enum ClientMsg {
         name: String,
     },
     /// Its sessions become loose; nothing else happens to them.
+    /// This connection shows the topics' statuses, or no longer does. While
+    /// one does, the daemon writes those that are out of date.
+    WatchStatuses {
+        on: bool,
+    },
     DeleteTopic {
         topic: TopicId,
     },
@@ -1297,10 +1345,18 @@ pub enum ServerEvent {
         features: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         topics: Vec<Topic>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        statuses: Vec<TopicStatus>,
     },
     /// The topics changed: all of them, oldest first.
     Topics {
         topics: Vec<Topic>,
+    },
+    /// The topics' statuses: all of them, and the topics whose status is
+    /// being written.
+    TopicStatuses {
+        statuses: Vec<TopicStatus>,
+        writing: Vec<TopicId>,
     },
     ThreadUpdated {
         thread: Thread,

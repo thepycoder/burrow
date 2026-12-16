@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use burrow_adapter::SessionSummary;
 use burrow_adapter::claude::{CachedSummary, SummaryChanges};
-use burrow_protocol::{Anchor, Thread, ThreadState, TitleSource, Topic};
+use burrow_protocol::{Anchor, Thread, ThreadState, TitleSource, Topic, TopicStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 
 const SCHEMA: &str = r#"
@@ -56,6 +56,12 @@ CREATE TABLE IF NOT EXISTS topic (
   name          TEXT NOT NULL UNIQUE COLLATE NOCASE,
   created_at    INTEGER NOT NULL,
   named_by      TEXT                  -- the backend that made it; NULL: the user
+);
+
+CREATE TABLE IF NOT EXISTS topic_status (
+  topic_id      TEXT PRIMARY KEY,
+  status        TEXT NOT NULL,        -- JSON: burrow_protocol::TopicStatus
+  digest        TEXT NOT NULL         -- of the text it was written from
 );
 
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -428,6 +434,33 @@ impl Store {
 
     pub fn delete_topic(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM topic WHERE id = ?1", [id])?;
+        self.conn
+            .execute("DELETE FROM topic_status WHERE topic_id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// The topics' statuses, each with the digest of what it was written
+    /// from. One that can't be read is left out (it gets written again).
+    pub fn statuses(&self) -> Result<Vec<(TopicStatus, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT status, digest FROM topic_status ORDER BY topic_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (json, digest) = row?;
+            if let Ok(s) = serde_json::from_str(&json) {
+                out.push((s, digest));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_status(&self, s: &TopicStatus, digest: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO topic_status (topic_id, status, digest) VALUES (?1, ?2, ?3)",
+            params![s.topic, serde_json::to_string(s)?, digest],
+        )?;
         Ok(())
     }
 

@@ -20,9 +20,14 @@ pub const MARKER: &str = "[Burrow: name this conversation]";
 /// [`MARKER`] for the prompts that file sessions into topics.
 pub const FILING_MARKER: &str = "[Burrow: file these sessions]";
 
+/// [`MARKER`] for the prompts that write a topic's status.
+pub const STATUS_MARKER: &str = "[Burrow: write a status]";
+
 /// Whether a session's title or first prompt is one of Burrow's own.
 pub fn is_own(text: &str) -> bool {
-    text.starts_with(MARKER) || text.starts_with(FILING_MARKER)
+    [MARKER, FILING_MARKER, STATUS_MARKER]
+        .iter()
+        .any(|m| text.starts_with(m))
 }
 
 /// The whole prompt, for a CLI that takes no separate system prompt.

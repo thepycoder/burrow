@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,13 +25,14 @@ use burrow_protocol::{
     self as proto, Anchor, BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode,
     ImportableProject, ImportableSession, Message, MessageKind, PermissionRequest, QueuedMessage,
     Role, ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, TitleSource,
-    Topic, TopicId, backends, palette, settings,
+    Topic, TopicId, TopicStatus, backends, palette, settings,
 };
 use tokio::sync::{broadcast, mpsc};
 
 use crate::dictation::{self, Dictation};
 use crate::filing;
 use crate::images::{self, ImageCache};
+use crate::status;
 use crate::store::Store;
 use crate::uploads::{self, UploadError};
 
@@ -291,6 +292,15 @@ struct State {
     settings: Vec<(String, String)>,
     /// Oldest first, as stored.
     topics: Vec<Topic>,
+    /// Each topic's status, and the digest of what it was written from.
+    statuses: HashMap<TopicId, (TopicStatus, String)>,
+    /// The topics whose status is being written.
+    status_writing: HashSet<TopicId>,
+    /// [`status::Plan::key`] when each topic's status was last looked at.
+    status_seen: HashMap<TopicId, u64>,
+    /// Topics whose status no agent could write; tried again when a client
+    /// next starts watching, or something changes.
+    status_failed: HashSet<TopicId>,
     /// Each thread's background tasks, as its processes report them
     /// (listed on the thread: [`Thread::tasks`]).
     tasks: HashMap<ThreadId, TaskBook>,
@@ -322,6 +332,20 @@ fn topic_name(name: &str) -> ApiResult<String> {
         return Err(ApiError::new(ErrorCode::BadRequest, "a topic needs a name"));
     }
     Ok(name.chars().take(60).collect())
+}
+
+/// The topics' statuses and those being written, in the topics' order.
+fn statuses_of(st: &State) -> (Vec<TopicStatus>, Vec<TopicId>) {
+    let ids = || st.topics.iter().map(|t| &t.id);
+    (
+        ids()
+            .filter_map(|id| Some(st.statuses.get(id)?.0.clone()))
+            .collect(),
+        ids()
+            .filter(|id| st.status_writing.contains(*id))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// As SQLite's NOCASE, which keeps the stored names unique.
@@ -492,9 +516,33 @@ pub struct Subscriptions {
     /// Each open thread → the bus position of the transcript the connection
     /// was sent. Transcript events from before it are already in that copy.
     open: HashMap<ThreadId, u64>,
+    /// It shows the topics' statuses ([`ClientMsg::WatchStatuses`]).
+    statuses: bool,
 }
 
 impl Subscriptions {
+    fn watch_statuses(&mut self, on: bool) {
+        let d = &self.daemon.0;
+        match (self.statuses, on) {
+            (false, true) => {
+                d.status_watchers.fetch_add(1, Ordering::AcqRel);
+            }
+            (true, false) => {
+                d.status_watchers.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
+        self.statuses = on;
+        if on {
+            let mut st = d.st.lock().unwrap();
+            for id in std::mem::take(&mut st.status_failed) {
+                st.status_seen.remove(&id);
+            }
+            drop(st);
+            d.status_wake.notify_one();
+        }
+    }
+
     /// Opens `id` (again, if it is open: a fresh copy) and returns its
     /// `Transcript`, and the blocks streaming then (`Streaming`), if any.
     /// Events this connection gets from the bus build on them from
@@ -556,6 +604,7 @@ impl Subscriptions {
 
 impl Drop for Subscriptions {
     fn drop(&mut self) {
+        self.watch_statuses(false);
         for id in self.open.keys() {
             self.daemon.release_view(id);
         }
@@ -584,6 +633,10 @@ struct Inner {
     sync_lock: tokio::sync::Mutex<()>,
     /// Held while an agent files sessions into topics.
     filing_lock: tokio::sync::Mutex<()>,
+    /// Connections that show the topics' statuses.
+    status_watchers: AtomicUsize,
+    /// A status may be out of date (see [`Daemon::spawn_status_writer`]).
+    status_wake: tokio::sync::Notify,
     /// Backend problems clients should see (e.g. `claude` not signed in).
     problems: Mutex<Vec<String>>,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
@@ -866,6 +919,11 @@ impl Daemon {
         let dictation = cfg.dictation.clone().map(|p| Arc::new(Dictation::new(p)));
         let settings = store.settings()?;
         let topics = store.topics()?;
+        let statuses = store
+            .statuses()?
+            .into_iter()
+            .map(|(s, digest)| (s.topic.clone(), (s, digest)))
+            .collect();
         let d = Daemon(Arc::new(Inner {
             cfg,
             adapter,
@@ -879,6 +937,7 @@ impl Daemon {
                 threads: threads.into_iter().map(|t| (t.id.clone(), t)).collect(),
                 settings,
                 topics,
+                statuses,
                 synced_titles,
                 ..Default::default()
             }),
@@ -887,6 +946,8 @@ impl Daemon {
             refresh_lock: tokio::sync::Mutex::new(()),
             sync_lock: tokio::sync::Mutex::new(()),
             filing_lock: tokio::sync::Mutex::new(()),
+            status_watchers: AtomicUsize::new(0),
+            status_wake: tokio::sync::Notify::new(),
             problems: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
             images: Mutex::new(ImageCache::default()),
@@ -911,6 +972,7 @@ impl Daemon {
         d.spawn_reaper();
         d.spawn_upload_pruning();
         d.spawn_first_filing();
+        d.spawn_status_writer();
         if d.0.cfg.watch_sessions
             && let Err(e) = d.start_watcher()
         {
@@ -1085,6 +1147,7 @@ impl Daemon {
         Subscriptions {
             daemon: self.clone(),
             open: HashMap::new(),
+            statuses: false,
         }
     }
 
@@ -1145,6 +1208,7 @@ impl Daemon {
         let active = active.into_iter().map(|t| t.id.clone()).collect();
         let settings = st.settings.clone();
         let topics = st.topics.clone();
+        let (statuses, _) = statuses_of(&st);
         drop(st);
         ServerEvent::Snapshot {
             protocol: proto::PROTOCOL_VERSION,
@@ -1152,6 +1216,7 @@ impl Daemon {
             active,
             settings,
             topics,
+            statuses,
             features: self.features(),
         }
     }
@@ -1162,6 +1227,7 @@ impl Daemon {
             proto::features::UPLOAD.to_string(),
             proto::features::EDIT_IN_PLACE.to_string(),
             proto::features::TOPICS.to_string(),
+            proto::features::TOPIC_STATUS.to_string(),
         ];
         if self.0.dictation.is_some() {
             features.push(proto::features::DICTATION.to_string());
@@ -1305,6 +1371,7 @@ impl Daemon {
         self.change_topics(|topics, store| {
             topics.retain(|t| t.id != id);
             store.delete_topic(id)?;
+            self.0.st.lock().unwrap().statuses.remove(id);
             Ok(())
         })
     }
@@ -1345,6 +1412,7 @@ impl Daemon {
             tracing::error!(thread = %root, "persist thread: {e:#}");
         }
         self.emit(ServerEvent::ThreadUpdated { thread: t });
+        self.0.status_wake.notify_one();
     }
 
     /// [`Self::update`] with the thread's queue of permission requests
@@ -1589,6 +1657,10 @@ impl Daemon {
             }
             ClientMsg::RenameTopic { topic, name } => {
                 self.rename_topic(&topic, &name).map(|_| vec![ack(None)])
+            }
+            ClientMsg::WatchStatuses { on } => {
+                subs.watch_statuses(on);
+                Ok(vec![ack(None)])
             }
             ClientMsg::DeleteTopic { topic } => self.delete_topic(&topic).map(|_| vec![ack(None)]),
             ClientMsg::SetTopic { thread, topic } => {
@@ -3588,6 +3660,7 @@ impl Daemon {
         if !failed {
             self.name_after_turn(id);
         }
+        self.0.status_wake.notify_one();
         self.start_deferred_forks(id).await;
         self.deliver_held(id).await;
     }
@@ -3907,6 +3980,145 @@ impl Daemon {
                 tracing::error!("first filing: {e:#}");
             }
         });
+    }
+
+    /// Writes the topics' statuses that are out of date, whenever one may
+    /// be and as long as a client shows them.
+    fn spawn_status_writer(&self) {
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                // Looks up now and then whether the daemon is gone.
+                let Some(d) = weak.upgrade().map(Daemon) else {
+                    return;
+                };
+                let woken =
+                    tokio::time::timeout(Duration::from_secs(5), d.0.status_wake.notified()).await;
+                if woken.is_ok() && d.statuses_watched() {
+                    d.write_statuses().await;
+                }
+            }
+        });
+    }
+
+    fn statuses_watched(&self) -> bool {
+        self.0.status_watchers.load(Ordering::Acquire) > 0
+    }
+
+    async fn write_statuses(&self) {
+        use futures::StreamExt;
+        /// Topics written at once.
+        const AT_ONCE: usize = 3;
+        /// While a turn runs, one this fresh does until it ends.
+        const FRESH_MS: i64 = 10 * 60 * 1000;
+        let now = now_ms();
+        let mut due: Vec<(Topic, Vec<status::Plan>)> = {
+            let st = self.0.st.lock().unwrap();
+            let fresh = |id: &str| {
+                st.statuses
+                    .get(id)
+                    .is_some_and(|s| now - s.0.written_at < FRESH_MS)
+            };
+            st.topics
+                .iter()
+                .map(|t| (t.clone(), status::plans(&st.threads, &t.id, now)))
+                .filter(|(t, plans)| {
+                    plans.first().is_some_and(|p| {
+                        st.status_seen.get(&t.id) != Some(&p.key())
+                            && !(p.any_running() && fresh(&t.id))
+                    })
+                })
+                .collect()
+        };
+        due.sort_by_key(|(_, p)| std::cmp::Reverse(p[0].trees[0][0].updated_at));
+        futures::stream::iter(due)
+            .for_each_concurrent(AT_ONCE, |(topic, plans)| async move {
+                if !self.statuses_watched() {
+                    return;
+                }
+                {
+                    let mut st = self.0.st.lock().unwrap();
+                    st.status_seen.insert(topic.id.clone(), plans[0].key());
+                    st.status_failed.remove(&topic.id);
+                }
+                let res = self.write_status(&topic, &plans).await;
+                let mut st = self.0.st.lock().unwrap();
+                let wrote = st.status_writing.remove(&topic.id);
+                if let Err(e) = res {
+                    tracing::warn!(topic = %topic.id, "writing the status: {e:#}");
+                    st.status_failed.insert(topic.id.clone());
+                }
+                drop(st);
+                if wrote {
+                    self.emit_statuses();
+                }
+            })
+            .await;
+    }
+
+    /// Has the first agent of `plans` that can write `topic`'s status,
+    /// unless its chats say the same as when it was last written.
+    async fn write_status(&self, topic: &Topic, plans: &[status::Plan]) -> anyhow::Result<()> {
+        let mut failed = None;
+        for plan in plans {
+            let mut texts = HashMap::new();
+            for t in plan.trees.iter().flatten() {
+                match self.read_view(t).await {
+                    Ok(m) => {
+                        texts.insert(t.id.clone(), m);
+                    }
+                    Err(e) => tracing::debug!(thread = %t.id, "reading for a status: {e:#}"),
+                }
+            }
+            let Some(q) = status::Question::new(topic, plan, &texts) else {
+                continue;
+            };
+            let same = {
+                let mut st = self.0.st.lock().unwrap();
+                let same = st.statuses.get(&topic.id).is_some_and(|s| s.1 == q.digest);
+                if !same {
+                    st.status_writing.insert(topic.id.clone());
+                }
+                same
+            };
+            if same {
+                return Ok(());
+            }
+            self.emit_statuses();
+            let reply = match self.agent(&plan.writer) {
+                Ok(a) => a.ask(status::INSTRUCTIONS, &q.prompt).await,
+                Err(e) => Err(e),
+            };
+            let reply = match reply {
+                Ok(r) => r,
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
+                }
+            };
+            let status = TopicStatus {
+                topic: topic.id.clone(),
+                lines: q.read(&reply),
+                by: plan.writer.clone(),
+                written_at: now_ms(),
+                day_end: q.day_end,
+                left_out: plan.left_out,
+            };
+            let store = self.0.store.lock().unwrap();
+            let mut st = self.0.st.lock().unwrap();
+            // Removed meanwhile?
+            if st.topics.iter().any(|t| t.id == topic.id) {
+                store.save_status(&status, &q.digest)?;
+                st.statuses.insert(topic.id.clone(), (status, q.digest));
+            }
+            return Ok(());
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn emit_statuses(&self) {
+        let (statuses, writing) = statuses_of(&self.0.st.lock().unwrap());
+        self.emit(ServerEvent::TopicStatuses { statuses, writing });
     }
 
     async fn file_side(&self, side: [&'static str; 2]) -> anyhow::Result<()> {

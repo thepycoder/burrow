@@ -1104,6 +1104,19 @@ fn fake_filing(prompt: &str) -> String {
     out
 }
 
+/// A topic's status (`burrowd::status`): its first session's last answer,
+/// and how many sessions were shown.
+fn fake_status(prompt: &str) -> String {
+    let n = prompt.lines().filter(|l| l.starts_with("<S")).count();
+    let last = prompt
+        .lines()
+        .take_while(|l| !l.starts_with("</S1>"))
+        .filter_map(|l| l.split_once("Agent] "))
+        .last()
+        .map_or("nothing", |l| l.1);
+    format!("DONE S1: {last}\n**NOW S{n}:** {n} shown\nLATER S1: no such kind")
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(log) = std::env::var_os("FAKE_CLAUDE_LOG")
@@ -1152,6 +1165,8 @@ fn main() {
         let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
         if input.starts_with("[Burrow: file these sessions]") {
             println!("{}", fake_filing(&input));
+        } else if input.starts_with("[Burrow: write a status]") {
+            println!("{}", fake_status(&input));
         } else {
             println!("{}", fake_title(&input));
         }

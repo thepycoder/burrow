@@ -98,6 +98,9 @@ pub fn page(s: &State, cx: &mut Cx<State>, c: El, dark: bool, narrow: bool) -> E
         cols[at] = (height + h + GAP, column.child(el));
     }
     let mut body = col().w_full().gap(GAP).padding(PAD);
+    if !searching {
+        body = body.children(glance(s, &groups, now, n, dark));
+    }
     if !panels.is_empty() {
         body = body.child(
             row()
@@ -152,6 +155,99 @@ fn columns(width: f32) -> usize {
 
 fn column_width(width: f32, n: usize) -> f32 {
     ((width + GAP) / n as f32 - GAP).floor()
+}
+
+/// The strip over the panels: the topics' lines of today, what is ongoing
+/// and what is next, side by side where there is room.
+fn glance(s: &State, groups: &[TopicGroup], now: i64, n: usize, dark: bool) -> Option<El> {
+    let t = th::theme(dark);
+    let parts = view::glance(&s.model, groups, now);
+    if parts.is_empty() {
+        return None;
+    }
+    let parts = parts.into_iter().map(|(title, lines)| {
+        let lines = lines.into_iter().enumerate().map(|(i, (topic, line))| {
+            let body = row()
+                .key(format!("glance-{title}-{i}"))
+                .w_full()
+                .gap(8.0)
+                .child(text(topic.to_string()).font(ty::SMALL).color(t.text3))
+                .child(
+                    text(line.text.clone())
+                        .font(ty::SMALL)
+                        .color(t.text)
+                        .truncate()
+                        .help_when_truncated(line.text.clone())
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
+            press_row(body, &line.thread, &t)
+        });
+        col()
+            .grow(1.0)
+            .w(0.0)
+            .min_w(0.0)
+            .child(
+                text(title.to_uppercase())
+                    .font(ty::SECTION)
+                    .color(t.text3)
+                    .padding(5.0)
+                    .px(8.0),
+            )
+            .children(lines)
+    });
+    let strip = if n > 1 { row().gap(GAP) } else { col() };
+    Some(strip.key("glance").w_full().children(parts))
+}
+
+/// A topic's status: a few short lines, each opening the session it comes
+/// from. And about how high it is.
+fn status(s: &State, id: &str, now: i64, dark: bool) -> Option<(El, f32)> {
+    let t = th::theme(dark);
+    let st = s.model.status(id).filter(|st| !st.lines.is_empty())?;
+    let mut height = 8.0;
+    let mut list = col().key(format!("status-{id}")).w_full();
+    for line in &st.lines {
+        // About where it wraps in the narrowest panel.
+        height += if line.text.chars().count() > 42 {
+            38.0
+        } else {
+            24.0
+        };
+        let body = row()
+            .key(format!("status-{id}-{:?}", line.kind))
+            .w_full()
+            .gap(8.0)
+            .child(
+                text(view::status_label(st, line.kind, now))
+                    .font(ty::SMALL)
+                    .color(t.text3)
+                    .w(58.0),
+            )
+            .child(
+                text(line.text.clone())
+                    .font(ty::SMALL)
+                    .color(t.text)
+                    .wrap()
+                    .max_lines(2)
+                    .grow(1.0)
+                    .w(0.0)
+                    .min_w(0.0),
+            );
+        list = list.child(press_row(body, &line.thread, &t));
+    }
+    if st.left_out > 0 {
+        height += 20.0;
+        let n = st.left_out;
+        let s = if n == 1 { "" } else { "s" };
+        list = list.child(
+            text(format!("Without {n} Copilot or Codex session{s}"))
+                .font(ty::SMALL)
+                .color(t.text3)
+                .px(8.0),
+        );
+    }
+    Some((list, height))
 }
 
 fn is_topic(g: &TopicGroup) -> bool {
@@ -211,6 +307,11 @@ fn panel(
                 .color(t.text3),
         )
         .child(el().grow(1.0));
+    if let TopicKind::Topic(id) = &g.kind
+        && s.model.status_writing.contains(id)
+    {
+        head = head.child(text("updating…").font(ty::SMALL).color(t.text3));
+    }
     if !searching && (g.quiet || g.kind == TopicKind::Imported) {
         let key = g.kind.key().to_string();
         head = head.child(
@@ -247,6 +348,16 @@ fn panel(
     }
     let mut height = 64.0;
     let mut list = col().w_full().gap(2.0);
+    if let TopicKind::Topic(id) = &g.kind
+        && !searching
+        && let Some((lines, h)) = status(s, id, now, dark)
+    {
+        height += h + 13.0;
+        list = list
+            .child(lines.pb(4.0))
+            .child(el().w_full().h(1.0).fill(t.card_border))
+            .child(el().h(4.0));
+    }
     if g.trees.is_empty() {
         height += 28.0;
         list = list.child(

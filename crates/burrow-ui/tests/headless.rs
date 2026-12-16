@@ -950,6 +950,54 @@ fn the_overview_shows_the_topics_and_opens_sessions() {
     assert_eq!(rt.state.composer.text, "half a thought");
 }
 
+/// Each status line opens its session; the daemon hears when the overview
+/// opens and closes, so it writes them only then.
+#[test]
+fn the_overview_shows_statuses_while_it_is_open() {
+    let mut rt = topic_runtime((1600.0, 1400.0));
+    rt.poll = burrow_ui::spec().poll;
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::TOPIC_STATUS.into())
+    });
+    let watched = |rt: &Runtime<State>| -> Vec<bool> {
+        sent(rt)
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::WatchStatuses { on } => Some(*on),
+                _ => None,
+            })
+            .collect()
+    };
+    rt.update(|s, _| s.show_overview());
+    settle(&mut rt);
+    assert_eq!(watched(&rt), [true]);
+    for key in ["glance", "status-storage", "status-voice-Next"] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.find("status-empty").is_none());
+    // A search is about sessions: the lines make room.
+    rt.update(|s, _| s.overview_filter = rune::TextEdit::new("voice"));
+    settle(&mut rt);
+    assert!(rt.find("glance").is_none() && rt.find("status-voice").is_none());
+    rt.update(|s, _| s.overview_filter.clear());
+    settle(&mut rt);
+    click(&mut rt, "status-voice-Next");
+    settle(&mut rt);
+    assert_eq!(rt.state.nav.focus.as_deref(), Some("v1"));
+    assert_eq!(watched(&rt), [true, false]);
+    // A new connection knows nothing yet.
+    rt.update(|s, _| s.show_overview());
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.disconnected();
+        s.model.connected = true;
+    });
+    settle(&mut rt);
+    assert_eq!(watched(&rt), [true, false, true, true]);
+}
+
 #[test]
 fn the_overview_search_filters_topics_and_sessions() {
     let mut rt = topic_runtime((1600.0, 1000.0));
@@ -2531,6 +2579,7 @@ fn snapshot(rt: &Runtime<State>) -> burrow_protocol::ServerEvent {
         settings: rt.state.model.settings.clone(),
         features: rt.state.model.features.clone(),
         topics: Vec::new(),
+        statuses: Vec::new(),
     }
 }
 
@@ -3158,6 +3207,7 @@ fn an_empty_snapshot_empties_the_search_results() {
         settings: rt.state.model.settings.clone(),
         features: vec![],
         topics: Vec::new(),
+        statuses: Vec::new(),
     };
     server(&mut rt, empty);
     assert!(

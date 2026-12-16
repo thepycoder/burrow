@@ -547,6 +547,7 @@ mod tests {
             settings: vec![],
             features: vec![],
             topics: Vec::new(),
+            statuses: Vec::new(),
         };
         assert!(replaced_by_fresh(&snapshot, &[]));
         let ack = ServerEvent::Ack {

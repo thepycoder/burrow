@@ -36,7 +36,7 @@ use burrow_client::selection::{self, Selection};
 use burrow_client::{Cue, Model, Requests, Transcript, view::Item};
 use burrow_protocol::{
     ClientMsg, ErrorCode, MessageKind, QueuedMessage, ServerEvent, ServerMsg, ThreadId,
-    ThreadState, TopicId, settings,
+    ThreadState, TopicId, features, settings,
 };
 use rune::{AppSpec, Cx, El, Live, TextEdit, Tx};
 
@@ -213,6 +213,9 @@ pub struct State {
     pub toggled_topics: HashSet<String>,
     /// Topic groups showing all their trees, not just the latest.
     pub all_topics: HashSet<String>,
+    /// The daemon was told that the overview shows
+    /// ([`ClientMsg::WatchStatuses`]), on this connection.
+    pub watching: bool,
     /// The left bar's Quiet section is open.
     pub quiet_open: bool,
     /// The left bar's Archived section is open.
@@ -436,6 +439,7 @@ impl Default for State {
             overview_filter: TextEdit::new(""),
             toggled_topics: HashSet::new(),
             all_topics: HashSet::new(),
+            watching: false,
             quiet_open: false,
             archived_open: false,
             thread_menu: None,
@@ -507,6 +511,7 @@ impl State {
     /// The connection to burrowd dropped (it reconnects by itself).
     pub fn disconnected(&mut self) {
         self.model.disconnected();
+        self.watching = false;
         // Taken, or given back by `answers_lost`: the transcripts opened on
         // the next connection show them.
         self.sending.clear();
@@ -1380,6 +1385,25 @@ impl State {
         self.drawer = false;
     }
 
+    /// Whether the overview is on screen.
+    pub fn overview_shows(&self) -> bool {
+        self.focused().is_none()
+            && self.new_root.is_none()
+            && self.opening.is_none()
+            && self.model.connected
+            && self.model.threads().next().is_some()
+    }
+
+    /// Tells the daemon when the overview opens and closes: it writes the
+    /// topics' statuses only while one shows.
+    fn watch_statuses(&mut self) {
+        let on = self.overview_shows();
+        if on != self.watching && self.model.has_feature(features::TOPIC_STATUS) {
+            self.watching = on;
+            self.send(ClientMsg::WatchStatuses { on });
+        }
+    }
+
     /// Leaves the thread on screen for the overview, which shows whenever
     /// nothing else does.
     pub fn show_overview(&mut self) {
@@ -1662,6 +1686,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.tick_dictation(now, tx);
     #[cfg(target_arch = "wasm32")]
     let mut changed = false;
+    s.watch_statuses();
     // Equations that finished rendering draw their messages again.
     changed |= s.math.changed();
     if let Some((_, at)) = &s.flash {

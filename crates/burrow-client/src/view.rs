@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use burrow_protocol::palette::{self, ERROR_DARK, ERROR_LIGHT, PENDING_DARK, PENDING_LIGHT};
-use burrow_protocol::{Anchor, Thread, ThreadId, ThreadState, Topic, TopicId};
+use burrow_protocol::{
+    Anchor, StatusKind, StatusLine, Thread, ThreadId, ThreadState, Topic, TopicId, TopicStatus,
+};
 
 use crate::Model;
 
@@ -1090,7 +1092,7 @@ pub fn topics(model: &Model, now: i64) -> Vec<TopicGroup<'_>> {
     let mut out: Vec<TopicGroup> = model
         .topics
         .iter()
-        .map(|t| TopicGroup::new(TopicKind::Topic(t.id.clone()), &t.name, t.created_at))
+        .map(|t| TopicGroup::new(TopicKind::Topic(t.id.clone()), &t.name, 0))
         .collect();
     let at: HashMap<&str, usize> = model
         .topics
@@ -1118,7 +1120,11 @@ pub fn topics(model: &Model, now: i64) -> Vec<TopicGroup<'_>> {
             None => loose.push(tree),
         }
     }
-    for g in &mut out {
+    // Being made isn't activity: filing makes topics for old sessions.
+    for (g, t) in out.iter_mut().zip(&model.topics) {
+        if g.trees.is_empty() {
+            g.latest = t.created_at;
+        }
         g.quiet = now - g.latest > QUIET_MS && !g.trees.iter().any(TreeNode::wants_attention);
     }
     out.sort_by_key(|g| (g.quiet, std::cmp::Reverse(g.latest)));
@@ -1174,6 +1180,66 @@ pub fn search_topics<'a>(groups: Vec<TopicGroup<'a>>, query: &str) -> Vec<TopicG
             (named || !g.trees.is_empty()).then_some(g)
         })
         .collect()
+}
+
+/// What a line of `status` is about. "Done" is about the last active day,
+/// so it names that day.
+pub fn status_label(status: &TopicStatus, kind: StatusKind, now: i64) -> String {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    match kind {
+        StatusKind::Done => match (now - status.day_end).div_euclid(DAY) + 1 {
+            ..=0 => "Today".into(),
+            1 => "Yesterday".into(),
+            n => format!("{n}d ago"),
+        },
+        StatusKind::Now => "Now".into(),
+        StatusKind::Ongoing => "Ongoing".into(),
+        StatusKind::Next => "Next".into(),
+    }
+}
+
+/// Lines in each part of [`glance`].
+const GLANCE_LINES: usize = 5;
+
+/// The topics' own lines put together, for the top of the overview: what
+/// was done today, what is ongoing and what comes next, each with the
+/// topic's name. `groups` gives the topics and their order. Empty until two
+/// topics have something to say: one says it in its panel.
+pub fn glance<'a>(
+    model: &'a Model,
+    groups: &[TopicGroup],
+    now: i64,
+) -> Vec<(&'static str, Vec<(&'a str, &'a StatusLine)>)> {
+    let known: Vec<(&Topic, &TopicStatus)> = groups
+        .iter()
+        .filter(|g| !g.quiet)
+        .filter_map(|g| match &g.kind {
+            TopicKind::Topic(id) => Some((model.topic(id)?, model.status(id)?)),
+            _ => None,
+        })
+        .filter(|(_, s)| !s.lines.is_empty())
+        .collect();
+    if known.len() < 2 {
+        return Vec::new();
+    }
+    [
+        ("Done today", StatusKind::Done),
+        ("Ongoing", StatusKind::Ongoing),
+        ("Next", StatusKind::Next),
+    ]
+    .into_iter()
+    .map(|(title, kind)| {
+        let lines = known
+            .iter()
+            .filter(|(_, s)| kind != StatusKind::Done || now < s.day_end)
+            .filter_map(|(t, s)| {
+                let line = s.lines.iter().find(|l| l.kind == kind)?;
+                Some((t.name.as_str(), line))
+            });
+        (title, lines.take(GLANCE_LINES).collect::<Vec<_>>())
+    })
+    .filter(|(_, lines)| !lines.is_empty())
+    .collect()
 }
 
 fn query_words(query: &str) -> Vec<String> {
@@ -2094,6 +2160,89 @@ mod tests {
         t.tree_id = id.into();
         t.updated_at = at;
         t
+    }
+
+    #[test]
+    fn statuses_come_together_at_the_top() {
+        const HOUR: i64 = 60 * 60 * 1000;
+        let now = 100 * 24 * HOUR;
+        let mut m = Model::new();
+        let topic = |id: &str, created_at| Topic {
+            id: id.into(),
+            name: id.to_uppercase(),
+            created_at,
+            named_by: None,
+        };
+        // "old" was made last, for a session from before.
+        m.apply_event(&ServerEvent::Topics {
+            topics: vec![
+                topic("new", 0),
+                topic("old", now),
+                topic("empty", now - HOUR),
+            ],
+        });
+        for (id, at) in [("new", now - 5), ("old", now - 50 * HOUR)] {
+            let mut t = root(id, at);
+            t.topic = Some(id.into());
+            m.apply_event(&ServerEvent::ThreadUpdated { thread: t });
+        }
+        let order =
+            |m: &Model| -> Vec<String> { topics(m, now).iter().map(|g| g.name.clone()).collect() };
+        assert_eq!(order(&m), ["NEW", "EMPTY", "OLD"]);
+
+        let status = |topic: &str, day_end, kinds: &[StatusKind]| TopicStatus {
+            topic: topic.into(),
+            lines: kinds
+                .iter()
+                .map(|k| StatusLine {
+                    kind: *k,
+                    text: format!("{topic} {k:?}"),
+                    thread: topic.into(),
+                })
+                .collect(),
+            by: "claude".into(),
+            written_at: now,
+            day_end,
+            left_out: 0,
+        };
+        let new = status("new", now + HOUR, &[StatusKind::Done, StatusKind::Next]);
+        let old = status(
+            "old",
+            now - 49 * HOUR,
+            &[StatusKind::Done, StatusKind::Next],
+        );
+        let label = |s: &TopicStatus, k| status_label(s, k, now);
+        assert_eq!(label(&new, StatusKind::Done), "Today");
+        assert_eq!(label(&old, StatusKind::Done), "3d ago");
+        assert_eq!(
+            label(&status("x", now, &[]), StatusKind::Done),
+            "Yesterday",
+            "the day just ended"
+        );
+        assert_eq!(label(&old, StatusKind::Next), "Next");
+
+        let show = |m: &Model| -> Vec<(String, Vec<String>)> {
+            glance(m, &topics(m, now), now)
+                .into_iter()
+                .map(|(t, l)| (t.into(), l.iter().map(|l| l.1.text.clone()).collect()))
+                .collect()
+        };
+        let send = |m: &mut Model, statuses| {
+            m.apply_event(&ServerEvent::TopicStatuses {
+                statuses,
+                writing: vec![],
+            })
+        };
+        send(&mut m, vec![new.clone()]);
+        assert_eq!(show(&m), [], "one topic says it itself");
+        send(&mut m, vec![old, new]);
+        assert_eq!(
+            show(&m),
+            [
+                ("Done today".into(), vec!["new Done".to_string()]),
+                ("Next".into(), vec!["new Next".into(), "old Next".into()]),
+            ]
+        );
     }
 
     #[test]

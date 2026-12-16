@@ -14,6 +14,7 @@ pub mod images;
 pub mod mcp;
 pub mod remote;
 pub mod server;
+pub mod status;
 pub mod store;
 pub mod uploads;
 pub mod web;

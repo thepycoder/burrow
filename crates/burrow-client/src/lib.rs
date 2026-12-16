@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use burrow_protocol::{
     BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode, ImportableProject, Message,
-    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, Topic, settings,
+    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, Topic, TopicId, TopicStatus, settings,
 };
 
 /// Uuid prefix of a prompt shown before its record arrives
@@ -277,6 +277,10 @@ pub struct Model {
     pub settings: Vec<(String, String)>,
     /// Oldest first.
     pub topics: Vec<Topic>,
+    /// The topics' statuses, as far as they have one.
+    pub statuses: Vec<TopicStatus>,
+    /// Topics whose status is being written.
+    pub status_writing: Vec<TopicId>,
     pub transcripts: HashMap<ThreadId, Transcript>,
     /// Bring-back chips waiting in a parent's composer.
     pub chips: HashMap<ThreadId, Vec<BringBackChip>>,
@@ -304,6 +308,10 @@ impl Model {
 
     pub fn topic(&self, id: &str) -> Option<&Topic> {
         self.topics.iter().find(|t| t.id == id)
+    }
+
+    pub fn status(&self, topic: &str) -> Option<&TopicStatus> {
+        self.statuses.iter().find(|s| s.topic == topic)
     }
 
     /// Every thread of every tree, in no particular order.
@@ -429,9 +437,12 @@ impl Model {
                 settings,
                 features,
                 topics,
+                statuses,
                 ..
             } => {
                 self.topics = topics.clone();
+                self.statuses = statuses.clone();
+                self.status_writing.clear();
                 self.protocol = *protocol;
                 self.features = features.clone();
                 self.connected = true;
@@ -459,6 +470,10 @@ impl Model {
                 self.topics = topics.clone();
                 // What is drawn from the threads is grouped by them.
                 self.threads_rev = next_rev();
+            }
+            ServerEvent::TopicStatuses { statuses, writing } => {
+                self.statuses = statuses.clone();
+                self.status_writing = writing.clone();
             }
             ServerEvent::ThreadUpdated { thread } => {
                 let prev = self.put_thread(thread.clone());
@@ -1134,6 +1149,7 @@ mod tests {
             settings: vec![],
             features: vec![],
             topics: Vec::new(),
+            statuses: Vec::new(),
         });
         assert_eq!(kids(&m, "r"), ["a", "b"]);
         let rev = m.threads_rev();
@@ -1157,6 +1173,7 @@ mod tests {
             settings: vec![],
             features: vec![],
             topics: Vec::new(),
+            statuses: Vec::new(),
         });
         assert_eq!(kids(&m, "r"), ["c"]);
         assert!(kids(&m, "s").is_empty());
@@ -1171,6 +1188,7 @@ mod tests {
             settings: vec![],
             features: vec![],
             topics: Vec::new(),
+            statuses: Vec::new(),
         });
         assert_eq!(m.threads().count(), 0);
         assert_ne!(m.threads_rev(), rev);

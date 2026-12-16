@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use burrow_protocol::{
     ClientEnvelope, ClientMsg, ErrorCode, Message, MessageKind, Role, ServerEvent, ServerMsg,
-    Thread, ThreadState, TitleSource,
+    StatusKind, Thread, ThreadState, TitleSource,
 };
 use burrowd::{Daemon, DaemonConfig};
 use futures::{SinkExt, StreamExt};
@@ -529,6 +529,143 @@ async fn sessions_are_filed_into_topics() {
     let t = h.daemon.thread(&third).unwrap();
     assert_eq!((t.topic, t.topic_set), (None, true));
     assert_eq!(topics(&h).len(), 1);
+}
+
+/// Statuses are written while a client shows them, and only for topics
+/// where something was said since.
+#[tokio::test]
+async fn topics_get_a_status_while_watched() {
+    let mut h = Harness::with_config(|_| {}).await;
+    let mut c = h.client().await;
+    let statuses = |h: &Harness| match h.daemon.snapshot() {
+        ServerEvent::Snapshot { statuses, .. } => statuses,
+        _ => unreachable!(),
+    };
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{what}");
+    }
+    let pause = || tokio::time::sleep(Duration::from_millis(400));
+
+    let id = new_root(&mut c, &h, "Soil [[reply:Use compost.]]", "default").await;
+    c.wait_turn(&id).await;
+    c.request(ClientMsg::CreateTopic {
+        name: "Garden".into(),
+        threads: vec![id.clone()],
+    })
+    .await;
+    c.request(ClientMsg::CreateTopic {
+        name: "Empty".into(),
+        threads: vec![],
+    })
+    .await;
+    pause().await;
+    assert_eq!(statuses(&h), [], "nobody looks");
+
+    c.request(ClientMsg::WatchStatuses { on: true }).await;
+    until("a status", || !statuses(&h).is_empty()).await;
+    let all = statuses(&h);
+    assert_eq!(all.len(), 1);
+    let first = all[0].clone();
+    let lines: Vec<_> = first
+        .lines
+        .iter()
+        .map(|l| (l.kind, l.text.as_str(), &l.thread))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (StatusKind::Done, "Use compost.", &id),
+            (StatusKind::Now, "1 shown", &id)
+        ]
+    );
+    assert_eq!((first.by.as_str(), first.left_out), ("claude", 0));
+    assert!(first.day_end > first.written_at);
+
+    // Reading a session says nothing new; looking again writes nothing.
+    c.request(ClientMsg::MarkRead { thread: id.clone() }).await;
+    for on in [false, true] {
+        c.request(ClientMsg::WatchStatuses { on }).await;
+    }
+    pause().await;
+    assert_eq!(statuses(&h), [first.clone()]);
+    // A turn that ends does, while someone looks.
+    let more = |text: &str| ClientMsg::SendMessage {
+        attachments: Vec::new(),
+        thread: id.clone(),
+        text: text.into(),
+    };
+    c.request(more("Then [[reply:Add sand.]]")).await;
+    c.wait_turn(&id).await;
+    until("a new status", || {
+        statuses(&h)[0].lines[0].text == "Add sand."
+    })
+    .await;
+    // A client that left doesn't look any more.
+    drop(c);
+    pause().await;
+    let mut c = h.client().await;
+    c.request(more("And [[reply:Add water.]]")).await;
+    c.wait_turn(&id).await;
+    pause().await;
+    assert_eq!(statuses(&h)[0].lines[0].text, "Add sand.");
+
+    // Kept, and gone with its topic.
+    h.restart().await;
+    let mut c = h.client().await;
+    let kept = statuses(&h);
+    assert_eq!(kept[0].lines[0].text, "Add sand.");
+    c.request(ClientMsg::DeleteTopic {
+        topic: kept[0].topic.clone(),
+    })
+    .await;
+    assert_eq!(statuses(&h), []);
+    h.restart().await;
+    assert_eq!(statuses(&h), []);
+}
+
+/// An agent that can't write one leaves the old; looking again tries again.
+#[tokio::test]
+async fn a_failed_status_is_tried_again() {
+    let h = Harness::with_config(|cfg| {
+        cfg.claude
+            .extra_env
+            .push(("FAKE_CLAUDE_TITLE_FAIL".into(), "1".into()))
+    })
+    .await;
+    let mut c = h.client().await;
+    let id = new_root(&mut c, &h, "Soil", "default").await;
+    c.wait_turn(&id).await;
+    c.request(ClientMsg::CreateTopic {
+        name: "Garden".into(),
+        threads: vec![id],
+    })
+    .await;
+    c.request(ClientMsg::WatchStatuses { on: true }).await;
+    let mut writing = Vec::new();
+    while writing.len() < 2 {
+        if let ServerEvent::TopicStatuses {
+            statuses,
+            writing: w,
+        } = c.recv().await
+        {
+            assert_eq!(statuses, []);
+            writing.push(w.len());
+        }
+    }
+    assert_eq!(writing, [1, 0], "not left as being written");
+    c.request(ClientMsg::WatchStatuses { on: true }).await;
+    loop {
+        if let ServerEvent::TopicStatuses { writing, .. } = c.recv().await {
+            assert_eq!(writing.len(), 1);
+            break;
+        }
+    }
 }
 
 /// The sessions there already are filed once, at the first start that can.
