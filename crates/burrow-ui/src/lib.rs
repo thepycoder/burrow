@@ -206,6 +206,8 @@ pub struct State {
     pub edit_text: TextEdit,
     /// Left bar search over sessions.
     pub tree_filter: TextEdit,
+    /// The overview's search over topics and sessions.
+    pub overview_filter: TextEdit,
     /// Topic groups (by [`burrow_client::view::TopicKind::key`]) folded
     /// where they start open, or opened where they start folded.
     pub toggled_topics: HashSet<String>,
@@ -431,6 +433,7 @@ impl Default for State {
             editing: None,
             edit_text: TextEdit::new(""),
             tree_filter: TextEdit::new(""),
+            overview_filter: TextEdit::new(""),
             toggled_topics: HashSet::new(),
             all_topics: HashSet::new(),
             quiet_open: false,
@@ -1617,16 +1620,17 @@ fn new_root_key(topic: Option<&str>, cwd: &str) -> String {
     format!("new:{}:{cwd}", topic.unwrap_or_default())
 }
 
-/// Opens the overview (Ctrl+Shift+O).
+/// Opens the overview, its search ready to type in (Ctrl+Shift+O).
 const OVERVIEW: rune::Chord = rune::Chord::new(rune::ChordKey::Char('o'))
     .with(rune::ChordMod::Primary)
     .with(rune::ChordMod::Shift);
 
 /// [`OVERVIEW`], for the window's `on_key` and the root's key preview.
-pub(crate) fn overview_key(s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+pub(crate) fn overview_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     let hit = OVERVIEW.matches(ev);
     if hit {
         s.show_overview();
+        tx.focus(ui::overview::SEARCH, false);
     }
     hit
 }

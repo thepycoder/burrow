@@ -5,7 +5,7 @@
 use super::theme::{self as th, ty};
 use burrow_client::view::{self, TopicGroup, TopicKind, TreeNode};
 use burrow_protocol::{ThreadState, backends};
-use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use super::{
     MARKER, dot, header_bar, icons, left, marker, menu, menu_button, overlays, state_color,
@@ -16,6 +16,7 @@ use crate::{State, TopicForm};
 const PANEL_W: f32 = 360.0;
 const GAP: f32 = 14.0;
 const PAD: f32 = 20.0;
+const PANEL_PAD: f32 = 12.0;
 
 /// Branches listed under a session before "+3 more".
 const BRANCHES: usize = 4;
@@ -23,13 +24,25 @@ const BRANCHES: usize = 4;
 pub fn page(s: &State, cx: &mut Cx<State>, c: El, dark: bool, narrow: bool) -> El {
     let t = th::theme(dark);
     let now = overlays::now_ms();
-    let mut groups = view::topics(&s.model, now);
+    let query = s.overview_filter.text.trim().to_string();
+    let searching = !query.is_empty();
+    let mut groups = view::search_topics(view::topics(&s.model, now), &query);
     // What waits on the user leads; the rest keep their order (recent
     // first, loose and imported sessions last).
     groups.sort_by_key(|g| (!g.any_needs_input, g.unread == 0 || !is_topic(g)));
+    // Sessions without a topic go under the panels, across the page.
+    let loose = groups.iter().position(|g| g.kind == TopicKind::Loose);
+    let loose = loose.map(|i| groups.remove(i));
     let (small, panels): (Vec<_>, Vec<_>) = groups
         .iter()
-        .partition(|g| (g.quiet || g.kind == TopicKind::Imported) && !opened(s, g));
+        .partition(|g| !searching && (g.quiet || g.kind == TopicKind::Imported) && !opened(s, g));
+    // Enter opens what's listed first.
+    let first = panels
+        .iter()
+        .copied()
+        .chain(loose.as_ref())
+        .find_map(|g| g.trees.first())
+        .map(|n| n.thread.id.clone());
 
     let header = header_bar(dark)
         .child(menu_button(narrow, s.left_open, dark))
@@ -43,29 +56,68 @@ pub fn page(s: &State, cx: &mut Cx<State>, c: El, dark: bool, narrow: bool) -> E
             th::primary("New session", Some(&icons::PLUS), "overview-new", &t)
                 .on_press_tx(|s: &mut State, tx: &mut Tx| s.begin_new_session(None, tx)),
         );
+    let search = row()
+        .w_full()
+        .gap(10.0)
+        .padding(10.0)
+        .px(14.0)
+        .radius(12.0)
+        .center_y()
+        .fill(t.raised)
+        .child(icon(&icons::SEARCH, 18.0).color(t.text3))
+        .child(
+            text_input(&s.overview_filter, ty::INPUT)
+                .key(SEARCH)
+                .label("Search topics and sessions")
+                .placeholder("Search topics and sessions", t.text3)
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(|s: &mut State| &mut s.overview_filter)
+                .on_escape(|s: &mut State, _tx: &mut Tx| s.overview_filter.clear())
+                .on_submit(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(id) = &first {
+                        s.open(id, tx);
+                    }
+                }),
+        );
 
     let width = cx.layout_with("center", |r| r[2]).unwrap_or(900.0) - 2.0 * PAD;
-    let n = (((width + GAP) / (PANEL_W + GAP)) as usize).clamp(1, 4);
+    let n = columns(width);
     // Each panel goes under the shortest column so far, so they read in
     // order from the top left and no column trails far below.
-    let column = ((width + GAP) / n as f32 - GAP).floor();
+    let column = column_width(width, n);
     let mut cols: Vec<(f32, El)> = (0..n)
         .map(|_| (0.0, col().w(column).min_w(0.0).gap(GAP)))
         .collect();
-    for g in panels {
-        let (el, h) = panel(s, g, now, dark);
+    for g in &panels {
+        let (el, h) = panel(s, g, now, searching, (1, column), dark);
         let at = (0..n)
             .min_by(|a, b| cols[*a].0.total_cmp(&cols[*b].0))
             .unwrap_or(0);
         let (height, column) = std::mem::replace(&mut cols[at], (0.0, rune::el()));
         cols[at] = (height + h + GAP, column.child(el));
     }
-    let mut body = col().w_full().gap(GAP).padding(PAD).child(
-        row()
-            .w_full()
-            .gap(GAP)
-            .children(cols.into_iter().map(|c| c.1)),
-    );
+    let mut body = col().w_full().gap(GAP).padding(PAD);
+    if !panels.is_empty() {
+        body = body.child(
+            row()
+                .w_full()
+                .gap(GAP)
+                .children(cols.into_iter().map(|c| c.1)),
+        );
+    }
+    if let Some(g) = &loose {
+        // Its sessions in as many columns as the panels above.
+        body = body.child(panel(s, g, now, searching, (n, width), dark).0);
+    }
+    if searching && panels.is_empty() && loose.is_none() {
+        body = body.child(
+            text("No topic or session matches.")
+                .font(ty::UI)
+                .color(t.text_secondary)
+                .padding(4.0),
+        );
+    }
     if !small.is_empty() {
         body = body
             .child(text("QUIET").font(ty::SECTION).color(t.text3).padding(4.0))
@@ -77,15 +129,29 @@ pub fn page(s: &State, cx: &mut Cx<State>, c: El, dark: bool, narrow: bool) -> E
                     .children(small.into_iter().map(|g| quiet_pill(g, &t))),
             );
     }
-    c.child(header).child(
-        col()
-            .key("overview")
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .scroll(ScrollSpec::default())
-            .child(body),
-    )
+    c.child(header)
+        .child(col().w_full().padding(PAD).pb(0.0).child(search))
+        .child(
+            col()
+                .key("overview")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .child(body),
+        )
+}
+
+/// The overview's search field.
+pub const SEARCH: &str = "overview-search";
+
+/// Columns of panels in `width`.
+fn columns(width: f32) -> usize {
+    (((width + GAP) / (PANEL_W + GAP)) as usize).clamp(1, 4)
+}
+
+fn column_width(width: f32, n: usize) -> f32 {
+    ((width + GAP) / n as f32 - GAP).floor()
 }
 
 fn is_topic(g: &TopicGroup) -> bool {
@@ -110,10 +176,19 @@ fn quiet_pill(g: &TopicGroup, t: &th::Theme) -> El {
     }
 }
 
-/// A topic's panel and about how high it is.
-fn panel(s: &State, g: &TopicGroup, now: i64, dark: bool) -> (El, f32) {
+/// A topic's panel and about how high it is. `cols`: its sessions in that
+/// many columns, across the panel's `width`.
+fn panel(
+    s: &State,
+    g: &TopicGroup,
+    now: i64,
+    searching: bool,
+    (n, width): (usize, f32),
+    dark: bool,
+) -> (El, f32) {
     let t = th::theme(dark);
-    let all = s.all_topics.contains(g.kind.key());
+    // A search lists every match.
+    let all = searching || s.all_topics.contains(g.kind.key());
     let mut head = row()
         .w_full()
         .gap(8.0)
@@ -136,7 +211,7 @@ fn panel(s: &State, g: &TopicGroup, now: i64, dark: bool) -> (El, f32) {
                 .color(t.text3),
         )
         .child(el().grow(1.0));
-    if g.quiet || g.kind == TopicKind::Imported {
+    if !searching && (g.quiet || g.kind == TopicKind::Imported) {
         let key = g.kind.key().to_string();
         head = head.child(
             th::icon_button(&icons::CHEVRON_DOWN, "Fold", format!("fold-{key}"), &t).on_press(
@@ -182,12 +257,35 @@ fn panel(s: &State, g: &TopicGroup, now: i64, dark: bool) -> (El, f32) {
                 .padding(6.0),
         );
     }
-    for tree in g.shown(all).take(left::ALL_TREES) {
+    // Shortest column first, as with the panels.
+    let mut cols: Vec<(f32, El)> = (0..n)
+        .map(|_| {
+            let c = col().min_w(0.0).gap(2.0);
+            let c = if n == 1 {
+                c.w_full()
+            } else {
+                c.w(column_width(width - 2.0 * PANEL_PAD, n))
+            };
+            (0.0, c)
+        })
+        .collect();
+    let first = view::TOPIC_TREES * n;
+    for tree in g.shown_first(all, first).take(left::ALL_TREES) {
         let (el, h) = session(tree, now, dark);
-        height += h;
-        list = list.child(el);
+        let at = (0..n)
+            .min_by(|a, b| cols[*a].0.total_cmp(&cols[*b].0))
+            .unwrap_or(0);
+        let (height, column) = std::mem::replace(&mut cols[at], (0.0, rune::el()));
+        cols[at] = (height + h, column.child(el));
     }
-    if let Some(more) = left::more_link(s, g, dark) {
+    height += cols.iter().map(|c| c.0).fold(0.0, f32::max);
+    list = list.child(
+        row()
+            .w_full()
+            .gap(GAP)
+            .children(cols.into_iter().map(|c| c.1)),
+    );
+    if let Some(more) = left::more_link(s, g, first, dark).filter(|_| !searching) {
         height += 28.0;
         list = list.child(more.px(8.0));
     }
@@ -195,7 +293,7 @@ fn panel(s: &State, g: &TopicGroup, now: i64, dark: bool) -> (El, f32) {
         .key(format!("panel-{}", g.kind.key()))
         .w_full()
         .gap(6.0)
-        .padding(12.0)
+        .padding(PANEL_PAD)
         .radius(14.0)
         .fill(t.card)
         .border(1.0, t.card_border)

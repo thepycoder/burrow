@@ -951,6 +951,65 @@ fn the_overview_shows_the_topics_and_opens_sessions() {
 }
 
 #[test]
+fn the_overview_search_filters_topics_and_sessions() {
+    let mut rt = topic_runtime((1600.0, 1000.0));
+    let key = |rt: &mut Runtime<State>, key: rune::Key, mods: rune::Mods| {
+        rt.key(rune::KeyEvent { key, mods });
+        settle(rt);
+    };
+    let ctrl_shift = rune::Mods {
+        ctrl: true,
+        shift: true,
+        ..Default::default()
+    };
+    // The shortcut puts the cursor in the search, even from a thread.
+    rt.update(|s, tx| s.open("root", tx));
+    settle(&mut rt);
+    click(&mut rt, "composer-input");
+    key(&mut rt, rune::Key::Text("o".into()), ctrl_shift);
+    assert!(rt.find("overview").is_some());
+    for c in "wake".chars() {
+        key(
+            &mut rt,
+            rune::Key::Text(c.to_string()),
+            rune::Mods::default(),
+        );
+    }
+    assert_eq!(rt.state.overview_filter.text, "wake");
+    // Only the matching sessions, in the topics that hold them.
+    assert!(rt.find("session-v2").is_some());
+    for gone in ["session-v1", "panel-storage", "panel-loose", "panel-garden"] {
+        assert!(rt.find(gone).is_none(), "{gone}");
+    }
+    // A topic's name finds all of it; the last answer line counts too.
+    rt.update(|s, _| s.overview_filter = rune::TextEdit::new("voice"));
+    settle(&mut rt);
+    for k in ["session-v1", "session-v2", "session-v3", "session-v4"] {
+        assert!(rt.find(k).is_some(), "{k}");
+    }
+    rt.update(|s, _| s.overview_filter = rune::TextEdit::new("braided"));
+    settle(&mut rt);
+    assert!(rt.find("session-l1").is_some() && rt.find("panel-voice").is_none());
+    // Quiet topics are searched as well, as panels.
+    rt.update(|s, _| s.overview_filter = rune::TextEdit::new("receipts"));
+    settle(&mut rt);
+    assert!(rt.find("panel-taxes").is_some() && rt.find("quiet-taxes").is_none());
+    rt.update(|s, _| s.overview_filter = rune::TextEdit::new("no such thing"));
+    settle(&mut rt);
+    assert!(rt.find("panel-voice").is_none() && rt.find("panel-loose").is_none());
+    // Escape clears it; Enter opens the first match.
+    click(&mut rt, "overview-search");
+    key(&mut rt, rune::Key::Escape, rune::Mods::default());
+    assert_eq!(rt.state.overview_filter.text, "");
+    assert!(rt.find("panel-voice").is_some());
+    rt.update(|s, _| s.overview_filter = rune::TextEdit::new("planting"));
+    settle(&mut rt);
+    click(&mut rt, "overview-search");
+    key(&mut rt, rune::Key::Enter, rune::Mods::default());
+    assert_eq!(rt.state.nav.focus.as_deref(), Some("g1"));
+}
+
+#[test]
 fn a_thread_moves_to_a_topic_from_its_menu() {
     let mut rt = topic_runtime((1280.0, 1400.0));
     let move_to = |rt: &mut Runtime<State>, item: &str| {

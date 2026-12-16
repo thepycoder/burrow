@@ -434,9 +434,10 @@ fn flip(set: &mut std::collections::HashSet<String>, key: &str) {
 }
 
 /// "Show all 12" / "Show fewer" under a group with more trees than it lists.
-pub(super) fn more_link(s: &State, g: &view::TopicGroup, dark: bool) -> Option<El> {
+/// `first`: how many it lists before "Show all".
+pub(super) fn more_link(s: &State, g: &view::TopicGroup, first: usize, dark: bool) -> Option<El> {
     let all = s.all_topics.contains(g.kind.key());
-    if g.shown(false).count() == g.trees.len() {
+    if g.shown_first(false, first).count() == g.trees.len() {
         return None;
     }
     let label = if all {
@@ -472,7 +473,7 @@ fn topic_block(
     for tree in g.shown(all).take(ALL_TREES) {
         block = block.child(tree_row(s, tree, 1, touch, dark));
     }
-    block.children(more_link(s, g, dark).map(|l| l.px(30.0)))
+    block.children(more_link(s, g, view::TOPIC_TREES, dark).map(|l| l.px(30.0)))
 }
 
 /// `touch`: nothing hovers, so "+" always shows.

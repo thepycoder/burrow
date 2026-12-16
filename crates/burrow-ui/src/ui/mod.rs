@@ -18,7 +18,7 @@ pub(crate) mod icons;
 mod left;
 mod menu;
 mod overlays;
-mod overview;
+pub(crate) mod overview;
 mod right;
 mod tasks;
 pub mod theme;

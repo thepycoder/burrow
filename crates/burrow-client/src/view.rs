@@ -1070,10 +1070,15 @@ impl<'a> TopicGroup<'a> {
     /// The trees to list: the latest few and all that want attention, or
     /// every one (`all`).
     pub fn shown(&self, all: bool) -> impl Iterator<Item = &TreeNode<'a>> {
+        self.shown_first(all, TOPIC_TREES)
+    }
+
+    /// [`Self::shown`] with the latest `first` instead of the usual few.
+    pub fn shown_first(&self, all: bool, first: usize) -> impl Iterator<Item = &TreeNode<'a>> {
         self.trees
             .iter()
             .enumerate()
-            .filter(move |(i, t)| all || *i < TOPIC_TREES || t.wants_attention())
+            .filter(move |(i, t)| all || *i < first || t.wants_attention())
             .map(|(_, t)| t)
     }
 }
@@ -1131,12 +1136,53 @@ pub fn topic_of<'a>(model: &'a Model, thread: &str) -> Option<&'a Topic> {
     model.topic(root.topic.as_deref()?)
 }
 
-/// Trees whose title, any branch's quote or question, or folder contains
-/// every word of `query` (case-insensitive), most recent first.
+/// Trees whose title, topic, folder, or any branch's quote, question or
+/// last answer line contains every word of `query` (case-insensitive),
+/// most recent first.
 pub fn search_trees<'a>(model: &'a Model, query: &str) -> Vec<TreeNode<'a>> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let words = query_words(query);
+    trees(model)
+        .into_iter()
+        .filter(|n| {
+            let topic = n.thread.topic.as_deref().and_then(|id| model.topic(id));
+            tree_matches(n, topic.map(|t| t.name.as_str()), &words)
+        })
+        .collect()
+}
+
+/// The groups with a tree that matches `query` the way [`search_trees`]
+/// does, each with only its matching trees. A topic whose name matches
+/// stays even when it holds nothing.
+pub fn search_topics<'a>(groups: Vec<TopicGroup<'a>>, query: &str) -> Vec<TopicGroup<'a>> {
+    let words = query_words(query);
     if words.is_empty() {
-        return trees(model);
+        return groups;
+    }
+    groups
+        .into_iter()
+        .filter_map(|mut g| {
+            let name = matches!(g.kind, TopicKind::Topic(_)).then_some(g.name.as_str());
+            let named = name.is_some_and(|n| {
+                let n = n.to_lowercase();
+                words.iter().all(|w| n.contains(w.as_str()))
+            });
+            let trees = std::mem::take(&mut g.trees);
+            g.trees = trees
+                .into_iter()
+                .filter(|t| tree_matches(t, name, &words))
+                .collect();
+            (named || !g.trees.is_empty()).then_some(g)
+        })
+        .collect()
+}
+
+fn query_words(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+fn tree_matches(n: &TreeNode, topic: Option<&str>, words: &[String]) -> bool {
+    if words.is_empty() {
+        return true;
     }
     fn hay(n: &TreeNode, out: &mut String) {
         let t = &n.thread;
@@ -1144,6 +1190,7 @@ pub fn search_trees<'a>(model: &'a Model, query: &str) -> Vec<TreeNode<'a>> {
             t.title.as_deref(),
             t.question.as_deref(),
             t.anchor.as_ref().map(|a| a.quote.as_str()),
+            t.last_answer_line.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -1155,15 +1202,14 @@ pub fn search_trees<'a>(model: &'a Model, query: &str) -> Vec<TreeNode<'a>> {
             hay(c, out);
         }
     }
-    trees(model)
-        .into_iter()
-        .filter(|n| {
-            let mut h = n.thread.cwd.to_lowercase();
-            h.push('\n');
-            hay(n, &mut h);
-            words.iter().all(|w| h.contains(w.as_str()))
-        })
-        .collect()
+    let mut h = n.thread.cwd.to_lowercase();
+    h.push('\n');
+    if let Some(name) = topic {
+        h.push_str(&name.to_lowercase());
+        h.push('\n');
+    }
+    hay(n, &mut h);
+    words.iter().all(|w| h.contains(w.as_str()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
