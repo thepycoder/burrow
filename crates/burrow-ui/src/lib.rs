@@ -1595,6 +1595,7 @@ fn demo_editor_scene(s: &mut State) {
     t.workspace = Some(burrow_protocol::Workspace {
         folder: wt.into(),
         main: Some("/home/me/projects/burrow".into()),
+        others: vec!["/home/me/projects/rune".into()],
         files: vec![
             file("crates/burrow-ui/src/editor.rs"),
             file("crates/burrow-ui/src/ui/menu.rs"),

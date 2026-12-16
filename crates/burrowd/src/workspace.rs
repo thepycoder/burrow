@@ -12,21 +12,34 @@ use burrow_protocol::Workspace;
 /// How many changed files [`Workspace::files`] lists.
 const FILES: usize = 8;
 
+/// How many projects [`Workspace::others`] lists.
+const OTHERS: usize = 5;
+
+/// A folder with this many git repositories right in it is a folder of
+/// projects (`~/Projects`), not a project.
+const REPOS: usize = 3;
+
 /// The workspace of a session started in `cwd`.
 ///
 /// The project is the one of the last file it changed, or the one its own
-/// records say it moved to after that. Having done neither, the one its
-/// last command went to, or else the one of the last file it read. Files
-/// outside any project (notes in the home folder, scratch files in `/tmp`)
-/// say nothing.
+/// records say it moved to after that. An agent that changes no files with
+/// its tools (but maybe in its commands) works where its last command
+/// went, and one that only reads, where the last file it read is. Files in
+/// no project (notes in the home folder, scratch files in `/tmp`) say
+/// nothing.
 ///
 /// Looks at folders on disk, which may be slow (network shares): not for
 /// an async task.
 pub fn of(parsed: &ParsedSession, cwd: &Path) -> Workspace {
+    within(parsed, cwd, dirs::home_dir())
+}
+
+fn within(parsed: &ParsedSession, cwd: &Path, home: Option<PathBuf>) -> Workspace {
     let mut roots = Roots {
         cwd,
-        home: dirs::home_dir(),
+        home,
         known: HashMap::new(),
+        holders: HashMap::new(),
     };
     let start = roots.of(cwd).unwrap_or_else(|| cwd.to_path_buf());
     // Calls that failed or were refused changed nothing.
@@ -42,26 +55,29 @@ pub fn of(parsed: &ParsedSession, cwd: &Path) -> Workspace {
         })
         .collect();
 
-    let mut worked: Option<PathBuf> = None;
+    // Every project it worked in, in order.
+    let mut worked: Vec<PathBuf> = Vec::new();
+    let mut edited = false;
     let mut seen: Option<PathBuf> = None;
-    let mut went: Option<PathBuf> = None;
-    let mut in_dir = start.clone();
+    let mut in_dir = Some(start.clone());
     let mut files: Vec<PathBuf> = Vec::new();
     for r in &parsed.chain {
         let (RecKind::ToolUse { tool_use_id, .. }, Some(t)) = (&r.kind, &r.touch) else {
             continue;
         };
-        if let Some(root) = t.dir.as_deref().and_then(|d| roots.of(&roots.path(d)))
-            && root != in_dir
-        {
-            in_dir = root.clone();
-            worked = Some(root);
+        if let Some(d) = &t.dir {
+            let root = roots.of(&roots.path(d));
+            if root != in_dir {
+                worked.extend(root.clone());
+                in_dir = root;
+            }
         }
         if failed.contains(tool_use_id.as_str()) {
             continue;
         }
-        if let Some(root) = t.cd.as_deref().and_then(|d| roots.of(&roots.path(d))) {
-            went = Some(root);
+        // Once it edits files, a command elsewhere is but a look.
+        if !edited && let Some(d) = &t.cd {
+            worked.extend(roots.of(&roots.path(d)));
         }
         for f in &t.files {
             let path = roots.path(f);
@@ -74,14 +90,24 @@ pub fn of(parsed: &ParsedSession, cwd: &Path) -> Workspace {
                 continue;
             };
             if t.edit {
-                worked = Some(root);
+                edited = true;
+                worked.push(root);
                 files.push(path);
             } else {
                 seen = Some(root);
             }
         }
     }
-    let folder = worked.or(went).or(seen).unwrap_or(start);
+    let folder = worked.last().cloned().or(seen).unwrap_or(start);
+    let main = main_checkout(&folder);
+    let mut others: Vec<PathBuf> = Vec::new();
+    for w in worked.into_iter().rev() {
+        if w != folder && Some(&w) != main.as_ref() && !others.contains(&w) {
+            others.push(w);
+        }
+    }
+    others.truncate(OTHERS);
+    let text = |p: PathBuf| p.to_string_lossy().into_owned();
     let mut recent: Vec<String> = Vec::new();
     for f in files.into_iter().rev() {
         let s = f.to_string_lossy().into_owned();
@@ -93,8 +119,9 @@ pub fn of(parsed: &ParsedSession, cwd: &Path) -> Workspace {
         }
     }
     Workspace {
-        main: main_checkout(&folder).map(|p| p.to_string_lossy().into_owned()),
-        folder: folder.to_string_lossy().into_owned(),
+        folder: text(folder),
+        main: main.map(text),
+        others: others.into_iter().map(text).collect(),
         files: recent,
     }
 }
@@ -104,6 +131,8 @@ struct Roots<'a> {
     home: Option<PathBuf>,
     /// The project of each folder looked up so far.
     known: HashMap<PathBuf, Option<PathBuf>>,
+    /// Whether each folder looked at holds projects ([`REPOS`]).
+    holders: HashMap<PathBuf, bool>,
 }
 
 impl Roots<'_> {
@@ -128,8 +157,9 @@ impl Roots<'_> {
         out
     }
 
-    /// The project `path` is in: its git root, or the session's folder when
-    /// that holds it. A removed worktree's is the repository it was in.
+    /// The project `path` is in: its git root. Outside git, the session's
+    /// folder when that holds it, or the folder it is under in a folder of
+    /// projects. A removed worktree's is the repository it was in.
     fn of(&mut self, path: &Path) -> Option<PathBuf> {
         if let Some(r) = self.known.get(path) {
             return r.clone();
@@ -140,10 +170,56 @@ impl Roots<'_> {
             .take_while(|a| Some(*a) != self.home.as_deref())
             .find(|a| a.join(".git").exists())
             .map(Path::to_path_buf);
-        let root = git.or_else(|| path.starts_with(self.cwd).then(|| self.cwd.to_path_buf()));
+        let root = git.or_else(|| self.outside_git(path));
         self.known.insert(path.to_path_buf(), root.clone());
         root
     }
+
+    fn outside_git(&mut self, path: &Path) -> Option<PathBuf> {
+        let cwd = self.cwd;
+        // The outermost folder of projects: a project can hold a few
+        // repositories too. Only under the home folder, or the session's.
+        let mut holder = None;
+        for a in path.ancestors() {
+            let at_home = self
+                .home
+                .as_deref()
+                .is_some_and(|h| a != h && a.starts_with(h) && !hidden(a, h));
+            if (at_home || a == cwd) && self.holds_projects(a) {
+                holder = Some(a);
+            }
+        }
+        // A session started in a project's folder is about that project.
+        if path.starts_with(cwd) && holder.is_none_or(|h| h != cwd && cwd.starts_with(h)) {
+            return Some(cwd.to_path_buf());
+        }
+        let holder = holder?;
+        let inside = holder.join(path.strip_prefix(holder).ok()?.components().next()?);
+        (!hidden(&inside, holder) && inside.is_dir()).then_some(inside)
+    }
+
+    fn holds_projects(&mut self, dir: &Path) -> bool {
+        if let Some(h) = self.holders.get(dir) {
+            return *h;
+        }
+        let holds = std::fs::read_dir(dir).is_ok_and(|d| {
+            d.flatten()
+                .filter(|e| e.path().join(".git").exists())
+                .take(REPOS)
+                .count()
+                == REPOS
+        });
+        self.holders.insert(dir.to_path_buf(), holds);
+        holds
+    }
+}
+
+/// Whether a folder on the way from `base` to `path` is a hidden one.
+fn hidden(path: &Path, base: &Path) -> bool {
+    path.strip_prefix(base).is_ok_and(|p| {
+        p.components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    })
 }
 
 /// The main checkout of the linked git worktree at `root`; `None` when it
@@ -219,7 +295,11 @@ mod tests {
                 }
                 parent = json!(r);
             }
-            of(&ParsedSession::parse_str(&log), &self.0.path().join(cwd))
+            within(
+                &ParsedSession::parse_str(&log),
+                &self.0.path().join(cwd),
+                Some(self.0.path().to_path_buf()),
+            )
         }
     }
 
@@ -347,5 +427,78 @@ mod tests {
             )],
         );
         assert_eq!((w.folder, w.main, w.files), (d.p("main"), None, vec![]));
+    }
+
+    /// A folder of projects, some of them without git.
+    fn many() -> Dirs {
+        let d = Dirs::new();
+        for p in [
+            "x/.git", "y/.git", "z/.git", "case/cad", "lite/src", ".cache/n",
+        ] {
+            fs::create_dir_all(d.p(&format!("all/{p}"))).unwrap();
+        }
+        for f in [
+            "case/cad/ring.py",
+            "lite/src/main.py",
+            "notes.md",
+            ".cache/n/f",
+        ] {
+            fs::write(d.p(&format!("all/{f}")), "x").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn projects_without_git_in_a_folder_of_projects() {
+        let d = many();
+        let sh = |dir: &'static str, to: &str| {
+            let cmd = format!("cd {} && make", d.p(to));
+            ("Bash", json!({"command": cmd}), dir, false)
+        };
+        // Back and forth between two, its own folder sometimes in between.
+        let w = d.after(
+            "all",
+            &[
+                sh("all", "all/lite"),
+                sh("all/lite", "all/case"),
+                sh("all", "all/lite/src"),
+                sh("all", "all/case/cad"),
+            ],
+        );
+        assert_eq!(
+            (w.folder, w.others),
+            (d.p("all/case"), vec![d.p("all/lite")])
+        );
+        // A file edited there.
+        let edit = |p: &str| ("Edit", json!({"file_path": d.p(p)}), "all", false);
+        let w = d.after(
+            "all",
+            &[edit("all/x/.git/../a"), edit("all/case/cad/ring.py")],
+        );
+        assert_eq!((w.folder, w.others), (d.p("all/case"), vec![d.p("all/x")]));
+        assert_eq!(w.files, [d.p("all/case/cad/ring.py")]);
+        // Loose and hidden files are in no project.
+        let w = d.after("all", &[edit("all/notes.md"), edit("all/.cache/n/f")]);
+        assert_eq!(w.folder, d.p("all"));
+    }
+
+    #[test]
+    fn a_project_that_holds_repositories() {
+        let d = many();
+        for r in ["r1", "r2", "r3"] {
+            fs::create_dir_all(d.p(&format!("all/case/{r}/.git"))).unwrap();
+        }
+        // Its own files are its own, wherever the session started; its
+        // repositories' are theirs.
+        for (cwd, file, want) in [
+            ("all/case", "all/case/cad/ring.py", "all/case"),
+            ("all", "all/case/cad/ring.py", "all/case"),
+            ("all/case", "all/case/r1/a.py", "all/case/r1"),
+            // Another project than the session's.
+            ("all/x", "all/lite/src/main.py", "all/lite"),
+        ] {
+            let read = ("Read", json!({"file_path": d.p(file)}), cwd, false);
+            assert_eq!(d.after(cwd, &[read]).folder, d.p(want), "{cwd}: {file}");
+        }
     }
 }

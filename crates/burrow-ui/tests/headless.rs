@@ -3907,6 +3907,7 @@ fn in_a_worktree(rt: &mut Runtime<State>) -> (std::path::PathBuf, String, String
     let w = burrow_protocol::Workspace {
         folder: s(&wt),
         main: Some(s(&main)),
+        others: vec![s(&dir)],
         files: vec![s(&wt.join("src/a.rs"))],
     };
     let cwd = s(&main);
@@ -3937,6 +3938,9 @@ fn the_editor_button_opens_where_the_agent_works() {
     click(&mut rt, "menu-editor-main");
     assert_eq!(last(), format!("code {main}"));
     assert!(rt.state.thread_menu.is_none());
+    click(&mut rt, "editor-more");
+    click(&mut rt, "menu-editor-other-0");
+    assert_eq!(last(), format!("code {}", dir.display()));
     click(&mut rt, "editor-more");
     click(&mut rt, "menu-editor-file-0");
     assert_eq!(last(), format!("code {wt} {wt}/src/a.rs"));

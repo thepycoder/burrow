@@ -226,19 +226,28 @@ fn editor_items(s: &State, thread: &str, mut menu: Menu) -> Menu {
         folders.push(("Main project", "main", main.clone()));
     }
     if folders.iter().all(|(_, _, f)| *f != th.cwd) {
-        folders.push(("Where it started", "cwd", th.cwd.clone()));
+        if !w.others.contains(&th.cwd) {
+            folders.push(("Where it started", "cwd", th.cwd.clone()));
+        }
     }
-    for (label, key, folder) in folders {
-        let id = thread.to_string();
-        menu = menu.item(
-            item(label, &format!("editor-{key}"))
-                .icon(&icons::FOLDER)
-                .description(short_path(&folder, 48))
-                .on_select(move |s: &mut State| {
-                    s.thread_menu = None;
-                    s.open_folder(&id, Some(folder.clone()));
-                }),
-        );
+    let open = |label: &str, key: &str, folder: &str| {
+        let (id, folder) = (thread.to_string(), folder.to_string());
+        item(label, &format!("editor-{key}"))
+            .icon(&icons::FOLDER)
+            .description(short_path(&folder, 48))
+            .on_select(move |s: &mut State| {
+                s.thread_menu = None;
+                s.open_folder(&id, Some(folder.clone()));
+            })
+    };
+    for (label, key, folder) in &folders {
+        menu = menu.item(open(label, key, folder));
+    }
+    if !w.others.is_empty() {
+        menu = menu.separator().group_label("Also worked in");
+    }
+    for (i, folder) in w.others.iter().enumerate() {
+        menu = menu.item(open(editor::name_of(folder), &format!("other-{i}"), folder));
     }
     if !w.files.is_empty() {
         menu = menu.separator().group_label("Changed lately");

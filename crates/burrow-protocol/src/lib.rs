@@ -250,11 +250,14 @@ pub struct Thread {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     /// The project it works in now: a git root (of a worktree, when it is
-    /// in one), or the thread's `cwd` outside git.
+    /// in one), or outside git the project folder.
     pub folder: String,
     /// `folder` is a linked git worktree: the repository's main checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<String>,
+    /// Other projects it worked in, the latest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<String>,
     /// Files it changed lately that are still there, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
