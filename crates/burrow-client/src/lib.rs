@@ -763,6 +763,7 @@ pub(crate) mod fixtures {
             todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
+            workspace: None,
         }
     }
 

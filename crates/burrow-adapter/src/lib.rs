@@ -14,6 +14,7 @@ pub mod copilot;
 pub mod testing;
 pub mod title;
 pub mod tool_summary;
+pub mod touch;
 
 use std::path::{Path, PathBuf};
 

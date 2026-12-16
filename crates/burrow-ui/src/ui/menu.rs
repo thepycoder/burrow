@@ -8,7 +8,7 @@ use rune_kit::{Menu, MenuItem};
 use super::{icons, theme};
 use burrow_protocol::ClientMsg;
 
-use crate::{MenuKind, State, ThreadMenu};
+use crate::{MenuKind, State, ThreadMenu, editor};
 
 /// Menu and item keys, for tests.
 pub const KEY: &str = "thread-menu";
@@ -34,11 +34,15 @@ pub fn arrow_key(kind: MenuKind) -> &'static str {
     match kind {
         MenuKind::Up => "up-more",
         MenuKind::BringBack => "bring-back-more",
+        MenuKind::Editor => "editor-more",
         MenuKind::Thread | MenuKind::Text => "",
     }
 }
 
 const WIDTH: f32 = 210.0;
+
+/// The editor menu's: it lists paths.
+const EDITOR_WIDTH: f32 = 340.0;
 
 /// The open menu's surface, pushed onto `layer` (over everything).
 pub fn build(s: &State, cx: &mut Cx<State>, dark: bool, layer: &mut Vec<El>) {
@@ -46,19 +50,27 @@ pub fn build(s: &State, cx: &mut Cx<State>, dark: bool, layer: &mut Vec<El>) {
     let t = theme::theme(dark);
     let kit = theme::kit(&t);
     // A split button's menu hangs from its arrow, right-aligned with it.
+    let width = match m.kind {
+        MenuKind::Editor => EDITOR_WIDTH,
+        _ => WIDTH,
+    };
     let (x, y) = match cx.layout(arrow_key(m.kind)) {
         Some([x, y, w, h]) if !arrow_key(m.kind).is_empty() => {
-            ((x + w - WIDTH).max(0.0), y + h + 4.0)
+            ((x + w - width).max(0.0), y + h + 4.0)
         }
         _ => m.at,
     };
     let mut menu = Menu::new(KEY)
         .open(true)
         .at(x, y)
-        .min_width(WIDTH)
+        .min_width(width)
         .on_close(|s: &mut State| s.thread_menu = None);
-    for item in items(s, m) {
-        menu = menu.item(item);
+    if m.kind == MenuKind::Editor {
+        menu = editor_items(s, &m.thread, menu);
+    } else {
+        for item in items(s, m) {
+            menu = menu.item(item);
+        }
     }
     // The trigger is only an anchor for focus; the menu stands alone.
     let _ = menu.build(&kit, layer);
@@ -191,7 +203,74 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                 })
             });
         }
-        MenuKind::Text => {}
+        MenuKind::Text | MenuKind::Editor => {}
     }
     v
+}
+
+/// The folders `thread`'s agent has to do with, then the files it changed.
+fn editor_items(s: &State, thread: &str, mut menu: Menu) -> Menu {
+    let (Some(th), Some(w)) = (s.model.thread(thread), s.workspace(thread)) else {
+        return menu;
+    };
+    let mut folders = vec![(
+        if w.main.is_some() {
+            "Worktree"
+        } else {
+            "Project"
+        },
+        "folder",
+        w.folder.clone(),
+    )];
+    if let Some(main) = &w.main {
+        folders.push(("Main project", "main", main.clone()));
+    }
+    if folders.iter().all(|(_, _, f)| *f != th.cwd) {
+        folders.push(("Where it started", "cwd", th.cwd.clone()));
+    }
+    for (label, key, folder) in folders {
+        let id = thread.to_string();
+        menu = menu.item(
+            item(label, &format!("editor-{key}"))
+                .icon(&icons::FOLDER)
+                .description(short_path(&folder, 48))
+                .on_select(move |s: &mut State| {
+                    s.thread_menu = None;
+                    s.open_folder(&id, Some(folder.clone()));
+                }),
+        );
+    }
+    if !w.files.is_empty() {
+        menu = menu.separator().group_label("Changed lately");
+    }
+    for (i, file) in w.files.iter().enumerate() {
+        let (id, path) = (thread.to_string(), file.clone());
+        let name = editor::name_of(file);
+        let shown = file
+            .strip_prefix(&format!("{}/", w.folder))
+            .unwrap_or(file)
+            .trim_end_matches(name)
+            .trim_end_matches('/');
+        let mut it = item(name, &format!("editor-file-{i}")).icon(&icons::FILE);
+        if !shown.is_empty() {
+            it = it.description(short_path(shown, 48));
+        }
+        menu = menu.item(it.on_select(move |s: &mut State| {
+            s.thread_menu = None;
+            s.open_path(Some(&id), &path, None);
+        }));
+    }
+    menu
+}
+
+/// `path` in at most about `max` characters: its end says most.
+fn short_path(path: &str, max: usize) -> String {
+    let n = path.chars().count();
+    if n <= max {
+        return path.to_string();
+    }
+    let tail: String = path.chars().skip(n - max).collect();
+    // From a whole folder name on.
+    let tail = tail.find('/').map_or(tail.as_str(), |i| &tail[i..]);
+    format!("\u{2026}{tail}")
 }

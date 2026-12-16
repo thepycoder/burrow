@@ -37,6 +37,7 @@ use serde_json::Value;
 use crate::claude::incremental::LineFeed;
 use crate::claude::transcript::{ChainRecord, ParsedSession, RecKind};
 use crate::tool_summary::{full_tool_detail, summarize_tool_input, truncate_chars};
+use crate::touch::{Touch, first_changed_line};
 
 /// Separates an item id from the part of it a record shows: a tool call's
 /// result is `<item id>:out`.
@@ -332,6 +333,13 @@ fn item_result(item: &Value) -> (String, bool) {
     (text, failed)
 }
 
+/// Where a `FileChange` of one file changed it.
+fn changed_line(item: &Value) -> Option<u32> {
+    let changes = item.get("changes")?.as_object()?;
+    let diff = changes.values().next().filter(|_| changes.len() == 1)?;
+    first_changed_line(str_of(diff, "unified_diff")?)
+}
+
 /// The text of a `UserMessage` item's content (or a legacy message's),
 /// and how many images it holds.
 fn user_content(content: &Value) -> (String, Vec<String>) {
@@ -532,6 +540,8 @@ impl RolloutLines {
             kind,
             text,
             detail: None,
+            touch: None,
+            changed_line: None,
             api_id: None,
             block_index: None,
             timestamp,
@@ -723,6 +733,7 @@ impl RolloutLines {
                 let (output, is_error) = item_result(item);
                 let summary = summarize_tool_input(&name, &input);
                 let detail = full_tool_detail(&name, &input);
+                let touch = Touch::of(&name, &input);
                 let mut r = rec(
                     id.clone(),
                     "assistant",
@@ -733,8 +744,9 @@ impl RolloutLines {
                     summary,
                 );
                 r.detail = detail;
+                r.touch = touch;
                 self.push(r);
-                self.push(rec(
+                let mut r = rec(
                     format!("{id}{PART_SEP}out"),
                     "user",
                     RecKind::ToolResult {
@@ -742,7 +754,9 @@ impl RolloutLines {
                         is_error,
                     },
                     truncate_chars(&output, RESULT_CHARS),
-                ));
+                );
+                r.changed_line = changed_line(item);
+                self.push(r);
             }
         }
     }
@@ -794,6 +808,7 @@ impl RolloutLines {
                 let tool_use_id = call_id.unwrap_or_else(|| self.legacy_id(line));
                 let summary = summarize_tool_input(&name, &input);
                 let detail = full_tool_detail(&name, &input);
+                let touch = Touch::of(&name, &input);
                 let id = self.legacy_id(line);
                 if t != "web_search_call" {
                     self.legacy_calls.insert(tool_use_id.clone());
@@ -805,6 +820,7 @@ impl RolloutLines {
                     summary,
                 );
                 r.detail = detail;
+                r.touch = touch;
                 self.push(r);
             }
             "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
@@ -1082,13 +1098,16 @@ pub(crate) mod tests {
                 tool_use_id: "exec-3".into(),
                 name: "mcp__burrow__burrow_tree".into(),
                 detail: None,
+                files: Vec::new(),
+                line: None,
             }
         );
         assert_eq!(
             msgs[9].kind,
             MessageKind::ToolResult {
                 tool_use_id: "exec-3".into(),
-                is_error: true
+                is_error: true,
+                line: None,
             }
         );
         // The end of the first turn is its reply.

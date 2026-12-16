@@ -27,6 +27,7 @@ use serde_json::Value;
 use super::tools::normalize;
 use crate::claude::transcript::{ChainRecord, ParsedSession, RecKind};
 use crate::tool_summary::{full_tool_detail, summarize_tool_input, truncate_chars};
+use crate::touch::Touch;
 
 /// Between a record's step and its part.
 pub const PART_SEP: char = ':';
@@ -118,6 +119,8 @@ pub fn parse(raw: &str) -> ParsedSession {
             kind,
             text,
             detail: None,
+            touch: None,
+            changed_line: None,
             api_id: None,
             block_index: None,
             timestamp,
@@ -172,6 +175,7 @@ pub fn parse(raw: &str) -> ParsedSession {
                         summarize_tool_input(&name, &input),
                     );
                     r.detail = full_tool_detail(&name, &input);
+                    r.touch = Touch::of(&name, &input);
                     out.chain.push(r);
                 }
             }

@@ -221,7 +221,7 @@ Dark theme first. All text in conversations is rendered Markdown (code with synt
 - The composer has attach, a model, effort and permissions picker (exact versions per family; the agent's own permission modes), Branch from here, Stop and Send.
 - Each thread (and the New session page) keeps its own draft: text, attachments and a pending branch typed but not sent stay with it when you switch to another thread, and come back when you return. Drafts live in the client, not the daemon.
 - A long prompt scrolls inside the input once it reaches 40% of the window height. Past that point, a Maximize button lets the composer fill the centre column. The conversation is collapsed, keeping its scroll position, and it is restored when the message is sent or the button is pressed again.
-- Links in messages open in the browser. Links to files (`src/a.rs`, `src/a.rs:12`, `#L12`, `~/…`, `file://`) open in the file's default app, resolved against the session's folder; a remote window can't open them and says so.
+- Links in messages open in the browser. Links to files (`src/a.rs`, `src/a.rs:12`, `#L12`, `~/…`, `file://`) open in the code editor at their line (§6.8c); pictures, documents and archives in their default app. Relative ones are looked for where the agent works, then in the session's folder.
 
 ### 6.1 Layout (desktop)
 
@@ -317,6 +317,12 @@ Button in a child's header: "Bring back". Burrow asks the child (in a throwaway 
 ### 6.8b Background tasks
 
 Claude Code runs subagents, background commands and workflow runs after its turn's reply, and reports them on stream-json as `system` events (`task_started`, `task_progress` with `workflow_progress`, `task_updated`, `task_notification`, `background_tasks_changed`). The daemon keeps each thread's tasks (`Thread::tasks`: running ones, and the last 20 finished; not stored) and both clients show them in a panel above the composer: a header with counts that folds the list (open while something runs), then per task its kind, name, elapsed time or how it ended, what it does now or its outcome, and for a workflow its phases with agents done/total, its running agents and what is up next. The tasks die with their `claude`, so the idle reaper doesn't stop a process while one runs. When a task ends, Claude Code starts a turn of its own to report it (a new `system/init`): the thread runs until that turn's `result`, so messages sent meanwhile wait in the queue.
+
+### 6.8c Open in editor
+- The header's editor button (Ctrl+Shift+E) opens the folder the thread's agent works in and names it, as agents move between folders. Its arrow lists the worktree and its main project, the folder the session started in, and the last files the agent changed.
+- Where an agent works (`Thread::workspace`) comes from its tool calls, for every agent: they all name the files they read and change, and most the folder they are in. Nothing is asked of the agent in a prompt, so mirrored and older sessions have it too. It is the git root of the last file changed, or of the folder the agent moved to since; else of its last command's `cd`, else of the last file read, else of the session's folder. Files in no project don't count. The daemon looks on disk for this in the background: a folder on a network share can take seconds.
+- Files in tool steps open on a click, at the line read or first changed.
+- The editor is this computer's choice (Settings; `~/.config/burrow-ui/editor`), among those on PATH: VS Code, Cursor, VSCodium, Windsurf, Zed, Sublime Text, Kate, Neovim in a terminal. In a remote window, VS Code and its relatives and Zed open the host's files over SSH; the others say they can't.
 
 ### 6.9 Agent tree tools (MCP)
 

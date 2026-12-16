@@ -113,6 +113,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         todo: r.get::<_, i64>("todo").unwrap_or(0) != 0,
         queued: Vec::new(),
         tasks: Vec::new(),
+        workspace: None,
     })
 }
 
@@ -504,6 +505,7 @@ mod tests {
             todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
+            workspace: None,
         }
     }
 

@@ -16,6 +16,7 @@ pub mod comments;
 pub mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dictation;
+pub mod editor;
 pub mod hosts;
 pub mod images;
 mod links;
@@ -230,6 +231,8 @@ pub struct State {
     pub dictation: dictation::Dictation,
     /// This window is on a remote host's daemon (`--remote`, see `hosts`).
     pub remote: Option<hosts::RemoteHost>,
+    /// This computer's code editors (`editor`).
+    pub editors: editor::Editors,
     /// Files on their way to a remote daemon (`hosts`).
     pub uploads: hosts::Uploads,
     /// The host typed in the Remote overlay, and the ones it lists.
@@ -311,6 +314,9 @@ pub enum MenuKind {
     Up,
     /// The arrow beside Bring back: "Bring back and archive".
     BringBack,
+    /// The arrow beside the editor button: the other folders to open, and
+    /// the files the agent changed lately.
+    Editor,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -418,6 +424,7 @@ impl Default for State {
             #[cfg(not(target_arch = "wasm32"))]
             dictation: dictation::Dictation::Idle,
             remote: None,
+            editors: editor::Editors::default(),
             uploads: hosts::Uploads::default(),
             host_edit: TextEdit::new(""),
             host_list: Vec::new(),
@@ -1577,6 +1584,57 @@ fn demo_scene(s: &mut State) {
     demo::load(s);
 }
 
+/// The agent in a worktree, the editor button's menu open, and an edit
+/// step unfolded.
+fn demo_editor_scene(s: &mut State) {
+    demo::load(s);
+    s.editors = editor::Editors::with(&|b| ["code", "zeditor", "kate"].contains(&b), None);
+    let wt = "/home/me/projects/burrow/.claude/worktrees/open-in-editor";
+    let file = |f: &str| format!("{wt}/{f}");
+    let mut t = s.model.thread("root").expect("a demo thread").clone();
+    t.workspace = Some(burrow_protocol::Workspace {
+        folder: wt.into(),
+        main: Some("/home/me/projects/burrow".into()),
+        files: vec![
+            file("crates/burrow-ui/src/editor.rs"),
+            file("crates/burrow-ui/src/ui/menu.rs"),
+            file("README.md"),
+        ],
+    });
+    s.model
+        .apply_event(&ServerEvent::ThreadUpdated { thread: t });
+    let mut msgs = demo::messages();
+    let mut call = msgs[1].clone();
+    call.uuid = "m-edit".into();
+    call.markdown = format!("Edit: {}", file("crates/burrow-ui/src/editor.rs"));
+    call.kind = MessageKind::ToolUse {
+        tool_use_id: "tu".into(),
+        name: "Edit".into(),
+        detail: None,
+        files: vec![file("crates/burrow-ui/src/editor.rs")],
+        line: None,
+    };
+    let mut result = call.clone();
+    result.uuid = "m-edited".into();
+    result.markdown = "The file has been updated.".into();
+    result.kind = MessageKind::ToolResult {
+        tool_use_id: "tu".into(),
+        is_error: false,
+        line: Some(118),
+    };
+    msgs.splice(1..1, [call, result]);
+    s.model.apply_event(&ServerEvent::Transcript {
+        thread: "root".into(),
+        messages: msgs,
+    });
+    s.open_activity.insert("m-edit".into());
+    s.thread_menu = Some(ThreadMenu {
+        thread: "root".into(),
+        at: (0.0, 0.0),
+        kind: MenuKind::Editor,
+    });
+}
+
 /// Two comments on the demo reply, the second one's popover open.
 fn demo_comments_scene(s: &mut State) {
     demo::load(s);
@@ -1765,6 +1823,7 @@ pub fn spec() -> AppSpec<State> {
             ("demo-opening", demo_opening_scene),
             ("demo-bringing", demo_bringing_scene),
             ("demo-settings", demo_settings_scene),
+            ("demo-editor", demo_editor_scene),
             ("demo-tasks", demo_tasks_scene),
             ("demo-images", demo_images_scene),
             ("demo-remote", demo_remote_scene),
@@ -1773,7 +1832,7 @@ pub fn spec() -> AppSpec<State> {
         setup: Some(setup),
         poll: Some(poll),
         #[cfg(not(target_arch = "wasm32"))]
-        on_key: Some(dictation::on_key),
+        on_key: Some(|s, ev, tx| dictation::on_key(s, ev, tx) || editor::on_key(s, ev, tx)),
         min_size: Some((360.0, 480.0)),
         families: ("Noto Sans, Inter", "ui-monospace"),
         ..AppSpec::new("Burrow", (1280.0, 800.0), State::default, view)

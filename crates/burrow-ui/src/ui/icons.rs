@@ -54,6 +54,11 @@ outline!(
     r#"<path d="M4.5 7.5h9M17.5 7.5h2M4.5 16.5h3M11.5 16.5h8"/><circle cx="15.5" cy="7.5" r="2"/><circle cx="9.5" cy="16.5" r="2"/>"#
 );
 outline!(
+    CODE,
+    "code",
+    r#"<path d="m8 7.5-4.5 4.5L8 16.5M16 7.5l4.5 4.5-4.5 4.5M13.6 5.5l-3.2 13"/>"#
+);
+outline!(
     SEARCH,
     "search",
     r#"<circle cx="11" cy="11" r="6"/><path d="m19.5 19.5-4.2-4.2"/>"#

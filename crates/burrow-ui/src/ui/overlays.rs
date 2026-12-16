@@ -866,8 +866,27 @@ fn settings_page(s: &State, dark: bool) -> El {
         narrow,
     ));
 
-    let system = vec![
-        settings_section("System", dark),
+    // This computer's, unlike the rest: the editor runs where the window is.
+    let mut editor_choices = rune::row().gap(6.0).flex_wrap();
+    for (e, _) in &s.editors.found {
+        let id = e.id;
+        let current = s.editors.current().is_some_and(|(c, _)| c.id == id);
+        editor_choices = editor_choices.child(
+            choice(e.name, format!("set-editor-{id}"), current, dark)
+                .on_press(move |s: &mut State| s.choose_editor(id)),
+        );
+    }
+    let mut system = vec![settings_section("System", dark)];
+    if !s.editors.found.is_empty() {
+        system.push(setting(
+            "Code editor",
+            "Opens the folder an agent works in, and the files in its conversation. For this computer only.",
+            vec![editor_choices],
+            dark,
+            narrow,
+        ));
+    }
+    system.extend([
         row(
             &format!(
                 "Show all {} sessions",
@@ -907,7 +926,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             dark,
             narrow,
         ),
-    ];
+    ]);
 
     let page = col()
         .w_full()

@@ -46,6 +46,7 @@ fn thread(
         todo: false,
         queued: Vec::new(),
         tasks: Vec::new(),
+        workspace: None,
     }
 }
 

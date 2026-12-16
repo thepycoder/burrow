@@ -189,7 +189,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                     conv = conv.child(rune::memo(
                         format!("act-{thread}-{}", a.key),
                         version,
-                        || activity(a, open, &t),
+                        || activity(a, thread, open, &t),
                     ));
                     // What its tools showed Claude (screenshots, image
                     // files it read) stays in view when it is folded.
@@ -879,7 +879,7 @@ fn editor(s: &State, thread: &str, uuid: &str, t: &th::Theme) -> El {
 
 /// A run of thinking and tool steps: one line when folded ("Used 4 tools ·
 /// kagi_search, navigate"), each step with its result when open.
-fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
+fn activity(a: &view::Activity, thread: &str, open: bool, t: &th::Theme) -> El {
     let key = a.key.clone();
     let running = a.running();
     let glyph = if a.tool_count() == 0 {
@@ -938,7 +938,7 @@ fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
             .radius(12.0)
             .fill(t.card)
             .border(1.0, t.separator);
-        for step in &a.steps {
+        for (i, step) in a.steps.iter().enumerate() {
             steps =
                 steps.child(match step {
                     view::Step::Thinking { text: body } => col()
@@ -960,6 +960,8 @@ fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
                         name,
                         server,
                         detail,
+                        files,
+                        line,
                         result,
                     } => {
                         let mut title = row()
@@ -970,7 +972,18 @@ fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
                             title = title.child(text(sv.clone()).font(ty::SMALL).color(t.text3));
                         }
                         let mut c = col().gap(3.0).child(title);
-                        if !detail.is_empty() {
+                        // A step that is about files names them, to open.
+                        if !files.is_empty() {
+                            for (n, f) in files.iter().enumerate() {
+                                c = c.child(file_row(
+                                    thread,
+                                    f,
+                                    line.filter(|_| files.len() == 1),
+                                    format!("file-{}-{i}-{n}", a.key),
+                                    t,
+                                ));
+                            }
+                        } else if !detail.is_empty() {
                             c = c.child(
                                 text(detail.clone())
                                     .font(ty::MONO)
@@ -1017,6 +1030,28 @@ fn activity(a: &view::Activity, open: bool, t: &th::Theme) -> El {
         block = block.child(steps);
     }
     block
+}
+
+/// A file a step reads or changes; a click opens it in the code editor.
+fn file_row(thread: &str, file: &str, line: Option<u32>, key: String, t: &th::Theme) -> El {
+    let label = match line {
+        Some(n) => format!("{file}:{n}"),
+        None => file.to_string(),
+    };
+    let (thread, path) = (thread.to_string(), file.to_string());
+    row().child(
+        el().key(key)
+            .min_w(0.0)
+            .shrink()
+            .radius(4.0)
+            .hover_fill(t.hover)
+            .cursor(Cursor::Pointer)
+            .role("link")
+            .label(format!("Open {label}"))
+            .help("Open in your code editor")
+            .child(text(label).font(ty::MONO).color(t.accent).wrap())
+            .on_press(move |s: &mut State| s.open_path(Some(&thread), &path, line)),
+    )
 }
 
 /// A failed turn: what happened and, when known, what to do. With

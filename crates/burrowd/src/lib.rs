@@ -16,5 +16,6 @@ pub mod server;
 pub mod store;
 pub mod uploads;
 pub mod web;
+pub mod workspace;
 
 pub use crate::core::{Daemon, DaemonConfig};

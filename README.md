@@ -21,6 +21,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 - **And Codex.** Or run it on OpenAI's Codex CLI (its models, your ChatGPT or API sign-in), with branching, editing in place and mirroring of your Codex sessions. See [docs/CODEX.md](docs/CODEX.md).
 - **And Google Antigravity (experimental).** Or on Google's Antigravity CLI (`agy`, Gemini models, your Google sign-in), driven over `agy acp`. Tested on agy 1.5.25; branching needs 1.5.23+ and starts in a conversation's last turn only. See [docs/ANTIGRAVITY.md](docs/ANTIGRAVITY.md).
 - **Background work.** Branches keep running after you close the window; a tray icon shows the daemon is up. Claude's background commands and subagent workflows get their own panel.
+- **Open in your editor.** One click opens the folder the agent is working in right now (worktrees included) in VS Code, Cursor, Zed or another editor; files in the conversation open at their line.
 - **Phone client.** The daemon serves a light web client, so you can read, branch and reply from your phone over Tailscale.
 - **Remote machines.** Open a window on any machine you can `ssh` to: Burrow installs and starts its daemon there by itself, and your agents run on that machine.
 - **Voice dictation** on desktop and phone, through any OpenAI-compatible speech-to-text API.

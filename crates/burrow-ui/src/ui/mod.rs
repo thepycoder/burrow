@@ -461,7 +461,9 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(not(target_arch = "wasm32"))]
     {
         root = root.on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
-            crate::dictation::on_key(s, ev, tx) || comments::on_key(s, ev, tx)
+            crate::dictation::on_key(s, ev, tx)
+                || crate::editor::on_key(s, ev, tx)
+                || comments::on_key(s, ev, tx)
         });
     }
     #[cfg(target_arch = "wasm32")]
@@ -867,6 +869,43 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             .on_press(move |s: &mut State| s.set_archived(&id, !archived)),
         );
     }
+    // The folder the agent works in, in the code editor. Named, as agents
+    // move between folders.
+    if !narrow
+        && cfg!(not(target_arch = "wasm32"))
+        && let Some(w) = s.workspace(focus)
+    {
+        let id = focus.to_string();
+        let editor = s.editors.current().map_or("your editor", |(e, _)| e.name);
+        let name = crate::editor::name_of(&w.folder).to_string();
+        let button = row()
+            .key("open-editor")
+            .gap(6.0)
+            .padding(6.0)
+            .px(11.0)
+            .center_y()
+            .hover_fill(t.hover)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(format!("Open {name} in {editor}"))
+            .help(format!(
+                "Open {} in {editor} ({})",
+                w.folder,
+                crate::editor::SHORTCUT.label()
+            ))
+            .child(icon(&icons::CODE, 15.0).color(t.text_secondary))
+            .child(
+                text(name)
+                    .font(ty::UI)
+                    .color(t.text)
+                    .truncate()
+                    .max_w(170.0),
+            )
+            .on_press(move |s: &mut State| s.open_folder(&id, None));
+        r = r
+            .child(el().w(4.0))
+            .child(split_button(button, MenuKind::Editor, focus, &t));
+    }
     if th.is_some_and(|t| t.parent_id.is_some()) {
         let child = focus.to_string();
         r = r.child(el().w(4.0)).child(split_button(
@@ -914,6 +953,7 @@ fn split_button(button: El, kind: MenuKind, thread: &str, t: &theme::Theme) -> E
         .label("More")
         .help(match kind {
             MenuKind::Up => "Up and archive",
+            MenuKind::Editor => "Other folders and changed files",
             _ => "Bring back and archive",
         })
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(t.text_secondary))

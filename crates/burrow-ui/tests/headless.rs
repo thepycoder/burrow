@@ -2897,6 +2897,8 @@ fn an_activity_follows_its_tool_results() {
         tool_use_id: "tu-1".into(),
         name: "Bash".into(),
         detail: Some(command.clone()),
+        files: Vec::new(),
+        line: None,
     };
     call.markdown = "Bash: ls src".into();
     let mut msgs = demo::messages();
@@ -2915,6 +2917,7 @@ fn an_activity_follows_its_tool_results() {
     result.kind = MessageKind::ToolResult {
         tool_use_id: "tu-1".into(),
         is_error: false,
+        line: None,
     };
     result.markdown = "lib.rs\nmain.rs".into();
     server(
@@ -3490,6 +3493,8 @@ fn tool_result_images_show_under_the_activity() {
         tool_use_id: "tu-1".into(),
         name: "Read".into(),
         detail: None,
+        files: Vec::new(),
+        line: None,
     };
     call.markdown = "Read: shot.png".into();
     let mut result = demo::messages()[1].clone();
@@ -3498,6 +3503,7 @@ fn tool_result_images_show_under_the_activity() {
     result.kind = MessageKind::ToolResult {
         tool_use_id: "tu-1".into(),
         is_error: false,
+        line: None,
     };
     result.markdown = String::new();
     result.images = vec![burrow_protocol::ImageRef {
@@ -3869,4 +3875,149 @@ fn mermaid_fences_render_as_diagrams() {
             .any(|e| e.text.as_deref().is_some_and(|t| t.contains("-->"))),
         "the diagram's source is drawn as text"
     );
+}
+
+/// Editors that only note what they were asked to open, and the note.
+fn fake_editors(rt: &mut Runtime<State>) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+    let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let note = ran.clone();
+    rt.update(move |s, _| {
+        s.editors = burrow_ui::editor::Editors::with(&|b| ["code", "kate"].contains(&b), None);
+        s.editors.run = std::rc::Rc::new(move |l| {
+            note.borrow_mut().push(l.argv.join(" "));
+            Ok(())
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    ran
+}
+
+/// A repository in a fresh folder with a worktree, and `root`'s agent in
+/// the worktree: (the folder, the repository, the worktree).
+fn in_a_worktree(rt: &mut Runtime<State>) -> (std::path::PathBuf, String, String) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("burrow-editor-{}-{n}", std::process::id()));
+    let (main, wt) = (dir.join("app"), dir.join("app/wt/fix-login"));
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    for f in [wt.join("src/a.rs"), main.join("shot.png")] {
+        std::fs::write(f, "x").unwrap();
+    }
+    let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let w = burrow_protocol::Workspace {
+        folder: s(&wt),
+        main: Some(s(&main)),
+        files: vec![s(&wt.join("src/a.rs"))],
+    };
+    let cwd = s(&main);
+    rt.update(move |st, _| {
+        edit_thread(st, "root", |t| {
+            t.cwd = cwd;
+            t.workspace = Some(w);
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    (dir, s(&main), s(&wt))
+}
+
+#[test]
+fn the_editor_button_opens_where_the_agent_works() {
+    let mut rt = runtime();
+    let ran = fake_editors(&mut rt);
+    let (dir, main, wt) = in_a_worktree(&mut rt);
+    let last = || ran.borrow().last().cloned().unwrap();
+    // It names the folder, and opens it.
+    text_rect(&rt, "fix-login");
+    click(&mut rt, "open-editor");
+    assert_eq!(last(), format!("code {wt}"));
+    // Its menu: the main project (where it started, so listed once) and
+    // the files changed.
+    click(&mut rt, "editor-more");
+    assert!(rt.find("menu-editor-cwd").is_none());
+    click(&mut rt, "menu-editor-main");
+    assert_eq!(last(), format!("code {main}"));
+    assert!(rt.state.thread_menu.is_none());
+    click(&mut rt, "editor-more");
+    click(&mut rt, "menu-editor-file-0");
+    assert_eq!(last(), format!("code {wt} {wt}/src/a.rs"));
+    // A folder that is gone says so instead.
+    let n = ran.borrow().len();
+    std::fs::remove_dir_all(&dir).unwrap();
+    click(&mut rt, "open-editor");
+    assert_eq!(ran.borrow().len(), n);
+    assert!(rt.state.error.as_deref().unwrap().contains("isn't there"));
+}
+
+#[test]
+fn files_in_the_conversation_open_at_their_line() {
+    use burrow_protocol::{MessageKind, Role, ServerEvent};
+    let mut rt = runtime();
+    let ran = fake_editors(&mut rt);
+    let (dir, main, wt) = in_a_worktree(&mut rt);
+    let file = format!("{wt}/src/a.rs");
+    let mut call = demo::messages()[1].clone();
+    call.uuid = "m-edit".into();
+    call.markdown = format!("Edit: {file}");
+    call.kind = MessageKind::ToolUse {
+        tool_use_id: "tu-1".into(),
+        name: "Edit".into(),
+        detail: None,
+        files: vec![file.clone()],
+        line: None,
+    };
+    let mut result = call.clone();
+    result.uuid = "m-edited".into();
+    result.role = Role::User;
+    result.kind = MessageKind::ToolResult {
+        tool_use_id: "tu-1".into(),
+        is_error: false,
+        line: Some(42),
+    };
+    let mut msgs = demo::messages();
+    msgs.extend([call, result]);
+    server(
+        &mut rt,
+        ServerEvent::Transcript {
+            thread: "root".into(),
+            messages: msgs,
+        },
+    );
+    click(&mut rt, "activity-m-edit");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "file-m-edit-0-0");
+    let last = || ran.borrow().last().cloned().unwrap();
+    assert_eq!(last(), format!("code {wt} --goto {file}:42"));
+    // A link in a reply: looked for where the agent works, then where it
+    // started; a picture goes to its own app.
+    let link = |rt: &mut Runtime<State>, url: &str| {
+        let url = url.to_string();
+        rt.update(move |s, tx| s.open_link(Some("root"), &url, tx));
+    };
+    link(&mut rt, "src/a.rs#L7");
+    assert_eq!(last(), format!("code {wt} --goto {file}:7"));
+    link(&mut rt, "shot.png");
+    assert!(last().ends_with(&format!(" {main}/shot.png")) && !last().starts_with("code"));
+    // In a window on another machine, over SSH.
+    rt.update(|s, _| s.remote = Some(burrow_ui::hosts::demo()));
+    let host = rt.state.remote.as_ref().unwrap().host.clone();
+    link(&mut rt, "src/a.rs:7");
+    assert_eq!(
+        last(),
+        format!("code --remote ssh-remote+{host} {wt}/ --goto {file}:7")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn settings_offer_the_editors_installed() {
+    let mut rt = runtime_sized((1280.0, 4000.0));
+    rt.update(|s, _| s.overlay = Some(burrow_ui::Overlay::Settings));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("set-editor-vscode").is_none(), "none known");
+    fake_editors(&mut rt);
+    assert!(rt.find("set-editor-vscode").is_some());
+    assert!(rt.find("set-editor-kate").is_some());
+    assert!(rt.find("set-editor-zed").is_none());
 }

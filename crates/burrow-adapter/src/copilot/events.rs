@@ -33,6 +33,7 @@ use serde_json::Value;
 use crate::claude::incremental::LineFeed;
 use crate::claude::transcript::{ChainRecord, ParsedSession, RecKind};
 use crate::tool_summary::{full_tool_detail, summarize_tool_input, truncate_chars};
+use crate::touch::{Touch, first_changed_line};
 
 /// Separates an `assistant.message` event id from the part of it a record
 /// shows (`<event id>:think`, `<event id>:tool<n>`); the text part has the
@@ -174,6 +175,8 @@ impl EventLines {
             kind,
             text,
             detail: None,
+            touch: None,
+            changed_line: None,
             api_id: None,
             block_index: None,
             timestamp,
@@ -259,6 +262,7 @@ impl EventLines {
                     }
                     let summary = summarize_copilot_tool(&name, args);
                     let detail = full_tool_detail(&name, args);
+                    let touch = Touch::of(&name, args);
                     let mut r = rec(
                         uuid,
                         "assistant",
@@ -269,6 +273,7 @@ impl EventLines {
                         summary,
                     );
                     r.detail = detail;
+                    r.touch = touch;
                     r.block_index = Some(FIRST_TOOL_BLOCK + i as u32);
                     parts.push(r);
                 }
@@ -301,7 +306,7 @@ impl EventLines {
                     .and_then(Value::as_str)
                     .or_else(|| data.pointer("/error/message").and_then(Value::as_str))
                     .unwrap_or("");
-                self.chain.push(rec(
+                let mut r = rec(
                     id.to_string(),
                     "user",
                     RecKind::ToolResult {
@@ -309,7 +314,14 @@ impl EventLines {
                         is_error: !success,
                     },
                     truncate_chars(text, 600),
-                ));
+                );
+                // An edit's diff. (A file viewed has one too, of no change.)
+                r.changed_line = data
+                    .pointer("/result/detailedContent")
+                    .and_then(Value::as_str)
+                    .filter(|d| d.trim_start().starts_with("diff --git "))
+                    .and_then(first_changed_line);
+                self.chain.push(r);
             }
             "abort" => self.chain.push(rec(
                 id.to_string(),
@@ -548,6 +560,8 @@ pub(crate) mod tests {
                 tool_use_id: "c1".into(),
                 name: "bash".into(),
                 detail: None,
+                files: Vec::new(),
+                line: None,
             }
         );
         assert_eq!(shape[2].3, "bash: cat note.txt");
@@ -555,7 +569,8 @@ pub(crate) mod tests {
             shape[3].2,
             MessageKind::ToolResult {
                 tool_use_id: "c1".into(),
-                is_error: false
+                is_error: false,
+                line: None,
             }
         );
         assert_eq!(
@@ -628,7 +643,8 @@ pub(crate) mod tests {
             msgs[2].kind,
             MessageKind::ToolResult {
                 tool_use_id: "c".into(),
-                is_error: true
+                is_error: true,
+                line: None,
             }
         );
         assert_eq!(msgs[2].markdown, "No match found");

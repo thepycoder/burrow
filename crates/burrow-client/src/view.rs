@@ -688,6 +688,11 @@ pub enum Step {
         /// breaks, a path, a query. (Only the summary's line of it from a
         /// daemon that sends no more.)
         detail: String,
+        /// The files it reads or changes, as the agent names them.
+        files: Vec<String>,
+        /// Where in its file: the line read from, or of the first change
+        /// (once its result is in).
+        line: Option<u32>,
         /// Result preview (whitespace collapsed) and whether it failed;
         /// `None` while the tool runs.
         result: Option<(String, bool)>,
@@ -794,6 +799,7 @@ pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item> {
             MessageKind::ToolResult {
                 tool_use_id,
                 is_error,
+                line: changed,
             } => {
                 // A result fills in its call: by id, else the last open call.
                 if let Some(Item::Activity(a)) = out.last_mut() {
@@ -806,7 +812,10 @@ pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item> {
                                 .iter()
                                 .rposition(|s| matches!(s, Step::Tool { result: None, .. }))
                         });
-                    if let Some(Step::Tool { result, .. }) = pos.and_then(|p| a.steps.get_mut(p)) {
+                    if let Some(Step::Tool { result, line, .. }) =
+                        pos.and_then(|p| a.steps.get_mut(p))
+                    {
+                        *line = changed.or(*line);
                         *result = Some((one_line(&m.markdown, 220), *is_error));
                     }
                 }
@@ -822,6 +831,8 @@ pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item> {
                 tool_use_id,
                 name,
                 detail,
+                files,
+                line,
             } => {
                 let (server, tool) = tool_name(name);
                 let detail = detail.clone().unwrap_or_else(|| {
@@ -837,6 +848,8 @@ pub fn transcript_items(messages: &[burrow_protocol::Message]) -> Vec<Item> {
                         name: tool,
                         server,
                         detail,
+                        files: files.clone(),
+                        line: *line,
                         result: None,
                     },
                     Some(tool_use_id.clone()),
@@ -1519,6 +1532,8 @@ mod tests {
                     tool_use_id: "a".into(),
                     name: "mcp__kagi__kagi_search".into(),
                     detail: None,
+                    files: Vec::new(),
+                    line: None,
                 },
                 "mcp__kagi__kagi_search: Shelly 1PM kopen",
             ),
@@ -1528,6 +1543,8 @@ mod tests {
                     tool_use_id: "b".into(),
                     name: "Bash".into(),
                     detail: Some("ls -la\n  | wc".into()),
+                    files: Vec::new(),
+                    line: None,
                 },
                 "Bash: ls -la",
             ),
@@ -1536,6 +1553,7 @@ mod tests {
                 MessageKind::ToolResult {
                     tool_use_id: "b".into(),
                     is_error: true,
+                    line: None,
                 },
                 "no such\n  file",
             ),
@@ -1544,6 +1562,7 @@ mod tests {
                 MessageKind::ToolResult {
                     tool_use_id: "a".into(),
                     is_error: false,
+                    line: None,
                 },
                 "[\n  {\n    \"count\": 8\n  }\n]",
             ),
@@ -1554,6 +1573,8 @@ mod tests {
                     tool_use_id: "c".into(),
                     name: "Read".into(),
                     detail: None,
+                    files: Vec::new(),
+                    line: None,
                 },
                 "Read",
             ),
@@ -1580,6 +1601,8 @@ mod tests {
                 name: "kagi_search".into(),
                 server: Some("kagi".into()),
                 detail: "Shelly 1PM kopen".into(),
+                files: Vec::new(),
+                line: None,
                 result: Some(("[ { \"count\": 8 } ]".into(), false)),
             },
             "results pair by id and show their content, not a lone bracket"

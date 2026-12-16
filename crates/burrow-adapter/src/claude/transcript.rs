@@ -29,6 +29,7 @@ use super::fxhash::FxHashMap;
 use super::record::Head;
 use super::uuids::{NONE, Uuids};
 use crate::tool_summary::{full_tool_detail, summarize_tool_input, truncate_chars};
+use crate::touch::{Touch, first_changed_line};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecKind {
@@ -68,6 +69,10 @@ pub struct ChainRecord {
     pub text: String,
     /// A tool call's whole command where `text` shows only part of it.
     pub detail: Option<String>,
+    /// A tool call's files and folder.
+    pub touch: Option<Touch>,
+    /// A tool result's first changed line in the call's file, 1-based.
+    pub changed_line: Option<u32>,
     pub api_id: Option<String>,
     pub block_index: Option<u32>,
     pub timestamp: Option<i64>,
@@ -350,6 +355,21 @@ fn classify(v: &Value) -> (RecKind, String) {
     }
 }
 
+/// Where an Edit or Write changed its file: the first change of the
+/// `structuredPatch` Claude Code keeps beside the tool's result.
+fn patched_line(v: &Value) -> Option<u32> {
+    let hunk = v.pointer("/toolUseResult/structuredPatch/0")?;
+    let start = hunk.get("newStart")?.as_u64()?;
+    let body: Vec<&str> = hunk
+        .get("lines")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    first_changed_line(&format!("@@ -0 +{start} @@\n{}", body.join("\n")))
+}
+
 /// The text and attachments of a user record's content blocks, joined as
 /// the transcript shows them. Shared by the full parse and the session
 /// summaries, so both classify prompts the same way.
@@ -520,6 +540,24 @@ impl LineState {
                     .and_then(|input| full_tool_detail(name, input)),
                 _ => None,
             };
+            let touch = match &kind {
+                RecKind::ToolUse { name, .. } => {
+                    let t = v
+                        .pointer("/message/content/0/input")
+                        .and_then(|input| Touch::of(name, input));
+                    // Each record names the folder Claude Code is in.
+                    let dir = str_field(&v, "cwd").map(str::to_string);
+                    (t.is_some() || dir.is_some()).then(|| Touch {
+                        dir,
+                        ..t.unwrap_or_default()
+                    })
+                }
+                _ => None,
+            };
+            let changed_line = match &kind {
+                RecKind::ToolResult { .. } => patched_line(&v),
+                _ => None,
+            };
             let images = match kind {
                 RecKind::UserPrompt | RecKind::ToolResult { .. } => record_images(&v)
                     .into_iter()
@@ -568,6 +606,8 @@ impl LineState {
                 kind,
                 text,
                 detail,
+                touch,
+                changed_line,
                 api_id: api_id.map(str::to_string),
                 block_index,
                 timestamp,
@@ -802,6 +842,8 @@ impl ParsedSession {
                         tool_use_id: tool_use_id.clone(),
                         name: name.clone(),
                         detail: r.detail.clone(),
+                        files: r.touch.as_ref().map_or_else(Vec::new, |t| t.files.clone()),
+                        line: r.touch.as_ref().and_then(|t| t.line),
                     },
                     Some(Unanchorable::NotText),
                 ),
@@ -813,6 +855,7 @@ impl ParsedSession {
                     MessageKind::ToolResult {
                         tool_use_id: tool_use_id.clone(),
                         is_error: *is_error,
+                        line: r.changed_line,
                     },
                     Some(Unanchorable::NotText),
                 ),
@@ -990,6 +1033,8 @@ mod tests {
             tool_use_id: "t".into(),
             name: "Bash".into(),
             detail: detail.map(str::to_string),
+            files: Vec::new(),
+            line: None,
         };
         assert_eq!(call(&cmd), ("Bash: cd /w".to_string(), kind(Some(&cmd))));
         assert_eq!(call("ls"), ("Bash: ls".to_string(), kind(None)));

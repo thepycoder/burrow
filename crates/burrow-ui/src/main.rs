@@ -38,10 +38,13 @@ fn main() {
     // A recording in progress stops with the app (and its file goes).
     let app = rune::App::new(burrow_ui::spec()).on_quit(|s, _| s.cancel_dictation());
     let handle = app.handle();
-    let app = if demo {
-        app.init(|| {
+    let app = if demo || !tooling {
+        app.init(move || {
             let mut s = burrow_ui::State::default();
-            burrow_ui::demo::load(&mut s);
+            s.editors = burrow_ui::editor::Editors::detect();
+            if demo {
+                burrow_ui::demo::load(&mut s);
+            }
             s
         })
     } else {

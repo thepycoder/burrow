@@ -708,6 +708,8 @@ mod tests {
                         tool_use_id: "x".into(),
                         name: "Bash".into(),
                         detail: None,
+                        files: Vec::new(),
+                        line: None,
                     },
                     "Bash: ls",
                 ),

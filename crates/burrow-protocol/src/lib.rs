@@ -238,6 +238,26 @@ pub struct Thread {
     /// Not stored: a daemon restart drops them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<BackgroundTask>,
+    /// Where the agent is working, for "Open in editor". Not stored: known
+    /// once its transcript has been read (opened, or changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Workspace>,
+}
+
+/// Where a thread's agent is working, worked out from its tool calls
+/// (agents move to other worktrees and repositories than the thread's
+/// `cwd`). Absolute paths on the daemon's machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    /// The project it works in now: a git root (of a worktree, when it is
+    /// in one), or the thread's `cwd` outside git.
+    pub folder: String,
+    /// `folder` is a linked git worktree: the repository's main checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
+    /// Files it changed lately that are still there, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// A message waiting in [`Thread::queued`].
@@ -302,11 +322,21 @@ pub enum MessageKind {
         /// part of it out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        /// The files it reads or changes, as the agent names them (mostly
+        /// absolute; else relative to the thread's folder).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        /// The line it reads the (only) file from, 1-based.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
     },
     /// `markdown` holds a truncated preview of the output.
     ToolResult {
         tool_use_id: String,
         is_error: bool,
+        /// Where the call's file changed, 1-based (its first change).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
     },
     /// Compact boundary, interruption, slash-command output, etc.
     Notice,
@@ -1481,6 +1511,8 @@ mod tests {
                 tool_use_id: "x".into(),
                 name: "Bash".into(),
                 detail: None,
+                files: Vec::new(),
+                line: None,
             },
             markdown: "Bash: ls".into(),
             turn: 0,
@@ -1567,6 +1599,7 @@ mod tests {
             todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
+            workspace: None,
         };
         let s = serde_json::to_string(&t).unwrap();
         assert_eq!(

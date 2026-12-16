@@ -290,6 +290,9 @@ struct State {
     /// When each thread's task list last went out, and whether a progress
     /// update waits to (see [`Daemon::tasks_changed`]).
     task_sent: HashMap<ThreadId, (Instant, bool)>,
+    /// Threads whose workspace is being worked out
+    /// ([`Daemon::locate_workspace`]), with the session to look at next.
+    locating: HashMap<ThreadId, Option<burrow_adapter::ParsedSession>>,
 }
 
 /// A fork waiting for its parent's turn to end.
@@ -1702,6 +1705,7 @@ impl Daemon {
             todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
+            workspace: None,
         };
         let session_id = Some(t.session_id.clone()).filter(|s| !s.is_empty());
         self.insert_thread(t)?;
@@ -2057,6 +2061,7 @@ impl Daemon {
             backend: parent.backend.clone(),
             session_id: uuid::Uuid::new_v4().to_string(),
             cwd: parent.cwd.clone(),
+            workspace: parent.workspace.clone(),
             tree_id: parent.tree_id.clone(),
             parent_id: Some(parent_id.to_string()),
             title: Some(excerpt(quote, 60)),
@@ -2183,6 +2188,7 @@ impl Daemon {
             backend: parent.backend.clone(),
             session_id: uuid::Uuid::new_v4().to_string(),
             cwd: parent.cwd.clone(),
+            workspace: parent.workspace.clone(),
             tree_id: parent.tree_id.clone(),
             parent_id: Some(parent_id.to_string()),
             title: Some(prompt_title(question, attachments, 60)),
@@ -3649,7 +3655,56 @@ impl Daemon {
             return Ok(vec![]);
         }
         let parsed = self.read_parsed(t).await?;
-        Ok(self.view_from(t, &parsed))
+        let view = self.view_from(t, &parsed);
+        self.locate_workspace(t, parsed);
+        Ok(view)
+    }
+
+    /// Works out where `t`'s agent works from `parsed`, in the background:
+    /// it looks at folders the agent used, and one on a network share can
+    /// take seconds to answer. One look at a time per thread; what comes
+    /// in meanwhile is looked at after it, the latest only.
+    fn locate_workspace(&self, t: &Thread, parsed: burrow_adapter::ParsedSession) {
+        let id = t.id.clone();
+        {
+            let mut st = self.0.st.lock().unwrap();
+            if let Some(next) = st.locating.get_mut(&id) {
+                *next = Some(parsed);
+                return;
+            }
+            st.locating.insert(id.clone(), None);
+        }
+        let d = self.clone();
+        let cwd = PathBuf::from(&t.cwd);
+        tokio::task::spawn_blocking(move || {
+            let mut parsed = parsed;
+            loop {
+                d.set_workspace(&id, crate::workspace::of(&parsed, &cwd));
+                let mut st = d.0.st.lock().unwrap();
+                match st.locating.get_mut(&id).and_then(Option::take) {
+                    Some(next) => parsed = next,
+                    None => {
+                        st.locating.remove(&id);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Tells the clients where thread `id`'s agent works, when that changed.
+    fn set_workspace(&self, id: &str, w: proto::Workspace) {
+        let mut st = self.0.st.lock().unwrap();
+        let Some(th) = st.threads.get_mut(id) else {
+            return;
+        };
+        if th.workspace.as_ref() == Some(&w) {
+            return;
+        }
+        th.workspace = Some(w);
+        let thread = th.clone();
+        drop(st);
+        self.emit(ServerEvent::ThreadUpdated { thread });
     }
 
     fn schedule_refresh(&self, id: &str) {
@@ -4116,6 +4171,7 @@ impl Daemon {
                             todo: false,
                             queued: Vec::new(),
                             tasks: Vec::new(),
+                            workspace: None,
                         });
                     }
                     Some(id) => {
@@ -4347,6 +4403,7 @@ impl Daemon {
             todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
+            workspace: None,
         })?;
         let _ = self.refresh(&id).await;
         Ok(id)
@@ -4678,6 +4735,7 @@ mod tests {
             todo: false,
             queued: Vec::new(),
             tasks: Vec::new(),
+            workspace: None,
         }
     }
 
@@ -4972,10 +5030,18 @@ mod tests {
         }
         let mut ws = connect(&d).await;
         send(&mut ws, 1, ClientMsg::OpenThread { thread: "a".into() }).await;
-        assert!(matches!(
-            next_event(&mut ws).await,
-            ServerEvent::Transcript { thread, .. } if thread == "a"
-        ));
+        // That first read also tells where its agent works, before or
+        // after the transcript.
+        let (mut transcript, mut workspace) = (false, false);
+        while !(transcript && workspace) {
+            match next_event(&mut ws).await {
+                ServerEvent::Transcript { thread, .. } if thread == "a" => transcript = true,
+                ServerEvent::ThreadUpdated { thread } if thread.workspace.is_some() => {
+                    workspace = true
+                }
+                e => panic!("unexpected {e:?}"),
+            }
+        }
 
         // The open of b waits for transcript reads to be allowed...
         let reads = d.0.refresh_lock.lock().await;
