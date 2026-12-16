@@ -399,6 +399,7 @@ async fn main() -> Result<()> {
             let cwd = std::fs::canonicalize(&cwd)?;
             let id = c
                 .request(ClientMsg::NewSession {
+                    topic: None,
                     attachments: Vec::new(),
                     cwd: cwd.display().to_string(),
                     text,

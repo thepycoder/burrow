@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use burrow_adapter::SessionSummary;
 use burrow_adapter::claude::{CachedSummary, SummaryChanges};
-use burrow_protocol::{Anchor, Thread, ThreadState, TitleSource};
+use burrow_protocol::{Anchor, Thread, ThreadState, TitleSource, Topic};
 use rusqlite::{Connection, OptionalExtension, params};
 
 const SCHEMA: &str = r#"
@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS thread (
   ultracode     INTEGER NOT NULL DEFAULT 0,
   archived      INTEGER NOT NULL DEFAULT 0,
   todo          INTEGER NOT NULL DEFAULT 0,
-  title_source  TEXT                  -- NULL/'derived' | 'generated' | 'user'
+  title_source  TEXT,                 -- NULL/'derived' | 'generated' | 'user'
+  topic_id      TEXT,                 -- roots only; NULL: loose
+  topic_set     INTEGER NOT NULL DEFAULT 0  -- the user chose topic_id
 );
 CREATE INDEX IF NOT EXISTS thread_session ON thread(backend, session_id);
 CREATE INDEX IF NOT EXISTS thread_tree ON thread(tree_id);
@@ -48,6 +50,12 @@ CREATE TABLE IF NOT EXISTS anchor (
 );
 -- one_passage_per_thread (partial, checkpoints excluded) is created by
 -- `migrate`, after older databases gained the `checkpoint` column.
+
+CREATE TABLE IF NOT EXISTS topic (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  created_at    INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
@@ -111,6 +119,8 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         ultracode: r.get::<_, i64>("ultracode").unwrap_or(0) != 0,
         archived: r.get::<_, i64>("archived").unwrap_or(0) != 0,
         todo: r.get::<_, i64>("todo").unwrap_or(0) != 0,
+        topic: r.get("topic_id").unwrap_or(None),
+        topic_set: r.get::<_, i64>("topic_set").unwrap_or(0) != 0,
         queued: Vec::new(),
         tasks: Vec::new(),
         workspace: None,
@@ -177,6 +187,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has_column(conn, "thread", "title_source")? {
         conn.execute_batch("ALTER TABLE thread ADD COLUMN title_source TEXT;")?;
     }
+    if !has_column(conn, "thread", "topic_id")? {
+        conn.execute_batch(
+            "ALTER TABLE thread ADD COLUMN topic_id TEXT;
+             ALTER TABLE thread ADD COLUMN topic_set INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     // One thread per passage (D11), but any number of checkpoints per turn.
     conn.execute_batch(
         "DROP INDEX IF EXISTS one_thread_per_passage;
@@ -190,8 +206,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
                              model, effort, permission_mode, imported, created_at, updated_at, ultracode,
-                             archived, todo, title_source)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                             archived, todo, title_source, topic_id, topic_set)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
     )?
     .execute(params![
             t.id,
@@ -213,7 +229,9 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
             t.ultracode as i64,
             t.archived as i64,
             t.todo as i64,
-            t.title_source.as_str()
+            t.title_source.as_str(),
+            t.topic,
+            t.topic_set as i64
         ],
     )?;
     Ok(())
@@ -223,7 +241,8 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
     conn.prepare_cached(
         "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
                            model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
-                           ultracode = ?11, archived = ?12, todo = ?13, title_source = ?14
+                           ultracode = ?11, archived = ?12, todo = ?13, title_source = ?14,
+                           topic_id = ?15, topic_set = ?16
          WHERE id = ?1",
     )?
     .execute(params![
@@ -240,9 +259,26 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         t.ultracode as i64,
         t.archived as i64,
         t.todo as i64,
-        t.title_source.as_str()
+        t.title_source.as_str(),
+        t.topic,
+        t.topic_set as i64
     ])?;
     Ok(())
+}
+
+/// `settings` with the folder new sessions start in filled in
+/// (`DEFAULT_FOLDER`).
+fn with_default_folder(mut all: Vec<(String, String)>) -> Vec<(String, String)> {
+    if let Some((_, v)) = all
+        .iter_mut()
+        .find(|(k, v)| k == burrow_protocol::settings::DEFAULT_FOLDER && v.trim().is_empty())
+        && let Some(home) = dirs::home_dir()
+    {
+        let projects = home.join("Projects");
+        let dir = if projects.is_dir() { projects } else { home };
+        *v = dir.display().to_string();
+    }
+    all
 }
 
 impl Store {
@@ -360,6 +396,36 @@ impl Store {
             .optional()?)
     }
 
+    /// Oldest first.
+    pub fn topics(&self) -> Result<Vec<Topic>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, created_at FROM topic ORDER BY created_at, id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Topic {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Adds the topic, or renames it if it is there.
+    pub fn save_topic(&self, t: &Topic) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO topic (id, name, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+            params![t.id, t.name, t.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_topic(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM topic WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -396,7 +462,7 @@ impl Store {
             }
         }
         burrow_protocol::settings::normalize(&mut out);
-        Ok(out)
+        Ok(with_default_folder(out))
     }
 
     /// The session summaries stored by earlier runs, to seed the adapter
@@ -503,6 +569,8 @@ mod tests {
             ultracode: false,
             archived: false,
             todo: false,
+            topic: None,
+            topic_set: false,
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use burrow_protocol::palette::{self, ERROR_DARK, ERROR_LIGHT, PENDING_DARK, PENDING_LIGHT};
-use burrow_protocol::{Anchor, Thread, ThreadId, ThreadState};
+use burrow_protocol::{Anchor, Thread, ThreadId, ThreadState, Topic, TopicId};
 
 use crate::Model;
 
@@ -508,8 +508,21 @@ pub fn default_backend(m: &Model) -> &'static str {
 /// The backend a new session in `cwd` gets: that of the last session
 /// started there (archived ones count, imported ones don't: their agent
 /// wasn't picked here), when the daemon still offers it; else
-/// [`default_backend`].
-pub fn default_backend_in(m: &Model, cwd: &str) -> &'static str {
+/// [`default_backend`]. For a session started in a `topic` with sessions of
+/// its own, that of the last one there, whatever the folder.
+pub fn default_backend_for(m: &Model, topic: Option<&str>, cwd: &str) -> &'static str {
+    let offered = offered_backends(m);
+    topic
+        .and_then(|id| {
+            m.threads()
+                .filter(|t| t.topic.as_deref() == Some(id) && !t.imported)
+                .max_by_key(|t| t.created_at)
+        })
+        .and_then(|t| offered.iter().copied().find(|b| *b == t.backend))
+        .unwrap_or_else(|| default_backend_in(m, cwd))
+}
+
+fn default_backend_in(m: &Model, cwd: &str) -> &'static str {
     let norm = |p: &str| p.trim().trim_end_matches('/').to_string();
     let cwd = norm(cwd);
     let offered = offered_backends(m);
@@ -952,23 +965,6 @@ pub fn trees(model: &Model) -> Vec<TreeNode<'_>> {
     nodes
 }
 
-/// Trees grouped by working directory, like Claude Code's own session list.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Project<'a> {
-    pub cwd: String,
-    /// Last path component (the folder name).
-    pub name: String,
-    /// Most recently active first.
-    pub trees: Vec<TreeNode<'a>>,
-    pub latest: i64,
-    pub any_running: bool,
-    pub any_needs_input: bool,
-    /// Done & unread threads anywhere in the project.
-    pub unread: usize,
-    /// Threads marked to do anywhere in the project.
-    pub todo: usize,
-}
-
 pub fn folder_name(cwd: &str) -> String {
     cwd.trim_end_matches('/')
         .rsplit('/')
@@ -982,81 +978,157 @@ pub fn folder_name(cwd: &str) -> String {
 /// chats (`~/.config/Claude/.../scratch-workspaces/<chat>`).
 const SCRATCH_MARKER: &str = "/scratch-workspaces/";
 
-/// Group key used for all desktop scratch chats.
-pub const SCRATCH_GROUP: &str = "scratch-chats";
-
-/// The project a working directory is listed under.
-pub fn project_key(cwd: &str) -> String {
-    if cwd.contains(SCRATCH_MARKER) {
-        SCRATCH_GROUP.to_string()
-    } else {
-        cwd.to_string()
-    }
-}
-
 /// Marked to do in this subtree.
 fn todo_count(n: &TreeNode) -> usize {
     usize::from(n.thread.todo) + n.children.iter().map(todo_count).sum::<usize>()
 }
 
-/// Projects, most recently active first (their trees as [`trees`] orders
-/// them). The desktop app's folder-less
-/// chats are gathered in one "Scratch chats" group, and folders sharing a
-/// name are told apart by their parent folder.
-pub fn projects(model: &Model) -> Vec<Project<'_>> {
-    let mut out: Vec<Project> = Vec::new();
-    // Project key → its index in `out`.
-    let mut at: HashMap<String, usize> = HashMap::new();
-    for tree in trees(model) {
-        let unread = tree.unread_descendants + usize::from(tree.thread.is_done_unread());
-        let todo = todo_count(&tree);
-        let key = project_key(&tree.thread.cwd);
-        match at.get(&key) {
-            Some(&i) => {
-                let p = &mut out[i];
-                p.latest = p.latest.max(tree.latest);
-                p.any_running |= tree.any_running;
-                p.any_needs_input |= tree.any_needs_input;
-                p.unread += unread;
-                p.todo += todo;
-                p.trees.push(tree);
-            }
-            None => {
-                at.insert(key.clone(), out.len());
-                out.push(Project {
-                    name: if key == SCRATCH_GROUP {
-                        "Scratch chats".to_string()
-                    } else {
-                        folder_name(&key)
-                    },
-                    cwd: key,
-                    latest: tree.latest,
-                    any_running: tree.any_running,
-                    any_needs_input: tree.any_needs_input,
-                    unread,
-                    todo,
-                    trees: vec![tree],
-                });
-            }
+impl TreeNode<'_> {
+    /// Done & unread threads in this subtree, itself included.
+    pub fn unread(&self) -> usize {
+        self.unread_descendants + usize::from(self.thread.is_done_unread())
+    }
+
+    /// Something in it is running, waits on the user, is unread or is
+    /// marked to do: it shows however old it is.
+    pub fn wants_attention(&self) -> bool {
+        self.any_running || self.any_needs_input || self.any_todo || self.unread() > 0
+    }
+}
+
+/// What a [`TopicGroup`] holds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TopicKind {
+    Topic(TopicId),
+    /// Sessions under no topic.
+    Loose,
+    /// Loose sessions started in another app and not continued here: kept
+    /// apart, so they don't bury the rest.
+    Imported,
+}
+
+impl TopicKind {
+    /// Names it in element keys and the sets of open groups.
+    pub fn key(&self) -> &str {
+        match self {
+            TopicKind::Topic(id) => id,
+            TopicKind::Loose => "loose",
+            TopicKind::Imported => "imported",
         }
     }
-    // Trees with a to-do come first, so order the projects by recency here.
-    out.sort_by(|a, b| b.latest.cmp(&a.latest));
-    // "work · real" and "work · dev" rather than two "work"s.
-    let names: Vec<String> = out.iter().map(|p| p.name.clone()).collect();
-    for p in out.iter_mut() {
-        if p.cwd != SCRATCH_GROUP && names.iter().filter(|n| **n == p.name).count() > 1 {
-            let parent = p
-                .cwd
-                .trim_end_matches('/')
-                .rsplit('/')
-                .nth(1)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("/");
-            p.name = format!("{} \u{00b7} {parent}", p.name);
+}
+
+/// A topic and its trees, for the left bar and the overview.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopicGroup<'a> {
+    pub kind: TopicKind,
+    pub name: String,
+    /// Most recently active first.
+    pub trees: Vec<TreeNode<'a>>,
+    /// Newest activity in it, or when the topic was made.
+    pub latest: i64,
+    pub any_running: bool,
+    pub any_needs_input: bool,
+    /// Done & unread threads anywhere in it.
+    pub unread: usize,
+    /// Threads marked to do anywhere in it.
+    pub todo: usize,
+    /// Nothing happened in it lately and nothing in it wants attention.
+    pub quiet: bool,
+}
+
+/// Trees a group shows before "Show all".
+pub const TOPIC_TREES: usize = 3;
+
+/// How long without activity makes a topic quiet.
+const QUIET_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+
+impl<'a> TopicGroup<'a> {
+    fn new(kind: TopicKind, name: &str, latest: i64) -> Self {
+        TopicGroup {
+            kind,
+            name: name.into(),
+            trees: Vec::new(),
+            latest,
+            any_running: false,
+            any_needs_input: false,
+            unread: 0,
+            todo: 0,
+            quiet: false,
         }
     }
+
+    fn push(&mut self, tree: TreeNode<'a>) {
+        self.latest = self.latest.max(tree.latest);
+        self.any_running |= tree.any_running;
+        self.any_needs_input |= tree.any_needs_input;
+        self.unread += tree.unread();
+        self.todo += todo_count(&tree);
+        self.trees.push(tree);
+    }
+
+    /// The trees to list: the latest few and all that want attention, or
+    /// every one (`all`).
+    pub fn shown(&self, all: bool) -> impl Iterator<Item = &TreeNode<'a>> {
+        self.trees
+            .iter()
+            .enumerate()
+            .filter(move |(i, t)| all || *i < TOPIC_TREES || t.wants_attention())
+            .map(|(_, t)| t)
+    }
+}
+
+/// Every topic, most recently active first, with the quiet ones after the
+/// rest; then the loose sessions and the imported ones, when there are any.
+/// `now`: Unix milliseconds.
+pub fn topics(model: &Model, now: i64) -> Vec<TopicGroup<'_>> {
+    let mut out: Vec<TopicGroup> = model
+        .topics
+        .iter()
+        .map(|t| TopicGroup::new(TopicKind::Topic(t.id.clone()), &t.name, t.created_at))
+        .collect();
+    let at: HashMap<&str, usize> = model
+        .topics
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.id.as_str(), i))
+        .collect();
+    let mut loose = TopicGroup::new(TopicKind::Loose, "Loose", 0);
+    let mut imported = TopicGroup::new(TopicKind::Imported, "Imported", 0);
+    let mut nodes = trees(model);
+    // By recency alone: what is marked to do shows anyway.
+    nodes.sort_by_key(|n| std::cmp::Reverse(n.latest));
+    for tree in nodes {
+        let topic = tree.thread.topic.as_deref().and_then(|id| at.get(id));
+        match topic {
+            Some(&i) => out[i].push(tree),
+            // A colour: it ran a turn here since.
+            None if tree.thread.imported
+                && tree.thread.color.is_none()
+                && tree.children.is_empty()
+                && !tree.wants_attention() =>
+            {
+                imported.push(tree)
+            }
+            None => loose.push(tree),
+        }
+    }
+    for g in &mut out {
+        g.quiet = now - g.latest > QUIET_MS && !g.trees.iter().any(TreeNode::wants_attention);
+    }
+    out.sort_by_key(|g| (g.quiet, std::cmp::Reverse(g.latest)));
+    out.extend(
+        [loose, imported]
+            .into_iter()
+            .filter(|g| !g.trees.is_empty()),
+    );
     out
+}
+
+/// The topic `thread`'s tree is filed under.
+pub fn topic_of<'a>(model: &'a Model, thread: &str) -> Option<&'a Topic> {
+    let root = model.thread(&model.thread(thread)?.tree_id)?;
+    model.topic(root.topic.as_deref()?)
 }
 
 /// Trees whose title, any branch's quote or question, or folder contains
@@ -1158,18 +1230,21 @@ pub struct TodoRow {
     pub context: String,
 }
 
-/// Where a thread sits, for a row outside the trees: the folder for a root,
+/// Where a thread sits, for a row outside the trees: a root's topic, or its
+/// folder when it is loose;
 /// the tree's title for a branch.
 fn context(model: &Model, t: &Thread) -> String {
-    if project_key(&t.cwd) == SCRATCH_GROUP {
-        "Scratch chats".into()
-    } else if t.is_root() {
-        folder_name(&t.cwd)
-    } else {
+    if !t.is_root() {
         model
             .thread(&t.tree_id)
             .and_then(|r| r.title.clone())
             .unwrap_or_else(|| "Untitled".into())
+    } else if let Some(topic) = topic_of(model, &t.id) {
+        topic.name.clone()
+    } else if t.cwd.contains(SCRATCH_MARKER) {
+        "Scratch chats".into()
+    } else {
+        folder_name(&t.cwd)
     }
 }
 
@@ -1940,7 +2015,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_group_trees_by_folder() {
+    fn search_finds_titles_branches_and_folders() {
         let mut m = model();
         let mut other = thread("other", None);
         other.tree_id = "other".into();
@@ -1948,14 +2023,6 @@ mod tests {
         other.title = Some("Plan the garden".into());
         other.updated_at = 100;
         put(&mut m, other);
-        let ps = projects(&m);
-        assert_eq!(ps.len(), 2);
-        assert_eq!(ps[0].name, "elsewhere", "most recent project first");
-        assert_eq!(ps[1].cwd, "/w");
-        assert_eq!(ps[1].trees[0].thread.id, "root");
-        assert!(ps[1].any_running, "b runs in root's tree");
-        assert_eq!(ps[1].unread, 2);
-        assert_eq!(ps[1].trees[0].latest, 20);
         // Search looks at titles, branch quotes/questions and folders.
         let ids = |q: &str| -> Vec<String> {
             search_trees(&m, q)
@@ -1973,45 +2040,113 @@ mod tests {
         assert_eq!(ids("elsewhere"), ["other"]);
         assert!(ids("nothing like this").is_empty());
         assert_eq!(ids("  ").len(), 2);
+    }
 
-        // Desktop scratch chats share a group; equal folder names get their parent.
-        for (id, cwd, at) in [
-            (
-                "s1",
-                "/home/me/.config/Claude/scratch-workspaces/a/scratch-1",
-                50,
-            ),
-            (
-                "s2",
-                "/home/me/.config/Claude/scratch-workspaces/b/scratch-2",
-                40,
-            ),
-            ("w1", "/tmp/one/work", 30),
-            ("w2", "/tmp/two/work", 25),
-        ] {
-            let mut t = thread(id, None);
-            t.tree_id = id.into();
-            t.cwd = cwd.into();
-            t.updated_at = at;
+    /// A root of its own tree.
+    fn root(id: &str, at: i64) -> Thread {
+        let mut t = thread(id, None);
+        t.tree_id = id.into();
+        t.updated_at = at;
+        t
+    }
+
+    #[test]
+    fn topics_group_trees_whatever_their_folder() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        let now = 100 * DAY;
+        let topic = |id: &str, name: &str| Topic {
+            id: id.into(),
+            name: name.into(),
+            created_at: 0,
+        };
+        let mut m = Model::new();
+        m.apply_event(&ServerEvent::Topics {
+            topics: vec![
+                topic("v", "Voice bot"),
+                topic("old", "Taxes"),
+                topic("f", "Finances"),
+            ],
+        });
+        let mut add = |id: &str, age: i64, topic: Option<&str>, f: &dyn Fn(&mut Thread)| {
+            let mut t = root(id, now - age * DAY);
+            t.topic = topic.map(Into::into);
+            f(&mut t);
             put(&mut m, t);
+        };
+        for (id, age) in [("v1", 5), ("v2", 4), ("v3", 3), ("v4", 2)] {
+            add(id, age, Some("v"), &|t| {
+                t.cwd = format!("/elsewhere/{}", t.id)
+            });
         }
-        let ps = projects(&m);
-        let names: Vec<&str> = ps.iter().map(|p| p.name.as_str()).collect();
+        add("v0", 90, Some("v"), &|t| t.unread = true);
+        add("f1", 1, Some("f"), &|_| ());
+        add("o1", 20, Some("old"), &|_| ());
+        add("l1", 1, None, &|_| ());
+        add("gone", 2, Some("deleted"), &|_| ());
+        add("i1", 0, None, &|t| t.imported = true);
+        add("i2", 30, None, &|t| {
+            t.imported = true;
+            t.unread = true;
+        });
+        add("i3", 0, Some("f"), &|t| t.imported = true);
+        add("i4", 40, None, &|t| {
+            t.imported = true;
+            t.color = Some("blue".into());
+        });
+
+        let gs = topics(&m, now);
+        let names: Vec<&str> = gs.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(
             names,
-            [
-                "elsewhere",
-                "Scratch chats",
-                "work \u{00b7} one",
-                "work \u{00b7} two",
-                "w"
-            ]
+            ["Finances", "Voice bot", "Taxes", "Loose", "Imported"]
         );
-        assert_eq!(ps[1].trees.len(), 2);
+        let ids = |g: &TopicGroup, all: bool| -> Vec<String> {
+            g.shown(all).map(|n| n.thread.id.clone()).collect()
+        };
         assert_eq!(
-            ps[1].trees[0].thread.cwd, "/home/me/.config/Claude/scratch-workspaces/a/scratch-1",
-            "trees keep their own cwd"
+            ids(&gs[0], false),
+            ["i3", "f1"],
+            "filed imports are like any other"
         );
+        // The last three, and an old one that is unread.
+        assert_eq!(ids(&gs[1], false), ["v4", "v3", "v2", "v0"]);
+        assert_eq!(ids(&gs[1], true), ["v4", "v3", "v2", "v1", "v0"]);
+        assert_eq!(gs[1].unread, 1);
+        assert_eq!(
+            gs.iter().map(|g| g.quiet).collect::<Vec<_>>(),
+            [false, false, true, false, false]
+        );
+        assert_eq!(ids(&gs[3], true), ["l1", "gone", "i2", "i4"]);
+        assert_eq!(ids(&gs[4], true), ["i1"]);
+
+        // Something to see in it: no longer quiet.
+        let mut t = m.thread("o1").unwrap().clone();
+        t.todo = true;
+        put(&mut m, t);
+        assert!(topics(&m, now).iter().all(|g| !g.quiet));
+        assert_eq!(topic_of(&m, "o1").unwrap().name, "Taxes");
+        assert!(topic_of(&m, "gone").is_none());
+    }
+
+    #[test]
+    fn a_topics_sessions_start_on_its_last_agent() {
+        let mut m = Model::new();
+        m.features = vec!["copilot".into()];
+        for (id, at, backend, topic) in [
+            ("a", 1, "copilot", Some("work")),
+            ("b", 2, "claude", None),
+            ("c", 3, "claude", Some("home")),
+        ] {
+            let mut t = root(id, at);
+            t.created_at = at;
+            t.backend = backend.into();
+            t.topic = topic.map(Into::into);
+            put(&mut m, t);
+        }
+        assert_eq!(default_backend_for(&m, Some("work"), "/w"), "copilot");
+        assert_eq!(default_backend_for(&m, Some("home"), "/w"), "claude");
+        assert_eq!(default_backend_for(&m, Some("empty"), "/w"), "claude");
+        assert_eq!(default_backend_for(&m, None, "/w"), "claude");
     }
 
     #[test]
@@ -2226,10 +2361,7 @@ mod tests {
         assert_eq!(ids(&m), ["root", "old", "other"]);
         let t = trees(&m);
         assert!(t[0].any_todo && t[1].any_todo && !t[2].any_todo);
-        // Projects keep their recency order; the to-dos lead inside one.
-        let p = projects(&m);
-        assert_eq!(p[0].cwd, "/elsewhere");
-        assert_eq!(p[1].todo, 2);
+        assert_eq!(topics(&m, 0)[0].todo, 2);
         let rows: Vec<(String, String)> = todo_rows(&m)
             .into_iter()
             .map(|r| (r.thread_id, r.context))
@@ -2285,7 +2417,7 @@ mod tests {
         let mut root = m.thread("root").unwrap().clone();
         root.archived = true;
         put(&mut m, root);
-        assert!(trees(&m).is_empty() && projects(&m).is_empty());
+        assert!(trees(&m).is_empty() && topics(&m, 0).is_empty());
         assert!(active_rows(&m).is_empty());
         assert_eq!(archived_rows(&m).len(), 2);
     }

@@ -35,7 +35,8 @@ use burrow_client::nav::{Nav, Target};
 use burrow_client::selection::{self, Selection};
 use burrow_client::{Cue, Model, Requests, Transcript, view::Item};
 use burrow_protocol::{
-    ClientMsg, ErrorCode, MessageKind, QueuedMessage, ServerEvent, ServerMsg, ThreadId, ThreadState,
+    ClientMsg, ErrorCode, MessageKind, QueuedMessage, ServerEvent, ServerMsg, ThreadId,
+    ThreadState, TopicId, settings,
 };
 use rune::{AppSpec, Cx, El, Live, TextEdit, Tx};
 
@@ -75,6 +76,16 @@ pub enum Overlay {
     Settings,
     /// Open a window on another machine (`hosts`).
     Remote,
+    /// Name a topic ([`State::topic_form`]).
+    Topic,
+}
+
+/// What the topic name being typed is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicForm {
+    /// A new topic, with this thread's tree in it.
+    New(Option<ThreadId>),
+    Rename(TopicId),
 }
 
 /// Sends one JSON frame; `Err` hands the frame back (kept in the outbox).
@@ -128,6 +139,11 @@ pub struct State {
     pub path_edit: TextEdit,
     /// A new root session being composed in this directory.
     pub new_root: Option<String>,
+    /// The topic that session is started in.
+    pub new_topic: Option<TopicId>,
+    /// The topic being named, and its name.
+    pub topic_form: TopicForm,
+    pub topic_edit: TextEdit,
     /// Thread whose title is being edited, and the edit.
     pub renaming: Option<ThreadId>,
     pub rename_edit: TextEdit,
@@ -190,12 +206,13 @@ pub struct State {
     pub edit_text: TextEdit,
     /// Left bar search over sessions.
     pub tree_filter: TextEdit,
-    /// Projects opened / closed with their disclosure (the focused thread's
-    /// project is open unless closed).
-    pub open_projects: HashSet<String>,
-    pub closed_projects: HashSet<String>,
-    /// Projects showing all their trees, not just the most recent.
-    pub all_projects: HashSet<String>,
+    /// Topic groups (by [`burrow_client::view::TopicKind::key`]) folded
+    /// where they start open, or opened where they start folded.
+    pub toggled_topics: HashSet<String>,
+    /// Topic groups showing all their trees, not just the latest.
+    pub all_topics: HashSet<String>,
+    /// The left bar's Quiet section is open.
+    pub quiet_open: bool,
     /// The left bar's Archived section is open.
     pub archived_open: bool,
     /// The thread menu that is open: a right-click on a thread, or the
@@ -308,6 +325,12 @@ pub enum MenuKind {
     /// Right-click on a thread: open, bring back, regenerate its name,
     /// archive.
     Thread,
+    /// The topics to file a thread under ("Move to topic" in its menu).
+    MoveTo,
+    /// Right-click on a topic: `thread` is the topic's id here.
+    Topic,
+    /// The same menu, from the topic's button in the overview.
+    TopicButton,
     /// Right-click on a message's text off any highlight: just Copy.
     Text,
     /// The arrow beside Up: "Up and archive".
@@ -323,6 +346,7 @@ pub enum MenuKind {
 pub enum Retry {
     NewRoot {
         cwd: String,
+        topic: Option<TopicId>,
         model: Option<String>,
         effort: Option<String>,
         permission: Option<String>,
@@ -378,6 +402,9 @@ impl Default for State {
             overlay: None,
             path_edit: TextEdit::new(""),
             new_root: None,
+            new_topic: None,
+            topic_form: TopicForm::New(None),
+            topic_edit: TextEdit::new(""),
             renaming: None,
             rename_edit: TextEdit::new(""),
             picks: HashMap::new(),
@@ -404,9 +431,9 @@ impl Default for State {
             editing: None,
             edit_text: TextEdit::new(""),
             tree_filter: TextEdit::new(""),
-            open_projects: HashSet::new(),
-            closed_projects: HashSet::new(),
-            all_projects: HashSet::new(),
+            toggled_topics: HashSet::new(),
+            all_topics: HashSet::new(),
+            quiet_open: false,
             archived_open: false,
             thread_menu: None,
             selected_text: None,
@@ -784,12 +811,8 @@ impl State {
                         }
                     }
                     self.opened = self.visible().map(str::to_string).collect();
-                } else if self.opening.is_some() {
-                    // The new session opens once it is answered.
-                } else if let Some(first) = burrow_client::view::trees(&self.model).first() {
-                    let id = first.thread.id.clone();
-                    self.open(&id, tx);
                 }
+                // Nothing focused: the overview shows.
             }
             _ => {}
         }
@@ -979,12 +1002,15 @@ impl State {
             let permission = self.new_permission.take();
             let ultracode = std::mem::take(&mut self.new_ultracode);
             let picked = self.new_backend.take();
+            let topic = self.new_topic.take();
             let backend = picked.clone().unwrap_or_else(|| {
-                burrow_client::view::default_backend_in(&self.model, &cwd).to_string()
+                burrow_client::view::default_backend_for(&self.model, topic.as_deref(), &cwd)
+                    .to_string()
             });
             let r = self.send(ClientMsg::NewSession {
                 attachments: attachments.clone(),
                 cwd: cwd.clone(),
+                topic: topic.clone(),
                 text: text.clone(),
                 model: model.clone(),
                 effort: effort.clone(),
@@ -995,12 +1021,13 @@ impl State {
             self.pending_nav.push((r, AfterAck::NewRoot));
             self.opening = Some(Opening {
                 req: r,
-                title: burrow_client::view::folder_name(&cwd).to_string(),
+                title: self.new_session_title(topic.as_deref()),
                 prompt: text,
                 attachments,
                 quote: None,
                 retry: Retry::NewRoot {
                     cwd,
+                    topic,
                     model,
                     effort,
                     permission,
@@ -1202,6 +1229,8 @@ impl State {
                 ClientMsg::NewSession {
                     attachments: Vec::new(),
                     cwd,
+                    topic: burrow_client::view::topic_of(&self.model, &thread)
+                        .map(|t| t.id.clone()),
                     text: text.clone(),
                     model: Some(t.and_then(|t| t.model.clone()).unwrap_or_default()),
                     effort: Some(t.and_then(|t| t.effort.clone()).unwrap_or_default()),
@@ -1272,6 +1301,7 @@ impl State {
         match o.retry {
             Retry::NewRoot {
                 cwd,
+                topic,
                 model,
                 effort,
                 permission,
@@ -1279,6 +1309,7 @@ impl State {
                 backend,
             } => {
                 self.new_root = Some(cwd);
+                self.new_topic = topic;
                 self.new_model = model;
                 self.new_effort = effort;
                 self.new_permission = permission;
@@ -1346,6 +1377,92 @@ impl State {
         self.drawer = false;
     }
 
+    /// Leaves the thread on screen for the overview, which shows whenever
+    /// nothing else does.
+    pub fn show_overview(&mut self) {
+        self.switch_draft(String::new());
+        self.nav.focus = None;
+        self.new_root = None;
+        self.drop_opening();
+        self.selection = None;
+        self.renaming = None;
+        self.overlay = None;
+        self.drawer = false;
+        self.composer_max = false;
+        self.pending_scroll = None;
+        self.close_split();
+    }
+
+    /// "New session", or a topic's "+": composes it in the usual folder.
+    pub fn begin_new_session(&mut self, topic: Option<TopicId>, tx: &mut Tx) {
+        let cwd = self.model.setting(settings::DEFAULT_FOLDER).to_string();
+        self.new_topic = topic;
+        if cwd.is_empty() {
+            // A daemon from before that setting.
+            self.show_overlay(Overlay::NewSession);
+        } else {
+            self.begin_new_root(cwd, tx);
+        }
+    }
+
+    /// The folder picker's choice: the session being composed moves there
+    /// as it is, or a new one starts.
+    pub fn pick_folder(&mut self, cwd: String, tx: &mut Tx) {
+        let cwd = cwd.trim().to_string();
+        if self.new_root.is_none() || cwd.is_empty() {
+            return self.begin_new_root(cwd, tx);
+        }
+        self.draft_key = new_root_key(self.new_topic.as_deref(), &cwd);
+        self.new_root = Some(cwd);
+        self.overlay = None;
+        tx.focus("composer-input", false);
+    }
+
+    /// The header of a session being started.
+    pub fn new_session_title(&self, topic: Option<&str>) -> String {
+        match topic.and_then(|id| self.model.topic(id)) {
+            Some(t) => format!("New session in {}", t.name),
+            None => "New session".into(),
+        }
+    }
+
+    /// Asks for a topic's name (its own, to rename it).
+    pub fn name_topic(&mut self, form: TopicForm, tx: &mut Tx) {
+        let name = match &form {
+            TopicForm::Rename(id) => self.model.topic(id).map(|t| t.name.clone()),
+            TopicForm::New(_) => None,
+        };
+        self.topic_edit = TextEdit::new(name.unwrap_or_default());
+        self.topic_form = form;
+        self.thread_menu = None;
+        self.show_overlay(Overlay::Topic);
+        tx.focus("topic-name", false);
+    }
+
+    pub fn submit_topic(&mut self) {
+        let name = self.topic_edit.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.overlay = None;
+        self.send(match self.topic_form.clone() {
+            TopicForm::New(thread) => ClientMsg::CreateTopic {
+                name,
+                threads: thread.into_iter().collect(),
+            },
+            TopicForm::Rename(topic) => ClientMsg::RenameTopic { topic, name },
+        });
+    }
+
+    /// Files a thread's tree under a topic, or under none.
+    pub fn set_topic(&mut self, thread: &str, topic: Option<TopicId>) {
+        self.thread_menu = None;
+        self.send(ClientMsg::SetTopic {
+            thread: thread.to_string(),
+            topic,
+        });
+    }
+
     /// New session page: compose a first message in `cwd`.
     pub fn begin_new_root(&mut self, cwd: String, tx: &mut Tx) {
         let cwd = cwd.trim().to_string();
@@ -1353,7 +1470,7 @@ impl State {
             return;
         }
         self.overlay = None;
-        self.switch_draft(new_root_key(&cwd));
+        self.switch_draft(new_root_key(self.new_topic.as_deref(), &cwd));
         self.branch = None;
         self.drawer = false;
         self.drop_opening();
@@ -1372,7 +1489,7 @@ impl State {
         use burrow_client::view;
         self.new_backend.clone().unwrap_or_else(|| {
             match &self.new_root {
-                Some(cwd) => view::default_backend_in(&self.model, cwd),
+                Some(cwd) => view::default_backend_for(&self.model, self.new_topic.as_deref(), cwd),
                 None => view::default_backend(&self.model),
             }
             .to_string()
@@ -1495,9 +1612,23 @@ impl State {
     }
 }
 
-/// The draft key of a new session being written in `cwd`.
-fn new_root_key(cwd: &str) -> String {
-    format!("new:{cwd}")
+/// The draft key of a new session being written in `cwd` for `topic`.
+fn new_root_key(topic: Option<&str>, cwd: &str) -> String {
+    format!("new:{}:{cwd}", topic.unwrap_or_default())
+}
+
+/// Opens the overview (Ctrl+Shift+O).
+const OVERVIEW: rune::Chord = rune::Chord::new(rune::ChordKey::Char('o'))
+    .with(rune::ChordMod::Primary)
+    .with(rune::ChordMod::Shift);
+
+/// [`OVERVIEW`], for the window's `on_key` and the root's key preview.
+pub(crate) fn overview_key(s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+    let hit = OVERVIEW.matches(ev);
+    if hit {
+        s.show_overview();
+    }
+    hit
 }
 
 fn scroll_to(tx: &mut Tx, thread: &str, highlight: Option<&str>) {
@@ -1582,6 +1713,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn demo_scene(s: &mut State) {
     demo::load(s);
+}
+
+fn demo_overview_scene(s: &mut State) {
+    demo::load(s);
+    demo::load_topics(s);
+    s.show_overview();
 }
 
 /// The agent in a worktree, the editor button's menu open, and an edit
@@ -1817,6 +1954,7 @@ pub fn spec() -> AppSpec<State> {
     AppSpec {
         scenes: &[
             ("demo", demo_scene),
+            ("demo-overview", demo_overview_scene),
             ("demo-split", demo_split_scene),
             ("demo-permission", demo_permission_scene),
             ("demo-dictation", demo_dictation_scene),
@@ -1833,7 +1971,9 @@ pub fn spec() -> AppSpec<State> {
         setup: Some(setup),
         poll: Some(poll),
         #[cfg(not(target_arch = "wasm32"))]
-        on_key: Some(|s, ev, tx| dictation::on_key(s, ev, tx) || editor::on_key(s, ev, tx)),
+        on_key: Some(|s, ev, tx| {
+            dictation::on_key(s, ev, tx) || editor::on_key(s, ev, tx) || overview_key(s, ev, tx)
+        }),
         min_size: Some((360.0, 480.0)),
         families: ("Noto Sans, Inter", "ui-monospace"),
         ..AppSpec::new("Burrow", (1280.0, 800.0), State::default, view)

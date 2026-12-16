@@ -873,18 +873,37 @@ fn sending_a_message_shows_the_end_of_the_conversation() {
     );
 }
 
+/// The demo with topics (`demo::load_topics`), the root's tree in "storage".
+fn topic_runtime(size: (f32, f32)) -> Runtime<State> {
+    let mut rt = runtime_sized(size);
+    rt.update(|s, _| demo::load_topics(s));
+    settle(&mut rt);
+    rt
+}
+
+fn settle(rt: &mut Runtime<State>) {
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
 #[test]
-fn projects_and_filter_in_the_left_bar() {
-    let mut rt = runtime();
-    // The focused tree's project is open.
-    assert!(rt.find("project-/home/me/project").is_some());
-    assert!(rt.find("tree-root").is_some());
-    // Closing it hides its trees; opening shows them again.
-    click(&mut rt, "project-/home/me/project");
-    assert!(rt.find("tree-root").is_none());
-    click(&mut rt, "project-/home/me/project");
-    assert!(rt.find("tree-root").is_some());
-    // The filter searches titles and branch questions across projects.
+fn topics_and_filter_in_the_left_bar() {
+    let mut rt = topic_runtime((1280.0, 1400.0));
+    // Open, with the latest three sessions; "Show all" has the rest.
+    assert!(rt.find("tree-root").is_some() && rt.find("tree-v3").is_some());
+    assert!(rt.find("tree-v4").is_none());
+    click(&mut rt, "more-voice");
+    assert!(rt.find("tree-v4").is_some());
+    // A press on the topic folds it.
+    click(&mut rt, "topic-voice");
+    assert!(rt.find("tree-v1").is_none() && rt.find("tree-root").is_some());
+    // Imported sessions start folded, quiet topics behind their heading.
+    assert!(rt.find("topic-imported").is_some() && rt.find("tree-i1").is_none());
+    assert!(rt.find("topic-taxes").is_none());
+    click(&mut rt, "quiet-toggle");
+    assert!(rt.find("topic-taxes").is_some());
+    // The filter searches titles and branch questions across topics.
     rt.update(|s, _| s.tree_filter = rune::TextEdit::new("torn write"));
     rt.frame(1.0 / 60.0);
     assert!(
@@ -894,6 +913,81 @@ fn projects_and_filter_in_the_left_bar() {
     rt.update(|s, _| s.tree_filter = rune::TextEdit::new("no such session"));
     rt.frame(1.0 / 60.0);
     assert!(rt.find("tree-root").is_none());
+}
+
+#[test]
+fn the_overview_shows_the_topics_and_opens_sessions() {
+    let mut rt = topic_runtime((1600.0, 1000.0));
+    rt.update(|s, tx| {
+        s.open("root", tx);
+        s.composer = rune::TextEdit::new("half a thought");
+    });
+    click(&mut rt, "overview-open");
+    settle(&mut rt);
+    for key in ["panel-storage", "panel-voice", "panel-empty", "panel-loose"] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.find("composer-input").is_none());
+    // Waiting on the user: first, at the top left.
+    let at = |rt: &Runtime<State>, key: &str| rt.find(key).unwrap();
+    assert!(at(&rt, "panel-storage").0 < at(&rt, "panel-voice").0);
+    // The thread on screen before was closed on the daemon.
+    assert!(
+        sent(&rt)
+            .iter()
+            .any(|m| matches!(m, ClientMsg::CloseThread { thread } if thread == "root"))
+    );
+    // Quiet topics are pills that open into panels.
+    assert!(rt.find("panel-taxes").is_none());
+    click(&mut rt, "quiet-taxes");
+    settle(&mut rt);
+    assert!(rt.find("panel-taxes").is_some());
+    // A session opens; going back to the first finds its draft.
+    click(&mut rt, "session-v2");
+    assert_eq!(rt.state.nav.focus.as_deref(), Some("v2"));
+    assert!(rt.find("overview").is_none());
+    rt.update(|s, tx| s.open("root", tx));
+    assert_eq!(rt.state.composer.text, "half a thought");
+}
+
+#[test]
+fn a_thread_moves_to_a_topic_from_its_menu() {
+    let mut rt = topic_runtime((1280.0, 1400.0));
+    let move_to = |rt: &mut Runtime<State>, item: &str| {
+        rt.update(|s, _| {
+            s.thread_menu = Some(burrow_ui::ThreadMenu {
+                thread: "l1".into(),
+                at: (300.0, 200.0),
+                kind: burrow_ui::MenuKind::Thread,
+            })
+        });
+        settle(rt);
+        click(rt, "menu-move");
+        settle(rt);
+        click(rt, item);
+        settle(rt);
+    };
+    move_to(&mut rt, "menu-to-garden");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetTopic {
+            thread: "l1".into(),
+            topic: Some("garden".into())
+        })
+    );
+    // Into a topic that isn't there yet: it asks for the name.
+    move_to(&mut rt, "menu-to-new");
+    assert!(rt.find("topic-name").is_some());
+    rt.update(|s, _| s.topic_edit = rune::TextEdit::new("  Shopping "));
+    click(&mut rt, "topic-save");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::CreateTopic {
+            name: "Shopping".into(),
+            threads: vec!["l1".into()]
+        })
+    );
+    assert!(rt.state.overlay.is_none());
 }
 
 #[test]
@@ -1324,50 +1418,52 @@ fn opacity(rt: &Runtime<State>, key: &str) -> f32 {
 }
 
 #[test]
-fn plus_on_a_project_starts_a_session_in_its_folder() {
-    let mut rt = runtime();
-    let key = "new-in-/home/me/project";
+fn plus_on_a_topic_starts_a_session_in_it() {
+    let mut rt = topic_runtime((1280.0, 1400.0));
+    set_setting(&mut rt, "default_folder", "/home/me/Projects");
+    let key = "new-in-voice";
     // Hidden until the row is hovered, so the list stays calm.
     assert!(opacity(&rt, key) < 0.01);
-    let (x, y) = rt.find("project-/home/me/project").unwrap();
+    let (x, y) = rt.find("topic-voice").unwrap();
     rt.pointer_move(x, y);
-    for _ in 0..30 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt);
     assert!(opacity(&rt, key) > 0.99, "shown on hover");
     click(&mut rt, key);
-    assert_eq!(rt.state.new_root.as_deref(), Some("/home/me/project"));
+    assert_eq!(rt.state.new_root.as_deref(), Some("/home/me/Projects"));
     assert!(rt.state.overlay.is_none(), "no folder picker");
-    // The press is the button's alone: the project stays open.
-    assert!(rt.state.closed_projects.is_empty());
-    assert!(rt.find("tree-root").is_some());
-    assert!(rt.find("composer-input").is_some());
-
-    // Scratch chats have no single folder, so no "+".
-    rt.update(|s, _| {
-        let mut t = s.model.thread("root").unwrap().clone();
-        t.id = "scratch".into();
-        t.tree_id = "scratch".into();
-        t.cwd = "/home/me/.config/Claude/scratch-workspaces/chat-1".into();
-        put_thread(s, t);
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("project-scratch-chats").is_some());
-    assert!(rt.find("new-in-scratch-chats").is_none());
+    // The press is the button's alone: the topic stays open.
+    assert!(rt.find("tree-v1").is_some());
+    // Another folder keeps the topic and what was typed.
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Which microphone?"));
+    click(&mut rt, "new-folder");
+    assert!(rt.find("path-input").is_some());
+    rt.update(|s, tx| s.pick_folder("/home/me/bot".into(), tx));
+    rt.update(|s, tx| s.submit(tx));
+    match sent(&rt).last() {
+        Some(ClientMsg::NewSession {
+            cwd, text, topic, ..
+        }) => {
+            assert_eq!(
+                (cwd.as_str(), text.as_str(), topic.as_deref()),
+                ("/home/me/bot", "Which microphone?", Some("voice"))
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // Loose sessions have no topic to start in.
+    assert!(rt.find("topic-loose").is_some() && rt.find("new-in-loose").is_none());
 }
 
 #[test]
 fn plus_in_the_phone_drawer_closes_it() {
-    let mut rt = runtime_sized((380.0, 800.0));
-    rt.frame(1.0 / 60.0);
+    let mut rt = topic_runtime((380.0, 1400.0));
+    set_setting(&mut rt, "default_folder", "/home/me/Projects");
     click(&mut rt, "menu");
-    for _ in 0..30 {
-        rt.frame(1.0 / 60.0);
-    }
-    let key = "new-in-/home/me/project";
+    settle(&mut rt);
+    let key = "new-in-voice";
     assert!(opacity(&rt, key) > 0.99, "no hover on touch");
     click(&mut rt, key);
-    assert_eq!(rt.state.new_root.as_deref(), Some("/home/me/project"));
+    assert_eq!(rt.state.new_topic.as_deref(), Some("voice"));
     assert!(!rt.state.drawer);
     assert!(rt.find("left-bar").is_none());
 }
@@ -1709,12 +1805,10 @@ fn settings_group_beside_a_name_column() {
 #[test]
 fn plus_shows_at_rest_without_hover() {
     // A tablet: wide, but touch.
-    let mut rt = runtime();
+    let mut rt = topic_runtime((1280.0, 1400.0));
     rt.set_touch_controls(true);
-    for _ in 0..30 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert!(opacity(&rt, "new-in-/home/me/project") > 0.99);
+    settle(&mut rt);
+    assert!(opacity(&rt, "new-in-voice") > 0.99);
 }
 
 #[test]
@@ -2377,6 +2471,7 @@ fn snapshot(rt: &Runtime<State>) -> burrow_protocol::ServerEvent {
         active: vec![],
         settings: rt.state.model.settings.clone(),
         features: rt.state.model.features.clone(),
+        topics: Vec::new(),
     }
 }
 
@@ -2798,15 +2893,15 @@ fn the_left_bar_follows_threads() {
     rt.update(|s, _| edit_thread(s, "root", |t| t.title = Some("Renamed tree".into())));
     rt.frame(1.0 / 60.0);
     assert!(in_bar(&rt, "Renamed tree"));
-    // A subtree opened, the project closed and opened again.
+    // A subtree opened, the group closed and opened again.
     assert!(rt.find("tree-c-done").is_none());
     click(&mut rt, "toggle-root");
     assert!(rt.find("tree-c-done").is_some());
-    click(&mut rt, "project-/home/me/project");
+    click(&mut rt, "topic-loose");
     assert!(rt.find("tree-root").is_none());
-    click(&mut rt, "project-/home/me/project");
+    click(&mut rt, "topic-loose");
     assert!(rt.find("tree-root").is_some());
-    // A second root joins the project, and takes the focus.
+    // A second root joins it, and takes the focus.
     rt.update(|s, _| {
         let mut t = s.model.thread("root").unwrap().clone();
         t.id = "root-2".into();
@@ -3003,6 +3098,7 @@ fn an_empty_snapshot_empties_the_search_results() {
         active: vec![],
         settings: rt.state.model.settings.clone(),
         features: vec![],
+        topics: Vec::new(),
     };
     server(&mut rt, empty);
     assert!(
@@ -3235,7 +3331,7 @@ fn archiving_hides_a_tree_until_restored() {
 }
 
 #[test]
-fn a_thread_marked_to_do_is_pinned_above_the_projects() {
+fn a_thread_marked_to_do_is_pinned_above_the_topics() {
     let mut rt = runtime();
     assert!(rt.find("todo-root").is_none(), "nothing marked yet");
     click(&mut rt, "todo");
@@ -3248,7 +3344,7 @@ fn a_thread_marked_to_do_is_pinned_above_the_projects() {
     rt.update(|s, _| edit_thread(s, "root", |t| t.todo = true));
     rt.frame(1.0 / 60.0);
     let (_, todo_y) = rt.find("todo-root").expect("listed under To do");
-    let (_, tree_y) = rt.find("tree-root").expect("still in its project");
+    let (_, tree_y) = rt.find("tree-root").expect("still in its group");
     assert!(todo_y < tree_y);
     // Clearing it: from the header, or from the right-click menu.
     click(&mut rt, "todo");

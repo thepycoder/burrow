@@ -8,7 +8,7 @@ use burrow_protocol::{ClientMsg, ImportableProject, backends, features, settings
 use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use super::{button, choice, effort_row, icons, link, model_rows};
-use crate::{AfterAck, Overlay, State};
+use crate::{AfterAck, Overlay, State, TopicForm};
 
 pub fn branch_toolbar(s: &State, cx: &mut Cx<State>, dark: bool) -> Option<El> {
     if s.selection.is_none() && s.selected_text.is_none() {
@@ -114,6 +114,13 @@ pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
         Overlay::Import => ("Import a Claude Code session", import(s, dark)),
         Overlay::Settings => ("Settings", settings_page(s, dark)),
         Overlay::Remote => ("Open a window on another machine", remote_hosts(s, dark)),
+        Overlay::Topic => (
+            match s.topic_form {
+                TopicForm::New(_) => "New topic",
+                TopicForm::Rename(_) => "Rename topic",
+            },
+            topic_name(s, dark),
+        ),
     };
     // Fits the window both ways: 640 wide at most (Settings, with its name
     // column, 860; narrower on a phone), and shrinking with a short window,
@@ -169,18 +176,50 @@ pub fn modal(s: &State, o: Overlay, dark: bool) -> El {
         .child(card)
 }
 
+fn topic_name(s: &State, dark: bool) -> El {
+    let t = th::theme(dark);
+    let save = match s.topic_form {
+        TopicForm::New(_) => "Create",
+        TopicForm::Rename(_) => "Rename",
+    };
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text_input(&s.topic_edit, ty::INPUT)
+                .key("topic-name")
+                .label("Topic name")
+                .placeholder("What is it about?", t.text3)
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(8.0)
+                .px(10.0)
+                .radius(10.0)
+                .fill(t.raised)
+                .on_edit(|s: &mut State| &mut s.topic_edit)
+                .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_topic())
+                .on_escape(|s: &mut State, _tx: &mut Tx| s.overlay = None),
+        )
+        .child(th::primary(save, None, "topic-save", &t).on_press(|s: &mut State| s.submit_topic()))
+}
+
 fn projects(s: &State) -> Vec<ImportableProject> {
     let mut v = s.model.importable.clone().unwrap_or_default();
     v.sort_by_key(|p| std::cmp::Reverse(p.updated_at));
     v
 }
 
-fn ago(ms: i64) -> String {
-    let now = rune::time::system_now()
+/// Unix milliseconds.
+pub(super) fn now_ms() -> i64 {
+    rune::time::system_now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
-        .unwrap_or(ms);
-    let mins = (now - ms).max(0) / 60_000;
+        .unwrap_or_default()
+}
+
+fn ago(ms: i64) -> String {
+    let mins = (now_ms() - ms).max(0) / 60_000;
     match mins {
         0 => "just now".into(),
         m if m < 60 => format!("{m} min ago"),
@@ -242,13 +281,13 @@ fn new_session(s: &State, dark: bool) -> El {
                     .on_edit(|s: &mut State| &mut s.path_edit)
                     .on_submit(|s: &mut State, tx: &mut Tx| {
                         let p = s.path_edit.text.clone();
-                        s.begin_new_root(p, tx)
+                        s.pick_folder(p, tx)
                     }),
             )
             .child(th::primary("Start here", None, "path-go", &t).on_press_tx(
                 |s: &mut State, tx: &mut Tx| {
                     let p = s.path_edit.text.clone();
-                    s.begin_new_root(p, tx)
+                    s.pick_folder(p, tx)
                 },
             )),
     );
@@ -279,7 +318,7 @@ fn new_session(s: &State, dark: bool) -> El {
                                 .color(t.text_secondary),
                         )
                         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                            s.begin_new_root(cwd.clone(), tx)
+                            s.pick_folder(cwd.clone(), tx)
                         }),
                 );
             }

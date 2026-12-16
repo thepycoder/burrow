@@ -37,6 +37,17 @@ outline!(
     "server",
     r#"<rect x="4" y="4.5" width="16" height="6" rx="1.6"/><rect x="4" y="13.5" width="16" height="6" rx="1.6"/><path d="M7.5 7.5h.01M7.5 16.5h.01M11 7.5h5.5M11 16.5h5.5"/>"#
 );
+outline!(
+    OVERVIEW,
+    "overview",
+    r#"<rect x="4" y="4.5" width="7" height="8.5" rx="1.6"/><rect x="4" y="16" width="7" height="3.5" rx="1.4"/><rect x="14" y="4.5" width="6" height="3.5" rx="1.4"/><rect x="14" y="11" width="6" height="8.5" rx="1.6"/>"#
+);
+outline!(
+    TOPIC,
+    "topic",
+    r#"<path d="M4.5 5.5A1 1 0 0 1 5.5 4.5h6.2l8 8a1.5 1.5 0 0 1 0 2.1l-5.1 5.1a1.5 1.5 0 0 1-2.1 0l-8-8z"/><circle cx="8.7" cy="8.7" r="1.1"/>"#
+);
+outline!(MORE, "more", r#"<path d="M6 12h.01M12 12h.01M18 12h.01"/>"#);
 outline!(PLUS, "plus", r#"<path d="M12 5.5v13M5.5 12h13"/>"#);
 outline!(
     PAPERCLIP,

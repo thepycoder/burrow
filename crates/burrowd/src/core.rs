@@ -25,7 +25,7 @@ use burrow_protocol::{
     self as proto, Anchor, BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode,
     ImportableProject, ImportableSession, Message, MessageKind, PermissionRequest, QueuedMessage,
     Role, ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, TitleSource,
-    backends, palette, settings,
+    Topic, TopicId, backends, palette, settings,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -126,6 +126,7 @@ pub struct NewOptions {
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
     pub ultracode: bool,
+    pub topic: Option<TopicId>,
 }
 
 struct Live {
@@ -284,6 +285,8 @@ struct State {
     /// The settings as stored (defaults overlaid), so reading one (every
     /// watcher event asks whether to mirror) costs no SQL query.
     settings: Vec<(String, String)>,
+    /// Oldest first, as stored.
+    topics: Vec<Topic>,
     /// Each thread's background tasks, as its processes report them
     /// (listed on the thread: [`Thread::tasks`]).
     tasks: HashMap<ThreadId, TaskBook>,
@@ -306,6 +309,20 @@ struct Deferred {
     /// latest text once the turn has ended. Until then its anchor's message
     /// is empty, since `claude` may not even have recorded the turn's prompt.
     latest: bool,
+}
+
+/// A topic's name as typed, tidied; refused when nothing is left.
+fn topic_name(name: &str) -> ApiResult<String> {
+    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err(ApiError::new(ErrorCode::BadRequest, "a topic needs a name"));
+    }
+    Ok(name.chars().take(60).collect())
+}
+
+/// As SQLite's NOCASE, which keeps the stored names unique.
+fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// Whether thread `id` has a turn running or about to run: from the moment
@@ -842,6 +859,7 @@ impl Daemon {
             .map(|c| Arc::new(AntigravityAdapter::new(c)));
         let dictation = cfg.dictation.clone().map(|p| Arc::new(Dictation::new(p)));
         let settings = store.settings()?;
+        let topics = store.topics()?;
         let d = Daemon(Arc::new(Inner {
             cfg,
             adapter,
@@ -854,6 +872,7 @@ impl Daemon {
             st: Mutex::new(State {
                 threads: threads.into_iter().map(|t| (t.id.clone(), t)).collect(),
                 settings,
+                topics,
                 synced_titles,
                 ..Default::default()
             }),
@@ -1117,12 +1136,14 @@ impl Daemon {
         active.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let active = active.into_iter().map(|t| t.id.clone()).collect();
         let settings = st.settings.clone();
+        let topics = st.topics.clone();
         drop(st);
         ServerEvent::Snapshot {
             protocol: proto::PROTOCOL_VERSION,
             threads,
             active,
             settings,
+            topics,
             features: self.features(),
         }
     }
@@ -1132,6 +1153,7 @@ impl Daemon {
         let mut features = vec![
             proto::features::UPLOAD.to_string(),
             proto::features::EDIT_IN_PLACE.to_string(),
+            proto::features::TOPICS.to_string(),
         ];
         if self.0.dictation.is_some() {
             features.push(proto::features::DICTATION.to_string());
@@ -1186,6 +1208,122 @@ impl Daemon {
         }
         self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
         Some(t)
+    }
+
+    fn topics(&self) -> Vec<Topic> {
+        self.0.st.lock().unwrap().topics.clone()
+    }
+
+    /// Stores a change to the topics and sends them out. `change` edits the
+    /// list and the store alike; both under the store lock, so changes made
+    /// at once can't overwrite each other.
+    fn change_topics<T>(
+        &self,
+        change: impl FnOnce(&mut Vec<Topic>, &Store) -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        let store = self.0.store.lock().unwrap();
+        let mut topics = self.topics();
+        let out = change(&mut topics, &store)?;
+        self.0.st.lock().unwrap().topics = topics.clone();
+        self.emit(ServerEvent::Topics { topics });
+        Ok(out)
+    }
+
+    pub fn create_topic(&self, name: &str, threads: &[ThreadId]) -> ApiResult<TopicId> {
+        let name = topic_name(name)?;
+        let id = self.change_topics(|topics, store| {
+            if let Some(t) = topics.iter().find(|t| same_name(&t.name, &name)) {
+                return Ok(t.id.clone());
+            }
+            let t = Topic {
+                id: ulid::Ulid::new().to_string(),
+                name,
+                created_at: now_ms(),
+            };
+            store.save_topic(&t)?;
+            topics.push(t.clone());
+            Ok(t.id)
+        })?;
+        for t in threads {
+            self.set_topic(t, Some(id.clone()))?;
+        }
+        Ok(id)
+    }
+
+    fn rename_topic(&self, id: &str, name: &str) -> ApiResult<()> {
+        let name = topic_name(name)?;
+        self.change_topics(|topics, store| {
+            if topics
+                .iter()
+                .any(|t| t.id != id && same_name(&t.name, &name))
+            {
+                return Err(ApiError::new(
+                    ErrorCode::BadRequest,
+                    format!("there is already a topic called {name}"),
+                ));
+            }
+            let t = topics
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or_else(|| ApiError::not_found("topic"))?;
+            t.name = name;
+            store.save_topic(t)?;
+            Ok(())
+        })
+    }
+
+    fn delete_topic(&self, id: &str) -> ApiResult<()> {
+        let filed: Vec<ThreadId> = {
+            let st = self.0.st.lock().unwrap();
+            let under = |t: &&Thread| t.topic.as_deref() == Some(id);
+            st.threads
+                .values()
+                .filter(under)
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        // Loose, but not by the user's choice: they can be filed again.
+        for t in filed {
+            self.file(&t, None, false);
+        }
+        self.change_topics(|topics, store| {
+            topics.retain(|t| t.id != id);
+            store.delete_topic(id)?;
+            Ok(())
+        })
+    }
+
+    /// The user files `thread`'s tree under `topic`, or under none.
+    fn set_topic(&self, thread: &str, topic: Option<TopicId>) -> ApiResult<()> {
+        let root = self
+            .thread(thread)
+            .ok_or_else(|| ApiError::not_found("thread"))?
+            .tree_id;
+        if let Some(id) = &topic
+            && !self.topics().iter().any(|t| t.id == *id)
+        {
+            return Err(ApiError::not_found("topic"));
+        }
+        self.file(&root, topic, true);
+        Ok(())
+    }
+
+    /// Like [`Self::update`], but filing isn't activity: `updated_at` stays,
+    /// so the thread keeps its place in the lists.
+    fn file(&self, root: &str, topic: Option<TopicId>, by_user: bool) {
+        let t = {
+            let mut st = self.0.st.lock().unwrap();
+            let Some(t) = st.threads.get_mut(root) else {
+                return;
+            };
+            t.topic = topic;
+            t.topic_set = by_user;
+            t.clone()
+        };
+        if let Err(e) = self.0.store.lock().unwrap().update_thread(&t) {
+            tracing::error!(thread = %root, "persist thread: {e:#}");
+        }
+        self.emit(ServerEvent::ThreadUpdated { thread: t });
     }
 
     /// [`Self::update`] with the thread's queue of permission requests
@@ -1302,6 +1440,7 @@ impl Daemon {
                 effort,
                 permission_mode,
                 ultracode,
+                topic,
                 backend,
                 attachments,
             } => self
@@ -1315,6 +1454,7 @@ impl Daemon {
                         effort,
                         permission_mode,
                         ultracode,
+                        topic,
                     },
                 )
                 .await
@@ -1423,6 +1563,16 @@ impl Daemon {
                 .update(&thread, |t| t.todo = todo)
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
+            ClientMsg::CreateTopic { name, threads } => {
+                self.create_topic(&name, &threads).map(|_| vec![ack(None)])
+            }
+            ClientMsg::RenameTopic { topic, name } => {
+                self.rename_topic(&topic, &name).map(|_| vec![ack(None)])
+            }
+            ClientMsg::DeleteTopic { topic } => self.delete_topic(&topic).map(|_| vec![ack(None)]),
+            ClientMsg::SetTopic { thread, topic } => {
+                self.set_topic(&thread, topic).map(|_| vec![ack(None)])
+            }
             ClientMsg::BringBack { thread } => self.bring_back(&thread).map(|_| vec![ack(None)]),
             ClientMsg::Transcribe { audio, mime } => self
                 .transcribe(audio, mime)
@@ -1637,7 +1787,10 @@ impl Daemon {
             effort,
             permission_mode,
             ultracode,
+            topic,
         } = opts;
+        // One deleted meanwhile: the session starts all the same, loose.
+        let topic = topic.filter(|id| self.topics().iter().any(|t| t.id == *id));
         let backend = match backend.filter(|b| !b.is_empty()) {
             Some(b) if backends::ALL.contains(&b.as_str()) => b,
             Some(b) => {
@@ -1703,6 +1856,8 @@ impl Daemon {
             ultracode: ultracode && backend == backends::CLAUDE,
             archived: false,
             todo: false,
+            topic_set: topic.is_some(),
+            topic,
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,
@@ -2094,6 +2249,8 @@ impl Daemon {
             ultracode: parent.ultracode,
             archived: false,
             todo: false,
+            topic: None,
+            topic_set: false,
             queued: Vec::new(),
             tasks: Vec::new(),
         };
@@ -2220,6 +2377,8 @@ impl Daemon {
             ultracode: parent.ultracode,
             archived: false,
             todo: false,
+            topic: None,
+            topic_set: false,
             queued: Vec::new(),
             tasks: Vec::new(),
         };
@@ -4169,6 +4328,8 @@ impl Daemon {
                             ultracode: false,
                             archived: false,
                             todo: false,
+                            topic: None,
+                            topic_set: false,
                             queued: Vec::new(),
                             tasks: Vec::new(),
                             workspace: None,
@@ -4401,6 +4562,8 @@ impl Daemon {
             ultracode: false,
             archived: false,
             todo: false,
+            topic: None,
+            topic_set: false,
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,
@@ -4733,6 +4896,8 @@ mod tests {
             ultracode: false,
             archived: false,
             todo: false,
+            topic: None,
+            topic_set: false,
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,

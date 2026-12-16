@@ -8,7 +8,7 @@ use rune_kit::{Menu, MenuItem};
 use super::{icons, theme};
 use burrow_protocol::ClientMsg;
 
-use crate::{MenuKind, State, ThreadMenu, editor};
+use crate::{MenuKind, State, ThreadMenu, TopicForm, editor};
 
 /// Menu and item keys, for tests.
 pub const KEY: &str = "thread-menu";
@@ -35,8 +35,25 @@ pub fn arrow_key(kind: MenuKind) -> &'static str {
         MenuKind::Up => "up-more",
         MenuKind::BringBack => "bring-back-more",
         MenuKind::Editor => "editor-more",
-        MenuKind::Thread | MenuKind::Text => "",
+        MenuKind::Thread
+        | MenuKind::Text
+        | MenuKind::MoveTo
+        | MenuKind::Topic
+        | MenuKind::TopicButton => "",
     }
+}
+
+/// The overview's button that opens `topic`'s menu.
+pub fn topic_button_key(topic: &str) -> String {
+    format!("topic-more-{topic}")
+}
+
+/// Opens `topic`'s menu on a right-click on `e`.
+pub fn on_topic(e: El, topic: &str) -> El {
+    let id = topic.to_string();
+    e.on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+        open(s, &id, (p.x, p.y), MenuKind::Topic)
+    })
 }
 
 const WIDTH: f32 = 210.0;
@@ -54,10 +71,12 @@ pub fn build(s: &State, cx: &mut Cx<State>, dark: bool, layer: &mut Vec<El>) {
         MenuKind::Editor => EDITOR_WIDTH,
         _ => WIDTH,
     };
-    let (x, y) = match cx.layout(arrow_key(m.kind)) {
-        Some([x, y, w, h]) if !arrow_key(m.kind).is_empty() => {
-            ((x + w - width).max(0.0), y + h + 4.0)
-        }
+    let button = match m.kind {
+        MenuKind::TopicButton => topic_button_key(&m.thread),
+        kind => arrow_key(kind).to_string(),
+    };
+    let (x, y) = match cx.layout(&button) {
+        Some([x, y, w, h]) if !button.is_empty() => ((x + w - width).max(0.0), y + h + 4.0),
         _ => m.at,
     };
     let mut menu = Menu::new(KEY)
@@ -91,9 +110,15 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
             },
         )];
     }
+    if matches!(m.kind, MenuKind::Topic | MenuKind::TopicButton) {
+        return topic_items(&id);
+    }
     let Some(th) = s.model.thread(&id) else {
         return Vec::new();
     };
+    if m.kind == MenuKind::MoveTo {
+        return move_items(s, &id);
+    }
     let can_bring_back = th.parent_id.is_some() && !th.state.is_busy();
     let mut v = Vec::new();
     match m.kind {
@@ -170,6 +195,12 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                         }),
                 );
             }
+            let (move_id, at) = (id.clone(), m.at);
+            v.push(
+                item("Move to topic\u{2026}", "move")
+                    .icon(&icons::TOPIC)
+                    .on_select(move |s: &mut State| open(s, &move_id, at, MenuKind::MoveTo)),
+            );
             let todo_id = id.clone();
             let todo = th.todo;
             v.push(
@@ -203,9 +234,68 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                 })
             });
         }
-        MenuKind::Text | MenuKind::Editor => {}
+        MenuKind::Text
+        | MenuKind::Editor
+        | MenuKind::MoveTo
+        | MenuKind::Topic
+        | MenuKind::TopicButton => {}
     }
     v
+}
+
+/// The topics `thread`'s tree can be filed under, its own one ticked.
+fn move_items(s: &State, thread: &str) -> Vec<MenuItem> {
+    let now = burrow_client::view::topic_of(&s.model, thread).map(|t| t.id.as_str());
+    let mut topics: Vec<_> = s.model.topics.iter().collect();
+    topics.sort_by_key(|t| t.name.to_lowercase());
+    let mut v: Vec<MenuItem> = topics
+        .into_iter()
+        .map(|t| {
+            let (id, topic) = (thread.to_string(), t.id.clone());
+            item(&t.name, &format!("to-{}", t.id))
+                .checked(now == Some(t.id.as_str()))
+                .on_select(move |s: &mut State| s.set_topic(&id, Some(topic.clone())))
+        })
+        .collect();
+    if now.is_some() {
+        let id = thread.to_string();
+        v.push(item("No topic", "to-none").on_select(move |s: &mut State| s.set_topic(&id, None)));
+    }
+    let id = thread.to_string();
+    v.push(
+        item("New topic\u{2026}", "to-new")
+            .icon(&icons::PLUS)
+            .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                s.name_topic(TopicForm::New(Some(id.clone())), tx)
+            }),
+    );
+    v
+}
+
+fn topic_items(topic: &str) -> Vec<MenuItem> {
+    let (new, rename, delete) = (topic.to_string(), topic.to_string(), topic.to_string());
+    vec![
+        item("New session", "topic-new")
+            .icon(&icons::PLUS)
+            .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                s.thread_menu = None;
+                s.begin_new_session(Some(new.clone()), tx);
+            }),
+        item("Rename", "topic-rename")
+            .icon(&icons::PENCIL)
+            .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                s.name_topic(TopicForm::Rename(rename.clone()), tx)
+            }),
+        // Its sessions stay, so it asks nothing.
+        item("Remove topic, keep its sessions", "topic-delete")
+            .icon(&icons::ARCHIVE)
+            .on_select(move |s: &mut State| {
+                s.thread_menu = None;
+                s.send(ClientMsg::DeleteTopic {
+                    topic: delete.clone(),
+                });
+            }),
+    ]
 }
 
 /// The apps to open the folder `thread`'s agent works in with (picked once,

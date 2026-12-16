@@ -1,13 +1,13 @@
-//! Left bar (SPEC §6.5): Active across all trees, then one entry per tree
-//! (collapsed by default), then New session / Import / Settings.
+//! Left bar (SPEC §6.5): Active across all trees, then the topics with their
+//! latest trees (each collapsed by default), then New session / Import / Settings.
 
 use super::theme::{self as th, ty};
-use burrow_client::view::{self, Swatch};
+use burrow_client::view::{self, Swatch, TopicKind};
 use burrow_protocol::ThreadState;
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use super::{MARKER, dot, icons, link, marker, menu, state_color, thread_color};
-use crate::{Overlay, State};
+use crate::{Overlay, State, TopicForm};
 
 fn section(label: &str, dark: bool) -> El {
     let t = th::theme(dark);
@@ -18,7 +18,7 @@ fn section(label: &str, dark: bool) -> El {
         .px(8.0)
 }
 
-/// The trees of the project or search list are built again only when
+/// The trees of a topic or of the search list are built again only when
 /// something they show changes. The version lists everything they read
 /// besides what the caller adds: every thread (`threads_rev`), the focused
 /// thread, the open subtrees and the theme. Their handlers capture only ids.
@@ -90,27 +90,43 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                 },
             ),
         );
-    let new_session = row()
-        .key("new-session")
-        .w_full()
-        .gap(8.0)
-        .padding(8.0)
-        .px(10.0)
-        .radius(10.0)
-        .center_y()
-        .hover_fill(t.hover)
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .label("New session")
-        .child(
-            el().size(22.0, 22.0)
-                .radius(11.0)
-                .center()
-                .fill(t.accent)
-                .child(icon(&icons::PLUS, 14.0).color(t.on_accent)),
-        )
-        .child(text("New session").font(ty::UI_STRONG).color(t.text))
-        .on_press(|s: &mut State| s.show_overlay(Overlay::NewSession));
+    // Side by side, so the lists below start higher.
+    let top_button = |key: &str, label: &str, mark: El| {
+        row()
+            .key(key.to_string())
+            .gap(7.0)
+            .padding(7.0)
+            .px(8.0)
+            .radius(10.0)
+            .center_y()
+            .hover_fill(t.hover)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(label.to_string())
+            .child(mark)
+            .child(text(label.to_string()).font(ty::UI_STRONG).color(t.text))
+    };
+    let new_session = top_button(
+        "new-session",
+        "New session",
+        el().size(22.0, 22.0)
+            .radius(11.0)
+            .center()
+            .fill(t.accent)
+            .child(icon(&icons::PLUS, 14.0).color(t.on_accent)),
+    )
+    .on_press_tx(|s: &mut State, tx: &mut Tx| s.begin_new_session(None, tx));
+    let mut overview = top_button(
+        "overview-open",
+        "Overview",
+        icon(&icons::OVERVIEW, 17.0).color(t.text_secondary),
+    )
+    .help("Every topic at a glance (Ctrl+Shift+O)")
+    .on_press(|s: &mut State| s.show_overview());
+    // Where the page shows: nothing is focused, composed or opening.
+    if s.focused().is_none() && s.new_root.is_none() && s.opening.is_none() {
+        overview = overview.fill(t.raised);
+    }
 
     let filter = row()
         .w_full()
@@ -290,9 +306,21 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
             },
         ));
     } else {
-        list = list.child(el().h(8.0)).child(section("PROJECTS", dark));
-        let projects = view::projects(&s.model);
-        if projects.is_empty() {
+        let groups = view::topics(&s.model, super::overlays::now_ms());
+        list = list.child(el().h(8.0)).child(
+            row()
+                .w_full()
+                .center_y()
+                .hover_group()
+                .child(section("TOPICS", dark).grow(1.0))
+                .child(
+                    row_action(&icons::PLUS, "New topic", "new-topic".into(), touch, &t)
+                        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                            s.name_topic(TopicForm::New(None), tx)
+                        }),
+                ),
+        );
+        if groups.is_empty() {
             list = list.child(
                 text("No sessions yet.")
                     .font(ty::UI)
@@ -300,24 +328,35 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                     .padding(4.0),
             );
         }
-        let focus_cwd = s
-            .focused()
-            .and_then(|f| s.model.thread(f))
-            .map(|t| view::project_key(&t.cwd));
-        for p in &projects {
-            let open = s.open_projects.contains(&p.cwd)
-                || (focus_cwd.as_deref() == Some(p.cwd.as_str())
-                    && !s.closed_projects.contains(&p.cwd));
-            let all = s.all_projects.contains(&p.cwd);
-            let id = format!("project-block-{}", p.cwd);
-            list = list.child(trees_memo(
+        let block = |g: &view::TopicGroup| {
+            let key = g.kind.key();
+            let open = topic_open(s, g);
+            let all = s.all_topics.contains(key);
+            trees_memo(
                 s,
-                id,
-                p.any_running,
-                (open, all, touch),
+                format!("topic-block-{key}"),
+                g.any_running,
+                // Which trees show can change with the day alone.
+                (open, all, touch, g.shown(all).count()),
                 dark,
-                || project_block(s, p, open, all, touch, dark),
-            ));
+                || topic_block(s, g, open, all, touch, dark),
+            )
+        };
+        let (quiet, lively): (Vec<_>, Vec<_>) = groups.iter().partition(|g| g.quiet);
+        list = list.children(lively.into_iter().map(block));
+        if !quiet.is_empty() {
+            list = list.child(el().h(8.0)).child(
+                fold_row(
+                    "quiet-toggle",
+                    &format!("QUIET ({})", quiet.len()),
+                    s.quiet_open,
+                    &t,
+                )
+                .on_press(|s: &mut State| s.quiet_open = !s.quiet_open),
+            );
+            if s.quiet_open {
+                list = list.children(quiet.into_iter().map(block));
+            }
         }
         list = list.child(archived_block(s, touch, dark));
     }
@@ -355,7 +394,14 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
         .fill(t.app)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.separator)
         .child(header)
-        .child(new_session)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(new_session)
+                .child(el().grow(1.0))
+                .child(overview),
+        )
         .child(filter)
         .child(
             col()
@@ -370,13 +416,47 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
         .child(footer)
 }
 
-/// Trees shown per open project before "Show all".
-const PROJECT_TREES: usize = 8;
+/// Trees "Show all" shows at most: the search finds the rest.
+pub(super) const ALL_TREES: usize = 100;
 
-/// A project's row and, when open, its most recent trees (`all`: every one).
-fn project_block(
+/// Whether a topic's sessions show under it. Quiet topics and imported
+/// sessions start folded.
+fn topic_open(s: &State, g: &view::TopicGroup) -> bool {
+    let folded = g.quiet || g.kind == TopicKind::Imported;
+    folded == s.toggled_topics.contains(g.kind.key())
+}
+
+/// Folds a set's group the other way.
+fn flip(set: &mut std::collections::HashSet<String>, key: &str) {
+    if !set.remove(key) {
+        set.insert(key.to_string());
+    }
+}
+
+/// "Show all 12" / "Show fewer" under a group with more trees than it lists.
+pub(super) fn more_link(s: &State, g: &view::TopicGroup, dark: bool) -> Option<El> {
+    let all = s.all_topics.contains(g.kind.key());
+    if g.shown(false).count() == g.trees.len() {
+        return None;
+    }
+    let label = if all {
+        "Show fewer".to_string()
+    } else if g.trees.len() > ALL_TREES {
+        format!("Show {ALL_TREES} of {}", g.trees.len())
+    } else {
+        format!("Show all {}", g.trees.len())
+    };
+    let key = g.kind.key().to_string();
+    Some(
+        link(label, format!("more-{key}"), dark)
+            .on_press(move |s: &mut State| flip(&mut s.all_topics, &key)),
+    )
+}
+
+/// A topic's row and, when open, its latest trees (`all`: every one).
+fn topic_block(
     s: &State,
-    p: &view::Project,
+    g: &view::TopicGroup,
     open: bool,
     all: bool,
     touch: bool,
@@ -385,40 +465,22 @@ fn project_block(
     let mut block = col()
         .w_full()
         .gap(4.0)
-        .child(project_row(p, open, touch, dark));
+        .child(topic_row(g, open, touch, dark));
     if !open {
         return block;
     }
-    let cap = if all { usize::MAX } else { PROJECT_TREES };
-    for tree in p.trees.iter().take(cap) {
+    for tree in g.shown(all).take(ALL_TREES) {
         block = block.child(tree_row(s, tree, 1, touch, dark));
     }
-    if p.trees.len() > PROJECT_TREES {
-        let cwd = p.cwd.clone();
-        let label = if all {
-            "Show fewer".to_string()
-        } else {
-            format!("Show all {}", p.trees.len())
-        };
-        block = block.child(
-            link(label, format!("more-{}", p.cwd), dark)
-                .px(30.0)
-                .on_press(move |s: &mut State| {
-                    if !s.all_projects.remove(&cwd) {
-                        s.all_projects.insert(cwd.clone());
-                    }
-                }),
-        );
-    }
-    block
+    block.children(more_link(s, g, dark).map(|l| l.px(30.0)))
 }
 
 /// `touch`: nothing hovers, so "+" always shows.
-fn project_row(p: &view::Project, open: bool, touch: bool, dark: bool) -> El {
+fn topic_row(g: &view::TopicGroup, open: bool, touch: bool, dark: bool) -> El {
     let t = th::theme(dark);
-    let cwd = p.cwd.clone();
+    let key = g.kind.key().to_string();
     let mut r = row()
-        .key(format!("project-{}", p.cwd))
+        .key(format!("topic-{key}"))
         .w_full()
         .gap(7.0)
         .padding(6.0)
@@ -429,7 +491,7 @@ fn project_row(p: &view::Project, open: bool, touch: bool, dark: bool) -> El {
         .hover_fill(t.hover)
         .cursor(Cursor::Pointer)
         .role("button")
-        .label(format!("{} ({} sessions)", p.cwd, p.trees.len()))
+        .label(format!("{} ({} sessions)", g.name, g.trees.len()))
         .child(
             icon(
                 if open {
@@ -441,26 +503,29 @@ fn project_row(p: &view::Project, open: bool, touch: bool, dark: bool) -> El {
             )
             .color(t.text3),
         )
-        .child(icon(&icons::FOLDER, 15.0).color(if open { t.accent } else { t.text_secondary }))
         .child(
-            text(p.name.clone())
+            text(g.name.clone())
                 .font(ty::UI_STRONG)
-                .color(t.text)
+                .color(if matches!(g.kind, TopicKind::Topic(_)) {
+                    t.text
+                } else {
+                    t.text_secondary
+                })
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
         );
-    if !open && p.any_needs_input {
+    if !open && g.any_needs_input {
         r = r.child(el().size(8.0, 8.0).radius(4.0).border(1.5, t.text));
-    } else if !open && p.any_running {
+    } else if !open && g.any_running {
         r = r.child(dot(state_color(ThreadState::Running, dark), 8.0).looping(MARKER.spec()));
     }
-    if p.todo > 0 && !open {
-        r = r.child(todo_badge(true, &t).help(format!("{} marked to do", p.todo)));
+    if g.todo > 0 && !open {
+        r = r.child(todo_badge(true, &t).help(format!("{} marked to do", g.todo)));
     }
-    if p.unread > 0 && !open {
+    if g.unread > 0 && !open {
         r = r.child(
-            text(p.unread.to_string())
+            text(g.unread.to_string())
                 .font(ty::SMALL)
                 .color(t.bg)
                 .padding(2.0)
@@ -469,48 +534,55 @@ fn project_row(p: &view::Project, open: bool, touch: bool, dark: bool) -> El {
         );
     }
     r = r.child(
-        text(p.trees.len().to_string())
+        text(g.trees.len().to_string())
             .font(ty::SMALL)
             .color(t.text3),
     );
-    // Scratch chats share no folder to start in.
-    if p.cwd != view::SCRATCH_GROUP {
-        r = r.child(new_in_project(p, touch, &t));
+    if let TopicKind::Topic(id) = &g.kind {
+        let new = id.clone();
+        r = r.child(
+            row_action(
+                &icons::PLUS,
+                &format!("New session in {}", g.name),
+                format!("new-in-{id}"),
+                touch,
+                &t,
+            )
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.begin_new_session(Some(new.clone()), tx)
+            }),
+        );
+        r = menu::on_topic(r, id);
     }
-    r.on_press(move |s: &mut State| {
-        let focus_cwd = s
-            .focused()
-            .and_then(|f| s.model.thread(f))
-            .map(|t| view::project_key(&t.cwd));
-        let open = s.open_projects.contains(&cwd)
-            || (focus_cwd.as_deref() == Some(cwd.as_str()) && !s.closed_projects.contains(&cwd));
-        if open {
-            s.open_projects.remove(&cwd);
-            s.closed_projects.insert(cwd.clone());
-        } else {
-            s.open_projects.insert(cwd.clone());
-            s.closed_projects.remove(&cwd);
-        }
-    })
+    r.on_press(move |s: &mut State| flip(&mut s.toggled_topics, &key))
 }
 
-/// "+": a new session in the project's folder, skipping the folder picker.
-/// Shown while the row is hovered (or focused), so the list stays calm.
-fn new_in_project(p: &view::Project, touch: bool, t: &th::Theme) -> El {
-    let cwd = p.cwd.clone();
-    let label = format!("New session in {}", p.name);
-    el().key(format!("new-in-{}", p.cwd))
-        .size(22.0, 22.0)
-        .radius(6.0)
-        .center()
-        .hover_fill(t.card_border)
+/// The heading of a section that folds.
+fn fold_row(key: &str, label: &str, open: bool, t: &th::Theme) -> El {
+    row()
+        .key(key.to_string())
+        .w_full()
+        .gap(6.0)
+        .padding(6.0)
+        .px(8.0)
+        .radius(8.0)
+        .center_y()
+        .hover_fill(t.hover)
         .cursor(Cursor::Pointer)
         .role("button")
-        .label(label.clone())
-        .help(label)
-        .group_opacity(if touch { 1.0 } else { 0.0 }, 1.0)
-        .child(icon(&icons::PLUS, 14.0).color(t.text_secondary))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.begin_new_root(cwd.clone(), tx))
+        .label(format!("{} {label}", if open { "Hide" } else { "Show" }))
+        .child(
+            icon(
+                if open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                13.0,
+            )
+            .color(t.text3),
+        )
+        .child(text(label.to_string()).font(ty::SECTION).color(t.text3))
 }
 
 /// Archived threads, collapsed by default, each with a Restore button.
@@ -523,39 +595,13 @@ fn archived_block(s: &State, touch: bool, dark: bool) -> El {
     }
     let open = s.archived_open;
     block = block.child(el().h(8.0)).child(
-        row()
-            .key("archived-toggle")
-            .w_full()
-            .gap(6.0)
-            .padding(6.0)
-            .px(8.0)
-            .radius(8.0)
-            .center_y()
-            .hover_fill(t.hover)
-            .cursor(Cursor::Pointer)
-            .role("button")
-            .label(if open {
-                "Hide archived"
-            } else {
-                "Show archived"
-            })
-            .child(
-                icon(
-                    if open {
-                        &icons::CHEVRON_DOWN
-                    } else {
-                        &icons::CHEVRON_RIGHT
-                    },
-                    13.0,
-                )
-                .color(t.text3),
-            )
-            .child(
-                text(format!("ARCHIVED ({})", rows.len()))
-                    .font(ty::SECTION)
-                    .color(t.text3),
-            )
-            .on_press(|s: &mut State| s.archived_open = !s.archived_open),
+        fold_row(
+            "archived-toggle",
+            &format!("ARCHIVED ({})", rows.len()),
+            open,
+            &t,
+        )
+        .on_press(|s: &mut State| s.archived_open = !s.archived_open),
     );
     if !open {
         return block;
@@ -615,7 +661,7 @@ fn archived_block(s: &State, touch: bool, dark: bool) -> El {
 
 /// The "TODO" pill on a marked thread's row.
 /// `filled`: the thread itself; outlined: a branch below it.
-fn todo_badge(filled: bool, t: &th::Theme) -> El {
+pub(super) fn todo_badge(filled: bool, t: &th::Theme) -> El {
     let b = text("TODO")
         .font(ty::SMALL)
         .padding(1.0)

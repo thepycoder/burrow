@@ -228,6 +228,13 @@ pub struct Thread {
     /// the user clears it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub todo: bool,
+    /// The topic a root (and so its tree) is filed under; `None`: loose.
+    /// Never set on a branch: see [`Topic`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<TopicId>,
+    /// The user chose `topic` (or chose none), so nothing else changes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub topic_set: bool,
     /// Messages sent while a turn was running, waiting for it to end, in the
     /// order they will go out (one turn each). Not stored: a daemon restart
     /// drops them. See [`ClientMsg::RemoveQueued`].
@@ -242,6 +249,19 @@ pub struct Thread {
     /// once its transcript has been read (opened, or changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+}
+
+pub type TopicId = String;
+
+/// What sessions are about: trees are grouped by it in the left bar and the
+/// overview, whatever folder they run in. A tree has one topic at most.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Topic {
+    pub id: TopicId,
+    /// Unique, letter case aside.
+    pub name: String,
+    /// Unix milliseconds.
+    pub created_at: i64,
 }
 
 /// Where a thread's agent is working, worked out from its tool calls
@@ -572,6 +592,8 @@ pub mod features {
     /// The daemon accepts `EditMessage` for threads whose agent can rewind
     /// (Claude Code, Codex: see `backends::can_rewind`).
     pub const EDIT_IN_PLACE: &str = "edit_in_place";
+    /// The daemon groups sessions by topic (`Snapshot::topics`).
+    pub const TOPICS: &str = "topics";
 }
 
 pub mod backends {
@@ -843,6 +865,9 @@ pub mod settings {
     pub const MIRROR_SESSIONS: &str = "mirror_sessions"; // "true" | "false"
     /// Language spoken when dictating: an ISO-639-1 code, "" = detect.
     pub const DICTATION_LANGUAGE: &str = "dictation_language";
+    /// Where new sessions start unless another folder is picked. Clients
+    /// always see a path: unset, it is ~/Projects, or else the home folder.
+    pub const DEFAULT_FOLDER: &str = "default_folder";
 
     pub fn defaults() -> Vec<(&'static str, &'static str)> {
         vec![
@@ -866,6 +891,7 @@ pub mod settings {
             (REPLY_FONT, "sans"),
             (UI_FONT, "noto"),
             (DICTATION_LANGUAGE, ""),
+            (DEFAULT_FOLDER, ""),
         ]
     }
 
@@ -983,6 +1009,9 @@ pub enum ClientMsg {
         /// Run the session in ultracode (see [`ClientMsg::SetUltracode`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ultracode: bool,
+        /// File the session under this topic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic: Option<TopicId>,
         /// One of [`backends::ALL`]; missing: the
         /// `default_backend` setting.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1161,6 +1190,28 @@ pub enum ClientMsg {
         thread: ThreadId,
         todo: bool,
     },
+    /// Make a topic and file `threads` under it. A topic already called
+    /// `name` (letter case aside) is used instead of a second one.
+    CreateTopic {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        threads: Vec<ThreadId>,
+    },
+    /// Refused (`BadRequest`) when another topic has that name.
+    RenameTopic {
+        topic: TopicId,
+        name: String,
+    },
+    /// Its sessions become loose; nothing else happens to them.
+    DeleteTopic {
+        topic: TopicId,
+    },
+    /// File a thread's whole tree under `topic`, or under none.
+    SetTopic {
+        thread: ThreadId,
+        #[serde(default)]
+        topic: Option<TopicId>,
+    },
     /// Speech to text for the composer's dictation button. `audio` is a
     /// recording in standard base64 (WAV, WebM/Opus, Ogg, MP3, M4A, FLAC...),
     /// at most [`MAX_AUDIO_BYTES`] decoded; `mime` is its type when the client
@@ -1228,6 +1279,12 @@ pub enum ServerEvent {
         /// Optional daemon capabilities, see [`features`].
         #[serde(default)]
         features: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        topics: Vec<Topic>,
+    },
+    /// The topics changed: all of them, oldest first.
+    Topics {
+        topics: Vec<Topic>,
     },
     ThreadUpdated {
         thread: Thread,
@@ -1600,6 +1657,8 @@ mod tests {
             ultracode: false,
             archived: false,
             todo: false,
+            topic: None,
+            topic_set: false,
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,

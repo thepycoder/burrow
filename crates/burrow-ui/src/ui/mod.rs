@@ -18,6 +18,7 @@ pub(crate) mod icons;
 mod left;
 mod menu;
 mod overlays;
+mod overview;
 mod right;
 mod tasks;
 pub mod theme;
@@ -463,6 +464,7 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
         root = root.on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
             crate::dictation::on_key(s, ev, tx)
                 || crate::editor::on_key(s, ev, tx)
+                || crate::overview_key(s, ev, tx)
                 || comments::on_key(s, ev, tx)
         });
     }
@@ -534,14 +536,17 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
             .child(
                 header_bar(dark)
                     .child(menu_button(narrow, s.left_open, dark))
-                    .child(icon(&icons::FOLDER, 16.0).color(t.text_secondary))
                     .child(
-                        text(format!("New session in {}", view::folder_name(cwd)))
+                        text(s.new_session_title(s.new_topic.as_deref()))
                             .font(ty::TITLE)
                             .color(t.text)
                             .truncate(),
                     )
-                    .child(text(cwd.clone()).font(ty::SMALL).color(t.text3).truncate().shrink().min_w(0.0)),
+                    .child(
+                        theme::ghost(&view::folder_name(cwd), Some(&icons::FOLDER), "new-folder", &t)
+                            .help(format!("Runs in {cwd}. Click to pick another folder."))
+                            .on_press(|s: &mut State| s.show_overlay(crate::Overlay::NewSession)),
+                    ),
             )
             .children((!s.composer_max).then(|| {
                 col()
@@ -587,6 +592,9 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
             )
             .child(conv::opening(s, o, dark));
     }
+    if s.focused().is_none() && s.model.connected && s.model.threads().next().is_some() {
+        return overview::page(s, cx, c, dark, narrow);
+    }
     let Some(focus) = s.focused().map(str::to_string) else {
         let note = match &s.remote {
             Some(r) if !s.model.connected => r.note.clone(),
@@ -621,8 +629,8 @@ fn center(s: &State, cx: &mut Cx<State>, dark: bool, narrow: bool) -> El {
                             .gap(8.0)
                             .child(
                                 theme::primary("New session", Some(&icons::PLUS), "empty-new", &t)
-                                    .on_press(|s: &mut State| {
-                                        s.show_overlay(crate::Overlay::NewSession)
+                                    .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                                        s.begin_new_session(None, tx)
                                     }),
                             )
                             .child(

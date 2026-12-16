@@ -339,6 +339,7 @@ async fn html_only_for_connections_that_ask() {
 
     let req = web
         .send(ClientMsg::NewSession {
+            topic: None,
             attachments: Vec::new(),
             cwd: h.cwd.display().to_string(),
             text: "Show me *everything* [[thinking]] [[long]]".into(),
@@ -435,6 +436,7 @@ async fn query_parameters_turn_on_html_and_compression() {
     assert!(filler.len() > burrow_protocol::COMPRESS_MIN_BYTES);
     let req = plain
         .send(ClientMsg::NewSession {
+            topic: None,
             attachments: Vec::new(),
             cwd: h.cwd.display().to_string(),
             text: format!("{filler}[[reply:A *short* answer.]]"),

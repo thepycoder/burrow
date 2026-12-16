@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use burrow_protocol::{
     BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode, ImportableProject, Message,
-    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, settings,
+    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, Topic, settings,
 };
 
 /// Uuid prefix of a prompt shown before its record arrives
@@ -275,6 +275,8 @@ pub struct Model {
     /// Changes whenever a thread does (see [`Model::threads_rev`]).
     threads_rev: u64,
     pub settings: Vec<(String, String)>,
+    /// Oldest first.
+    pub topics: Vec<Topic>,
     pub transcripts: HashMap<ThreadId, Transcript>,
     /// Bring-back chips waiting in a parent's composer.
     pub chips: HashMap<ThreadId, Vec<BringBackChip>>,
@@ -298,6 +300,10 @@ impl Model {
 
     pub fn thread(&self, id: &str) -> Option<&Thread> {
         self.threads.get(id)
+    }
+
+    pub fn topic(&self, id: &str) -> Option<&Topic> {
+        self.topics.iter().find(|t| t.id == id)
     }
 
     /// Every thread of every tree, in no particular order.
@@ -422,8 +428,10 @@ impl Model {
                 threads,
                 settings,
                 features,
+                topics,
                 ..
             } => {
+                self.topics = topics.clone();
                 self.protocol = *protocol;
                 self.features = features.clone();
                 self.connected = true;
@@ -446,6 +454,11 @@ impl Model {
                 // A summary finished while disconnected is lost; one still
                 // being written arrives as a card, without being waited for.
                 self.bringing.clear();
+            }
+            ServerEvent::Topics { topics } => {
+                self.topics = topics.clone();
+                // What is drawn from the threads is grouped by them.
+                self.threads_rev = next_rev();
             }
             ServerEvent::ThreadUpdated { thread } => {
                 let prev = self.put_thread(thread.clone());
@@ -761,6 +774,8 @@ pub(crate) mod fixtures {
             ultracode: false,
             archived: false,
             todo: false,
+            topic: None,
+            topic_set: false,
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,
@@ -1118,6 +1133,7 @@ mod tests {
             active: vec![],
             settings: vec![],
             features: vec![],
+            topics: Vec::new(),
         });
         assert_eq!(kids(&m, "r"), ["a", "b"]);
         let rev = m.threads_rev();
@@ -1140,6 +1156,7 @@ mod tests {
             active: vec![],
             settings: vec![],
             features: vec![],
+            topics: Vec::new(),
         });
         assert_eq!(kids(&m, "r"), ["c"]);
         assert!(kids(&m, "s").is_empty());
@@ -1153,6 +1170,7 @@ mod tests {
             active: vec![],
             settings: vec![],
             features: vec![],
+            topics: Vec::new(),
         });
         assert_eq!(m.threads().count(), 0);
         assert_ne!(m.threads_rev(), rev);

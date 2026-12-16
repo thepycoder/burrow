@@ -44,6 +44,8 @@ fn thread(
         ultracode: false,
         archived: false,
         todo: false,
+        topic: None,
+        topic_set: false,
         queued: Vec::new(),
         tasks: Vec::new(),
         workspace: None,
@@ -263,6 +265,7 @@ pub fn load(s: &mut State) {
             burrow_protocol::features::UPLOAD.into(),
             burrow_protocol::features::DICTATION.into(),
         ],
+        topics: vec![],
     };
     s.model.apply_event(&snapshot);
     s.model.apply_event(&ServerEvent::Transcript {
@@ -272,6 +275,124 @@ pub fn load(s: &mut State) {
     s.nav.focus = Some("root".into());
     s.opened = vec!["root".into()];
     s.status = String::new();
+}
+
+/// Topics around the demo tree: one busy, one mixed, one empty, one quiet,
+/// with loose and imported sessions (see `demo-overview`).
+pub fn load_topics(s: &mut State) {
+    let now = rune::time::system_now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    const HOUR: i64 = 3_600_000;
+    let topic = |id: &str, name: &str| Topic {
+        id: id.into(),
+        name: name.into(),
+        created_at: now - 900 * HOUR,
+    };
+    s.model.apply_event(&ServerEvent::Topics {
+        topics: vec![
+            topic("storage", "Session storage"),
+            topic("voice", "Voice bot"),
+            topic("garden", "Garden plan"),
+            topic("taxes", "Taxes"),
+            Topic {
+                created_at: now,
+                ..topic("empty", "Holiday")
+            },
+        ],
+    });
+    let mut put = |t: Thread| {
+        s.model
+            .apply_event(&ServerEvent::ThreadUpdated { thread: t });
+    };
+    for mut t in threads() {
+        t.updated_at = now - 2 * HOUR;
+        if t.id == "root" {
+            t.topic = Some("storage".into());
+        }
+        put(t);
+    }
+    for (id, title, topic, backend, hours, color, line) in [
+        (
+            "v1",
+            "Enclosure For The Pi Zero",
+            Some("voice"),
+            "claude",
+            3,
+            "green",
+            "The lid needs 2 mm more clearance.",
+        ),
+        (
+            "v2",
+            "Wake Word Latency",
+            Some("voice"),
+            "antigravity",
+            20,
+            "purple",
+            "Detection takes 240 ms on the satellite.",
+        ),
+        (
+            "v3",
+            "Microphone Range Test",
+            Some("voice"),
+            "copilot",
+            50,
+            "teal",
+            "Reliable up to four metres.",
+        ),
+        (
+            "v4",
+            "Speaker Choice",
+            Some("voice"),
+            "claude",
+            80,
+            "pink",
+            "The 4 ohm driver fits.",
+        ),
+        (
+            "g1",
+            "Planting Calendar",
+            Some("garden"),
+            "claude",
+            30,
+            "yellow",
+            "Sow the beans in May.",
+        ),
+        (
+            "x1",
+            "Deductions For 2025",
+            Some("taxes"),
+            "claude",
+            700,
+            "blue",
+            "Three receipts are missing.",
+        ),
+        (
+            "l1",
+            "USB Cable Search",
+            None,
+            "claude",
+            6,
+            "orange",
+            "The short braided one is in stock.",
+        ),
+    ] {
+        let mut t = thread(id, None, ThreadState::Idle, Some(color), id == "v1");
+        t.tree_id = id.into();
+        t.title = Some(title.into());
+        t.title_source = TitleSource::Generated;
+        t.topic = topic.map(Into::into);
+        t.backend = backend.into();
+        t.updated_at = now - hours * HOUR;
+        t.last_answer_line = Some(line.into());
+        put(t);
+    }
+    let mut t = thread("i1", None, ThreadState::Idle, None, false);
+    t.tree_id = "i1".into();
+    t.title = Some("From another app".into());
+    t.imported = true;
+    put(t);
 }
 
 /// Background tasks for the demo thread (see `demo-tasks`): a workflow in

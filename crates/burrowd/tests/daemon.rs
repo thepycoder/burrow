@@ -358,6 +358,7 @@ fn fork_msg(parent: &str, m: &Message, needle: &str, question: &str) -> ClientMs
 
 async fn new_root(c: &mut Client, h: &Harness, text: &str, mode: &str) -> String {
     c.ack_thread(ClientMsg::NewSession {
+        topic: None,
         attachments: Vec::new(),
         cwd: h.cwd(),
         text: text.into(),
@@ -370,6 +371,114 @@ async fn new_root(c: &mut Client, h: &Harness, text: &str, mode: &str) -> String
     .await
 }
 
+/// Topics: made, filled, renamed and removed, for every client, and still
+/// there after a restart. Filing isn't activity.
+#[tokio::test]
+async fn topics_group_trees() {
+    let mut h = Harness::new().await;
+    let mut c = h.client().await;
+    let id = new_root(&mut c, &h, "Build a [[long]] voice bot", "default").await;
+    c.wait_turn(&id).await;
+    let before = h.daemon.thread(&id).unwrap().updated_at;
+    let topics = |h: &Harness| match h.daemon.snapshot() {
+        ServerEvent::Snapshot { topics, .. } => topics,
+        _ => unreachable!(),
+    };
+    let ok = |ev: ServerEvent| assert!(matches!(ev, ServerEvent::Ack { .. }), "{ev:?}");
+    let refused = |ev: ServerEvent| assert!(matches!(ev, ServerEvent::Error { .. }), "{ev:?}");
+
+    ok(c.request(ClientMsg::CreateTopic {
+        name: "  Voice   bot ".into(),
+        threads: vec![id.clone()],
+    })
+    .await);
+    // The same name again is the same topic.
+    ok(c.request(ClientMsg::CreateTopic {
+        name: "voice bot".into(),
+        threads: vec![],
+    })
+    .await);
+    let all = topics(&h);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].name, "Voice bot");
+    let voice = all[0].id.clone();
+    let t = h.daemon.thread(&id).unwrap();
+    assert_eq!((t.topic.as_ref(), t.topic_set), (Some(&voice), true));
+    assert_eq!(t.updated_at, before);
+
+    // A session can start in a topic; one that is gone leaves it loose.
+    let start = |topic: &str, h: &Harness| ClientMsg::NewSession {
+        topic: Some(topic.into()),
+        attachments: Vec::new(),
+        cwd: h.cwd(),
+        text: "Pick a microphone".into(),
+        model: None,
+        effort: None,
+        permission_mode: None,
+        ultracode: false,
+        backend: None,
+    };
+    let second = c.ack_thread(start(&voice, &h)).await;
+    assert_eq!(h.daemon.thread(&second).unwrap().topic, Some(voice.clone()));
+    let third = c.ack_thread(start("gone", &h)).await;
+    let t = h.daemon.thread(&third).unwrap();
+    assert_eq!((t.topic, t.topic_set), (None, false));
+    for id in [&second, &third] {
+        c.wait_turn(id).await;
+    }
+
+    ok(c.request(ClientMsg::CreateTopic {
+        name: "Finances".into(),
+        threads: vec![],
+    })
+    .await);
+    refused(
+        c.request(ClientMsg::RenameTopic {
+            topic: voice.clone(),
+            name: "FINANCES".into(),
+        })
+        .await,
+    );
+    refused(
+        c.request(ClientMsg::CreateTopic {
+            name: "  ".into(),
+            threads: vec![],
+        })
+        .await,
+    );
+    refused(
+        c.request(ClientMsg::SetTopic {
+            thread: id.clone(),
+            topic: Some("gone".into()),
+        })
+        .await,
+    );
+    ok(c.request(ClientMsg::RenameTopic {
+        topic: voice.clone(),
+        name: "Voice assistant".into(),
+    })
+    .await);
+    ok(c.request(ClientMsg::SetTopic {
+        thread: second.clone(),
+        topic: None,
+    })
+    .await);
+
+    h.restart().await;
+    let mut c = h.client().await;
+    let names: Vec<String> = topics(&h).into_iter().map(|t| t.name).collect();
+    assert_eq!(names, ["Voice assistant", "Finances"]);
+    assert_eq!(h.daemon.thread(&id).unwrap().topic, Some(voice.clone()));
+    let t = h.daemon.thread(&second).unwrap();
+    assert_eq!((t.topic, t.topic_set), (None, true), "loose by choice");
+
+    ok(c.request(ClientMsg::DeleteTopic { topic: voice }).await);
+    let t = h.daemon.thread(&id).unwrap();
+    assert_eq!((t.topic, t.topic_set), (None, false));
+    h.restart().await;
+    assert_eq!(topics(&h).len(), 1);
+}
+
 /// Sessions name their agent: an unknown one is refused, and Copilot and
 /// Codex only run when the daemon has that backend (test daemons don't).
 /// The snapshot then offers neither.
@@ -378,6 +487,7 @@ async fn backends_are_checked() {
     let h = Harness::new().await;
     let mut c = h.client().await;
     let new = |backend: &str| ClientMsg::NewSession {
+        topic: None,
         attachments: Vec::new(),
         cwd: h.cwd(),
         text: "hi".into(),
@@ -2111,6 +2221,7 @@ async fn new_sessions_fall_back_to_the_settings() {
         .await;
     }
     let new = |model: Option<&str>, effort: Option<&str>| ClientMsg::NewSession {
+        topic: None,
         attachments: Vec::new(),
         cwd: h.cwd(),
         text: "hi [[settings]]".into(),
@@ -2224,6 +2335,7 @@ async fn ultracode_per_thread() {
     // A new session can start in ultracode (a launch flag).
     let on = c
         .ack_thread(ClientMsg::NewSession {
+            topic: None,
             attachments: Vec::new(),
             cwd: h.cwd(),
             text: "go [[settings]]".into(),
@@ -2427,6 +2539,7 @@ async fn images_go_to_the_model_and_come_back() {
 
     // Refused before anything starts: not a file on the daemon's machine.
     let bad = ClientMsg::NewSession {
+        topic: None,
         attachments: vec!["red.png".into()],
         cwd: h.cwd(),
         text: "what is this?".into(),
@@ -2443,6 +2556,7 @@ async fn images_go_to_the_model_and_come_back() {
 
     let root = c
         .ack_thread(ClientMsg::NewSession {
+            topic: None,
             attachments: vec![image.clone(), notes.clone()],
             cwd: h.cwd(),
             text: "what is this? [[slow]]".into(),

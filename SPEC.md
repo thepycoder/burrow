@@ -290,10 +290,23 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
   - **Clicking a row opens the *parent* thread scrolled to the highlight, with a short flash — it does not open the child.** (Deliberate UX experiment: re-reading the context before entering the branch.) The user then clicks the highlight.
   - A row leaves Active once its thread has been opened.
 - **Filter** box at the top: searches titles, branch questions and quotes, and folders across all trees.
-- **Projects** section (D14): trees grouped by working directory, most recently active first. Only the focused thread's project is open by default, and it shows its 8 most recent trees ("Show all n" for the rest). The desktop app's folder-less scratch chats share one "Scratch chats" group, and folders with the same name show their parent folder.
+- **Topics** section: see §6.5b. (It replaced the Projects section of D14, which grouped trees by folder.)
 - **Trees**: **one entry per tree** (root session). Collapsed by default; clicking the disclosure reveals the nested children with their colours. A tree entry shows a pulsing dot if anything inside is running, a ring if anything needs input.
-- **New session**: pick a working directory (recent dirs from Claude Code's project list).
+- **New session**: starts composing at once, in the usual folder (§6.5b).
 - **Import**: browse existing Claude Code sessions by project; opening one makes it a tree.
+
+### 6.5b Topics and the overview
+
+- A **topic** is a name sessions are filed under, whatever folder they run in. A tree has one topic or none (*loose*); there are no topics inside topics. The left bar lists topics where it used to list folders.
+- A topic shows its 3 latest trees, plus every tree that is running, needs input, is unread or is marked to do. "Show all" has the rest. A topic with no activity for 14 days and nothing that wants attention is **quiet**: folded away under "Quiet".
+- Loose sessions come after the topics. Loose sessions started in another app and never continued here are kept apart, folded, under "Imported".
+- The **overview** shows whenever no thread is open: at startup, from its button, or with Ctrl+Shift+O. It has one panel per topic (those that wait on the user first), each session with its agent, age and last answer line, and its branches.
+- **New session** starts in the `default_folder` setting (unset: `~/Projects`, or else the home folder); the folder shows as a small button that changes it. A topic's **+** files the session there and starts it on the agent last used in that topic.
+- A thread's menu has "Move to topic…", and a topic's menu has New session, Rename and Remove. Removing a topic keeps its sessions.
+- `Thread::topic_set` records that the user chose the topic (or none), so automatic filing must leave it alone.
+- The phone still lists sessions by folder.
+
+Next steps are in `docs/TOPICS.md`.
 
 ### 6.6 Right sidebar (desktop)
 
