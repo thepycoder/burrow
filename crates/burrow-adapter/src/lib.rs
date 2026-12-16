@@ -312,12 +312,18 @@ impl BackendStatus {
 #[async_trait]
 pub trait AgentAdapter: Send + Sync {
     fn backend(&self) -> &'static str;
+    /// The answer of the backend's own small model to `prompt`, in a one-off
+    /// run without tools that keeps no session. `prompt` starts with one of
+    /// the markers [`title::is_own`] knows and includes `instructions`,
+    /// which are the system prompt where the CLI takes one.
+    async fn ask(&self, instructions: &str, prompt: &str) -> anyhow::Result<String> {
+        let _ = (instructions, prompt);
+        anyhow::bail!("this agent takes no one-off questions")
+    }
     /// A title of a few words for a conversation (`digest`: its text, see
-    /// [`title::INSTRUCTIONS`]), from the backend's own small model, in a
-    /// one-off run that keeps no session.
+    /// [`title::INSTRUCTIONS`]).
     async fn title(&self, digest: &str) -> anyhow::Result<String> {
-        let _ = digest;
-        anyhow::bail!("this agent can't name conversations")
+        self.ask(title::INSTRUCTIONS, &title::prompt(digest)).await
     }
     /// Version, required flags, sign-in.
     async fn check(&self) -> BackendStatus;

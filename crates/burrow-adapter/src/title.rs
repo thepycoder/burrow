@@ -17,6 +17,14 @@ Title case. No quotes, no punctuation at the end, nothing else.";
 /// that keeps the session anyway can recognise and hide it.
 pub const MARKER: &str = "[Burrow: name this conversation]";
 
+/// [`MARKER`] for the prompts that file sessions into topics.
+pub const FILING_MARKER: &str = "[Burrow: file these sessions]";
+
+/// Whether a session's title or first prompt is one of Burrow's own.
+pub fn is_own(text: &str) -> bool {
+    text.starts_with(MARKER) || text.starts_with(FILING_MARKER)
+}
+
 /// The whole prompt, for a CLI that takes no separate system prompt.
 pub fn prompt(digest: &str) -> String {
     format!("{MARKER}\n{INSTRUCTIONS}\n\n<conversation>\n{digest}\n</conversation>")
@@ -40,7 +48,7 @@ pub async fn run(mut cmd: tokio::process::Command, input: &str) -> anyhow::Resul
     });
     let out = tokio::time::timeout(TIMEOUT, child.wait_with_output())
         .await
-        .map_err(|_| anyhow::anyhow!("no title after {}s", TIMEOUT.as_secs()))??;
+        .map_err(|_| anyhow::anyhow!("no answer after {}s", TIMEOUT.as_secs()))??;
     let _ = feed.await;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);

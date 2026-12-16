@@ -339,12 +339,12 @@ impl ClaudeAdapter {
     }
 }
 
-/// The model that names conversations.
+/// The model for one-off questions: naming and filing conversations.
 pub const TITLE_MODEL: &str = "haiku";
 
-/// `claude -p` for naming a conversation (the prompt on stdin): the small
+/// `claude -p` for a one-off question (the prompt on stdin): the small
 /// model, no tools, no MCP servers, no settings, no session kept.
-pub fn title_args() -> Vec<String> {
+pub fn ask_args(instructions: &str) -> Vec<String> {
     [
         "-p",
         "--model",
@@ -358,7 +358,7 @@ pub fn title_args() -> Vec<String> {
         "--output-format",
         "text",
         "--system-prompt",
-        crate::title::INSTRUCTIONS,
+        instructions,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -430,11 +430,12 @@ impl AgentAdapter for ClaudeAdapter {
         Ok(self.scan_sessions())
     }
 
-    async fn title(&self, digest: &str) -> anyhow::Result<String> {
+    async fn ask(&self, instructions: &str, prompt: &str) -> anyhow::Result<String> {
         let mut cmd = self.base_command();
         // Away from any project, so no CLAUDE.md comes along.
-        cmd.args(title_args()).current_dir(std::env::temp_dir());
-        crate::title::run(cmd, &crate::title::prompt(digest)).await
+        cmd.args(ask_args(instructions))
+            .current_dir(std::env::temp_dir());
+        crate::title::run(cmd, prompt).await
     }
 
     fn locate(&self, session_id: &str, cwd_hint: Option<&Path>) -> Option<PathBuf> {

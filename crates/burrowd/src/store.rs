@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS anchor (
 CREATE TABLE IF NOT EXISTS topic (
   id            TEXT PRIMARY KEY,
   name          TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  created_at    INTEGER NOT NULL
+  created_at    INTEGER NOT NULL,
+  named_by      TEXT                  -- the backend that made it; NULL: the user
 );
 
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -186,6 +187,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     if !has_column(conn, "thread", "title_source")? {
         conn.execute_batch("ALTER TABLE thread ADD COLUMN title_source TEXT;")?;
+    }
+    if !has_column(conn, "topic", "named_by")? {
+        conn.execute_batch("ALTER TABLE topic ADD COLUMN named_by TEXT;")?;
     }
     if !has_column(conn, "thread", "topic_id")? {
         conn.execute_batch(
@@ -400,12 +404,13 @@ impl Store {
     pub fn topics(&self) -> Result<Vec<Topic>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, created_at FROM topic ORDER BY created_at, id")?;
+            .prepare("SELECT id, name, created_at, named_by FROM topic ORDER BY created_at, id")?;
         let rows = stmt.query_map([], |r| {
             Ok(Topic {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 created_at: r.get(2)?,
+                named_by: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -414,15 +419,33 @@ impl Store {
     /// Adds the topic, or renames it if it is there.
     pub fn save_topic(&self, t: &Topic) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO topic (id, name, created_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-            params![t.id, t.name, t.created_at],
+            "INSERT INTO topic (id, name, created_at, named_by) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, named_by = excluded.named_by",
+            params![t.id, t.name, t.created_at, t.named_by],
         )?;
         Ok(())
     }
 
     pub fn delete_topic(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM topic WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Whether something that happens once has ([`Self::set_done`]).
+    pub fn is_done(&self, key: &str) -> Result<bool> {
+        let n: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM meta WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })?;
+        Ok(n > 0)
+    }
+
+    pub fn set_done(&self, key: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, 1)",
+            [key],
+        )?;
         Ok(())
     }
 

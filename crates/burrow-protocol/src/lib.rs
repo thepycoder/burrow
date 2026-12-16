@@ -262,6 +262,11 @@ pub struct Topic {
     pub name: String,
     /// Unix milliseconds.
     pub created_at: i64,
+    /// The agent that made up the name, when filing made the topic; `None`:
+    /// the user. Agents that mayn't read that one aren't told the name
+    /// ([`backends::may_read`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_by: Option<String>,
 }
 
 /// Where a thread's agent is working, worked out from its tool calls
@@ -607,6 +612,17 @@ pub mod backends {
     /// Google Antigravity CLI (`agy acp`).
     pub const ANTIGRAVITY: &str = "antigravity";
     pub const ALL: &[&str] = &[CLAUDE, COPILOT, CODEX, ANTIGRAVITY];
+
+    /// Whether the agent's sessions are the user's work.
+    pub fn is_work(backend: &str) -> bool {
+        matches!(backend, COPILOT | CODEX)
+    }
+
+    /// Whether Burrow may show `reader` the titles and contents of
+    /// `other`'s sessions: work stays out of the personal agents.
+    pub fn may_read(reader: &str, other: &str) -> bool {
+        is_work(reader) || !is_work(other)
+    }
 
     /// The agent's name, for the UI.
     pub fn label(backend: &str) -> &'static str {

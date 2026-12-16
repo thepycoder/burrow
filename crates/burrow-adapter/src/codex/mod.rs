@@ -797,12 +797,12 @@ pub fn permissions(value: Option<&str>) -> app_server::Permissions {
     }
 }
 
-/// The model that names conversations.
+/// The model for one-off questions: naming and filing conversations.
 pub const TITLE_MODEL: &str = "gpt-6-luna";
 
-/// `codex exec` for naming a conversation (the prompt on stdin): low
+/// `codex exec` for a one-off question (the prompt on stdin): low
 /// effort, read-only, no MCP servers, no session kept.
-pub fn title_args(model: Option<&str>) -> Vec<String> {
+pub fn ask_args(model: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = [
         "exec",
         "--ephemeral",
@@ -877,13 +877,11 @@ impl AgentAdapter for CodexAdapter {
 
     /// `codex exec` on [`TITLE_MODEL`]; on the account's default model when
     /// that one is refused (its plan may not have it).
-    async fn title(&self, digest: &str) -> anyhow::Result<String> {
-        let prompt = crate::title::prompt(digest);
+    async fn ask(&self, _instructions: &str, prompt: &str) -> anyhow::Result<String> {
         let run = |model: Option<&str>| {
             let mut cmd = self.base_command();
-            cmd.args(title_args(model))
-                .current_dir(std::env::temp_dir());
-            crate::title::run(cmd, &prompt)
+            cmd.args(ask_args(model)).current_dir(std::env::temp_dir());
+            crate::title::run(cmd, prompt)
         };
         match run(Some(TITLE_MODEL)).await {
             Ok(t) => Ok(t),

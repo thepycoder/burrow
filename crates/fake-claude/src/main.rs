@@ -1066,6 +1066,44 @@ fn fake_title(digest: &str) -> String {
     format!("**Title:** \"{} Topic\".", words.join(" "))
 }
 
+/// Files sessions titled "About <word> …" (`burrowd::filing`): under the
+/// topic called <word>, or under a new one when there are two.
+fn fake_filing(prompt: &str) -> String {
+    let listed = |letter: char| -> Vec<(String, String)> {
+        prompt
+            .lines()
+            .filter_map(|l| {
+                let (n, rest) = l.split_once(". ")?;
+                n.strip_prefix(letter)?.parse::<u32>().ok()?;
+                Some((n.to_string(), rest.to_string()))
+            })
+            .collect()
+    };
+    let topics = listed('T');
+    let mut about: Vec<(String, Vec<String>)> = Vec::new();
+    for (n, title) in listed('S') {
+        let Some(word) = title
+            .strip_prefix("About ")
+            .and_then(|t| t.split_whitespace().next())
+        else {
+            continue;
+        };
+        match about.iter_mut().find(|a| a.0 == word) {
+            Some(a) => a.1.push(n),
+            None => about.push((word.to_string(), vec![n])),
+        }
+    }
+    let mut out = String::from("Sorted:\n");
+    for (word, ns) in about {
+        let to = topics
+            .iter()
+            .find(|t| t.1.split(" (holds").next() == Some(&word))
+            .map_or(format!("NEW {word}"), |t| t.0.clone());
+        out.push_str(&format!("{} -> {to}\n", ns.join(", ")));
+    }
+    out
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(log) = std::env::var_os("FAKE_CLAUDE_LOG")
@@ -1099,7 +1137,7 @@ fn main() {
         }
         _ => {}
     }
-    // Naming a conversation (`burrow_adapter::claude::title_args`): the
+    // Naming a conversation (`burrow_adapter::claude::ask_args`): the
     // prompt on stdin, a title on stdout, with the noise a model may add.
     if argv.iter().any(|a| a == "--no-session-persistence")
         && argv
@@ -1112,7 +1150,11 @@ fn main() {
         }
         let mut input = String::new();
         let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
-        println!("{}", fake_title(&input));
+        if input.starts_with("[Burrow: file these sessions]") {
+            println!("{}", fake_filing(&input));
+        } else {
+            println!("{}", fake_title(&input));
+        }
         return;
     }
     let args = match parse_args(&argv) {

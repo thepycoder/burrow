@@ -8,6 +8,7 @@
 pub mod config;
 pub mod core;
 pub mod dictation;
+pub mod filing;
 pub mod html;
 pub mod images;
 pub mod mcp;

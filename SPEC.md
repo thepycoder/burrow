@@ -304,7 +304,9 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 - The overview's **search** (Ctrl+Shift+O puts the cursor there) keeps the topics and sessions that match every word: a topic's name, or a session's title, folder, branch quotes and questions, or last answer line. Matching quiet and imported sessions show as panels too. Enter opens the first match, Escape clears it. The left bar's search matches the same way.
 - **New session** starts in the `default_folder` setting (unset: `~/Projects`, or else the home folder); the folder shows as a small button that changes it. A topic's **+** files the session there and starts it on the agent last used in that topic.
 - A thread's menu has "Move to topic…", and a topic's menu has New session, Rename and Remove. Removing a topic keeps its sessions.
-- `Thread::topic_set` records that the user chose the topic (or none), so automatic filing must leave it alone.
+- **Filing**: after its first finished turn (and its naming) a loose session is filed by its own agent's small model (`burrowd::filing`), in a one-off run like the one that names it. It goes into a topic that fits, or into a new one together with at least one other loose session of the last 30 days; otherwise it stays loose. The model picks from numbered lists, and any answer that isn't exactly in the asked form is dropped. Once per database, the loose sessions of the last 30 days are filed in one go.
+- Filing leaves alone what the user moved (`Thread::topic_set`), including sessions taken out of a topic and those of a topic the user removed. It never moves a session that has a topic. Imported sessions never continued here, and archived ones, aren't filed.
+- **Reading rule**: Copilot and Codex sessions are work (`backends::is_work`). Claude and Antigravity aren't told their titles, nor the names of topics that hold only such sessions or that Copilot or Codex named (`Topic::named_by`, cleared when the user renames it). Copilot and Codex may be told everything, but file only each other's sessions.
 - The phone still lists sessions by folder.
 
 Next steps are in `docs/TOPICS.md`.

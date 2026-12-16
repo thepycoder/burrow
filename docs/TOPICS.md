@@ -1,20 +1,12 @@
 # Topics: what comes next
 
-Topics and the overview (SPEC §6.5b) are step 1 of four. Each step can be used without the next. No new dependencies are expected.
+Topics, the overview and filing (SPEC §6.5b) are steps 1 and 2 of four. Each step can be used without the next. No new dependencies are expected.
 
 Try a checkout beside the installed Burrow with `scripts/playtest.sh`.
 
 ## What agents may read
 
 Copilot and Codex sessions are work. **Claude and Antigravity never get their titles or contents from Burrow.** The other direction is allowed. This covers Burrow's own features only: an agent with a shell can still open the session files on disk.
-
-## Step 2: filing
-
-- A new session is filed by its own agent's small model, as titles are (`AgentAdapter::title`), into an existing topic.
-- A new topic is made only when at least two loose sessions belong together.
-- A tree with `topic_set` is never moved.
-- Claude and Antigravity aren't told of topics that hold only Copilot and Codex sessions.
-- First run: sessions started in Burrow in the last 30 days.
 
 ## Step 3: status
 

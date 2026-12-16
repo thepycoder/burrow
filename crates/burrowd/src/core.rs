@@ -30,6 +30,7 @@ use burrow_protocol::{
 use tokio::sync::{broadcast, mpsc};
 
 use crate::dictation::{self, Dictation};
+use crate::filing;
 use crate::images::{self, ImageCache};
 use crate::store::Store;
 use crate::uploads::{self, UploadError};
@@ -274,6 +275,9 @@ struct State {
     /// Threads named, or being named, by their agent since the daemon
     /// started (see [`Daemon::name_after_turn`]): each is tried once.
     titled: HashSet<ThreadId>,
+    /// Trees their agent was asked to file since the daemon started (see
+    /// [`Daemon::file_after_turn`]): each once, unless the asking failed.
+    sorted: HashSet<ThreadId>,
     /// Branches whose bring-back summary is being written: asking again
     /// waits for the same one (one card per branch in the parent).
     bringing_back: HashSet<ThreadId>,
@@ -578,6 +582,8 @@ struct Inner {
     seq: AtomicU64,
     refresh_lock: tokio::sync::Mutex<()>,
     sync_lock: tokio::sync::Mutex<()>,
+    /// Held while an agent files sessions into topics.
+    filing_lock: tokio::sync::Mutex<()>,
     /// Backend problems clients should see (e.g. `claude` not signed in).
     problems: Mutex<Vec<String>>,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
@@ -880,6 +886,7 @@ impl Daemon {
             seq: AtomicU64::new(1),
             refresh_lock: tokio::sync::Mutex::new(()),
             sync_lock: tokio::sync::Mutex::new(()),
+            filing_lock: tokio::sync::Mutex::new(()),
             problems: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
             images: Mutex::new(ImageCache::default()),
@@ -903,6 +910,7 @@ impl Daemon {
         }
         d.spawn_reaper();
         d.spawn_upload_pruning();
+        d.spawn_first_filing();
         if d.0.cfg.watch_sessions
             && let Err(e) = d.start_watcher()
         {
@@ -1230,8 +1238,18 @@ impl Daemon {
     }
 
     pub fn create_topic(&self, name: &str, threads: &[ThreadId]) -> ApiResult<TopicId> {
+        let id = self.make_topic(name, None)?;
+        for t in threads {
+            self.set_topic(t, Some(id.clone()))?;
+        }
+        Ok(id)
+    }
+
+    /// The topic called `name`, made if there is none. `by`: the agent that
+    /// named it ([`Topic::named_by`]).
+    fn make_topic(&self, name: &str, by: Option<&str>) -> ApiResult<TopicId> {
         let name = topic_name(name)?;
-        let id = self.change_topics(|topics, store| {
+        self.change_topics(|topics, store| {
             if let Some(t) = topics.iter().find(|t| same_name(&t.name, &name)) {
                 return Ok(t.id.clone());
             }
@@ -1239,15 +1257,12 @@ impl Daemon {
                 id: ulid::Ulid::new().to_string(),
                 name,
                 created_at: now_ms(),
+                named_by: by.map(Into::into),
             };
             store.save_topic(&t)?;
             topics.push(t.clone());
             Ok(t.id)
-        })?;
-        for t in threads {
-            self.set_topic(t, Some(id.clone()))?;
-        }
-        Ok(id)
+        })
     }
 
     fn rename_topic(&self, id: &str, name: &str) -> ApiResult<()> {
@@ -1267,6 +1282,7 @@ impl Daemon {
                 .find(|t| t.id == id)
                 .ok_or_else(|| ApiError::not_found("topic"))?;
             t.name = name;
+            t.named_by = None;
             store.save_topic(t)?;
             Ok(())
         })
@@ -1282,9 +1298,9 @@ impl Daemon {
                 .map(|t| t.id.clone())
                 .collect()
         };
-        // Loose, but not by the user's choice: they can be filed again.
+        // Loose by the user's choice, or filing would bring the topic back.
         for t in filed {
-            self.file(&t, None, false);
+            self.file(&t, None, true);
         }
         self.change_topics(|topics, store| {
             topics.retain(|t| t.id != id);
@@ -1309,13 +1325,18 @@ impl Daemon {
     }
 
     /// Like [`Self::update`], but filing isn't activity: `updated_at` stays,
-    /// so the thread keeps its place in the lists.
+    /// so the thread keeps its place in the lists. Unless it's `by_user`,
+    /// only a tree that can still be filed is, under a topic still there.
     fn file(&self, root: &str, topic: Option<TopicId>, by_user: bool) {
         let t = {
             let mut st = self.0.st.lock().unwrap();
+            let topic_there = st.topics.iter().any(|t| Some(&t.id) == topic.as_ref());
             let Some(t) = st.threads.get_mut(root) else {
                 return;
             };
+            if !by_user && !(filing::can_file(t) && topic.is_some() && topic_there) {
+                return;
+            }
             t.topic = topic;
             t.topic_set = by_user;
             t.clone()
@@ -3747,11 +3768,14 @@ impl Daemon {
         let Some(t) = self.thread(id) else {
             return;
         };
-        if !t.title_source.is_derived() || is_mirrored(&t) {
-            return;
-        }
-        if self.0.st.lock().unwrap().titled.insert(id.to_string()) {
+        let name = t.title_source.is_derived()
+            && !is_mirrored(&t)
+            && self.0.st.lock().unwrap().titled.insert(id.to_string());
+        if name {
             self.name_thread(id, false);
+        } else {
+            let d = self.clone();
+            tokio::spawn(async move { d.file_after_turn(&t.tree_id).await });
         }
     }
 
@@ -3766,7 +3790,158 @@ impl Daemon {
                 Ok(title) => d.set_generated_title(&id, title, asked),
                 Err(e) => tracing::warn!(thread = %id, "naming the thread: {e:#}"),
             }
+            // By its new name.
+            if !asked && let Some(t) = d.thread(&id) {
+                d.file_after_turn(&t.tree_id).await;
+            }
         });
+    }
+
+    /// Has the agent of the tree `root` file it under a topic, if it is
+    /// loose and the user didn't leave it so (see [`filing`]).
+    async fn file_after_turn(&self, root: &str) {
+        {
+            let mut st = self.0.st.lock().unwrap();
+            if !st.threads.get(root).is_some_and(filing::can_file)
+                || !st.sorted.insert(root.to_string())
+            {
+                return;
+            }
+        }
+        if let Err(e) = self.file_tree(root).await {
+            tracing::warn!(thread = %root, "filing the session: {e:#}");
+            self.0.st.lock().unwrap().sorted.remove(root);
+        }
+    }
+
+    async fn file_tree(&self, root: &str) -> anyhow::Result<()> {
+        // One at a time: each sees the topics the one before made.
+        let _one = self.0.filing_lock.lock().await;
+        let Some(t) = self.thread(root) else {
+            return Ok(());
+        };
+        let about = title_digest(&t, &self.read_view(&t).await?);
+        let about = burrow_adapter::tool_summary::truncate_chars(&about, 2000);
+        let question = {
+            let st = self.0.st.lock().unwrap();
+            let Some(t) = st.threads.get(root).filter(|t| filing::can_file(t)) else {
+                return Ok(());
+            };
+            let mut sessions = vec![t];
+            sessions.extend(
+                filing::loose(&st.threads, &t.backend, now_ms())
+                    .into_iter()
+                    .filter(|o| o.id != root),
+            );
+            let topics = filing::topics_for(&st.threads, &st.topics, &t.backend);
+            filing::Question::new(sessions, &topics, Some(&about))
+        };
+        self.ask_to_file(question, &t.backend).await
+    }
+
+    /// Asks `backend` the question, if there is one, and files what it says.
+    async fn ask_to_file(
+        &self,
+        question: Option<filing::Question>,
+        backend: &str,
+    ) -> anyhow::Result<()> {
+        let Some(q) = question else {
+            return Ok(());
+        };
+        let reply = self
+            .agent(backend)?
+            .ask(filing::INSTRUCTIONS, &q.prompt)
+            .await?;
+        for f in q.read(&reply) {
+            let (topic, ids) = match f {
+                filing::Filing::Topic(id, ids) => (id, ids),
+                filing::Filing::New(name, ids) => {
+                    // The user may have filed some meanwhile.
+                    let left = ids
+                        .iter()
+                        .filter(|id| self.thread(id).is_some_and(|t| filing::can_file(&t)))
+                        .count();
+                    if left < 2 {
+                        continue;
+                    }
+                    let id = self
+                        .make_topic(&name, Some(backend))
+                        .map_err(|e| anyhow::anyhow!("making a topic: {}", e.message))?;
+                    (id, ids)
+                }
+            };
+            tracing::info!("filed {} sessions under {topic}", ids.len());
+            for id in ids {
+                self.file(&id, Some(topic.clone()), false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Once per database: files the loose sessions of the last 30 days.
+    /// Personal and work sessions apart, each by the agent most of them run
+    /// on, or by the other when that one can't.
+    fn spawn_first_filing(&self) {
+        const KEY: &str = "first_filing";
+        match self.0.store.lock().unwrap().is_done(KEY) {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(e) => return tracing::warn!("first filing: {e:#}"),
+        }
+        let d = self.clone();
+        tokio::spawn(async move {
+            let _one = d.0.filing_lock.lock().await;
+            let sides = [
+                [backends::CLAUDE, backends::ANTIGRAVITY],
+                [backends::COPILOT, backends::CODEX],
+            ];
+            let mut all = true;
+            for side in sides {
+                if let Err(e) = d.file_side(side).await {
+                    all = false;
+                    tracing::warn!("filing the sessions so far: {e:#}");
+                }
+            }
+            // Otherwise the rest gets another try at the next start.
+            if all && let Err(e) = d.0.store.lock().unwrap().set_done(KEY) {
+                tracing::error!("first filing: {e:#}");
+            }
+        });
+    }
+
+    async fn file_side(&self, side: [&'static str; 2]) -> anyhow::Result<()> {
+        let mut ids: Vec<ThreadId> = Vec::new();
+        let mut askers = side;
+        {
+            let st = self.0.st.lock().unwrap();
+            let loose = filing::loose(&st.threads, side[0], now_ms());
+            let on = |b: &str| loose.iter().filter(|t| t.backend == b).count();
+            if on(side[1]) > on(side[0]) {
+                askers.reverse();
+            }
+            ids.extend(loose.iter().map(|t| t.id.clone()));
+        }
+        for batch in ids.chunks(filing::BATCH) {
+            let mut done = Ok(());
+            for by in askers {
+                let question = {
+                    let st = self.0.st.lock().unwrap();
+                    let sessions = batch
+                        .iter()
+                        .filter_map(|id| st.threads.get(id))
+                        .filter(|t| filing::can_file(t))
+                        .collect();
+                    let topics = filing::topics_for(&st.threads, &st.topics, by);
+                    filing::Question::new(sessions, &topics, None)
+                };
+                done = self.ask_to_file(question, by).await;
+                if done.is_ok() {
+                    break;
+                }
+            }
+            done?;
+        }
+        Ok(())
     }
 
     async fn generate_title(&self, id: &str) -> anyhow::Result<String> {

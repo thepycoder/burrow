@@ -289,6 +289,7 @@ pub fn load_topics(s: &mut State) {
         id: id.into(),
         name: name.into(),
         created_at: now - 900 * HOUR,
+        named_by: None,
     };
     s.model.apply_event(&ServerEvent::Topics {
         topics: vec![

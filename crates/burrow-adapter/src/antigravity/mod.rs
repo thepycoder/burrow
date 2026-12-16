@@ -426,12 +426,8 @@ impl AntigravityAdapter {
             let Ok(parsed) = transcript::parse_file(&log) else {
                 continue;
             };
-            // A run naming a conversation, about to be deleted.
-            if parsed
-                .title
-                .as_deref()
-                .is_some_and(|t| t.starts_with(crate::title::MARKER))
-            {
+            // A one-off question of ours, about to be deleted.
+            if parsed.title.as_deref().is_some_and(crate::title::is_own) {
                 continue;
             }
             let title = listed
@@ -489,12 +485,12 @@ impl AntigravityAdapter {
     }
 }
 
-/// The model that names conversations.
+/// The model for one-off questions: naming and filing conversations.
 pub const TITLE_MODEL: &str = "gemini-4-neon";
 
-/// `agy -p` for naming a conversation: the prompt, the answer as JSON (it
+/// `agy -p` for a one-off question: the prompt, the answer as JSON (it
 /// names the conversation the run made, to delete), low effort.
-pub fn title_args(prompt: &str, model: Option<&str>) -> Vec<String> {
+pub fn ask_args(prompt: &str, model: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "-p".into(),
         prompt.into(),
@@ -655,11 +651,10 @@ impl AgentAdapter for AntigravityAdapter {
 
     /// `agy -p` on [`TITLE_MODEL`] (on the default model when that one is
     /// refused). Print mode keeps a conversation; it is deleted afterwards.
-    async fn title(&self, digest: &str) -> anyhow::Result<String> {
-        let prompt = crate::title::prompt(digest);
+    async fn ask(&self, _instructions: &str, prompt: &str) -> anyhow::Result<String> {
         let run = |model: Option<&'static str>| {
             let mut cmd = self.base_command();
-            cmd.args(title_args(&prompt, model))
+            cmd.args(ask_args(prompt, model))
                 .current_dir(std::env::temp_dir());
             async move {
                 let out = crate::title::run(cmd, "").await?;
@@ -900,7 +895,7 @@ mod tests {
         );
         assert!(parse_print("not json").is_err());
         assert_eq!(
-            title_args("p", Some(TITLE_MODEL)),
+            ask_args("p", Some(TITLE_MODEL)),
             [
                 "-p",
                 "p",

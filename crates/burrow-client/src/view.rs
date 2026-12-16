@@ -2104,6 +2104,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             created_at: 0,
+            named_by: None,
         };
         let mut m = Model::new();
         m.apply_event(&ServerEvent::Topics {

@@ -474,9 +474,107 @@ async fn topics_group_trees() {
 
     ok(c.request(ClientMsg::DeleteTopic { topic: voice }).await);
     let t = h.daemon.thread(&id).unwrap();
-    assert_eq!((t.topic, t.topic_set), (None, false));
+    assert_eq!((t.topic, t.topic_set), (None, true), "not to be refiled");
     h.restart().await;
     assert_eq!(topics(&h).len(), 1);
+}
+
+/// Sessions are filed after their first turn: into a topic that fits, into
+/// a new one once there are two, and never against the user.
+#[tokio::test]
+async fn sessions_are_filed_into_topics() {
+    let mut h = Harness::new().await;
+    let mut c = h.client().await;
+    let topics = |h: &Harness| match h.daemon.snapshot() {
+        ServerEvent::Snapshot { topics, .. } => topics,
+        _ => unreachable!(),
+    };
+    let named = |t: &Thread| t.title_source == TitleSource::Generated;
+
+    // One alone makes no topic.
+    let first = new_root(&mut c, &h, "About beans when to sow?", "auto").await;
+    c.wait_thread(&first, named).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(topics(&h), []);
+    // A second does, and brings the first along. Filing isn't activity.
+    let before = h.daemon.thread(&first).unwrap().updated_at;
+    let second = new_root(&mut c, &h, "About beans which soil?", "auto").await;
+    c.wait_thread(&second, |t| t.topic.is_some()).await;
+    let t = c.wait_thread(&first, |t| t.topic.is_some()).await;
+    assert_eq!((t.topic_set, t.updated_at), (false, before));
+    let all = topics(&h);
+    assert_eq!((all.len(), all[0].name.as_str()), (1, "beans"));
+    assert_eq!(all[0].named_by.as_deref(), Some("claude"));
+    // The next joins the topic that is there.
+    let third = new_root(&mut c, &h, "About beans and water?", "auto").await;
+    let t = c.wait_thread(&third, |t| t.topic.is_some()).await;
+    assert_eq!(t.topic.as_ref(), Some(&all[0].id));
+
+    // The user takes one out: another turn leaves it there.
+    c.request(ClientMsg::SetTopic {
+        thread: third.clone(),
+        topic: None,
+    })
+    .await;
+    h.restart().await;
+    let mut c = h.client().await;
+    c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
+        thread: third.clone(),
+        text: "More".into(),
+    })
+    .await;
+    c.wait_turn(&third).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t = h.daemon.thread(&third).unwrap();
+    assert_eq!((t.topic, t.topic_set), (None, true));
+    assert_eq!(topics(&h).len(), 1);
+}
+
+/// The sessions there already are filed once, at the first start that can.
+#[tokio::test]
+async fn earlier_sessions_are_filed_once() {
+    let mut h = Harness::with_config(|cfg| {
+        cfg.claude
+            .extra_env
+            .push(("FAKE_CLAUDE_TITLE_FAIL".into(), "1".into()))
+    })
+    .await;
+    let mut c = h.client().await;
+    let mut ids = Vec::new();
+    for text in ["About beans now", "About beans later", "Else"] {
+        let id = new_root(&mut c, &h, text, "auto").await;
+        c.wait_turn(&id).await;
+        ids.push(id);
+    }
+    let db = h.data_dir.join("burrow.db");
+    let sql = |q: &str| {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(q, [])
+            .unwrap()
+    };
+    // As if they were there before filing was.
+    sql("DELETE FROM meta WHERE key = 'first_filing'");
+    h.restart().await;
+    let filed = |h: &Harness| -> Vec<bool> {
+        ids.iter()
+            .map(|id| h.daemon.thread(id).unwrap().topic.is_some())
+            .collect()
+    };
+    for _ in 0..100 {
+        if filed(&h)[0] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(filed(&h), [true, true, false]);
+    // Not at the next start.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sql("UPDATE thread SET topic_id = NULL");
+    h.restart().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(filed(&h), [false, false, false]);
 }
 
 /// Sessions name their agent: an unknown one is refused, and Copilot and
