@@ -69,7 +69,7 @@ impl State {
         if path.is_dir() {
             self.open_folder(thread.unwrap_or_default(), Some(text));
         } else if crate::editor::is_document(&path) || self.editors.found.is_empty() {
-            if let Err(e) = (self.editors.run)(&default_app(text.clone())) {
+            if let Err(e) = (self.editors.run)(&crate::editor::default_app(text.clone())) {
                 self.error = Some(format!("Couldn't open {text}: {e}"));
             }
         } else {
@@ -228,22 +228,6 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
-}
-
-/// Hands the file to the desktop's default app for it, as a double-click in
-/// the file manager would.
-#[cfg(not(target_arch = "wasm32"))]
-fn default_app(path: String) -> crate::editor::Launch {
-    let opener: &[&str] = if cfg!(target_os = "macos") {
-        &["open"]
-    } else if cfg!(windows) {
-        &["cmd", "/C", "start", ""]
-    } else {
-        &["xdg-open"]
-    };
-    let mut argv: Vec<String> = opener.iter().map(|s| s.to_string()).collect();
-    argv.push(path);
-    crate::editor::Launch { argv, dir: None }
 }
 
 #[cfg(test)]

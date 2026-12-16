@@ -3953,6 +3953,47 @@ fn the_editor_button_opens_where_the_agent_works() {
 }
 
 #[test]
+fn a_project_opens_in_the_app_picked_for_it() {
+    let mut rt = runtime();
+    let ran = fake_editors(&mut rt);
+    let (dir, main, wt) = in_a_worktree(&mut rt);
+    let config = dir.join("config");
+    let c = config.clone();
+    rt.update(move |s, _| s.editors.load(c));
+    let last = || ran.borrow().last().cloned().unwrap();
+    let pick = |rt: &mut Runtime<State>, app: &str| {
+        click(rt, "editor-more");
+        click(rt, &format!("menu-open-with-{app}"));
+        assert!(rt.state.thread_menu.is_none());
+    };
+    // Picking an app opens the folder in it, and is what a click does next.
+    pick(&mut rt, "kate");
+    assert_eq!(last(), format!("kate {wt}"));
+    click(&mut rt, "open-editor");
+    assert_eq!(last(), format!("kate {wt}"));
+    pick(&mut rt, "files");
+    let in_files = |p: &str| last() == p || last().ends_with(&format!(" {p}"));
+    assert!(in_files(&wt) && !last().starts_with("kate"));
+    // Its main project is the same project; another folder isn't.
+    click(&mut rt, "editor-more");
+    click(&mut rt, "menu-editor-main");
+    assert!(in_files(&main) && !last().starts_with("code"));
+    click(&mut rt, "editor-more");
+    click(&mut rt, "menu-editor-other-0");
+    assert_eq!(last(), format!("code {}", dir.display()));
+    // Its files still open in the code editor.
+    click(&mut rt, "editor-more");
+    click(&mut rt, "menu-editor-file-0");
+    assert_eq!(last(), format!("code {wt} {wt}/src/a.rs"));
+    // The next window knows.
+    let mut next = burrow_ui::editor::Editors::with(&|b| b == "code", None);
+    assert_eq!(next.app(&main), "vscode");
+    next.load(config);
+    assert_eq!(next.app(&main), "files");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn files_in_the_conversation_open_at_their_line() {
     use burrow_protocol::{MessageKind, Role, ServerEvent};
     let mut rt = runtime();

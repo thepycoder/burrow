@@ -314,8 +314,8 @@ pub enum MenuKind {
     Up,
     /// The arrow beside Bring back: "Bring back and archive".
     BringBack,
-    /// The arrow beside the editor button: the other folders to open, and
-    /// the files the agent changed lately.
+    /// The arrow beside the editor button: the app to open the folder
+    /// with, the other folders, and the files the agent changed lately.
     Editor,
 }
 

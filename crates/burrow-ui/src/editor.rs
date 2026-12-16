@@ -1,11 +1,14 @@
 //! Open in editor (SPEC §6.8c): the folder a thread's agent works in, or
-//! one of its files at a line, in the user's code editor. The editor runs
-//! where the window runs, so which one is this computer's choice, kept in
-//! `~/.config/burrow-ui/editor` and not with the daemon's settings. In a
-//! window on a remote host, editors that can open folders over SSH do.
+//! one of its files at a line, in the user's code editor, or the folder in
+//! the file manager. These run where the window runs, so which one is this
+//! computer's choice, kept in `~/.config/burrow-ui` and not with the
+//! daemon's settings: `editor` has the editor to use, `open-with.json` what
+//! was picked for a project instead. In a window on a remote host, those
+//! that can open folders over SSH do.
 // The web build has no editor to start: most of this goes unused there.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -18,6 +21,9 @@ use crate::State;
 pub const SHORTCUT: Chord = Chord::new(ChordKey::Char('e'))
     .with(ChordMod::Primary)
     .with(ChordMod::Shift);
+
+/// The file manager's id, beside the editors'.
+pub const FILES: &str = "files";
 
 /// How an editor is told what to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +133,11 @@ pub struct Editors {
     terminal: Option<Vec<String>>,
     /// The chosen one's id (it may have been uninstalled since).
     chosen: Option<String>,
+    /// What folders open in (an editor's id or [`FILES`]) where that was
+    /// picked, by project ([`State::project_of`]).
+    projects: BTreeMap<String, String>,
+    /// Where the choices are kept; `None` keeps them for this window only.
+    pub config: Option<PathBuf>,
     /// Starts a program (tests put their own here).
     pub run: Run,
 }
@@ -138,6 +149,8 @@ impl Default for Editors {
             found: Vec::new(),
             terminal: None,
             chosen: None,
+            projects: BTreeMap::new(),
+            config: None,
             run: Rc::new(spawn),
         }
     }
@@ -150,10 +163,30 @@ impl Editors {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
         let on_path = |bin: &str| dirs.iter().any(|d| d.join(bin).is_file());
-        let chosen = choice_file()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .map(|s| s.trim().to_string());
-        Self::with(&on_path, chosen.as_deref())
+        let mut e = Self::with(&on_path, None);
+        if let Some(d) = dirs::config_dir() {
+            e.load(d.join("burrow-ui"));
+        }
+        e
+    }
+
+    /// Reads the choices kept in `config`, and keeps new ones there.
+    pub fn load(&mut self, config: PathBuf) {
+        let read = |f: &str| std::fs::read_to_string(config.join(f)).ok();
+        self.chosen = read("editor").map(|s| s.trim().to_string());
+        self.projects = read("open-with.json")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        self.config = Some(config);
+    }
+
+    fn save(&self, file: &str, text: String) -> Result<(), String> {
+        let Some(dir) = &self.config else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(dir.join(file), text))
+            .map_err(|e| format!("Couldn't save the choice: {e}"))
     }
 
     /// The editors `on_path` has, with `chosen` picked.
@@ -184,15 +217,37 @@ impl Editors {
             .or_else(|| self.found.first())
     }
 
+    /// What `project`'s folder opens in: what was picked for it, else the
+    /// editor in use, else the file manager.
+    pub fn app(&self, project: &str) -> &str {
+        self.projects
+            .get(project)
+            .map(String::as_str)
+            .filter(|id| *id == FILES || self.found.iter().any(|(e, _)| e.id == *id))
+            .or_else(|| self.current().map(|(e, _)| e.id))
+            .unwrap_or(FILES)
+    }
+
+    /// The command that shows `folder` in the file manager.
+    pub fn files_command(folder: &str, ssh: Option<&str>) -> Launch {
+        default_app(match ssh {
+            Some(host) => format!("sftp://{host}{}", url_path(folder)),
+            None => folder.to_string(),
+        })
+    }
+
     /// The command that opens `file` (with a line) in `folder`'s window, or
-    /// just the folder. `ssh`: both are on that host.
+    /// just the folder, in the editor `id` (`None`: the one in use). `ssh`:
+    /// both are on that host.
     pub fn command(
         &self,
+        id: Option<&str>,
         folder: &str,
         file: Option<(&str, Option<u32>)>,
         ssh: Option<&str>,
     ) -> Result<Launch, String> {
-        let Some((editor, bin)) = self.current() else {
+        let asked = self.found.iter().find(|(e, _)| Some(e.id) == id);
+        let Some((editor, bin)) = asked.or_else(|| self.current()) else {
             return Err("No code editor found on this computer (Burrow looks for VS Code, Cursor, VSCodium, Windsurf, Zed, Sublime Text, Kate and Neovim on PATH).".into());
         };
         let at = |(path, line): (&str, Option<u32>)| match line {
@@ -227,7 +282,7 @@ impl Editors {
             }
             (_, Some(host)) => {
                 return Err(format!(
-                    "{} can't open folders on {host}. Pick VS Code, Cursor or Zed in Settings.",
+                    "{} can't open folders on {host}. Pick VS Code, Cursor or Zed instead.",
                     editor.name
                 ));
             }
@@ -271,9 +326,27 @@ fn url_path(path: &str) -> String {
         .collect()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn choice_file() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("burrow-ui").join("editor"))
+/// Hands a file, folder or URL to the desktop's default app for it, as a
+/// double-click in the file manager would.
+pub fn default_app(what: String) -> Launch {
+    let opener: &[&str] = if cfg!(target_os = "macos") {
+        &["open"]
+    } else if cfg!(windows) {
+        &["cmd", "/C", "start", ""]
+    } else {
+        &["xdg-open"]
+    };
+    let mut argv: Vec<String> = opener.iter().map(|s| s.to_string()).collect();
+    argv.push(what);
+    Launch { argv, dir: None }
+}
+
+/// An app's name in a sentence ("Open … in …").
+pub fn app_name(id: &str) -> &'static str {
+    EDITORS
+        .iter()
+        .find(|e| e.id == id)
+        .map_or("your file manager", |e| e.name)
 }
 
 /// Starts `l` on its own: it outlives the window.
@@ -302,13 +375,15 @@ pub fn spawn(_: &Launch) -> Result<(), String> {
     Err("that needs the desktop app".into())
 }
 
-/// Files a code editor has no use for: they open in their default app.
+/// Files a code editor has no use for (some 3D formats are text, but the
+/// model is what one wants to see): they open in their default app.
 pub fn is_document(path: &Path) -> bool {
     const EXTS: &[&str] = &[
         "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "avif", "heic", "pdf", "doc",
         "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "mp3", "wav", "ogg", "opus",
         "flac", "m4a", "mp4", "mkv", "webm", "mov", "avi", "zip", "gz", "xz", "zst", "bz2", "7z",
-        "tar", "rar",
+        "tar", "rar", "stl", "step", "stp", "iges", "igs", "3mf", "obj", "ply", "glb", "gltf",
+        "blend", "fcstd", "f3d", "dxf", "dwg", "gcode",
     ];
     path.extension()
         .and_then(|e| e.to_str())
@@ -334,35 +409,83 @@ impl State {
         }))
     }
 
-    /// Opens `folder`, or where `thread`'s agent works now.
+    /// What choices for `folder` are kept under: its repository for a
+    /// worktree, so they last beyond it, and the host it is on.
+    fn project_of(&self, thread: &str, folder: &str) -> String {
+        let main = self
+            .workspace(thread)
+            .filter(|w| w.folder == folder)
+            .and_then(|w| w.main);
+        let path = main
+            .as_deref()
+            .or_else(|| Some(folder.split_once("/.claude/worktrees/")?.0))
+            .unwrap_or(folder)
+            .trim_end_matches('/');
+        match &self.remote {
+            Some(r) => format!("{}:{path}", r.host),
+            None => path.to_string(),
+        }
+    }
+
+    /// What `folder` opens in: an editor's id, or [`FILES`].
+    pub fn folder_app(&self, thread: &str, folder: &str) -> String {
+        let project = self.project_of(thread, folder);
+        self.editors.app(&project).to_string()
+    }
+
+    /// Opens `folder`, or where `thread`'s agent works now, in the app
+    /// picked for it.
     pub fn open_folder(&mut self, thread: &str, folder: Option<String>) {
         let Some(folder) = folder.or_else(|| Some(self.workspace(thread)?.folder)) else {
             return;
         };
-        self.launch_editor(&folder, None);
+        let app = self.folder_app(thread, &folder);
+        self.launch(&app, &folder, None);
+    }
+
+    /// Opens where `thread`'s agent works in `app`, and that project's
+    /// folders from now on.
+    pub fn open_folder_with(&mut self, thread: &str, app: &str) {
+        let Some(w) = self.workspace(thread) else {
+            return;
+        };
+        let project = self.project_of(thread, &w.folder);
+        self.editors.projects.insert(project, app.to_string());
+        let saved = serde_json::to_string_pretty(&self.editors.projects)
+            .map_err(|e| e.to_string())
+            .and_then(|text| self.editors.save("open-with.json", text));
+        if let Err(e) = saved {
+            self.error = Some(e);
+        }
+        self.launch(app, &w.folder, None);
     }
 
     /// Opens `path` (absolute, on the daemon's machine) in the window of
-    /// the folder `thread`'s agent works in.
+    /// the folder `thread`'s agent works in: in that project's editor, or
+    /// the one in use where the folder opens in the file manager.
     pub fn open_file(&mut self, thread: Option<&str>, path: &str, line: Option<u32>) {
         let folder = thread
             .and_then(|t| self.workspace(t))
             .map(|w| w.folder)
             .or_else(|| Some(Path::new(path).parent()?.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "/".into());
-        self.launch_editor(&folder, Some((path, line)));
+        let app = self.folder_app(thread.unwrap_or_default(), &folder);
+        self.launch(&app, &folder, Some((path, line)));
     }
 
-    fn launch_editor(&mut self, folder: &str, file: Option<(&str, Option<u32>)>) {
+    fn launch(&mut self, app: &str, folder: &str, file: Option<(&str, Option<u32>)>) {
         let ssh = self.remote.as_ref().map(|r| r.host.as_str());
         if ssh.is_none() && !Path::new(folder).is_dir() {
             self.error = Some(format!("{folder} isn't there (any more)."));
             return;
         }
-        let done = self
-            .editors
-            .command(folder, file, ssh)
-            .and_then(|l| (self.editors.run)(&l).map_err(|e| format!("Couldn't open {e}")));
+        let command = if app == FILES && file.is_none() {
+            Ok(Editors::files_command(folder, ssh))
+        } else {
+            self.editors.command(Some(app), folder, file, ssh)
+        };
+        let done =
+            command.and_then(|l| (self.editors.run)(&l).map_err(|e| format!("Couldn't open {e}")));
         if let Err(e) = done {
             self.error = Some(e);
         }
@@ -371,15 +494,8 @@ impl State {
     /// Uses the editor `id` on this computer from now on.
     pub fn choose_editor(&mut self, id: &str) {
         self.editors.chosen = Some(id.to_string());
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(f) = choice_file() {
-            let stored = f
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(&f, format!("{id}\n")));
-            if let Err(e) = stored {
-                self.error = Some(format!("Couldn't save the choice of editor: {e}"));
-            }
+        if let Err(e) = self.editors.save("editor", format!("{id}\n")) {
+            self.error = Some(e);
         }
     }
 }
@@ -410,7 +526,7 @@ mod tests {
     ) -> Result<String, String> {
         let on_path = |b: &str| ["code", "zeditor", "kate", "nvim", "konsole"].contains(&b);
         Editors::with(&on_path, Some(id))
-            .command("/w/p", file, ssh)
+            .command(None, "/w/p", file, ssh)
             .map(|l| l.argv.join(" "))
     }
 
@@ -456,12 +572,21 @@ mod tests {
         // Without a terminal there is no Neovim to offer.
         assert_eq!(Editors::with(&both, None).found.len(), 2);
         let none = Editors::with(&|_| false, None);
-        assert!(id(&none).is_none() && none.command("/w", None, None).is_err());
+        assert!(id(&none).is_none() && none.command(None, "/w", None, None).is_err());
+        assert_eq!(none.app("/w"), FILES);
+    }
+
+    #[test]
+    fn the_file_manager() {
+        let argv = |ssh| Editors::files_command("/w/a b", ssh).argv;
+        assert_eq!(argv(None).last().unwrap(), "/w/a b");
+        assert_eq!(argv(Some("box")).last().unwrap(), "sftp://box/w/a%20b");
     }
 
     #[test]
     fn documents_stay_with_their_app() {
         assert!(is_document(Path::new("/a/shot.PNG")));
+        assert!(is_document(Path::new("/a/part.STEP")));
         assert!(!is_document(Path::new("/a/.env")));
         assert!(!is_document(Path::new("/a/page.html")));
     }

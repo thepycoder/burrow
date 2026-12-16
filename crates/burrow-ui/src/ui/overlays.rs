@@ -880,7 +880,7 @@ fn settings_page(s: &State, dark: bool) -> El {
     if !s.editors.found.is_empty() {
         system.push(setting(
             "Code editor",
-            "Opens the folder an agent works in, and the files in its conversation. For this computer only.",
+            "Opens the files in conversations, and the folder an agent works in unless you picked another app for that project (the arrow beside its button). For this computer only.",
             vec![editor_choices],
             dark,
             narrow,

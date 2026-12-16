@@ -174,3 +174,12 @@ pub static LOGO: Icon = Icon {
     view: 256.0,
     body: r##"<rect x="16" y="16" width="224" height="224" rx="52" fill="#17191e"/><g fill="none" stroke-linecap="round" stroke-width="15"><path d="M128 152 V84" stroke="#f38400"/><path d="M128 152 C128 114 80 120 74 84" stroke="#f3c300"/><path d="M128 152 C128 114 176 120 182 84" stroke="#3d9be0"/><path d="M128 200 V144" stroke="#d9d6d0"/></g><circle cx="74" cy="72" r="19" fill="#f3c300"/><circle cx="128" cy="68" r="19" fill="#f38400"/><circle cx="182" cy="72" r="19" fill="#3d9be0"/><circle cx="128" cy="200" r="15" fill="#d9d6d0"/>"##,
 };
+
+/// What a folder opens in (`editor::Editors::app`): code, or files.
+pub fn app(id: &str) -> &'static Icon {
+    if id == crate::editor::FILES {
+        &FOLDER
+    } else {
+        &CODE
+    }
+}

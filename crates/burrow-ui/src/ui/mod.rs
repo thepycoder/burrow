@@ -869,14 +869,15 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             .on_press(move |s: &mut State| s.set_archived(&id, !archived)),
         );
     }
-    // The folder the agent works in, in the code editor. Named, as agents
-    // move between folders.
+    // The folder the agent works in, in the code editor or the file manager
+    // (its icon says which). Named, as agents move between folders.
     if !narrow
         && cfg!(not(target_arch = "wasm32"))
         && let Some(w) = s.workspace(focus)
     {
         let id = focus.to_string();
-        let editor = s.editors.current().map_or("your editor", |(e, _)| e.name);
+        let app = s.folder_app(focus, &w.folder);
+        let app_name = crate::editor::app_name(&app);
         let name = crate::editor::name_of(&w.folder).to_string();
         let button = row()
             .key("open-editor")
@@ -887,13 +888,13 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             .hover_fill(t.hover)
             .cursor(Cursor::Pointer)
             .role("button")
-            .label(format!("Open {name} in {editor}"))
+            .label(format!("Open {name} in {app_name}"))
             .help(format!(
-                "Open {} in {editor} ({})",
+                "Open {} in {app_name} ({})",
                 w.folder,
                 crate::editor::SHORTCUT.label()
             ))
-            .child(icon(&icons::CODE, 15.0).color(t.text_secondary))
+            .child(icon(icons::app(&app), 15.0).color(t.text_secondary))
             .child(
                 text(name)
                     .font(ty::UI)
@@ -953,7 +954,7 @@ fn split_button(button: El, kind: MenuKind, thread: &str, t: &theme::Theme) -> E
         .label("More")
         .help(match kind {
             MenuKind::Up => "Up and archive",
-            MenuKind::Editor => "Other folders and changed files",
+            MenuKind::Editor => "Open with another app, other folders, changed files",
             _ => "Bring back and archive",
         })
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(t.text_secondary))

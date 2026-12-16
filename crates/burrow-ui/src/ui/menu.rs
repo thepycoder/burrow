@@ -208,46 +208,53 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
     v
 }
 
-/// The folders `thread`'s agent has to do with, then the files it changed.
+/// The apps to open the folder `thread`'s agent works in with (picked once,
+/// kept for the project), the other folders it has to do with, then the
+/// files it changed.
 fn editor_items(s: &State, thread: &str, mut menu: Menu) -> Menu {
     let (Some(th), Some(w)) = (s.model.thread(thread), s.workspace(thread)) else {
         return menu;
     };
-    let mut folders = vec![(
-        if w.main.is_some() {
-            "Worktree"
-        } else {
-            "Project"
-        },
-        "folder",
-        w.folder.clone(),
-    )];
+    menu = menu.group_label(format!("Open {} with", editor::name_of(&w.folder)));
+    let current = s.folder_app(thread, &w.folder);
+    let editors = s.editors.found.iter().map(|(e, _)| (e.id, e.name));
+    for (app, name) in editors.chain([(editor::FILES, "File manager")]) {
+        let id = thread.to_string();
+        menu = menu.item(
+            item(name, &format!("open-with-{app}"))
+                .icon(icons::app(app))
+                .checked(app == current)
+                .on_select(move |s: &mut State| {
+                    s.thread_menu = None;
+                    s.open_folder_with(&id, app);
+                }),
+        );
+    }
+    let mut folders: Vec<(&str, String, &String)> = Vec::new();
     if let Some(main) = &w.main {
-        folders.push(("Main project", "main", main.clone()));
+        folders.push(("Main project", "main".into(), main));
     }
-    if folders.iter().all(|(_, _, f)| *f != th.cwd) {
-        if !w.others.contains(&th.cwd) {
-            folders.push(("Where it started", "cwd", th.cwd.clone()));
-        }
+    for (i, f) in w.others.iter().enumerate() {
+        folders.push((editor::name_of(f), format!("other-{i}"), f));
     }
-    let open = |label: &str, key: &str, folder: &str| {
-        let (id, folder) = (thread.to_string(), folder.to_string());
-        item(label, &format!("editor-{key}"))
-            .icon(&icons::FOLDER)
-            .description(short_path(&folder, 48))
-            .on_select(move |s: &mut State| {
-                s.thread_menu = None;
-                s.open_folder(&id, Some(folder.clone()));
-            })
-    };
-    for (label, key, folder) in &folders {
-        menu = menu.item(open(label, key, folder));
+    if th.cwd != w.folder && folders.iter().all(|(_, _, f)| **f != th.cwd) {
+        folders.push(("Where it started", "cwd".into(), &th.cwd));
     }
-    if !w.others.is_empty() {
-        menu = menu.separator().group_label("Also worked in");
+    if !folders.is_empty() {
+        menu = menu.separator().group_label("Other folders");
     }
-    for (i, folder) in w.others.iter().enumerate() {
-        menu = menu.item(open(editor::name_of(folder), &format!("other-{i}"), folder));
+    for (label, key, folder) in folders {
+        let (id, path) = (thread.to_string(), folder.clone());
+        menu = menu.item(
+            item(label, &format!("editor-{key}"))
+                // Each in the app picked for it.
+                .icon(icons::app(&s.folder_app(thread, folder)))
+                .description(short_path(folder, 48))
+                .on_select(move |s: &mut State| {
+                    s.thread_menu = None;
+                    s.open_folder(&id, Some(path.clone()));
+                }),
+        );
     }
     if !w.files.is_empty() {
         menu = menu.separator().group_label("Changed lately");
