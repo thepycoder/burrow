@@ -961,6 +961,34 @@ fn the_overview_shows_the_topics_and_opens_sessions() {
     assert_eq!(rt.state.composer.text, "half a thought");
 }
 
+/// The loose sessions read down the leftmost column first, then the next.
+#[test]
+fn loose_sessions_read_down_the_columns() {
+    let mut rt = topic_runtime((1600.0, 1600.0));
+    rt.update(|s, _| {
+        s.show_overview();
+        let mut t = s.model.thread("l1").unwrap().clone();
+        // All after the demo's own loose ones, the latest first.
+        for i in 0..7 {
+            t.id = format!("n{i}");
+            t.tree_id = t.id.clone();
+            t.updated_at += if i == 0 { 5 * 3_600_000 } else { -60_000 };
+            s.model
+                .apply_event(&ServerEvent::ThreadUpdated { thread: t.clone() });
+        }
+    });
+    settle(&mut rt);
+    let at: Vec<_> = (0..7)
+        .map(|i| rt.find(&format!("session-n{i}")).unwrap())
+        .collect();
+    for (i, w) in at.windows(2).enumerate() {
+        let below = w[1].0 == w[0].0 && w[1].1 > w[0].1;
+        let next_column = w[1].0 > w[0].0 && w[1].1 == at[0].1;
+        assert!(below || next_column, "n{i}: {at:?}");
+    }
+    assert!(at[1].0 == at[0].0 && at[6].0 > at[0].0, "{at:?}");
+}
+
 /// Topics the user isn't in these days are a line each; it opens in place.
 #[test]
 fn earlier_topics_are_one_line_each() {

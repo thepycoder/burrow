@@ -370,7 +370,7 @@ fn panel(
                 .padding(6.0),
         );
     }
-    // Across, then down, as with the panels.
+    // Down each column, then the next: the latest are all in the leftmost.
     let mut cols: Vec<El> = (0..n)
         .map(|_| {
             let c = col().min_w(0.0).gap(2.0);
@@ -382,9 +382,9 @@ fn panel(
         })
         .collect();
     let first = view::TOPIC_TREES * n;
-    let shown = g.shown_first(all, first).take(left::ALL_TREES);
-    for (i, tree) in shown.enumerate() {
-        let at = &mut cols[i % n];
+    let shown: Vec<_> = g.shown_first(all, first).take(left::ALL_TREES).collect();
+    for (i, tree) in shown.iter().enumerate() {
+        let at = &mut cols[i * n / shown.len()];
         let column = std::mem::replace(at, rune::el());
         *at = column.child(session(tree, now, dark));
     }
