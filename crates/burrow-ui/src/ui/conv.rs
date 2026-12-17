@@ -441,7 +441,8 @@ pub fn opening(s: &State, o: &crate::Opening, dark: bool) -> El {
     let mut conv = col()
         .key("opening")
         .w_full()
-        .max_w(860.0)
+        // 860 of text and the padding, as in `pane`.
+        .max_w(900.0)
         .gap(14.0)
         .padding(20.0);
     if let Some(q) = &o.quote {
@@ -465,29 +466,19 @@ pub fn opening(s: &State, o: &crate::Opening, dark: bool) -> El {
     }
     conv = conv
         .child(
-            row().w_full().justify_end().child(
-                col()
-                    .key("opening-prompt")
-                    .padding(11.0)
-                    .px(15.0)
-                    .radius(16.0)
-                    .fill(t.raised)
-                    .max_w(620.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .children(thumbs(
-                        o.attachments
-                            .iter()
-                            .filter_map(|p| s.images.local(p))
-                            .enumerate()
-                            .map(|(i, img)| thumb(format!("opening-img-{i}"), Some(img), &t)),
-                    ))
-                    .children(
-                        (!o.prompt.is_empty())
-                            .then(|| text(o.prompt.clone()).font(ty::UI).color(t.text).wrap()),
-                    ),
-            ),
+            prompt_bubble(
+                thumbs(
+                    o.attachments
+                        .iter()
+                        .filter_map(|p| s.images.local(p))
+                        .enumerate()
+                        .map(|(i, img)| thumb(format!("opening-img-{i}"), Some(img), &t)),
+                ),
+                &o.prompt,
+                |md| md.render(&th::markdown(&t, false)),
+                &t,
+            )
+            .key("opening-prompt"),
         )
         .child(row().key("opening-wait").gap(5.0).padding(4.0).children(
             (0..3).map(|i| dot(t.text3, 6.0).looping(super::WAITING.delayed(i as f32 * 0.2))),
@@ -504,29 +495,55 @@ pub fn opening(s: &State, o: &crate::Opening, dark: bool) -> El {
 /// A prompt on its way to the thread (see [`crate::Sending`]), drawn as
 /// the thread will draw it once it has it.
 fn sending(s: &State, m: &crate::Sending, md: &MarkdownStyle, t: &th::Theme) -> El {
-    row()
-        .key(format!("sending-{}", m.req))
-        .w_full()
-        .justify_end()
-        .child(
-            col()
-                .padding(11.0)
-                .px(15.0)
-                .radius(16.0)
-                .fill(t.raised)
-                .max_w(620.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(8.0)
-                .children(thumbs(
-                    m.attachments
-                        .iter()
-                        .filter_map(|p| s.images.local(p))
-                        .enumerate()
-                        .map(|(i, img)| thumb(format!("sending-{}-img-{i}", m.req), Some(img), t)),
-                ))
-                .children((!m.text.is_empty()).then(|| Markdown::new(m.text.clone()).render(md))),
-        )
+    prompt_bubble(
+        thumbs(
+            m.attachments
+                .iter()
+                .filter_map(|p| s.images.local(p))
+                .enumerate()
+                .map(|(i, img)| thumb(format!("sending-{}-img-{i}", m.req), Some(img), t)),
+        ),
+        &m.text,
+        |text| text.render(md),
+        t,
+    )
+    .key(format!("sending-{}", m.req))
+}
+
+/// A prompt in its soft bubble on the right, like Claude's apps: its
+/// images, then its text. The same whether the thread has it already or it
+/// is still on its way, so it stays put when the one replaces the other.
+///
+/// It sits in a row, which settles its width first and its height for that
+/// width. As a column's own child (items_end), its height came out for
+/// unwrapped text and max_w then narrowed it: a paragraph that wrapped ran
+/// out of the bubble.
+fn prompt_bubble(
+    images: Option<El>,
+    markdown: &str,
+    render: impl FnOnce(Markdown) -> El,
+    t: &th::Theme,
+) -> El {
+    row().w_full().justify_end().child(
+        col()
+            .padding(11.0)
+            .px(15.0)
+            .radius(16.0)
+            .fill(t.raised)
+            .max_w(620.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(8.0)
+            .children(images)
+            .children((!markdown.is_empty()).then(|| render(message_markdown(markdown)))),
+    )
+}
+
+/// A message's text. A path or URL longer than the line breaks inside
+/// itself, as CSS `overflow-wrap: anywhere`, instead of running out of the
+/// bubble or the column (an attachment's upload path).
+fn message_markdown(markdown: &str) -> Markdown {
+    Markdown::new(markdown.to_string()).wrap_anywhere(true)
 }
 
 /// A row of thumbnails, right-aligned like the prompt they belong to;
@@ -687,41 +704,23 @@ fn message(
             {
                 return editor(s, thread, &m.uuid, t);
             }
-            // A path or URL longer than the line breaks inside itself,
-            // as CSS `overflow-wrap: anywhere`, instead of running out
-            // of the bubble or the column (an attachment's upload path).
-            let mut md = Markdown::new(m.markdown.clone())
-                .selectable(true)
-                .wrap_anywhere(true)
-                .highlights(items);
-            // A link handler turns off rune-kit's render cache: only where
-            // there can be a link.
-            if may_link(&m.markdown) {
-                md = md.on_link_tx(open_link(thread));
-            }
-            let md = md.render(md_style).key(md_key(&m.uuid));
+            let render = |md: Markdown| {
+                let mut md = md.selectable(true).highlights(items);
+                // A link handler turns off rune-kit's render cache: only
+                // where there can be a link.
+                if may_link(&m.markdown) {
+                    md = md.on_link_tx(open_link(thread));
+                }
+                md.render(md_style).key(md_key(&m.uuid))
+            };
             let bubble = if m.role == Role::User {
-                // Prompts sit in a soft bubble on the right, like Claude's apps.
-                // It sits in a row, which settles its width first and its
-                // height for that width. As the column's own child
-                // (items_end), its height came out for unwrapped text and
-                // max_w then narrowed it: a paragraph that wrapped ran out
-                // of the bubble.
-                let mut c = col().w_full().gap(4.0).items_end().child(
-                    row().w_full().justify_end().child(
-                        col()
-                            .padding(11.0)
-                            .px(15.0)
-                            .radius(16.0)
-                            .fill(t.raised)
-                            .max_w(620.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(8.0)
-                            .children(prompt_images(s, thread, m, t))
-                            .children((!m.markdown.is_empty()).then_some(md)),
-                    ),
-                );
+                let images = prompt_images(s, thread, m, t);
+                let mut c = col().w_full().gap(4.0).items_end().child(prompt_bubble(
+                    images,
+                    &m.markdown,
+                    render,
+                    t,
+                ));
                 // Edit shows under the pointer; the row keeps its height so
                 // nothing jumps.
                 if view::edit_target(&s.model, thread, &m.uuid).is_some() {
@@ -740,7 +739,7 @@ fn message(
                 }
                 c
             } else {
-                md
+                render(message_markdown(&m.markdown))
             };
             let (uuid, thr) = (m.uuid.clone(), thread.to_string());
             let (uuid2, thr2) = (m.uuid.clone(), thread.to_string());

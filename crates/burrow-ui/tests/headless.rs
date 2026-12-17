@@ -4045,6 +4045,59 @@ fn each_thread_keeps_its_own_draft() {
     assert_eq!(rt.state.composer.text, "");
 }
 
+/// Where the prompt's first and last words are drawn, and their bubble's
+/// size with them.
+fn prompt_rects(rt: &Runtime<State>) -> [[f32; 4]; 2] {
+    [text_rect(rt, "Fix the"), text_rect(rt, "tests pass")]
+}
+
+#[test]
+fn a_new_session_keeps_its_prompt_in_place_when_it_opens() {
+    let long = "and keep going until every one of them is green ".repeat(6);
+    for prompt in [
+        "Fix the parser until the tests pass".to_string(),
+        format!("Fix the `parser` {long} so the tests pass"),
+        format!("Fix the **parser**:\n\n- read it\n- {long}\n\nuntil the tests pass"),
+        format!(
+            "Fix the /{} file until the tests pass",
+            "long-name".repeat(20)
+        ),
+    ] {
+        for width in [390.0, 1130.0, 1280.0, 1900.0] {
+            let mut rt = runtime_sized((width, 900.0));
+            rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+            rt.update(|s, _| s.composer = rune::TextEdit::new(&prompt));
+            rt.frame(1.0 / 60.0);
+            click(&mut rt, "send");
+            let before = prompt_rects(&rt);
+            assert!(rt.find("opening-prompt").is_some());
+            let r = last_req(&rt);
+            let mut t = rt.state.model.thread("root").unwrap().clone();
+            t.id = "new".into();
+            t.tree_id = "new".into();
+            t.state = burrow_protocol::ThreadState::Running;
+            reply(&mut rt, ServerEvent::ThreadUpdated { thread: t });
+            let ack = ServerEvent::Ack {
+                req: Some(r),
+                thread: Some("new".into()),
+            };
+            rt.update(|s, tx| {
+                s.apply(&burrow_protocol::ServerMsg { seq: 1, event: ack }, tx);
+            });
+            // From the first frame the session itself draws it.
+            for frame in 0..30 {
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("opening-prompt").is_none());
+                assert_eq!(
+                    prompt_rects(&rt),
+                    before,
+                    "frame {frame}, {width} wide: {prompt:.40}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_sent_message_shows_at_once_until_the_thread_has_it() {
     let mut rt = runtime();
