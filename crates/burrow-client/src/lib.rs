@@ -295,6 +295,12 @@ pub struct Model {
     pub connected: bool,
     /// Optional daemon capabilities from the Snapshot (`burrow_protocol::features`).
     pub features: Vec<String>,
+    /// The models of agents that list theirs at run time
+    /// (`backends::lists_models`), by backend.
+    pub agent_models: HashMap<String, Vec<burrow_protocol::AgentModel>>,
+    /// Changes whenever `agent_models` does, so views drawn from them can
+    /// be cached by it.
+    pub agent_models_rev: u64,
 }
 
 impl Model {
@@ -438,8 +444,14 @@ impl Model {
                 features,
                 topics,
                 statuses,
+                agent_models,
                 ..
             } => {
+                self.agent_models = agent_models
+                    .iter()
+                    .map(|l| (l.backend.clone(), l.models.clone()))
+                    .collect();
+                self.agent_models_rev = next_rev();
                 self.topics = topics.clone();
                 self.statuses = statuses.clone();
                 self.status_writing.clear();
@@ -470,6 +482,11 @@ impl Model {
                 self.topics = topics.clone();
                 // What is drawn from the threads is grouped by them.
                 self.threads_rev = next_rev();
+            }
+            ServerEvent::AgentModels { list } => {
+                self.agent_models
+                    .insert(list.backend.clone(), list.models.clone());
+                self.agent_models_rev = next_rev();
             }
             ServerEvent::TopicStatuses { statuses, writing } => {
                 self.statuses = statuses.clone();
@@ -1150,6 +1167,7 @@ mod tests {
             features: vec![],
             topics: Vec::new(),
             statuses: Vec::new(),
+            agent_models: Vec::new(),
         });
         assert_eq!(kids(&m, "r"), ["a", "b"]);
         let rev = m.threads_rev();
@@ -1174,6 +1192,7 @@ mod tests {
             features: vec![],
             topics: Vec::new(),
             statuses: Vec::new(),
+            agent_models: Vec::new(),
         });
         assert_eq!(kids(&m, "r"), ["c"]);
         assert!(kids(&m, "s").is_empty());
@@ -1189,6 +1208,7 @@ mod tests {
             features: vec![],
             topics: Vec::new(),
             statuses: Vec::new(),
+            agent_models: Vec::new(),
         });
         assert_eq!(m.threads().count(), 0);
         assert_ne!(m.threads_rev(), rev);

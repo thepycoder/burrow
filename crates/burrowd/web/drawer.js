@@ -3,7 +3,7 @@
 // column on wide screens.
 
 import { forgetToken, send } from "./conn.js";
-import { effortRow, modelRows, choice } from "./composer.js";
+import { effortRow, modelRows, choice, resetModelSearch } from "./composer.js";
 import {
   A,
   PERMISSION_MODES,
@@ -303,12 +303,15 @@ function listed(names) {
 }
 
 export function settingsSheet(body) {
-  const update = memo(() => JSON.stringify([...S.settings, ...S.features]), () => {
+  resetModelSearch();
+  // OpenCode's models arriving while it is open redraw it.
+  const update = memo(() => JSON.stringify([...S.settings, ...S.features, (S.agentModels.opencode ?? []).length]), () => {
     const pick = (key) => (v) => A.setSetting(key, v ?? "");
     const copilot = hasFeature("copilot");
     const codex = hasFeature("codex");
     const antigravity = hasFeature("antigravity");
-    const others = copilot || codex || antigravity;
+    const opencode = hasFeature("opencode");
+    const others = copilot || codex || antigravity || opencode;
     // Grouped like the desktop Settings page. Font, Open branches and Sound
     // are desktop-only: the phone uses the system font, always opens a
     // branch full screen and plays no chime.
@@ -413,9 +416,23 @@ export function settingsSheet(body) {
           h("span", { text: "Antigravity model" }),
           ...modelRows(setting("antigravity_default_model"), pick("antigravity_default_model"), "antigravity"),
         ),
+      opencode &&
+        choices(
+          "OpenCode permissions",
+          "opencode_permission_mode",
+          PERMISSION_MODES.opencode,
+          "OpenCode's default is its own default agent. Build works on your files; Plan only reads and plans. What each may do without asking is in OpenCode's own permission settings.",
+        ),
+      opencode &&
+        h(
+          "div.set",
+          null,
+          h("span", { text: "OpenCode model" }),
+          ...modelRows(setting("opencode_default_model"), pick("opencode_default_model"), "opencode"),
+        ),
       h("div.set", null, h("span", { text: "Effort" }), effortRow(setting("default_effort"), pick("default_effort"))),
       section("System"),
-      choices(`Show all ${listed(["Claude Code", copilot && "Copilot", codex && "Codex", antigravity && "Antigravity"])} sessions`, "mirror_sessions", ON_OFF),
+      choices(`Show all ${listed(["Claude Code", copilot && "Copilot", codex && "Codex", antigravity && "Antigravity", opencode && "OpenCode"])} sessions`, "mirror_sessions", ON_OFF),
       choices("Stop idle Claude processes after", "idle_timeout_secs", IDLE_TIMEOUTS, "They resume on the next message."),
       h(
         "div.set",

@@ -138,7 +138,40 @@ export const modelGroups = (backend) =>
       ? codexGroups()
       : backend === "antigravity"
         ? antigravityGroups()
-        : [];
+        : backend === "opencode"
+          ? agentModelGroups(agentModels("opencode"))
+          : [];
+/** The models an agent lists at run time (backends::lists_models: OpenCode),
+ * [{id, name, provider}]; [] until the daemon has them. */
+export const agentModels = (backend) => S.agentModels[backend] ?? [];
+/** "OpenRouter / Claude Opus 5" (AgentModel::full_name). */
+export const fullModelName = (m) => (m.provider ? `${m.provider} / ${m.name}` : m.name);
+/** The provider caption of a listed model: its name, else its id's prefix. */
+const providerOf = (m) => m.provider || (m.id.includes("/") ? m.id.split("/")[0] : "Other");
+/** `models` in modelGroups' shape, one row per provider in the order they
+ * first appear: [[provider, [[id, name, full name]]]]. */
+export function agentModelGroups(models) {
+  const out = new Map();
+  for (const m of models) {
+    const p = providerOf(m);
+    if (!out.has(p)) out.set(p, []);
+    out.get(p).push([m.id, m.name || m.id, fullModelName(m)]);
+  }
+  return [...out];
+}
+/** The models matching `query`: every word in the id, name or provider
+ * (case-insensitive), at most `cap`, grouped by provider. `more` counts the
+ * matches left out. An empty query matches nothing (the picker shows the
+ * providers instead). */
+export function searchModels(models, query, cap = 60) {
+  const ws = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!ws.length) return { groups: [], more: 0 };
+  const hits = models.filter((m) => {
+    const hay = `${m.id} ${m.name} ${m.provider ?? ""}`.toLowerCase();
+    return ws.every((w) => hay.includes(w));
+  });
+  return { groups: agentModelGroups(hits.slice(0, cap)), more: Math.max(0, hits.length - cap) };
+}
 /** Claude Code's effort levels (view::EFFORTS). */
 export const EFFORTS = [
   ["low", "Low"],
@@ -150,13 +183,22 @@ export const EFFORTS = [
 /** The effort levels a backend takes (backends::efforts): Codex adds
  * `ultra`; Antigravity stops at `xhigh`. */
 export const effortsOf = (backend) =>
-  backend === "codex" ? [...EFFORTS, ["ultra", "Ultra"]] : backend === "antigravity" ? EFFORTS.slice(0, 4) : EFFORTS;
+  backend === "codex"
+    ? [...EFFORTS, ["ultra", "Ultra"]]
+    : backend === "antigravity"
+      ? EFFORTS.slice(0, 4)
+      : backend === "opencode"
+        ? [] // its models' variants aren't ACP options
+        : EFFORTS;
 
 /** Everything the client knows: daemon state, then UI state. */
 export const S = {
   threads: new Map(),
   settings: new Map(),
   features: [],
+  /** backend → [{id, name, provider}]: the models agents list at run time
+   * (Snapshot `agent_models`, `agent_models` events). */
+  agentModels: {},
   /** thread → {messages, loaded, sent}; only for threads with a pane (the
    * conversation keeps a few). `sent` is a prompt sent from here whose
    * record hasn't arrived yet (one the daemon queued shows in the queue). */
@@ -240,6 +282,7 @@ export function apply(ev) {
   switch (ev.type) {
     case "snapshot":
       S.features = ev.features || [];
+      S.agentModels = Object.fromEntries((ev.agent_models || []).map((l) => [l.backend, l.models]));
       S.threads = new Map(ev.threads.map((t) => [t.id, t]));
       S.settings = new Map(ev.settings);
       S.ver++;
@@ -249,6 +292,9 @@ export function apply(ev) {
       // A summary finished while disconnected is lost; one still being
       // written arrives as a card, without being waited for.
       S.bringing.clear();
+      break;
+    case "agent_models":
+      S.agentModels[ev.backend] = ev.models || [];
       break;
     case "thread_updated": {
       const prev = S.threads.get(ev.thread.id);
@@ -720,17 +766,23 @@ export function modelLabel(id) {
     ANTIGRAVITY_MODELS.find((x) => x[0] === id);
   if (c) return c[1];
   const f = FAMILIES.find((x) => x[1] === id.toLowerCase());
-  return f ? `${f[0]} (latest)` : id;
+  if (f) return `${f[0]} (latest)`;
+  for (const list of Object.values(S.agentModels)) {
+    const a = list.find((x) => x.id === id);
+    if (a) return a.name || a.id;
+  }
+  // An OpenCode id not listed (yet): the model part of provider/model.
+  return id.includes("/") ? id.slice(id.indexOf("/") + 1) : id;
 }
 
 /** The agents new sessions can run on, in the order the composer's pill
  * cycles through them (view::offered_backends). Claude Code is left out on
  * a host that doesn't have it (`no_claude`), unless nothing else is there. */
 export const offeredBackends = () => {
-  const others = ["copilot", "codex", "antigravity"].filter((b) => hasFeature(b));
+  const others = ["copilot", "codex", "antigravity", "opencode"].filter((b) => hasFeature(b));
   return hasFeature("no_claude") && others.length ? others : ["claude", ...others];
 };
-/** The agent after `b` on the pill, back to the first after the last
+/** The agent after `b` in the list, back to the first after the last
  * (view::next_backend). */
 export function nextBackend(b) {
   const all = offeredBackends();
@@ -745,17 +797,17 @@ export const defaultBackend = () => {
   return all.includes(want) ? want : all[0];
 };
 export const backendLabel = (b) =>
-  ({ copilot: "GitHub Copilot", codex: "Codex", antigravity: "Google Antigravity" })[b] ?? "Claude Code";
-/** "Claude", "Copilot", "Codex", "Antigravity" (backends::short_label). */
+  ({ copilot: "GitHub Copilot", codex: "Codex", antigravity: "Google Antigravity", opencode: "OpenCode" })[b] ?? "Claude Code";
+/** "Claude", "Copilot", "Codex", "Antigravity", "OpenCode" (backends::short_label). */
 export const backendShortLabel = (b) =>
-  ({ copilot: "Copilot", codex: "Codex", antigravity: "Antigravity" })[b] ?? "Claude";
+  ({ copilot: "Copilot", codex: "Codex", antigravity: "Antigravity", opencode: "OpenCode" })[b] ?? "Claude";
 /** Whether the agent can rewind its session, so a prompt is edited in
  * place (backends::can_rewind). */
 export const canRewind = (b) => b === "claude" || b === "codex";
 /** The setting holding a backend's model for new sessions
  * (backends::model_setting). */
 export const modelSetting = (b) =>
-  ["copilot", "codex", "antigravity"].includes(b) ? `${b}_default_model` : "default_model";
+  ["copilot", "codex", "antigravity", "opencode"].includes(b) ? `${b}_default_model` : "default_model";
 /** Each agent's permission modes, [value, label] (backends::permission_modes). */
 export const PERMISSION_MODES = {
   claude: [
@@ -784,6 +836,12 @@ export const PERMISSION_MODES = {
     ["default", "Ask"],
     ["accept-edits", "Accept edits"],
     ["auto", "Auto"],
+    ["plan", "Plan"],
+  ],
+  // OpenCode's primary agents (its `mode` option).
+  opencode: [
+    ["inherit", "OpenCode's default"],
+    ["build", "Build"],
     ["plan", "Plan"],
   ],
 };
@@ -833,6 +891,8 @@ export function permissionLabel(backend, v) {
 export const resumeCommand = (t) =>
   t.backend === "codex"
     ? `codex resume ${t.session_id}`
-    : `${{ copilot: "copilot", antigravity: "agy" }[t.backend] ?? "claude"} --resume ${t.session_id}`;
+    : t.backend === "opencode"
+      ? `opencode --session ${t.session_id}`
+      : `${{ copilot: "copilot", antigravity: "agy" }[t.backend] ?? "claude"} --resume ${t.session_id}`;
 
 export const effortLabel = (e) => effortsOf("codex").find((x) => x[0] === e)?.[1] ?? null;

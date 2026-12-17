@@ -428,8 +428,13 @@ pub fn composer(
             }),
         ),
     };
+    let picks_agent = options_thread.is_none() && view::offered_backends(&s.model).len() > 1;
+    if s.agent_menu && picks_agent {
+        card = card.child(agent_menu(s, &backend, dark));
+    }
     if s.model_menu {
         card = card.child(model_menu(
+            s,
             options,
             model.as_deref(),
             effort.as_deref(),
@@ -441,20 +446,37 @@ pub fn composer(
     }
 
     let mut controls = row().w_full().gap(4.0).center_y();
-    // A new session picks its agent when the daemon offers more than one.
-    if options_thread.is_none() && view::offered_backends(&s.model).len() > 1 {
+    // A new session picks its agent when the daemon offers more than one:
+    // the pill opens their list.
+    if picks_agent {
         let label = backends::short_label(&backend);
         controls = controls.child(
             th::pill(label, Some(&icons::AGENTS), "backend", &t)
                 .help(format!(
-                    "Runs on {}; click to switch agents",
+                    "Runs on {}; click to pick another agent",
                     backends::label(&backend)
                 ))
-                .on_press(|s: &mut State| s.toggle_new_backend()),
+                .child(
+                    icon(
+                        if s.agent_menu {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        12.0,
+                    )
+                    .color(t.text3),
+                )
+                .on_press(|s: &mut State| {
+                    s.agent_menu = !s.agent_menu;
+                    s.model_menu = false;
+                }),
         );
     }
-    let mut pill_label = view::model_label(model.as_deref());
-    if let Some(e) = view::effort_label(effort.as_deref()) {
+    let mut pill_label = view::model_label_for(&s.model, &backend, model.as_deref());
+    if !view::efforts(&backend).is_empty()
+        && let Some(e) = view::effort_label(effort.as_deref())
+    {
         pill_label.push_str(" \u{00b7} ");
         pill_label.push_str(e);
     }
@@ -477,7 +499,15 @@ pub fn composer(
                 )
                 .color(t.text3),
             )
-            .on_press(|s: &mut State| s.model_menu = !s.model_menu),
+            .on_press(|s: &mut State| {
+                s.model_menu = !s.model_menu;
+                s.agent_menu = false;
+                // A fresh search each time the picker opens.
+                if s.model_menu {
+                    s.model_filter.clear();
+                    s.model_provider = None;
+                }
+            }),
     );
     let (ultracode, help) = match (options_thread, &s.branch) {
         (None, _) => (
@@ -740,7 +770,59 @@ fn ultracode_pill(on: bool, help: &str, narrow: bool, t: &th::Theme) -> El {
 /// versions, the effort levels, then the agent's permission modes. Applies
 /// to `focus`'s next turns (branches started from it inherit it), or to
 /// the new session being written.
+/// The agents a new session can run on, the current one marked: the
+/// agent pill's list. Picking one switches the session being composed.
+fn agent_menu(s: &State, current: &str, dark: bool) -> El {
+    let t = th::theme(dark);
+    let mut list = col()
+        .key("agent-menu")
+        .w_full()
+        .gap(2.0)
+        .padding(8.0)
+        .radius(12.0)
+        .fill(t.raised)
+        .child(
+            text("Agent")
+                .font(ty::UI_STRONG)
+                .color(t.text)
+                .padding(4.0)
+                .px(8.0),
+        );
+    for b in view::offered_backends(&s.model) {
+        let on = b == current;
+        let mut item = row()
+            .w_full()
+            .gap(8.0)
+            .padding(7.0)
+            .px(8.0)
+            .radius(8.0)
+            .center_y()
+            .cursor(rune::Cursor::Pointer)
+            .role("button")
+            .label(backends::label(b))
+            .key(format!("agent-{b}"))
+            .hover_fill(t.hover)
+            .child(
+                text(backends::label(b))
+                    .font(ty::UI)
+                    .color(t.text)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .on_press(move |s: &mut State| s.set_new_backend(b));
+        if on {
+            item = item
+                .fill(t.accent_soft())
+                .child(icon(&icons::CHECK, 14.0).color(t.accent));
+        }
+        list = list.child(item);
+    }
+    list
+}
+
+#[allow(clippy::too_many_arguments)]
 fn model_menu(
+    s: &State,
     focus: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
@@ -750,10 +832,10 @@ fn model_menu(
     dark: bool,
 ) -> El {
     let t = th::theme(dark);
-    let set_model = |value: Option<&'static str>| {
+    let set_model = |value: Option<String>| {
         let id = focus.map(str::to_string);
         move |s: &mut State| {
-            let model = value.map(str::to_string);
+            let model = value.clone();
             match &id {
                 Some(thread) => {
                     s.send(ClientMsg::SetModel {
@@ -809,19 +891,32 @@ fn model_menu(
                         .on_press(|s: &mut State| s.model_menu = false),
                 ),
         );
-    let efforts = effort_row(Some("Effort"), effort, "effort-", dark, backend, set_effort);
     // Taller than `cap` (a small window), the choices scroll under the
     // header.
-    let body = col()
+    let mut body = col()
         .key("model-menu-body")
         .w_full()
         .gap(8.0)
         .max_h(cap)
         .scroll(ScrollSpec::default())
-        .children(model_rows(model, "model-", dark, backend, true, set_model))
-        .child(el().h(1.0).w_full().fill(t.separator))
-        .child(efforts)
-        .child(el().h(1.0).w_full().fill(t.separator))
+        .children(model_rows(
+            s, model, "model-", dark, backend, true, set_model,
+        ))
+        .child(el().h(1.0).w_full().fill(t.separator));
+    // OpenCode offers no reasoning levels over ACP.
+    if !view::efforts(backend).is_empty() {
+        body = body
+            .child(effort_row(
+                Some("Effort"),
+                effort,
+                "effort-",
+                dark,
+                backend,
+                set_effort,
+            ))
+            .child(el().h(1.0).w_full().fill(t.separator));
+    }
+    let body = body
         .children(permission_rows(
             permission,
             "permission-",
@@ -830,7 +925,11 @@ fn model_menu(
             set_permission,
         ))
         .child(
-            text("Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage. Permissions decide what the agent may do without asking you.")
+            text(if view::efforts(backend).is_empty() {
+                "Takes effect from the next turn; branches started here inherit it. Permissions decide what the agent may do without asking you."
+            } else {
+                "Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage. Permissions decide what the agent may do without asking you."
+            })
                 .font(ty::SMALL)
                 .color(t.text3)
                 .wrap(),

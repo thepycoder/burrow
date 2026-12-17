@@ -210,6 +210,64 @@ test("Codex is a third agent: pill order, defaults, labels and modes (view::offe
   snapshot([]);
 });
 
+test("OpenCode is a fifth agent, its models listed by the daemon", async () => {
+  const m = await import("../model.js");
+  const models = [
+    { id: "openai/gpt-6-luna", name: "GPT-6 Luna", provider: "OpenAI" },
+    { id: "openrouter/anthropic/claude-opus-5", name: "Claude Opus 5", provider: "OpenRouter" },
+    { id: "openrouter/google/gemini-4-neon", name: "Gemini 4 Neon", provider: "OpenRouter" },
+    { id: "local/x", name: "X" },
+  ];
+  apply({
+    type: "snapshot",
+    threads: [],
+    settings: [["default_backend", "opencode"]],
+    features: ["copilot", "codex", "antigravity", "opencode"],
+    agent_models: [{ backend: "opencode", models }],
+  });
+  assert.deepEqual(m.offeredBackends(), ["claude", "copilot", "codex", "antigravity", "opencode"]);
+  assert.equal(m.defaultBackend(), "opencode");
+  assert.equal(m.backendLabel("opencode"), "OpenCode");
+  assert.equal(m.backendShortLabel("opencode"), "OpenCode");
+  assert.equal(m.resumeCommand({ backend: "opencode", session_id: "ses_1" }), "opencode --session ses_1");
+  assert.equal(m.modelSetting("opencode"), "opencode_default_model");
+  assert.deepEqual(
+    m.PERMISSION_MODES.opencode.map(([v]) => v),
+    ["inherit", "build", "plan"],
+  );
+  assert.deepEqual(m.effortsOf("opencode"), []);
+  assert.equal(m.canRewind("opencode"), false);
+  assert.equal(m.agentModels("opencode").length, 4);
+  assert.equal(m.modelLabel("openrouter/anthropic/claude-opus-5"), "Claude Opus 5");
+  // Not listed (yet): the model part of the id.
+  assert.equal(m.modelLabel("nebius/qwen/qwen4-coder"), "qwen/qwen4-coder");
+  // By provider, in first-seen order; no provider name: the id's prefix.
+  assert.deepEqual(
+    m.modelGroups("opencode").map(([p, items]) => [p, items.length]),
+    [
+      ["OpenAI", 1],
+      ["OpenRouter", 2],
+      ["local", 1],
+    ],
+  );
+  assert.deepEqual(m.modelGroups("opencode")[1][1][0], ["openrouter/anthropic/claude-opus-5", "Claude Opus 5", "OpenRouter / Claude Opus 5"]);
+  // Every word must match, in the id, name or provider.
+  assert.deepEqual(
+    m.searchModels(models, "openrouter OPUS").groups,
+    [["OpenRouter", [["openrouter/anthropic/claude-opus-5", "Claude Opus 5", "OpenRouter / Claude Opus 5"]]]],
+  );
+  assert.deepEqual(m.searchModels(models, "  ").groups, []);
+  const r = m.searchModels(models, "o", 2);
+  assert.equal(r.groups.flatMap(([, i]) => i).length, 2);
+  assert.equal(r.more, 2);
+  // An event replaces that agent's list.
+  apply({ type: "agent_models", backend: "opencode", models: models.slice(0, 1) });
+  assert.equal(m.agentModels("opencode").length, 1);
+  assert.equal(m.modelLabel("openrouter/google/gemini-4-neon"), "google/gemini-4-neon");
+  apply({ type: "snapshot", threads: [], settings: [], features: [] });
+  assert.deepEqual(m.agentModels("opencode"), []);
+});
+
 test("Antigravity is a fourth agent: pill order, labels, models and modes", async () => {
   const m = await import("../model.js");
   const snapshot = (features, settings = []) => apply({ type: "snapshot", threads: [], settings, features });

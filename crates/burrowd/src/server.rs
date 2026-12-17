@@ -194,6 +194,7 @@ fn replaced_by_resync(ev: &ServerEvent) -> bool {
         ev,
         ServerEvent::ThreadUpdated { .. }
             | ServerEvent::Settings { .. }
+            | ServerEvent::AgentModels { .. }
             | ServerEvent::Delta { .. }
             | ServerEvent::MessageComplete { .. }
             | ServerEvent::ToolEvent { .. }
@@ -548,6 +549,7 @@ mod tests {
             features: vec![],
             topics: Vec::new(),
             statuses: Vec::new(),
+            agent_models: Vec::new(),
         };
         assert!(replaced_by_fresh(&snapshot, &[]));
         let ack = ServerEvent::Ack {

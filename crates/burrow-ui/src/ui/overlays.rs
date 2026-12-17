@@ -689,10 +689,17 @@ fn settings_page(s: &State, dark: bool) -> El {
             move |s: &mut State| set_setting(s, key, value.unwrap_or(""))
         }
     };
+    // A model id, which may be one the agent listed at run time.
+    let pick_model = |key: &'static str| {
+        move |value: Option<String>| {
+            move |s: &mut State| set_setting(s, key, value.as_deref().unwrap_or(""))
+        }
+    };
     let copilot = m.has_feature(features::COPILOT);
     let codex = m.has_feature(features::CODEX);
     let antigravity = m.has_feature(features::ANTIGRAVITY);
-    let other_agents = copilot || codex || antigravity;
+    let opencode = m.has_feature(features::OPENCODE);
+    let other_agents = copilot || codex || antigravity || opencode;
     // "A", "A and B", "A, B and C".
     let listed = |names: Vec<&str>| match names.as_slice() {
         [] => String::new(),
@@ -770,6 +777,7 @@ fn settings_page(s: &State, dark: bool) -> El {
             (copilot, "GitHub Copilot"),
             (codex, "Codex"),
             (antigravity, "Google Antigravity"),
+            (opencode, "OpenCode"),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -801,12 +809,13 @@ fn settings_page(s: &State, dark: bool) -> El {
         },
         "Change it per thread from the composer; branches inherit their parent's.",
         model_rows(
+            s,
             Some(model),
             "set-default_model-",
             dark,
             backends::CLAUDE,
             false,
-            pick(settings::DEFAULT_MODEL),
+            pick_model(settings::DEFAULT_MODEL),
         ),
         dark,
         narrow,
@@ -835,12 +844,13 @@ fn settings_page(s: &State, dark: bool) -> El {
             "Copilot model",
             "Which models you can use depends on your Copilot plan.",
             model_rows(
+                s,
                 Some(m.setting(settings::COPILOT_DEFAULT_MODEL)),
                 "set-copilot_default_model-",
                 dark,
                 backends::COPILOT,
                 false,
-                pick(settings::COPILOT_DEFAULT_MODEL),
+                pick_model(settings::COPILOT_DEFAULT_MODEL),
             ),
             dark,
             narrow,
@@ -857,12 +867,13 @@ fn settings_page(s: &State, dark: bool) -> El {
             "Codex model",
             "Which models you can use depends on your ChatGPT plan or API key.",
             model_rows(
+                s,
                 Some(m.setting(settings::CODEX_DEFAULT_MODEL)),
                 "set-codex_default_model-",
                 dark,
                 backends::CODEX,
                 false,
-                pick(settings::CODEX_DEFAULT_MODEL),
+                pick_model(settings::CODEX_DEFAULT_MODEL),
             ),
             dark,
             narrow,
@@ -879,12 +890,36 @@ fn settings_page(s: &State, dark: bool) -> El {
             "Antigravity model",
             "Which models you can use depends on your Google AI plan.",
             model_rows(
+                s,
                 Some(m.setting(settings::ANTIGRAVITY_DEFAULT_MODEL)),
                 "set-antigravity_default_model-",
                 dark,
                 backends::ANTIGRAVITY,
                 false,
-                pick(settings::ANTIGRAVITY_DEFAULT_MODEL),
+                pick_model(settings::ANTIGRAVITY_DEFAULT_MODEL),
+            ),
+            dark,
+            narrow,
+        ));
+    }
+    if opencode {
+        new_sessions.push(row(
+            "OpenCode agent",
+            "OpenCode's default follows its own config. Build works on your files; Plan only reads and plans. What each may do without asking is set in OpenCode's `permission` config. Branches inherit their parent's.",
+            backends::permission_modes(backends::OPENCODE),
+            settings::OPENCODE_PERMISSION_MODE,
+        ));
+        new_sessions.push(setting(
+            "OpenCode model",
+            "Every model of the providers OpenCode is set up for. Search, or open a provider.",
+            model_rows(
+                s,
+                Some(m.setting(settings::OPENCODE_DEFAULT_MODEL)),
+                "set-opencode_default_model-",
+                dark,
+                backends::OPENCODE,
+                false,
+                pick_model(settings::OPENCODE_DEFAULT_MODEL),
             ),
             dark,
             narrow,
@@ -935,6 +970,7 @@ fn settings_page(s: &State, dark: bool) -> El {
                         (copilot, "Copilot"),
                         (codex, "Codex"),
                         (antigravity, "Antigravity"),
+                        (opencode, "OpenCode"),
                     ]
                     .into_iter()
                     .filter(|(on, _)| *on)

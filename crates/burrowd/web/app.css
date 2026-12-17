@@ -626,3 +626,17 @@ mark.hl.unread.end::after {
   [data-flash] { background: color-mix(in srgb, var(--hc, var(--accent)) 55%, transparent) !important; }
 }
 .bchip .coming { color: var(--text2); animation: breathe 1.6s ease-in-out infinite; }
+
+/* A picker over hundreds of models (OpenCode): a search, then providers
+   that open one at a time. */
+.lms { display: flex; flex-direction: column; gap: 8px; }
+.lms .search input { flex: 1; min-width: 0; min-height: 40px; padding: 8px 11px 8px 4px; background: none; border: none; outline: none; }
+.lm { display: flex; flex-direction: column; gap: 2px; }
+.lmg { display: flex; flex-direction: column; gap: 6px; }
+.lmg > .cap { width: auto; padding: 6px 0 0; }
+.lmg > .chs { padding: 0 4px 8px; }
+.lmp { min-height: 42px; gap: 8px; }
+.lmp .i { width: 15px; height: 15px; color: var(--text3); }
+.lmp > span:nth-of-type(1) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lmn, .lmc { flex: none; font-size: 12px; color: var(--text3); }
+.lmc { color: var(--accent); }

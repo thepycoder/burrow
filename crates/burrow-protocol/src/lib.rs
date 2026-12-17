@@ -604,6 +604,41 @@ impl BringBackChip {
     }
 }
 
+// ---------------------------------------------------------------- agent models
+
+/// The models an agent offers, listed by the agent itself at run time
+/// (OpenCode: hundreds, across its providers).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AgentModels {
+    pub backend: String,
+    pub models: Vec<AgentModel>,
+}
+
+/// One model of [`AgentModels`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModel {
+    /// What the agent takes: `provider/model` for OpenCode
+    /// (`openrouter/anthropic/claude-opus-5`).
+    pub id: String,
+    /// Its name as the agent shows it, without the provider
+    /// ("Claude Opus 5").
+    pub name: String,
+    /// The provider's name ("OpenRouter"); empty when there is none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+}
+
+impl AgentModel {
+    /// "OpenRouter / Claude Opus 5".
+    pub fn full_name(&self) -> String {
+        if self.provider.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} / {}", self.provider, self.name)
+        }
+    }
+}
+
 // ---------------------------------------------------------------- features
 
 pub mod features {
@@ -622,6 +657,9 @@ pub mod features {
     pub const CODEX: &str = "codex";
     /// Google Antigravity is available as a backend: offer the choice.
     pub const ANTIGRAVITY: &str = "antigravity";
+    /// OpenCode is available as a backend: offer the choice. Its models
+    /// come with `ServerEvent::AgentModels`.
+    pub const OPENCODE: &str = "opencode";
     /// The daemon accepts `EditMessage` for threads whose agent can rewind
     /// (Claude Code, Codex: see `backends::can_rewind`).
     pub const EDIT_IN_PLACE: &str = "edit_in_place";
@@ -641,7 +679,16 @@ pub mod backends {
     pub const CODEX: &str = "codex";
     /// Google Antigravity CLI (`agy acp`).
     pub const ANTIGRAVITY: &str = "antigravity";
-    pub const ALL: &[&str] = &[CLAUDE, COPILOT, CODEX, ANTIGRAVITY];
+    /// OpenCode (`opencode acp`), with whichever providers it is set up
+    /// for (OpenRouter, OpenAI, Anthropic, ...).
+    pub const OPENCODE: &str = "opencode";
+    pub const ALL: &[&str] = &[CLAUDE, COPILOT, CODEX, ANTIGRAVITY, OPENCODE];
+
+    /// Whether the agent's models are listed at run time
+    /// (`ServerEvent::AgentModels`) rather than known to the clients.
+    pub fn lists_models(backend: &str) -> bool {
+        backend == OPENCODE
+    }
 
     /// Whether the agent's sessions are the user's work.
     pub fn is_work(backend: &str) -> bool {
@@ -660,6 +707,7 @@ pub mod backends {
             COPILOT => "GitHub Copilot",
             CODEX => "Codex",
             ANTIGRAVITY => "Google Antigravity",
+            OPENCODE => "OpenCode",
             _ => "Claude Code",
         }
     }
@@ -671,6 +719,7 @@ pub mod backends {
             COPILOT => "Copilot",
             CODEX => "Codex",
             ANTIGRAVITY => "Antigravity",
+            OPENCODE => "OpenCode",
             _ => "Claude",
         }
     }
@@ -681,6 +730,7 @@ pub mod backends {
             COPILOT => format!("copilot --resume {session_id}"),
             CODEX => format!("codex resume {session_id}"),
             ANTIGRAVITY => format!("agy --resume {session_id}"),
+            OPENCODE => format!("opencode --session {session_id}"),
             _ => format!("claude --resume {session_id}"),
         }
     }
@@ -694,12 +744,13 @@ pub mod backends {
     /// Whether the agent picks a new session's id itself (it reaches the
     /// daemon once the session is open); Claude Code takes one from Burrow.
     pub fn assigns_session_ids(backend: &str) -> bool {
-        matches!(backend, COPILOT | CODEX | ANTIGRAVITY)
+        matches!(backend, COPILOT | CODEX | ANTIGRAVITY | OPENCODE)
     }
 
     /// The reasoning efforts a session on `backend` takes, as (value,
     /// label). Codex adds `ultra` to Claude Code's five; Antigravity's
-    /// `thought_level` has four.
+    /// `thought_level` has four; OpenCode offers none over ACP (its
+    /// models' variants aren't options there).
     pub fn efforts(backend: &str) -> &'static [(&'static str, &'static str)] {
         const CLAUDE_EFFORTS: &[(&str, &str)] = &[
             ("low", "Low"),
@@ -725,6 +776,7 @@ pub mod backends {
         match backend {
             CODEX => CODEX_EFFORTS,
             ANTIGRAVITY => ANTIGRAVITY_EFFORTS,
+            OPENCODE => &[],
             _ => CLAUDE_EFFORTS,
         }
     }
@@ -759,6 +811,13 @@ pub mod backends {
                 ("default", "Ask"),
                 ("accept-edits", "Accept edits"),
                 ("auto", "Auto"),
+                ("plan", "Plan"),
+            ],
+            // OpenCode's primary agents (its `mode` option). What each may
+            // do without asking is in OpenCode's own `permission` config.
+            OPENCODE => &[
+                ("inherit", "OpenCode's default"),
+                ("build", "Build"),
                 ("plan", "Plan"),
             ],
             _ => &[
@@ -856,6 +915,7 @@ pub mod backends {
             COPILOT => super::settings::COPILOT_DEFAULT_MODEL,
             CODEX => super::settings::CODEX_DEFAULT_MODEL,
             ANTIGRAVITY => super::settings::ANTIGRAVITY_DEFAULT_MODEL,
+            OPENCODE => super::settings::OPENCODE_DEFAULT_MODEL,
             _ => super::settings::DEFAULT_MODEL,
         }
     }
@@ -866,6 +926,7 @@ pub mod backends {
             COPILOT => super::settings::COPILOT_PERMISSION_MODE,
             CODEX => super::settings::CODEX_PERMISSION_MODE,
             ANTIGRAVITY => super::settings::ANTIGRAVITY_PERMISSION_MODE,
+            OPENCODE => super::settings::OPENCODE_PERMISSION_MODE,
             _ => super::settings::DEFAULT_PERMISSION_MODE,
         }
     }
@@ -883,7 +944,7 @@ pub mod settings {
     pub const THEME: &str = "theme"; // "dark" | "light" | "system"
     pub const DEFAULT_MODEL: &str = "default_model"; // "" = claude's default
     /// The agent new sessions run on.
-    pub const DEFAULT_BACKEND: &str = "default_backend"; // "claude" | "copilot" | "codex" | "antigravity"
+    pub const DEFAULT_BACKEND: &str = "default_backend"; // "claude" | "copilot" | "codex" | "antigravity" | "opencode"
     /// `default_model` for new Copilot sessions.
     pub const COPILOT_DEFAULT_MODEL: &str = "copilot_default_model"; // "" = Copilot's default
     /// `default_permission_mode` for new Copilot sessions: one of
@@ -902,6 +963,11 @@ pub mod settings {
     /// `default_permission_mode` for new Antigravity sessions: one of
     /// `backends::permission_modes("antigravity")`.
     pub const ANTIGRAVITY_PERMISSION_MODE: &str = "antigravity_permission_mode"; // "inherit" | mode
+    /// `default_model` for new OpenCode sessions: `provider/model`.
+    pub const OPENCODE_DEFAULT_MODEL: &str = "opencode_default_model"; // "" = OpenCode's default
+    /// `default_permission_mode` for new OpenCode sessions: one of
+    /// `backends::permission_modes("opencode")`.
+    pub const OPENCODE_PERMISSION_MODE: &str = "opencode_permission_mode"; // "inherit" | mode
     pub const DEFAULT_EFFORT: &str = "default_effort"; // "" = claude's default
     /// Font for Claude's replies in the UI.
     pub const REPLY_FONT: &str = "reply_font"; // "sans" | "serif"
@@ -933,6 +999,8 @@ pub mod settings {
             (CODEX_PERMISSION_MODE, "inherit"),
             (ANTIGRAVITY_DEFAULT_MODEL, ""),
             (ANTIGRAVITY_PERMISSION_MODE, "inherit"),
+            (OPENCODE_DEFAULT_MODEL, ""),
+            (OPENCODE_PERMISSION_MODE, "inherit"),
             (MIRROR_SESSIONS, "true"),
             (REPLY_FONT, "sans"),
             (UI_FONT, "noto"),
@@ -1334,6 +1402,15 @@ pub enum ServerEvent {
         topics: Vec<Topic>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         statuses: Vec<TopicStatus>,
+        /// The models of agents that list theirs at run time
+        /// (`backends::lists_models`), as far as known.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agent_models: Vec<AgentModels>,
+    },
+    /// An agent's models changed (`backends::lists_models`): all of them.
+    AgentModels {
+        #[serde(flatten)]
+        list: AgentModels,
     },
     /// The topics changed: all of them, oldest first.
     Topics {

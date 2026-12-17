@@ -17,6 +17,7 @@ use burrow_adapter::claude::tasks::{Change as TaskChange, TaskBook};
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig, SUMMARY_FORMAT};
 use burrow_adapter::codex::{CodexAdapter, CodexConfig};
 use burrow_adapter::copilot::{CopilotAdapter, CopilotConfig};
+use burrow_adapter::opencode::{OpencodeAdapter, OpencodeConfig};
 use burrow_adapter::{
     AgentAdapter, AgentEvent, ForkError, ForkPoint, Launch, PermissionAnswer, Prompt, PromptImage,
     RunOpts, SessionControl, SessionSummary,
@@ -56,6 +57,10 @@ pub struct DaemonConfig {
     /// The Google Antigravity backend; `None` turns it off. Like Copilot's,
     /// only `burrowd serve` turns it on, so tests never touch ~/.gemini.
     pub antigravity: Option<AntigravityConfig>,
+    /// The OpenCode backend; `None` turns it off. Like Copilot's, only
+    /// `burrowd serve` turns it on, so tests never touch OpenCode's
+    /// database.
+    pub opencode: Option<OpencodeConfig>,
     /// Executable for the tree MCP server (`<exe> mcp --thread <id> ...`).
     /// `None` disables `--mcp-config`.
     pub mcp_command: Option<PathBuf>,
@@ -81,6 +86,7 @@ impl DaemonConfig {
             copilot: None,
             codex: None,
             antigravity: None,
+            opencode: None,
             mcp_command: None,
             watch_sessions: true,
             mirror_sessions: true,
@@ -617,6 +623,7 @@ struct Inner {
     copilot: Option<Arc<CopilotAdapter>>,
     codex: Option<Arc<CodexAdapter>>,
     antigravity: Option<Arc<AntigravityAdapter>>,
+    opencode: Option<Arc<OpencodeAdapter>>,
     /// Absolute `<data dir>/uploads`, readable by every session (`--add-dir`).
     uploads: PathBuf,
     /// One client for every dictation, so its connection is reused.
@@ -916,6 +923,10 @@ impl Daemon {
             .antigravity
             .clone()
             .map(|c| Arc::new(AntigravityAdapter::new(c)));
+        let opencode = cfg
+            .opencode
+            .clone()
+            .map(|c| Arc::new(OpencodeAdapter::new(c)));
         let dictation = cfg.dictation.clone().map(|p| Arc::new(Dictation::new(p)));
         let settings = store.settings()?;
         let topics = store.topics()?;
@@ -930,6 +941,7 @@ impl Daemon {
             copilot,
             codex,
             antigravity,
+            opencode,
             uploads,
             dictation,
             store: Mutex::new(store),
@@ -999,6 +1011,15 @@ impl Daemon {
         {
             tracing::info!("not watching Antigravity conversations: {e:#}");
         }
+        if d.0.cfg.watch_sessions
+            && let Some(c) = d.0.opencode.clone()
+            && let Err(e) = d.start_opencode_watcher(&c)
+        {
+            tracing::info!("not watching OpenCode sessions: {e:#}");
+        }
+        if let Some(c) = d.0.opencode.clone() {
+            d.spawn_opencode_models(c);
+        }
         if d.mirroring() {
             let d2 = d.clone();
             tokio::spawn(async move {
@@ -1031,6 +1052,55 @@ impl Daemon {
         self.0.antigravity.clone()
     }
 
+    /// The OpenCode adapter, when that backend is on.
+    pub fn opencode(&self) -> Option<Arc<OpencodeAdapter>> {
+        self.0.opencode.clone()
+    }
+
+    /// Tells every client OpenCode's models whenever they change, and asks
+    /// OpenCode for them once now (its sessions list them again as they
+    /// run). Clients get them in the Snapshot too.
+    fn spawn_opencode_models(&self, c: Arc<OpencodeAdapter>) {
+        let mut rx = c.models();
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let models = rx.borrow_and_update().clone();
+                let Some(inner) = weak.upgrade() else { return };
+                Daemon(inner).emit(ServerEvent::AgentModels {
+                    list: proto::AgentModels {
+                        backend: backends::OPENCODE.into(),
+                        models,
+                    },
+                });
+            }
+        });
+        if !burrow_adapter::installed(&c.cfg.bin) {
+            return;
+        }
+        tokio::spawn(async move {
+            match c.probe_models().await {
+                Ok(n) => tracing::info!("OpenCode lists {n} models"),
+                Err(e) => tracing::warn!("asking OpenCode for its models: {e:#}"),
+            }
+        });
+    }
+
+    /// The models of agents that list theirs at run time, for a Snapshot.
+    fn agent_models(&self) -> Vec<proto::AgentModels> {
+        self.0
+            .opencode
+            .as_ref()
+            .map(|c| c.models().borrow().clone())
+            .filter(|m| !m.is_empty())
+            .map(|models| proto::AgentModels {
+                backend: backends::OPENCODE.into(),
+                models,
+            })
+            .into_iter()
+            .collect()
+    }
+
     /// Whether this daemon runs new threads on `backend`: Copilot and Codex
     /// when they're on and their CLI is installed (on a remote host, often
     /// only some are). Threads that exist keep their adapter regardless.
@@ -1050,6 +1120,11 @@ impl Daemon {
             backends::ANTIGRAVITY => self
                 .0
                 .antigravity
+                .as_ref()
+                .is_some_and(|c| burrow_adapter::installed(&c.cfg.bin)),
+            backends::OPENCODE => self
+                .0
+                .opencode
                 .as_ref()
                 .is_some_and(|c| burrow_adapter::installed(&c.cfg.bin)),
             _ => false,
@@ -1073,6 +1148,7 @@ impl Daemon {
             backends::COPILOT,
             backends::CODEX,
             backends::ANTIGRAVITY,
+            backends::OPENCODE,
         ]
         .into_iter()
         .filter(|b| self.offers(b))
@@ -1094,6 +1170,10 @@ impl Daemon {
             backends::ANTIGRAVITY => match &self.0.antigravity {
                 Some(c) => Ok(c.clone()),
                 None => anyhow::bail!("the Google Antigravity backend is off in this burrowd"),
+            },
+            backends::OPENCODE => match &self.0.opencode {
+                Some(c) => Ok(c.clone()),
+                None => anyhow::bail!("the OpenCode backend is off in this burrowd"),
             },
             other => anyhow::bail!("unknown backend {other}"),
         }
@@ -1221,6 +1301,7 @@ impl Daemon {
             topics,
             statuses,
             features: self.features(),
+            agent_models: self.agent_models(),
         }
     }
 
@@ -1246,6 +1327,9 @@ impl Daemon {
         }
         if self.has_backend(backends::ANTIGRAVITY) {
             features.push(proto::features::ANTIGRAVITY.to_string());
+        }
+        if self.has_backend(backends::OPENCODE) {
+            features.push(proto::features::OPENCODE.to_string());
         }
         features
     }
@@ -2873,6 +2957,15 @@ impl Daemon {
         {
             args.extend(["--gemini-home".into(), h.display().to_string()]);
         }
+        if let Some(d) = self
+            .0
+            .cfg
+            .opencode
+            .as_ref()
+            .and_then(|c| c.data_dir.as_ref())
+        {
+            args.extend(["--opencode-data-dir".into(), d.display().to_string()]);
+        }
         let cfg = serde_json::json!({
             "mcpServers": { "burrow": { "type": "stdio", "command": cmd, "args": args } }
         });
@@ -3264,6 +3357,7 @@ impl Daemon {
             Some(backends::COPILOT) => burrow_adapter::copilot::SIGN_IN_PROBLEM,
             Some(backends::CODEX) => burrow_adapter::codex::SIGN_IN_PROBLEM,
             Some(backends::ANTIGRAVITY) => burrow_adapter::antigravity::SIGN_IN_PROBLEM,
+            Some(backends::OPENCODE) => burrow_adapter::opencode::SIGN_IN_PROBLEM,
             _ => burrow_adapter::claude::SIGN_IN_PROBLEM,
         }
         .to_string();
@@ -3520,6 +3614,7 @@ impl Daemon {
                         Some(backends::COPILOT) => "copilot",
                         Some(backends::CODEX) => "codex",
                         Some(backends::ANTIGRAVITY) => "agy",
+                        Some(backends::OPENCODE) => "opencode",
                         _ => "claude",
                     };
                     let mut msg = format!("{agent} exited unexpectedly (code {code:?})");
@@ -4635,6 +4730,87 @@ impl Daemon {
         Ok(())
     }
 
+    /// Watches OpenCode's database: a write to it (or its write-ahead log)
+    /// refreshes the threads of the sessions changed since the last look.
+    /// Burrow only reads the database, which never writes either file.
+    fn start_opencode_watcher(&self, c: &Arc<OpencodeAdapter>) -> anyhow::Result<()> {
+        use notify::event::{AccessKind, AccessMode, EventKind};
+        use notify::{RecursiveMode, Watcher};
+        let dir = c.data_dir();
+        if !dir.is_dir() {
+            anyhow::bail!("{} does not exist", dir.display());
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        let cw = c.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                let Ok(ev) = res else { return };
+                match ev.kind {
+                    EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
+                    EventKind::Access(_) => return,
+                    _ => {}
+                }
+                if ev.paths.iter().any(|p| cw.is_db_path(p)) {
+                    let _ = tx.send(());
+                }
+            })?;
+        watcher.watch(&dir, RecursiveMode::NonRecursive)?;
+        self.0.watchers.lock().unwrap().push(watcher);
+        let weak = Arc::downgrade(&self.0);
+        let c = c.clone();
+        tokio::spawn(async move {
+            // Changes after this were made outside what Burrow has read.
+            let mut since = now_ms();
+            while rx.recv().await.is_some() {
+                // A turn writes many times in a row: once per burst.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                while rx.try_recv().is_ok() {}
+                let c2 = c.clone();
+                let changed =
+                    match tokio::task::spawn_blocking(move || c2.changed_since(since)).await {
+                        Ok(Ok(ch)) => ch,
+                        Ok(Err(e)) => {
+                            tracing::debug!("reading OpenCode's changes: {e:#}");
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
+                if changed.is_empty() {
+                    continue;
+                }
+                since = changed
+                    .iter()
+                    .map(|(_, t)| *t)
+                    .max()
+                    .unwrap_or(since)
+                    .max(since);
+                let Some(inner) = weak.upgrade() else { return };
+                let d = Daemon(inner);
+                let ids: Vec<ThreadId> = {
+                    let st = d.0.st.lock().unwrap();
+                    st.threads
+                        .values()
+                        .filter(|t| {
+                            t.backend == backends::OPENCODE
+                                && changed.iter().any(|(sid, _)| *sid == t.session_id)
+                        })
+                        .filter(|t| {
+                            !is_mirrored(t)
+                                || st.views.contains_key(&t.id)
+                                || st.opening.contains_key(&t.id)
+                        })
+                        .map(|t| t.id.clone())
+                        .collect()
+                };
+                for id in ids {
+                    d.schedule_refresh(&id);
+                }
+                d.schedule_sync();
+            }
+        });
+        Ok(())
+    }
+
     // ------------------------------------------------------------ mirror
 
     fn mirroring(&self) -> bool {
@@ -4877,6 +5053,14 @@ impl Daemon {
                     .await?
                     .into_iter()
                     .map(|s| (backends::CODEX, s)),
+            );
+        }
+        if let Some(oc) = self.0.opencode.as_ref() {
+            sessions.extend(
+                oc.list_sessions()
+                    .await?
+                    .into_iter()
+                    .map(|s| (backends::OPENCODE, s)),
             );
         }
         if let Some(agy) = self.0.antigravity.as_ref() {

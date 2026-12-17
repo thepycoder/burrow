@@ -183,6 +183,12 @@ pub struct State {
     pub math: rune_kit::math::Client,
     /// Model picker menu is open.
     pub model_menu: bool,
+    /// The agent list of a new session's agent pill is open.
+    pub agent_menu: bool,
+    /// The search in a picker of listed models (OpenCode's), and the
+    /// provider opened there ("" for models without one).
+    pub model_filter: TextEdit,
+    pub model_provider: Option<String>,
     /// The composer fills the centre column (for long prompts), until sent.
     pub composer_max: bool,
     /// Model and effort for a new root session: None for the Settings
@@ -425,6 +431,9 @@ impl Default for State {
             open_permission: None,
             attachments: Vec::new(),
             model_menu: false,
+            agent_menu: false,
+            model_filter: TextEdit::new(""),
+            model_provider: None,
             composer_max: false,
             new_model: None,
             new_effort: None,
@@ -1003,6 +1012,7 @@ impl State {
         // to the model as images and lists the other files after the text.
         let attachments = std::mem::take(&mut self.attachments);
         self.model_menu = false;
+        self.agent_menu = false;
         if let Some(cwd) = self.new_root.take() {
             // None: the Settings defaults; "": Claude Code's, as picked.
             let model = self.new_model.take();
@@ -1523,12 +1533,14 @@ impl State {
         })
     }
 
-    /// Backend pill of a new session: the next agent the daemon offers
-    /// (Claude Code → GitHub Copilot → Codex). Their models differ, so a
-    /// model picked for one is dropped.
-    pub fn toggle_new_backend(&mut self) {
-        let next = burrow_client::view::next_backend(&self.model, &self.new_session_backend());
-        self.new_backend = Some(next.to_string());
+    /// The agent picked from a new session's agent list. Their models
+    /// differ, so a model picked for another is dropped; the list closes.
+    pub fn set_new_backend(&mut self, backend: &str) {
+        self.agent_menu = false;
+        if self.new_session_backend() == backend {
+            return;
+        }
+        self.new_backend = Some(backend.to_string());
         self.new_model = None;
         // Each agent has its own modes.
         self.new_permission = None;
@@ -1889,10 +1901,44 @@ fn demo_bringing_scene(s: &mut State) {
     });
 }
 
-/// The Settings page, with the Copilot, Codex and Antigravity backends on (all of
-/// their settings).
+/// A new session with every agent on, its agent pill's list open.
+fn demo_agents_scene(s: &mut State) {
+    demo::load(s);
+    for f in [
+        burrow_protocol::features::COPILOT,
+        burrow_protocol::features::CODEX,
+        burrow_protocol::features::ANTIGRAVITY,
+    ] {
+        s.model.features.push(f.into());
+    }
+    demo::load_opencode(s);
+    s.nav.focus = None;
+    s.new_root = Some("/home/you/burrow".into());
+    s.agent_menu = true;
+}
+
+/// A new OpenCode session's model picker, OpenRouter's models open.
+fn demo_opencode_models_scene(s: &mut State) {
+    demo_agents_scene(s);
+    s.agent_menu = false;
+    s.new_backend = Some(burrow_protocol::backends::OPENCODE.into());
+    s.new_model = Some("openrouter/deepseek/deepseek-v4-pro".into());
+    s.model_menu = true;
+    s.model_provider = Some("OpenRouter".into());
+}
+
+/// The same picker, searching.
+fn demo_opencode_search_scene(s: &mut State) {
+    demo_opencode_models_scene(s);
+    s.model_provider = None;
+    s.model_filter = TextEdit::new("claude free");
+}
+
+/// The Settings page, with the Copilot, Codex, Antigravity and OpenCode
+/// backends on (all of their settings).
 fn demo_settings_scene(s: &mut State) {
     demo::load(s);
+    demo::load_opencode(s);
     s.model
         .features
         .push(burrow_protocol::features::COPILOT.into());
@@ -1998,6 +2044,9 @@ pub fn spec() -> AppSpec<State> {
             ("demo-opening", demo_opening_scene),
             ("demo-bringing", demo_bringing_scene),
             ("demo-settings", demo_settings_scene),
+            ("demo-agents", demo_agents_scene),
+            ("demo-opencode-models", demo_opencode_models_scene),
+            ("demo-opencode-search", demo_opencode_search_scene),
             ("demo-editor", demo_editor_scene),
             ("demo-tasks", demo_tasks_scene),
             ("demo-images", demo_images_scene),

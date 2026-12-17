@@ -357,10 +357,82 @@ pub fn is_antigravity(backend: &str) -> bool {
     backend == burrow_protocol::backends::ANTIGRAVITY
 }
 
+/// Whether `backend` is OpenCode.
+pub fn is_opencode(backend: &str) -> bool {
+    backend == burrow_protocol::backends::OPENCODE
+}
+
 /// Whether `backend` is Claude Code (any other name is too: threads from
 /// before backends had one).
 pub fn is_claude(backend: &str) -> bool {
-    !is_copilot(backend) && !is_codex(backend) && !is_antigravity(backend)
+    !is_copilot(backend) && !is_codex(backend) && !is_antigravity(backend) && !is_opencode(backend)
+}
+
+/// The models `backend` listed itself (`backends::lists_models`), as the
+/// daemon last sent them; empty for the others, and until they arrive.
+pub fn listed_models<'a>(m: &'a Model, backend: &str) -> &'a [burrow_protocol::AgentModel] {
+    m.agent_models.get(backend).map_or(&[], Vec::as_slice)
+}
+
+/// The providers of `models` with how many models each has, in the order
+/// the agent lists them.
+pub fn providers(models: &[burrow_protocol::AgentModel]) -> Vec<(&str, usize)> {
+    let mut out: Vec<(&str, usize)> = Vec::new();
+    for m in models {
+        match out.iter_mut().find(|(p, _)| *p == m.provider) {
+            Some((_, n)) => *n += 1,
+            None => out.push((&m.provider, 1)),
+        }
+    }
+    out
+}
+
+/// The models matching `query` (every word in the id, name or provider,
+/// ignoring case), grouped by provider in the agent's order: at most `cap`
+/// of them, and how many more match.
+pub fn search_models<'a>(
+    models: &'a [burrow_protocol::AgentModel],
+    query: &str,
+    cap: usize,
+) -> (Vec<(&'a str, Vec<&'a burrow_protocol::AgentModel>)>, usize) {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut groups: Vec<(&str, Vec<&burrow_protocol::AgentModel>)> = Vec::new();
+    let (mut shown, mut more) = (0, 0);
+    for m in models {
+        let hay = format!("{} {} {}", m.id, m.name, m.provider).to_lowercase();
+        if !words.iter().all(|w| hay.contains(w.as_str())) {
+            continue;
+        }
+        if shown == cap {
+            more += 1;
+            continue;
+        }
+        shown += 1;
+        match groups.iter_mut().find(|(p, _)| *p == m.provider) {
+            Some((_, v)) => v.push(m),
+            None => groups.push((&m.provider, vec![m])),
+        }
+    }
+    (groups, more)
+}
+
+/// A model's label for a thread on `backend`: a listed model's name
+/// (OpenCode's), else [`model_label`].
+pub fn model_label_for(m: &Model, backend: &str, id: Option<&str>) -> String {
+    let want = id.unwrap_or("").trim();
+    if !want.is_empty()
+        && let Some(found) = listed_models(m, backend).iter().find(|x| x.id == want)
+    {
+        return found.name.clone();
+    }
+    if is_opencode(backend) && !want.is_empty() {
+        // Not listed (yet): the model without its provider.
+        return want
+            .split_once('/')
+            .map_or(want, |(_, rest)| rest)
+            .to_string();
+    }
+    model_label(id)
 }
 
 /// The models a picker offers for `backend` other than Claude Code (whose
@@ -476,6 +548,9 @@ pub fn offered_backends(m: &Model) -> Vec<&'static str> {
     }
     if m.has_feature(features::ANTIGRAVITY) {
         out.push(backends::ANTIGRAVITY);
+    }
+    if m.has_feature(features::OPENCODE) {
+        out.push(backends::OPENCODE);
     }
     // Not installed there (a remote host, say): the others only.
     if m.has_feature(features::NO_CLAUDE) && out.len() > 1 {
@@ -2616,5 +2691,74 @@ mod tests {
             200.0
         );
         assert_eq!(right_bar_offset(0.0, 10.0, &hl, &cards, 100.0, 300.0), 0.0);
+    }
+
+    #[test]
+    fn opencode_models_are_listed_searched_and_labelled() {
+        use burrow_protocol::{AgentModel, AgentModels, ServerEvent, backends, features};
+        let model = |id: &str, name: &str, provider: &str| AgentModel {
+            id: id.into(),
+            name: name.into(),
+            provider: provider.into(),
+        };
+        let mut m = Model::new();
+        m.features.push(features::OPENCODE.into());
+        assert_eq!(offered_backends(&m).last(), Some(&backends::OPENCODE));
+        assert!(!is_claude(backends::OPENCODE));
+        assert_eq!(
+            model_label_for(&m, "opencode", Some("openrouter/anthropic/claude-opus-5")),
+            "anthropic/claude-opus-5"
+        );
+        m.apply_event(&ServerEvent::AgentModels {
+            list: AgentModels {
+                backend: "opencode".into(),
+                models: vec![
+                    model(
+                        "github-copilot/claude-opus-5.5",
+                        "Claude Opus 5.5",
+                        "GitHub Copilot",
+                    ),
+                    model(
+                        "openrouter/anthropic/claude-opus-5",
+                        "Anthropic: Claude Opus 5",
+                        "OpenRouter",
+                    ),
+                    model(
+                        "openrouter/openai/gpt-6-sol",
+                        "OpenAI: GPT-6 Sol",
+                        "OpenRouter",
+                    ),
+                ],
+            },
+        });
+        let listed = listed_models(&m, "opencode");
+        assert_eq!(
+            providers(listed),
+            [("GitHub Copilot", 1), ("OpenRouter", 2)]
+        );
+        let (groups, more) = search_models(listed, "OPUS router", 10);
+        assert_eq!(
+            (
+                groups.len(),
+                groups[0].0,
+                groups[0].1[0].name.as_str(),
+                more
+            ),
+            (1, "OpenRouter", "Anthropic: Claude Opus 5", 0)
+        );
+        let (groups, more) = search_models(listed, "", 2);
+        assert_eq!(
+            (groups.iter().map(|g| g.1.len()).sum::<usize>(), more),
+            (2, 1)
+        );
+        assert_eq!(
+            model_label_for(&m, "opencode", Some("openrouter/openai/gpt-6-sol")),
+            "OpenAI: GPT-6 Sol"
+        );
+        assert_eq!(
+            model_label_for(&m, "claude", Some("claude-opus-5-5")),
+            "Opus 5.5"
+        );
+        assert!(listed_models(&m, "claude").is_empty());
     }
 }

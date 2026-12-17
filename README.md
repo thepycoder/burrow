@@ -20,6 +20,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 - **GitHub Copilot CLI too.** Run any new session on Copilot instead (its models, your Copilot sign-in); branching works the same. See [docs/COPILOT.md](docs/COPILOT.md).
 - **And Codex.** Or run it on OpenAI's Codex CLI (its models, your ChatGPT or API sign-in), with branching, editing in place and mirroring of your Codex sessions. See [docs/CODEX.md](docs/CODEX.md).
 - **And Google Antigravity (experimental).** Or on Google's Antigravity CLI (`agy`, Gemini models, your Google sign-in), driven over `agy acp`. Tested on agy 1.5.25; branching needs 1.5.23+ and starts in a conversation's last turn only. See [docs/ANTIGRAVITY.md](docs/ANTIGRAVITY.md).
+- **And OpenCode.** Or on [OpenCode](https://opencode.ai), with any of the hundreds of models its providers offer (OpenRouter, OpenAI, Copilot, local...), picked with search and grouped by provider. Branching starts in a session's last turn only. See [docs/OPENCODE.md](docs/OPENCODE.md).
 - **Background work.** Branches keep running after you close the window; a tray icon shows the daemon is up. Claude's background commands and subagent workflows get their own panel.
 - **Open in your editor.** One click opens the folder the agent is working in right now (worktrees included) in VS Code, Cursor, Zed, another editor or your file manager, remembered per project; files in the conversation open at their line.
 - **Phone client.** The daemon serves a light web client, so you can read, branch and reply from your phone over Tailscale.
@@ -60,7 +61,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 ## Requirements
 
 - Linux (developed on KDE Plasma under Wayland; GNOME works, the tray icon needs the AppIndicator extension).
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and logged in, and/or the [GitHub Copilot CLI](docs/COPILOT.md) or the [Codex CLI](docs/CODEX.md), or the [Antigravity CLI](docs/ANTIGRAVITY.md).
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and logged in, and/or the [GitHub Copilot CLI](docs/COPILOT.md) or the [Codex CLI](docs/CODEX.md), or the [Antigravity CLI](docs/ANTIGRAVITY.md), or [OpenCode](docs/OPENCODE.md).
 - A Rust toolchain (`rustup`; the UI pins its own version in `crates/burrow-ui/rust-toolchain.toml`).
 
 ## Install (Linux, with a desktop launcher)
@@ -99,7 +100,7 @@ The page keeps the token, so after the first visit you can add it to the home sc
 
 The server icon at the bottom of the left bar (or `burrow --remote <host>`) opens a window on another Linux machine over SSH. It lists the hosts in your `~/.ssh/config`, and you can type any `user@host`. The first time, Burrow uploads its daemon to `~/.local/share/burrow/bin/` on that machine and starts it. After that, each window reuses the running daemon, and replaces it when your build changes. The daemon only listens on that machine's loopback, and the window reaches it through an `ssh -L` tunnel that comes back by itself after sleep or a network change.
 
-The window lists which agents the machine has: Claude Code, GitHub Copilot, Codex and Antigravity, with their versions and whether they're signed in. It only offers the ones that are installed. Attachments and pasted screenshots are uploaded to the machine.
+The window lists which agents the machine has: Claude Code, GitHub Copilot, Codex, Antigravity and OpenCode, with their versions and whether they're signed in. It only offers the ones that are installed. Attachments and pasted screenshots are uploaded to the machine.
 
 What it needs:
 

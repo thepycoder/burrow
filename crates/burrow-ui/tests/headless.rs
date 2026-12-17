@@ -2032,6 +2032,18 @@ fn a_new_session_can_pick_claude_codes_default_over_the_settings() {
     }
 }
 
+/// The agent pill opens a list; pick `backend` from it.
+fn pick_agent(rt: &mut Runtime<State>, backend: &str) {
+    click(rt, "backend");
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("agent-menu").is_some(), "the pill opens a list");
+    click(rt, &format!("agent-{backend}"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("agent-menu").is_none(), "picking closes the list");
+}
+
 #[test]
 fn a_new_session_can_run_on_copilot() {
     let mut rt = runtime_sized((1280.0, 1000.0));
@@ -2052,7 +2064,7 @@ fn a_new_session_can_run_on_copilot() {
         rt.frame(1.0 / 60.0);
     }
     assert!(rt.find("ultracode").is_some(), "Claude Code by default");
-    click(&mut rt, "backend");
+    pick_agent(&mut rt, "copilot");
     assert_eq!(rt.state.new_backend.as_deref(), Some("copilot"));
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
@@ -2113,11 +2125,11 @@ fn a_new_session_can_run_on_codex() {
         }
     };
     settle(&mut rt);
-    // The pill goes through every agent the daemon offers, and back.
-    click(&mut rt, "backend");
+    // The pill opens a list of every agent the daemon offers.
+    pick_agent(&mut rt, "copilot");
     assert_eq!(rt.state.new_backend.as_deref(), Some("copilot"));
     settle(&mut rt);
-    click(&mut rt, "backend");
+    pick_agent(&mut rt, "codex");
     assert_eq!(rt.state.new_backend.as_deref(), Some("codex"));
     settle(&mut rt);
     text_rect(&rt, "What should Codex work on?");
@@ -2157,7 +2169,7 @@ fn a_new_session_can_run_on_codex() {
     rt.update(|s, tx| s.begin_new_root("/home/me/c".into(), tx));
     rt.update(|s, _| s.new_backend = Some("codex".into()));
     settle(&mut rt);
-    click(&mut rt, "backend");
+    pick_agent(&mut rt, "claude");
     assert_eq!(rt.state.new_backend.as_deref(), Some("claude"));
     settle(&mut rt);
     click(&mut rt, "model");
@@ -2644,6 +2656,7 @@ fn snapshot(rt: &Runtime<State>) -> burrow_protocol::ServerEvent {
         features: rt.state.model.features.clone(),
         topics: Vec::new(),
         statuses: Vec::new(),
+        agent_models: Vec::new(),
     }
 }
 
@@ -3272,6 +3285,7 @@ fn an_empty_snapshot_empties_the_search_results() {
         features: vec![],
         topics: Vec::new(),
         statuses: Vec::new(),
+        agent_models: Vec::new(),
     };
     server(&mut rt, empty);
     assert!(

@@ -26,8 +26,11 @@ import {
   modelSetting,
   setting,
   modelGroups,
+  agentModels,
+  agentModelGroups,
+  fullModelName,
+  searchModels,
   defaultBackend,
-  nextBackend,
   offeredBackends,
   permissionLabel,
   splitCopilotMode,
@@ -74,9 +77,12 @@ export function init() {
     addFiles(files.files);
     files.value = "";
   };
-  $("modelpill").onclick = () => A.sheet("Model and effort", modelSheet);
+  $("modelpill").onclick = () => {
+    resetModelSearch();
+    A.sheet("Model and effort", modelSheet);
+  };
   $("ultra").onclick = toggleUltracode;
-  $("backendpill").onclick = toggleBackend;
+  $("backendpill").onclick = () => S.newRoot && A.sheet("Agent", agentSheet);
   $("mic").onclick = mic;
   $("dict-cancel").onclick = cancelDictation;
   audio.onchange = () => {
@@ -182,7 +188,8 @@ export function render() {
         ? "Queue a reply… (sent when the current turn ends)"
         : "Reply…";
   const o = options();
-  const eff = effortLabel(o.effort);
+  // An agent without efforts (OpenCode) ignores the default one.
+  const eff = effortsOf(o.backend).length ? effortLabel(o.effort) : null;
   const perm = permissionLabel(o.backend, o.permission_mode);
   $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "") + (perm ? ` · ${perm}` : "");
   $("ultra").setAttribute("aria-checked", String(o.ultracode));
@@ -190,7 +197,7 @@ export function render() {
   $("ultra").hidden = o.backend !== "claude";
   $("backendpill").hidden = !(S.newRoot && offeredBackends().length > 1);
   $("backendpill-label").textContent = backendShortLabel(o.backend);
-  $("backendpill").title = `Runs on ${backendLabel(o.backend)}; click to switch agents`;
+  $("backendpill").title = `Runs on ${backendLabel(o.backend)}; tap to pick another agent`;
   const tr = S.transcripts.get(S.focus);
   $("cpbtn").hidden = !!(b || S.newRoot || !tr?.messages.length);
   $("stop").hidden = !!S.newRoot || !isBusy(t);
@@ -522,16 +529,34 @@ function insertText(text, sep = " ") {
   render();
 }
 
-/** New session: the next agent the daemon offers (Claude Code → GitHub
- * Copilot → Codex). Their models differ, so a model picked for one is
- * dropped. */
-function toggleBackend() {
+/** New session: runs on `b` from now. Agents' models differ, so a model
+ * picked for another is dropped. */
+function pickBackend(b) {
   if (!S.newRoot) return;
-  S.newOpts.backend = nextBackend(options().backend);
-  S.newOpts.model = null;
-  S.newOpts.permission_mode = null; // each agent has its own modes
-  S.newOpts.ultracode = false;
+  if (b !== options().backend) {
+    S.newOpts.backend = b;
+    S.newOpts.model = null;
+    S.newOpts.permission_mode = null; // each agent has its own modes
+    S.newOpts.ultracode = false;
+  }
   render();
+}
+
+/** The agents the daemon offers for the new session, the current one
+ * marked: a list rather than a pill that cycles, as there can be five. */
+function agentSheet(body) {
+  const cur = options().backend;
+  body.replaceChildren(
+    ...offeredBackends().map((b) =>
+      h(
+        "button.row.mi",
+        { type: "button", "aria-pressed": String(b === cur), onclick: () => (pickBackend(b), history.back()) },
+        icon(b === cur ? "check" : "agents"),
+        h("span", { text: backendLabel(b) }),
+      ),
+    ),
+    h("p.note", { text: "Branches always run on their parent's agent." }),
+  );
 }
 
 function toggleUltracode() {
@@ -555,6 +580,7 @@ export const choice = (label, on, onclick, aria) =>
  * and its models (by maker, for Copilot). `pick(id | null)`. */
 export function modelRows(cur, pick, backend = "claude") {
   cur = cur || "";
+  if (backend === "opencode") return [listedModels(cur, pick, backend)];
   if (backend !== "claude") {
     const dflt = () => choice(`${backendShortLabel(backend)}'s default`, !cur, () => pick(null));
     let placed = false;
@@ -585,6 +611,98 @@ export function modelRows(cur, pick, backend = "claude") {
     );
   }
   return rows;
+}
+
+/** The search and the open provider of a listed-models picker; kept
+ * across the sheet's rebuilds (a pick rebuilds it), reset when one opens. */
+const modelSearch = { query: "", open: null };
+export function resetModelSearch() {
+  modelSearch.query = "";
+  modelSearch.open = null;
+}
+
+/** The picker for an agent listing hundreds of models (OpenCode): its
+ * default, the current model, then a search box over them all, and one
+ * row per provider that opens to its models, one at a time, so only the
+ * open provider's models are drawn. `pick(id | null)`. */
+function listedModels(cur, pick, backend) {
+  const models = agentModels(backend);
+  const name = backendShortLabel(backend);
+  const results = h("div.lm");
+  const known = models.find((m) => m.id === cur);
+  const chosen = (id, label, aria) => choice(label, cur === id, () => pick(id), aria);
+  const draw = () => {
+    const q = modelSearch.query.trim();
+    if (q) {
+      const { groups, more } = searchModels(models, q);
+      results.replaceChildren(
+        ...groups.map(([prov, items]) =>
+          h("div.lmg", null, h("span.cap", { text: prov }), h("div.chs", null, items.map(([id, n, full]) => chosen(id, n, full)))),
+        ),
+        !groups.length && h("p.note", { text: `No ${name} model matches “${q}”.` }),
+        more > 0 && h("p.note", { text: `${more} more — refine your search.` }),
+      );
+      return;
+    }
+    results.replaceChildren(
+      ...agentModelGroups(models).map(([prov, items]) => {
+        const open = modelSearch.open === prov;
+        const has = items.some(([id]) => id === cur);
+        return h(
+          "div.lmg",
+          null,
+          h(
+            "button.row.mi.lmp",
+            {
+              type: "button",
+              "aria-expanded": String(open),
+              onclick: () => {
+                modelSearch.open = open ? null : prov;
+                draw();
+              },
+            },
+            icon(open ? "down" : "right"),
+            h("span", { text: prov }),
+            has && h("span.lmc", { text: "current" }),
+            h("span.lmn", { text: String(items.length) }),
+          ),
+          open && h("div.chs", null, items.map(([id, n, full]) => chosen(id, n, full))),
+        );
+      }),
+    );
+  };
+  draw();
+  return h(
+    "div.lms",
+    null,
+    h(
+      "div.chs",
+      null,
+      choice(`${name}'s default`, !cur, () => pick(null)),
+      cur && chosen(cur, known ? fullModelName(known) : cur),
+    ),
+    models.length
+      ? [
+          h(
+            "label.search",
+            null,
+            icon("search"),
+            h("input", {
+              type: "search",
+              value: modelSearch.query,
+              placeholder: `Search ${models.length} models`,
+              "aria-label": `Search ${name}'s models`,
+              autocomplete: "off",
+              oninput: (e) => {
+                modelSearch.query = e.target.value;
+                draw();
+              },
+            }),
+          ),
+          results,
+        ]
+      : h("p.note", { text: `${name}'s models load once the daemon has asked it; pick its default meanwhile.` }),
+  );
 }
 
 /** The agent's permission modes under a heading, and for Copilot its
@@ -620,7 +738,8 @@ export function effortRow(cur, pick, backend = "claude") {
 /** The model and effort sheet: applies to the composer's thread from its
  * next turn (branches inherit it), or to the new session. */
 function modelSheet(body) {
-  const update = memo(() => JSON.stringify([options(), S.newRoot]), () => {
+  // A listed agent's models arriving while it is open redraw it.
+  const update = memo(() => JSON.stringify([options(), S.newRoot, agentModels(options().backend).length]), () => {
     const o = options();
     const set = (key, type) => (v) => {
       if (S.newRoot) S.newOpts[key] = v ?? "";
@@ -646,8 +765,9 @@ function modelSheet(body) {
     };
     body.replaceChildren(
       ...modelRows(o.model, set("model", "set_model"), o.backend),
-      h("h3", { text: "Effort" }),
-      effortRow(o.effort, set("effort", "set_effort"), o.backend),
+      ...(effortsOf(o.backend).length
+        ? [h("h3", { text: "Effort" }), effortRow(o.effort, set("effort", "set_effort"), o.backend)]
+        : []),
       ...permissionRows(o.permission_mode, setMode, o.backend),
       h("p.note", {
         text: S.newRoot

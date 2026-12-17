@@ -251,23 +251,29 @@ fn choice_row(caption: Option<&str>, choices: Vec<El>, dark: bool) -> El {
 
 /// The models on offer for `backend`: Claude Code's default, then one row
 /// per family with "Latest" (the family's alias, which follows new
-/// releases) and its exact versions (newest first); for Copilot or Codex,
-/// the agent's default and its models (by maker, for Copilot). The
-/// composer's picker and Settings show the same list; `pick`
-/// makes the handler for a model id or alias (None: the default). Keys are
-/// `{prefix}{id}`, `{prefix}{alias}` and `{prefix}default`. With `align`,
-/// the uncaptioned row (the default) lines up with the captioned ones (the
-/// picker, under "Effort"); without, it starts at the edge (Settings).
+/// releases) and its exact versions (newest first); for Copilot, Codex or
+/// Antigravity, the agent's default and its models (by maker, for
+/// Copilot); for an agent that lists its models itself (OpenCode, with
+/// hundreds), [`listed_model_rows`]. The composer's picker and Settings
+/// show the same list; `pick` makes the handler for a model id or alias
+/// (None: the default). Keys are `{prefix}{id}`, `{prefix}{alias}` and
+/// `{prefix}default`. With `align`, the uncaptioned row (the default) lines
+/// up with the captioned ones (the picker, under "Effort"); without, it
+/// starts at the edge (Settings).
 pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
+    s: &State,
     current: Option<&str>,
     prefix: &str,
     dark: bool,
     backend: &str,
     align: bool,
-    pick: impl Fn(Option<&'static str>) -> H,
+    pick: impl Fn(Option<String>) -> H,
 ) -> Vec<El> {
     let current = current.unwrap_or("");
     let caption = |c: &'static str| (align || !c.is_empty()).then_some(c);
+    if backends::lists_models(backend) {
+        return listed_model_rows(s, current, prefix, dark, backend, pick);
+    }
     if !view::is_claude(backend) {
         let mut default = Some(
             choice(
@@ -285,7 +291,7 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
                 .map(|(id, short, full)| {
                     choice(&short, format!("{prefix}{id}"), current == id, dark)
                         .label(full)
-                        .on_press(pick(Some(id)))
+                        .on_press(pick(Some(id.to_string())))
                 })
                 .collect();
             if caption_text.is_empty()
@@ -317,7 +323,7 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
             dark,
         )
         .label(format!("{family} (latest)"))
-        .on_press(pick(Some(alias)));
+        .on_press(pick(Some(alias.to_string())));
         let versions = view::MODELS
             .iter()
             .filter(|m| m.family == *family)
@@ -329,10 +335,182 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
                     dark,
                 )
                 .label(format!("{} {}", m.family, m.version))
-                .on_press(pick(Some(m.id)))
+                .on_press(pick(Some(m.id.to_string())))
             });
         let choices = std::iter::once(latest).chain(versions).collect();
         rows.push(choice_row(Some(family), choices, dark));
+    }
+    rows
+}
+
+/// How many models a search shows at most.
+const SEARCH_CAP: usize = 60;
+
+/// The picker for an agent that lists its models (OpenCode: often
+/// hundreds, across its providers). Its default and the current model;
+/// a search box; then, with no search, one row per provider with its
+/// count, which opens to its models (one provider at a time), or the
+/// models matching the search, grouped by provider, at most
+/// [`SEARCH_CAP`]. The search and the open provider are the window's
+/// (`State::model_filter`, `State::model_provider`), shared by the
+/// composer's picker and Settings.
+fn listed_model_rows<H: Fn(&mut State) + 'static>(
+    s: &State,
+    current: &str,
+    prefix: &str,
+    dark: bool,
+    backend: &str,
+    pick: impl Fn(Option<String>) -> H,
+) -> Vec<El> {
+    let t = theme::theme(dark);
+    let models = view::listed_models(&s.model, backend);
+    let chip = |m: &burrow_protocol::AgentModel| {
+        choice(&m.name, format!("{prefix}{}", m.id), current == m.id, dark)
+            .label(m.full_name())
+            .on_press(pick(Some(m.id.clone())))
+    };
+    let mut top = vec![
+        choice(
+            &format!("{}'s default", backends::short_label(backend)),
+            format!("{prefix}default"),
+            current.is_empty(),
+            dark,
+        )
+        .on_press(pick(None)),
+    ];
+    // The current model stays in reach while its provider is closed.
+    if let Some(m) = models.iter().find(|m| m.id == current) {
+        top.push(chip(m));
+    } else if !current.is_empty() {
+        top.push(
+            choice(current, format!("{prefix}{current}"), true, dark)
+                .on_press(pick(Some(current.to_string()))),
+        );
+    }
+    let mut rows = vec![choice_row(None, top, dark)];
+    let note = |msg: String| text(msg).font(ty::SMALL).color(t.text3).wrap();
+    if models.is_empty() {
+        rows.push(note(format!(
+            "{}'s models show here once the daemon has asked it for them, a few seconds after it starts.",
+            backends::label(backend)
+        )));
+        return rows;
+    }
+    let search_key = format!("{prefix}search");
+    rows.push(
+        row()
+            .w_full()
+            .gap(7.0)
+            .padding(6.0)
+            .px(10.0)
+            .radius(8.0)
+            .center_y()
+            .fill(t.bg)
+            .child(icon(&icons::SEARCH, 14.0).color(t.text3))
+            .child(
+                text_input(&s.model_filter, ty::UI)
+                    .key(search_key)
+                    .label("Search models")
+                    .placeholder(format!("Search {} models", models.len()), t.text3)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_edit(|s: &mut State| &mut s.model_filter)
+                    .on_escape(|s: &mut State, _tx: &mut Tx| s.model_filter.clear()),
+            ),
+    );
+    let caption = |p: &str, extra: String| {
+        text(if p.is_empty() {
+            extra.clone()
+        } else {
+            format!("{p}{extra}")
+        })
+        .font(ty::SMALL)
+        .color(t.text3)
+    };
+    let query = s.model_filter.text.trim();
+    if !query.is_empty() {
+        let (groups, more) = view::search_models(models, query, SEARCH_CAP);
+        if groups.is_empty() {
+            rows.push(note(format!("No model matches \u{201c}{query}\u{201d}.")));
+        }
+        for (provider, found) in groups {
+            rows.push(caption(provider, String::new()));
+            rows.push(choice_row(
+                None,
+                found.into_iter().map(&chip).collect(),
+                dark,
+            ));
+        }
+        if more > 0 {
+            rows.push(note(format!("{more} more \u{2014} refine your search.")));
+        }
+        return rows;
+    }
+    for (provider, n) in view::providers(models) {
+        let open = s.model_provider.as_deref() == Some(provider);
+        let name = if provider.is_empty() {
+            "Other"
+        } else {
+            provider
+        }
+        .to_string();
+        let toggle = name.clone();
+        let key_part: String = provider
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let header = row()
+            .w_full()
+            .gap(6.0)
+            .padding(6.0)
+            .px(8.0)
+            .radius(8.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(format!("{name}, {n} models"))
+            .key(format!("{prefix}provider-{key_part}"))
+            .hover_fill(t.hover)
+            .child(
+                icon(
+                    if open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(t.text3),
+            )
+            .child(text(name).font(ty::UI).color(t.text).grow(1.0).min_w(0.0))
+            .child(text(format!("{n}")).font(ty::SMALL).color(t.text3))
+            .on_press(move |s: &mut State| {
+                let key = if toggle == "Other" {
+                    String::new()
+                } else {
+                    toggle.clone()
+                };
+                s.model_provider = if s.model_provider.as_deref() == Some(key.as_str()) {
+                    None
+                } else {
+                    Some(key)
+                };
+            });
+        rows.push(header);
+        if open {
+            let chips = models
+                .iter()
+                .filter(|m| m.provider == provider)
+                .map(&chip)
+                .collect();
+            rows.push(choice_row(None, chips, dark));
+        }
     }
     rows
 }

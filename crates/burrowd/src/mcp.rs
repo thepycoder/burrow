@@ -26,6 +26,7 @@ use burrow_adapter::antigravity::{AntigravityAdapter, AntigravityConfig};
 use burrow_adapter::claude::{ClaudeAdapter, ClaudeConfig};
 use burrow_adapter::codex::{CodexAdapter, CodexConfig};
 use burrow_adapter::copilot::{CopilotAdapter, CopilotConfig};
+use burrow_adapter::opencode::{OpencodeAdapter, OpencodeConfig};
 use std::collections::HashMap;
 
 use burrow_protocol::{MessageKind, Role, Thread, Topic, TopicStatus, backends};
@@ -42,6 +43,7 @@ pub struct McpServer {
     copilot: CopilotAdapter,
     codex: CodexAdapter,
     antigravity: AntigravityAdapter,
+    opencode: OpencodeAdapter,
 }
 
 const DEFAULT_MAX_CHARS: usize = 20_000;
@@ -54,6 +56,7 @@ impl McpServer {
         copilot_home: Option<PathBuf>,
         codex_home: Option<PathBuf>,
         gemini_home: Option<PathBuf>,
+        opencode_data_dir: Option<PathBuf>,
     ) -> Self {
         let cfg = ClaudeConfig {
             config_dir: claude_config_dir,
@@ -74,6 +77,10 @@ impl McpServer {
             antigravity: AntigravityAdapter::new(AntigravityConfig {
                 home: gemini_home,
                 ..AntigravityConfig::default()
+            }),
+            opencode: OpencodeAdapter::new(OpencodeConfig {
+                data_dir: opencode_data_dir,
+                ..OpencodeConfig::default()
             }),
         }
     }
@@ -392,6 +399,7 @@ impl McpServer {
             burrow_protocol::backends::COPILOT => &self.copilot,
             burrow_protocol::backends::CODEX => &self.codex,
             burrow_protocol::backends::ANTIGRAVITY => &self.antigravity,
+            burrow_protocol::backends::OPENCODE => &self.opencode,
             _ => &self.adapter,
         };
         let parsed = agent
@@ -655,7 +663,7 @@ mod tests {
             .save_status(&status("g", "copilot", "Copilot's brief"), "d")
             .unwrap();
         drop(store);
-        let server = |id: &str| McpServer::new(id.into(), dir.path(), None, None, None, None);
+        let server = |id: &str| McpServer::new(id.into(), dir.path(), None, None, None, None, None);
 
         let claude = server("me");
         let topics = claude.tool_topics().unwrap();

@@ -1,0 +1,68 @@
+# OpenCode backend
+
+Burrow can run a thread on **[OpenCode](https://opencode.ai)** (`opencode`) instead of Claude Code. Each thread is a real OpenCode session, so it can also be continued with `opencode --session <id>`, and sessions you started in OpenCode show up in Burrow.
+
+OpenCode talks to many providers (OpenRouter, OpenAI, GitHub Copilot, its own OpenCode Zen, local servers...), so the model list can run to hundreds. Burrow doesn't ship a list for it. It takes the list from OpenCode and shows a model picker with search, grouped by provider.
+
+**Status: new, tested against OpenCode 2.5.1** (new sessions, permission cards, transcript, live model and agent changes, resume, Burrow's MCP tools, branches from the last turn, naming, mirroring, deleting).
+
+## Setup
+
+1. Install OpenCode and connect at least one provider (`opencode auth login`, or the desktop app).
+2. Check what Burrow found:
+
+   ```bash
+   burrowd doctor
+   ```
+
+3. If `opencode` isn't on the daemon's PATH, in `~/.opencode/bin` or in `~/.local/bin`, point `~/.local/share/burrow/config.toml` at it:
+
+   ```toml
+   [opencode]
+   bin = "/path/to/opencode"   # BURROW_OPENCODE_BIN or --opencode-bin win over this
+   # enabled = false           # turns the backend off (also: burrowd serve --no-opencode)
+   ```
+
+4. In Burrow, open the agent pill in the composer (it lists every agent the daemon has) and pick OpenCode, or make it the default in Settings. Settings also has "OpenCode agent" (Build or Plan) and "OpenCode model".
+
+## Models
+
+- When the daemon starts, it opens one throwaway ACP session in a temp folder, reads the `model` config option (every model of every connected provider, as "Provider / Model"), and deletes the session again. Every live session updates the list too. The daemon sends it to the windows as `ServerEvent::AgentModels` (and in `Snapshot.agent_models`).
+- The picker has a search field (it matches the id, name and provider). With no search it shows one row per provider with its count, and a provider opens to its models. With a search it shows up to 60 matches grouped by provider, plus "N more — refine your search".
+- "OpenCode's default" sends no model, so OpenCode's own config (`model` in `opencode.json`) decides.
+- ACP serves the models of OpenCode's standalone provider set. If the desktop app's background service lists more (`opencode models`), only the ACP ones are offered.
+
+## How it works
+
+`burrow-adapter/src/opencode/` drives `opencode acp` over the [Agent Client Protocol](https://agentclientprotocol.com), one process per active thread.
+
+| Burrow | OpenCode |
+|---|---|
+| New session / resume | `session/new` / `session/load` (its history replay is skipped). |
+| Branch, checkpoint, bring-back | `session/fork`, which copies the whole session. A branch can therefore only start in the session's **last turn**; an earlier passage is refused with a message saying so. |
+| Send / interrupt | `session/prompt` / `session/cancel`. |
+| Streaming | `agent_message_chunk` and `agent_thought_chunk`. Live blocks are `oc-live-N` and are replaced when the session's records arrive. |
+| Tool calls | `tool_call` only names the tool; its input comes in the first `tool_call_update`, so the call is shown once it has its input. Names are mapped to Burrow's in `tools.rs` (`shell` → `bash`, `read` → `view`, `apply_patch` with its files, ...). |
+| Permission prompts | `session/request_permission` → Burrow's permission card (allow once / reject once). |
+| Permission mode | OpenCode's primary agent, the `mode` config option, setting `opencode_permission_mode`: **OpenCode's default**, **Build**, **Plan**. |
+| Model | The `model` config option. |
+| Effort | None: OpenCode has no effort option over ACP, so the picker hides it. |
+| Tree MCP tools | ACP `mcpServers` (stdio). |
+| Transcript | `transcript.rs` reads OpenCode's SQLite store `~/.local/share/opencode/opencode.db` read-only: `session_v2`, `session_message` and `session_part`. |
+| Mirroring | Top-level, unarchived sessions with at least one prompt are listed. The data folder is watched; a change re-reads only the sessions updated since. |
+| Thread naming | `opencode run --standalone --archived --format json --model <a small model>`. |
+| Deleting | `opencode session delete --standalone <id>` (ACP's `session/delete` left the session in place on 2.5.1). |
+
+## Limits
+
+- **Branches from earlier turns** aren't possible (see above). Editing a sent prompt makes a branch, so it works on the last prompt only.
+- **Deny messages and edited input** don't reach the agent: ACP answers a permission request with an option only.
+- **No effort levels, no questions form, no ultracode.**
+
+`RUST_LOG=burrow_adapter=debug burrowd serve` logs the CLI's stderr.
+
+## Tests
+
+- `cargo test -p burrow-adapter opencode`: the store reader, tool mapping, ACP translation and fork rules (no CLI needed).
+- `cargo test -p burrow-client opencode`: grouping, search and labels of the model list.
+- `cd crates/burrowd/web && node --test tests/`: the web client's agent list and model search.

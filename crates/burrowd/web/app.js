@@ -171,6 +171,10 @@ function onEvent(m, settled, first) {
     case "importable":
       invalidate("sheet");
       break;
+    case "agent_models":
+      // Model names in the composer's pill, the pickers.
+      invalidate("composer", "sheet");
+      break;
     case "error":
       // A request's own error is reported by whoever sent it.
       if (!settled && m.code !== "overlap") showError(m.message);

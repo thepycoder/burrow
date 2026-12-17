@@ -61,6 +61,14 @@ enum Cmd {
         /// no mirroring of ~/.gemini/antigravity-cli).
         #[arg(long)]
         no_antigravity: bool,
+        /// `opencode` binary. Default: `opencode` on PATH, else
+        /// ~/.opencode/bin/opencode.
+        #[arg(long, env = "BURROW_OPENCODE_BIN")]
+        opencode_bin: Option<PathBuf>,
+        /// Turn the OpenCode backend off (no OpenCode sessions, no
+        /// mirroring of its database).
+        #[arg(long)]
+        no_opencode: bool,
         /// Don't give sessions the burrow_tree MCP tools.
         #[arg(long)]
         no_mcp: bool,
@@ -83,8 +91,8 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Check the `claude`, `copilot`, `codex` and `agy` installations (version,
-    /// flags, sign-in) and dictation.
+    /// Check the `claude`, `copilot`, `codex`, `agy` and `opencode`
+    /// installations (version, flags, sign-in) and dictation.
     Doctor {
         #[arg(long, env = "BURROW_CLAUDE_BIN")]
         claude_bin: Option<PathBuf>,
@@ -94,6 +102,8 @@ enum Cmd {
         codex_bin: Option<PathBuf>,
         #[arg(long, env = "BURROW_AGY_BIN")]
         agy_bin: Option<PathBuf>,
+        #[arg(long, env = "BURROW_OPENCODE_BIN")]
+        opencode_bin: Option<PathBuf>,
     },
     /// Make sure a daemon serves this host's configured address (starting
     /// one in the background if none does) and print, as one line of JSON,
@@ -112,6 +122,8 @@ enum Cmd {
         codex_home: Option<PathBuf>,
         #[arg(long)]
         gemini_home: Option<PathBuf>,
+        #[arg(long)]
+        opencode_data_dir: Option<PathBuf>,
     },
 }
 
@@ -207,6 +219,8 @@ async fn run() -> anyhow::Result<()> {
         no_codex: false,
         agy_bin: None,
         no_antigravity: false,
+        opencode_bin: None,
+        no_opencode: false,
         no_mcp: false,
         #[cfg(target_os = "linux")]
         tray: false,
@@ -218,6 +232,7 @@ async fn run() -> anyhow::Result<()> {
         copilot_home,
         codex_home,
         gemini_home,
+        opencode_data_dir,
     } = cmd
     {
         // stdout is the MCP channel: no logging there.
@@ -228,6 +243,7 @@ async fn run() -> anyhow::Result<()> {
             copilot_home,
             codex_home,
             gemini_home,
+            opencode_data_dir,
         );
         return server.run_stdio().await;
     }
@@ -251,6 +267,8 @@ async fn run() -> anyhow::Result<()> {
             no_codex,
             agy_bin,
             no_antigravity,
+            opencode_bin,
+            no_opencode,
             no_mcp,
             #[cfg(target_os = "linux")]
             tray,
@@ -292,6 +310,15 @@ async fn run() -> anyhow::Result<()> {
                     c.bin = b;
                 }
                 cfg.antigravity = Some(c);
+            }
+            let section = file.opencode.clone().unwrap_or_default();
+            if !no_opencode && section.enabled != Some(false) {
+                let mut c = burrow_adapter::opencode::OpencodeConfig::default();
+                // The flag (or BURROW_OPENCODE_BIN), then config.toml, then PATH.
+                if let Some(b) = opencode_bin.or(section.bin) {
+                    c.bin = b;
+                }
+                cfg.opencode = Some(c);
             }
             if !no_mcp {
                 cfg.mcp_command = std::env::current_exe().ok();
@@ -358,6 +385,7 @@ async fn run() -> anyhow::Result<()> {
             copilot_bin,
             codex_bin,
             agy_bin,
+            opencode_bin,
         } => {
             let mut cc = burrow_adapter::claude::ClaudeConfig::default();
             if let Some(b) = claude_bin {
@@ -460,6 +488,27 @@ async fn run() -> anyhow::Result<()> {
             println!("antigravity logs: {}", g.brain_dir().display());
             for p in &gs.problems {
                 println!("antigravity note: {p}");
+            }
+            // And OpenCode.
+            let mut oc = burrow_adapter::opencode::OpencodeConfig::default();
+            let section = config::load(&data_dir)
+                .ok()
+                .flatten()
+                .and_then(|f| f.opencode)
+                .unwrap_or_default();
+            if let Some(b) = opencode_bin.or(section.bin) {
+                oc.bin = b;
+            }
+            let o = burrow_adapter::opencode::OpencodeAdapter::new(oc);
+            let os = o.check().await;
+            println!(
+                "opencode       : {} ({})",
+                os.version.as_deref().unwrap_or("not found"),
+                o.cfg.bin.display()
+            );
+            println!("opencode db    : {}", o.db_path().display());
+            for p in &os.problems {
+                println!("opencode note  : {p}");
             }
             // Optional: never a problem, so it doesn't change the verdict.
             let file = config::load(&data_dir).unwrap_or_else(|e| {

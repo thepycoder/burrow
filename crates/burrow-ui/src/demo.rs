@@ -267,6 +267,7 @@ pub fn load(s: &mut State) {
         ],
         topics: vec![],
         statuses: vec![],
+        agent_models: vec![],
     };
     s.model.apply_event(&snapshot);
     s.model.apply_event(&ServerEvent::Transcript {
@@ -548,4 +549,83 @@ pub fn tasks(now: i64) -> Vec<burrow_protocol::BackgroundTask> {
     failed.summary =
         Some("Background command \"cargo build --release\" failed (exit code 101)".into());
     vec![failed, agent, flow, bash]
+}
+
+/// OpenCode with a few providers' models, as its daemon would send them:
+/// GitHub Copilot's and OpenAI's, and a long OpenRouter list.
+pub fn load_opencode(s: &mut State) {
+    use burrow_protocol::{AgentModel, AgentModels};
+    let m = |id: &str, name: &str, provider: &str| AgentModel {
+        id: id.into(),
+        name: name.into(),
+        provider: provider.into(),
+    };
+    let mut models = vec![
+        m(
+            "github-copilot/claude-opus-5.5",
+            "Claude Opus 5.5",
+            "GitHub Copilot",
+        ),
+        m(
+            "github-copilot/claude-sonnet-5.5",
+            "Claude Sonnet 5.5",
+            "GitHub Copilot",
+        ),
+        m(
+            "github-copilot/gpt-6.3-astra",
+            "GPT-6.3 Astra",
+            "GitHub Copilot",
+        ),
+        m("openai/gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI"),
+        m("openai/gpt-6-luna", "GPT-6 Luna", "OpenAI"),
+        m("opencode/big-pickle", "Big Pickle", "OpenCode"),
+    ];
+    let makers = [
+        (
+            "anthropic",
+            "Anthropic",
+            ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5"],
+        ),
+        (
+            "openai",
+            "OpenAI",
+            ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"],
+        ),
+        (
+            "google",
+            "Google",
+            ["gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"],
+        ),
+        (
+            "deepseek",
+            "DeepSeek",
+            ["deepseek-v4-pro", "deepseek-v4.1-flash", "deepseek-r3"],
+        ),
+        (
+            "mistralai",
+            "Mistral",
+            ["mistral-large-3", "devstral-2", "codestral-3"],
+        ),
+        ("qwen", "Qwen", ["qwen4-coder", "qwen4-max", "qwen4-plus"]),
+    ];
+    for (slug, maker, names) in makers {
+        for n in names {
+            for variant in ["", ":free", "-preview"] {
+                models.push(m(
+                    &format!("openrouter/{slug}/{n}{variant}"),
+                    &format!("{maker}: {n}{variant}"),
+                    "OpenRouter",
+                ));
+            }
+        }
+    }
+    s.model
+        .features
+        .push(burrow_protocol::features::OPENCODE.into());
+    s.model.apply_event(&ServerEvent::AgentModels {
+        list: AgentModels {
+            backend: burrow_protocol::backends::OPENCODE.into(),
+            models,
+        },
+    });
 }
