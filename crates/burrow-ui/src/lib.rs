@@ -208,9 +208,9 @@ pub struct State {
     pub tree_filter: TextEdit,
     /// The overview's search over topics and sessions.
     pub overview_filter: TextEdit,
-    /// Topic groups (by [`burrow_client::view::TopicKind::key`]) folded
-    /// where they start open, or opened where they start folded.
-    pub toggled_topics: HashSet<String>,
+    /// Topic groups (by [`burrow_client::view::TopicKind::key`]) the user
+    /// opened (`true`) or folded. The others go by how recent they are.
+    pub topic_folds: HashMap<String, bool>,
     /// Topic groups showing all their trees, not just the latest.
     pub all_topics: HashSet<String>,
     /// The daemon was told that the overview shows
@@ -437,7 +437,7 @@ impl Default for State {
             edit_text: TextEdit::new(""),
             tree_filter: TextEdit::new(""),
             overview_filter: TextEdit::new(""),
-            toggled_topics: HashSet::new(),
+            topic_folds: HashMap::new(),
             all_topics: HashSet::new(),
             watching: false,
             quiet_open: false,

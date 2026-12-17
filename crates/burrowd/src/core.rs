@@ -968,6 +968,9 @@ impl Daemon {
             if let Err(e) = d.refresh(&id).await {
                 tracing::debug!(thread = %id, "initial refresh: {e:#}");
             }
+            if let Err(e) = d.date_by_messages(&id).await {
+                tracing::debug!(thread = %id, "dating: {e:#}");
+            }
         }
         d.spawn_reaper();
         d.spawn_upload_pruning();
@@ -1268,13 +1271,23 @@ impl Daemon {
             })
     }
 
-    /// Mutates a thread, persists it, broadcasts `ThreadUpdated`.
+    /// Mutates a thread, persists it, broadcasts `ThreadUpdated`. Something
+    /// happened in it: it goes to the front of the lists.
     fn update(&self, id: &str, f: impl FnOnce(&mut Thread)) -> Option<Thread> {
+        self.amend(id, |t| {
+            f(t);
+            t.updated_at = now_ms();
+        })
+    }
+
+    /// [`Self::update`] for what isn't activity (read, renamed, another
+    /// model): `updated_at` stays, so the thread keeps its place in the
+    /// lists, and its topic too.
+    fn amend(&self, id: &str, f: impl FnOnce(&mut Thread)) -> Option<Thread> {
         let t = {
             let mut st = self.0.st.lock().unwrap();
             let t = st.threads.get_mut(id)?;
             f(t);
-            t.updated_at = now_ms();
             t.clone()
         };
         if let Err(e) = self.0.store.lock().unwrap().update_thread(&t) {
@@ -1612,7 +1625,7 @@ impl Daemon {
                 .answer_permission(&thread, &req_id, allow, updated_input, message)
                 .map(|_| vec![ack(None)]),
             ClientMsg::MarkRead { thread } => self
-                .update(&thread, |t| t.unread = false)
+                .amend(&thread, |t| t.unread = false)
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
             ClientMsg::RerollColor { thread } => {
@@ -1625,7 +1638,7 @@ impl Daemon {
                 self.set_effort(&thread, effort).map(|_| vec![ack(None)])
             }
             ClientMsg::SetTitle { thread, title } => self
-                .update(&thread, |t| {
+                .amend(&thread, |t| {
                     t.title = Some(title);
                     t.title_source = TitleSource::User;
                 })
@@ -1649,7 +1662,7 @@ impl Daemon {
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
             ClientMsg::SetTodo { thread, todo } => self
-                .update(&thread, |t| t.todo = todo)
+                .amend(&thread, |t| t.todo = todo)
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
             ClientMsg::CreateTopic { name, threads } => {
@@ -2826,7 +2839,7 @@ impl Daemon {
             .thread(id)
             .ok_or_else(|| ApiError::not_found("thread"))?;
         let c = self.pick_color(id, t.color.as_deref());
-        self.update(id, |t| t.color = Some(c.to_string()));
+        self.amend(id, |t| t.color = Some(c.to_string()));
         Ok(())
     }
 
@@ -2892,7 +2905,7 @@ impl Daemon {
         // An id the agent picked (a new Copilot or Codex session): known now, before
         // anything reads the thread's transcript or mirrors its session.
         if !live.session_id.is_empty() && live.session_id != t.session_id {
-            self.update(id, |t| t.session_id = live.session_id.clone());
+            self.amend(id, |t| t.session_id = live.session_id.clone());
         }
         let generation = {
             let mut st = self.0.st.lock().unwrap();
@@ -2955,7 +2968,7 @@ impl Daemon {
         let model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
-        self.update(id, |t| t.model = model.clone())
+        self.amend(id, |t| t.model = model.clone())
             .ok_or_else(|| ApiError::not_found("thread"))?;
         self.sync_options(id);
         Ok(())
@@ -2979,7 +2992,7 @@ impl Daemon {
                 format!("unknown effort {e:?}"),
             ));
         }
-        self.update(id, |t| t.effort = effort.clone())
+        self.amend(id, |t| t.effort = effort.clone())
             .ok_or_else(|| ApiError::not_found("thread"))?;
         self.sync_options(id);
         Ok(())
@@ -3022,7 +3035,7 @@ impl Daemon {
             ));
         }
         let mode = mode.filter(|m| !m.is_empty() && m != "inherit");
-        self.update(id, |t| t.permission_mode = mode.clone())
+        self.amend(id, |t| t.permission_mode = mode.clone())
             .ok_or_else(|| ApiError::not_found("thread"))?;
         self.sync_options(id);
         Ok(())
@@ -3056,7 +3069,7 @@ impl Daemon {
             live.options.permission_mode = Some(mode.clone());
         }
         tracing::info!(thread = %id, %mode, "agent changed its permission mode");
-        self.update(id, |t| t.permission_mode = Some(mode));
+        self.amend(id, |t| t.permission_mode = Some(mode));
     }
 
     /// Turns ultracode on or off for a thread's next turns, like
@@ -3072,7 +3085,7 @@ impl Daemon {
                 "ultracode is a Claude Code mode; this thread runs on another agent",
             ));
         }
-        self.update(id, |t| t.ultracode = on)
+        self.amend(id, |t| t.ultracode = on)
             .ok_or_else(|| ApiError::not_found("thread"))?;
         self.sync_options(id);
         Ok(())
@@ -3151,7 +3164,7 @@ impl Daemon {
             };
             let message = match change {
                 OptionChange::Ultracode(on) => {
-                    self.update(id, |t| t.ultracode = !on);
+                    self.amend(id, |t| t.ultracode = !on);
                     let what = if on { "on" } else { "off" };
                     format!("{agent} could not turn ultracode {what}: {error}")
                 }
@@ -4277,6 +4290,25 @@ impl Daemon {
 
     /// Re-reads a thread's transcript: updates its last answer and question,
     /// and sends the connections that have it open what changed.
+    /// Older versions stamped a thread when it was read or renamed, too:
+    /// puts `updated_at` back to its last message, where that is earlier.
+    async fn date_by_messages(&self, id: &str) -> anyhow::Result<()> {
+        // Archived ones keep the time they were archived (`sync_sessions`).
+        let Some(t) = self
+            .thread(id)
+            .filter(|t| !t.archived && !t.state.is_busy())
+        else {
+            return Ok(());
+        };
+        let msgs = self.read_view(&t).await?;
+        if let Some(last) = msgs.iter().filter_map(|m| m.timestamp).max()
+            && last < t.updated_at
+        {
+            self.amend(id, |t| t.updated_at = last);
+        }
+        Ok(())
+    }
+
     pub async fn refresh(&self, id: &str) -> anyhow::Result<()> {
         let _g = self.0.refresh_lock.lock().await;
         let Some(t) = self.thread(id) else {

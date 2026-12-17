@@ -1,10 +1,11 @@
 //! The overview (SPEC §6.5b): what the centre shows while no thread is open.
-//! One panel per topic with its latest sessions, the panels that want the
-//! user first. The left bar is the slim version of the same list.
+//! The topics by recency: a panel with the latest sessions for those the
+//! user is in these days, a line for the others. The left bar is the slim
+//! version of the same list.
 
 use super::theme::{self as th, ty};
 use burrow_client::view::{self, TopicGroup, TopicKind, TreeNode};
-use burrow_protocol::{ThreadState, backends};
+use burrow_protocol::{StatusKind, ThreadState, backends};
 use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use super::{
@@ -26,16 +27,17 @@ pub fn page(s: &State, cx: &mut Cx<State>, c: El, dark: bool, narrow: bool) -> E
     let now = overlays::now_ms();
     let query = s.overview_filter.text.trim().to_string();
     let searching = !query.is_empty();
+    // The most recently active first, whatever else goes on in them.
     let mut groups = view::search_topics(view::topics(&s.model, now), &query);
-    // What waits on the user leads; the rest keep their order (recent
-    // first, loose and imported sessions last).
-    groups.sort_by_key(|g| (!g.any_needs_input, g.unread == 0 || !is_topic(g)));
     // Sessions without a topic go under the panels, across the page.
     let loose = groups.iter().position(|g| g.kind == TopicKind::Loose);
     let loose = loose.map(|i| groups.remove(i));
-    let (small, panels): (Vec<_>, Vec<_>) = groups
-        .iter()
-        .partition(|g| !searching && (g.quiet || g.kind == TopicKind::Imported) && !opened(s, g));
+    // A panel for the topics the user is in (and for every match); a line
+    // for the others, a pill for those long quiet.
+    let (panels, others): (Vec<_>, Vec<_>) = groups.iter().partition(|g| searching || g.hot);
+    let (quiet, earlier): (Vec<_>, Vec<_>) = others
+        .into_iter()
+        .partition(|g| (g.quiet || g.kind == TopicKind::Imported) && !opened(s, g));
     // Enter opens what's listed first.
     let first = panels
         .iter()
@@ -83,35 +85,46 @@ pub fn page(s: &State, cx: &mut Cx<State>, c: El, dark: bool, narrow: bool) -> E
 
     let width = cx.layout_with("center", |r| r[2]).unwrap_or(900.0) - 2.0 * PAD;
     let n = columns(width);
-    // Each panel goes under the shortest column so far, so they read in
-    // order from the top left and no column trails far below.
-    let column = column_width(width, n);
-    let mut cols: Vec<(f32, El)> = (0..n)
-        .map(|_| (0.0, col().w(column).min_w(0.0).gap(GAP)))
+    // Across, then down: they read in order from the top left.
+    let column_w = column_width(width, n);
+    let mut cols: Vec<El> = (0..n)
+        .map(|_| col().w(column_w).min_w(0.0).gap(GAP))
         .collect();
-    for g in &panels {
-        let (el, h) = panel(s, g, now, searching, (1, column), dark);
-        let at = (0..n)
-            .min_by(|a, b| cols[*a].0.total_cmp(&cols[*b].0))
-            .unwrap_or(0);
-        let (height, column) = std::mem::replace(&mut cols[at], (0.0, rune::el()));
-        cols[at] = (height + h + GAP, column.child(el));
+    for (i, g) in panels.iter().enumerate() {
+        let at = &mut cols[i % n];
+        let column = std::mem::replace(at, rune::el());
+        *at = column.child(panel(s, g, now, searching, (1, column_w), dark));
     }
+    let heading = |label: &str| {
+        text(label.to_string())
+            .font(ty::SECTION)
+            .color(t.text3)
+            .padding(4.0)
+    };
     let mut body = col().w_full().gap(GAP).padding(PAD);
     if !searching {
         body = body.children(glance(s, &groups, now, n, dark));
     }
     if !panels.is_empty() {
-        body = body.child(
-            row()
-                .w_full()
-                .gap(GAP)
-                .children(cols.into_iter().map(|c| c.1)),
-        );
+        if !searching {
+            body = body.child(heading("HOT TOPICS"));
+        }
+        body = body.child(row().w_full().gap(GAP).children(cols));
     }
     if let Some(g) = &loose {
         // Its sessions in as many columns as the panels above.
-        body = body.child(panel(s, g, now, searching, (n, width), dark).0);
+        body = body.child(panel(s, g, now, searching, (n, width), dark));
+    }
+    if !earlier.is_empty() {
+        body = body
+            .child(heading("EARLIER"))
+            .child(col().w_full().gap(2.0).children(earlier.iter().map(|g| {
+                if opened(s, g) {
+                    panel(s, g, now, false, (n, width), dark)
+                } else {
+                    earlier_row(s, g, now, dark)
+                }
+            })));
     }
     if searching && panels.is_empty() && loose.is_none() {
         body = body.child(
@@ -121,16 +134,14 @@ pub fn page(s: &State, cx: &mut Cx<State>, c: El, dark: bool, narrow: bool) -> E
                 .padding(4.0),
         );
     }
-    if !small.is_empty() {
-        body = body
-            .child(text("QUIET").font(ty::SECTION).color(t.text3).padding(4.0))
-            .child(
-                row()
-                    .w_full()
-                    .flex_wrap()
-                    .gap(8.0)
-                    .children(small.into_iter().map(|g| quiet_pill(g, &t))),
-            );
+    if !quiet.is_empty() {
+        body = body.child(heading("QUIET")).child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(8.0)
+                .children(quiet.into_iter().map(|g| quiet_pill(g, &t))),
+        );
     }
     c.child(header)
         .child(col().w_full().padding(PAD).pb(0.0).child(search))
@@ -201,19 +212,12 @@ fn glance(s: &State, groups: &[TopicGroup], now: i64, n: usize, dark: bool) -> O
 }
 
 /// A topic's status: a few short lines, each opening the session it comes
-/// from. And about how high it is.
-fn status(s: &State, id: &str, now: i64, dark: bool) -> Option<(El, f32)> {
+/// from.
+fn status(s: &State, id: &str, now: i64, dark: bool) -> Option<El> {
     let t = th::theme(dark);
     let st = s.model.status(id).filter(|st| !st.lines.is_empty())?;
-    let mut height = 8.0;
     let mut list = col().key(format!("status-{id}")).w_full();
     for line in &st.lines {
-        // About where it wraps in the narrowest panel.
-        height += if line.text.chars().count() > 42 {
-            38.0
-        } else {
-            24.0
-        };
         let body = row()
             .key(format!("status-{id}-{:?}", line.kind))
             .w_full()
@@ -237,7 +241,6 @@ fn status(s: &State, id: &str, now: i64, dark: bool) -> Option<(El, f32)> {
         list = list.child(press_row(body, &line.thread, &t));
     }
     if st.left_out > 0 {
-        height += 20.0;
         let n = st.left_out;
         let s = if n == 1 { "" } else { "s" };
         list = list.child(
@@ -247,16 +250,77 @@ fn status(s: &State, id: &str, now: i64, dark: bool) -> Option<(El, f32)> {
                 .px(8.0),
         );
     }
-    Some((list, height))
+    Some(list)
 }
 
 fn is_topic(g: &TopicGroup) -> bool {
     matches!(g.kind, TopicKind::Topic(_))
 }
 
-/// A quiet group the user opened (as in the left bar).
+/// A group that starts folded and the user opened (as in the left bar).
 fn opened(s: &State, g: &TopicGroup) -> bool {
-    s.toggled_topics.contains(g.kind.key())
+    s.topic_folds.get(g.kind.key()) == Some(&true)
+}
+
+/// A topic the user isn't in these days, on one line: where it stands and
+/// when it was last active. A press opens its panel in place.
+fn earlier_row(s: &State, g: &TopicGroup, now: i64, dark: bool) -> El {
+    let t = th::theme(dark);
+    let key = g.kind.key().to_string();
+    let mut line = row()
+        .key(format!("earlier-{key}"))
+        .w_full()
+        .gap(10.0)
+        .padding(7.0)
+        .px(12.0)
+        .radius(8.0)
+        .center_y()
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(t.text3))
+        .child(
+            text(g.name.clone())
+                .font(ty::UI_STRONG)
+                .color(t.text)
+                .truncate()
+                .w(180.0),
+        );
+    let stands = match &g.kind {
+        TopicKind::Topic(id) => s.model.status(id),
+        _ => None,
+    };
+    let stands = stands.and_then(|st| {
+        let of = |k| st.lines.iter().find(|l| l.kind == k);
+        of(StatusKind::Now).or(st.lines.first())
+    });
+    line = line.child(
+        text(stands.map(|l| l.text.clone()).unwrap_or_default())
+            .font(ty::SMALL)
+            .color(t.text_secondary)
+            .truncate()
+            .grow(1.0)
+            .w(0.0)
+            .min_w(0.0),
+    );
+    if g.any_needs_input {
+        line = line.child(el().size(8.0, 8.0).radius(4.0).border(1.5, t.text));
+    } else if g.any_running {
+        line = line.child(dot(state_color(ThreadState::Running, dark), 8.0).looping(MARKER.spec()));
+    }
+    if g.todo > 0 {
+        line = line.child(left::todo_badge(true, &t));
+    }
+    if g.unread > 0 {
+        line = line.child(left::unread_badge(g.unread, &t));
+    }
+    line = line.child(text(age(now - g.latest)).font(ty::SMALL).color(t.text3));
+    if let TopicKind::Topic(id) = &g.kind {
+        line = menu::on_topic(line, id);
+    }
+    line.on_press(move |s: &mut State| {
+        s.topic_folds.insert(key.clone(), true);
+    })
 }
 
 fn quiet_pill(g: &TopicGroup, t: &th::Theme) -> El {
@@ -264,7 +328,7 @@ fn quiet_pill(g: &TopicGroup, t: &th::Theme) -> El {
     let label = format!("{} ({})", g.name, g.trees.len());
     let pill =
         th::secondary(&label, None, format!("quiet-{key}"), t).on_press(move |s: &mut State| {
-            s.toggled_topics.insert(key.clone());
+            s.topic_folds.insert(key.clone(), true);
         });
     match &g.kind {
         TopicKind::Topic(id) => menu::on_topic(pill, id),
@@ -272,8 +336,7 @@ fn quiet_pill(g: &TopicGroup, t: &th::Theme) -> El {
     }
 }
 
-/// A topic's panel and about how high it is. `cols`: its sessions in that
-/// many columns, across the panel's `width`.
+/// A topic's panel, its sessions in `n` columns across the panel's `width`.
 fn panel(
     s: &State,
     g: &TopicGroup,
@@ -281,7 +344,7 @@ fn panel(
     searching: bool,
     (n, width): (usize, f32),
     dark: bool,
-) -> (El, f32) {
+) -> El {
     let t = th::theme(dark);
     // A search lists every match.
     let all = searching || s.all_topics.contains(g.kind.key());
@@ -312,12 +375,12 @@ fn panel(
     {
         head = head.child(text("updating…").font(ty::SMALL).color(t.text3));
     }
-    if !searching && (g.quiet || g.kind == TopicKind::Imported) {
+    if !searching && !g.hot && g.kind != TopicKind::Loose {
         let key = g.kind.key().to_string();
         head = head.child(
             th::icon_button(&icons::CHEVRON_DOWN, "Fold", format!("fold-{key}"), &t).on_press(
                 move |s: &mut State| {
-                    s.toggled_topics.remove(&key);
+                    s.topic_folds.remove(&key);
                 },
             ),
         );
@@ -346,20 +409,17 @@ fn panel(
     if let TopicKind::Topic(id) = &g.kind {
         head = menu::on_topic(head, id);
     }
-    let mut height = 64.0;
     let mut list = col().w_full().gap(2.0);
     if let TopicKind::Topic(id) = &g.kind
         && !searching
-        && let Some((lines, h)) = status(s, id, now, dark)
+        && let Some(lines) = status(s, id, now, dark)
     {
-        height += h + 13.0;
         list = list
             .child(lines.pb(4.0))
             .child(el().w_full().h(1.0).fill(t.card_border))
             .child(el().h(4.0));
     }
     if g.trees.is_empty() {
-        height += 28.0;
         list = list.child(
             text("Nothing here yet. Start a session with +, or right-click one to move it here.")
                 .font(ty::SMALL)
@@ -368,39 +428,29 @@ fn panel(
                 .padding(6.0),
         );
     }
-    // Shortest column first, as with the panels.
-    let mut cols: Vec<(f32, El)> = (0..n)
+    // Across, then down, as with the panels.
+    let mut cols: Vec<El> = (0..n)
         .map(|_| {
             let c = col().min_w(0.0).gap(2.0);
-            let c = if n == 1 {
+            if n == 1 {
                 c.w_full()
             } else {
                 c.w(column_width(width - 2.0 * PANEL_PAD, n))
-            };
-            (0.0, c)
+            }
         })
         .collect();
     let first = view::TOPIC_TREES * n;
-    for tree in g.shown_first(all, first).take(left::ALL_TREES) {
-        let (el, h) = session(tree, now, dark);
-        let at = (0..n)
-            .min_by(|a, b| cols[*a].0.total_cmp(&cols[*b].0))
-            .unwrap_or(0);
-        let (height, column) = std::mem::replace(&mut cols[at], (0.0, rune::el()));
-        cols[at] = (height + h, column.child(el));
+    let shown = g.shown_first(all, first).take(left::ALL_TREES);
+    for (i, tree) in shown.enumerate() {
+        let at = &mut cols[i % n];
+        let column = std::mem::replace(at, rune::el());
+        *at = column.child(session(tree, now, dark));
     }
-    height += cols.iter().map(|c| c.0).fold(0.0, f32::max);
-    list = list.child(
-        row()
-            .w_full()
-            .gap(GAP)
-            .children(cols.into_iter().map(|c| c.1)),
-    );
+    list = list.child(row().w_full().gap(GAP).children(cols));
     if let Some(more) = left::more_link(s, g, first, dark).filter(|_| !searching) {
-        height += 28.0;
         list = list.child(more.px(8.0));
     }
-    let panel = col()
+    col()
         .key(format!("panel-{}", g.kind.key()))
         .w_full()
         .gap(6.0)
@@ -409,15 +459,13 @@ fn panel(
         .fill(t.card)
         .border(1.0, t.card_border)
         .child(head)
-        .child(list);
-    (panel, height)
+        .child(list)
 }
 
 /// One session: its title, agent and age, where it got to, its branches.
-fn session(tree: &TreeNode, now: i64, dark: bool) -> (El, f32) {
+fn session(tree: &TreeNode, now: i64, dark: bool) -> El {
     let t = th::theme(dark);
     let th = tree.thread;
-    let mut height = 34.0;
     let mut top = row()
         .w_full()
         .gap(8.0)
@@ -448,7 +496,6 @@ fn session(tree: &TreeNode, now: i64, dark: bool) -> (El, f32) {
     top = top.child(text(age(now - tree.latest)).font(ty::SMALL).color(t.text3));
     let mut body = col().w_full().gap(2.0).child(top);
     if let Some(line) = status_line(th) {
-        height += 18.0;
         body = body.child(
             text(line)
                 .font(ty::SMALL)
@@ -473,7 +520,6 @@ fn session(tree: &TreeNode, now: i64, dark: bool) -> (El, f32) {
     });
     let more = branches.len().saturating_sub(BRANCHES);
     for b in branches.into_iter().take(BRANCHES) {
-        height += 26.0;
         let line = row()
             .key(format!("branch-{}", b.thread.id))
             .w_full()
@@ -497,7 +543,6 @@ fn session(tree: &TreeNode, now: i64, dark: bool) -> (El, f32) {
         list = list.child(press_row(line, &b.thread.id, &t));
     }
     if more > 0 {
-        height += 20.0;
         list = list.child(
             text(format!("+{more} more"))
                 .font(ty::SMALL)
@@ -505,7 +550,7 @@ fn session(tree: &TreeNode, now: i64, dark: bool) -> (El, f32) {
                 .px(42.0),
         );
     }
-    (list, height)
+    list
 }
 
 /// Opens `thread` on a press, its menu on a right-click.

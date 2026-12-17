@@ -950,6 +950,29 @@ fn the_overview_shows_the_topics_and_opens_sessions() {
     assert_eq!(rt.state.composer.text, "half a thought");
 }
 
+/// Topics the user isn't in these days are a line each; it opens in place.
+#[test]
+fn earlier_topics_are_one_line_each() {
+    let mut rt = topic_runtime((1600.0, 1600.0));
+    rt.update(|s, _| s.show_overview());
+    settle(&mut rt);
+    let at = |rt: &Runtime<State>, key: &str| rt.find(key).unwrap_or_else(|| panic!("{key}"));
+    // Hot ones read across by recency: made just now, 2, 3 and 30 hours ago.
+    let hot = ["panel-empty", "panel-storage", "panel-voice"].map(|k| at(&rt, k).0);
+    assert!(hot[0] < hot[1] && hot[1] < hot[2], "{hot:?}");
+    assert!(at(&rt, "panel-garden").1 > at(&rt, "panel-empty").1);
+    assert!(at(&rt, "earlier-heating").1 < at(&rt, "earlier-wiki").1);
+    assert!(rt.find("panel-heating").is_none());
+    // Folded in the left bar as well.
+    assert!(rt.find("topic-heating").is_some() && rt.find("tree-h1").is_none());
+    click(&mut rt, "earlier-heating");
+    settle(&mut rt);
+    assert!(rt.find("session-h1").is_some() && rt.find("earlier-heating").is_none());
+    click(&mut rt, "fold-heating");
+    settle(&mut rt);
+    assert!(rt.find("earlier-heating").is_some());
+}
+
 /// Each status line opens its session; the daemon hears when the overview
 /// opens and closes, so it writes them only then.
 #[test]

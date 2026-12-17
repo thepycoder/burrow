@@ -312,7 +312,7 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                 .w_full()
                 .center_y()
                 .hover_group()
-                .child(section("TOPICS", dark).grow(1.0))
+                .child(section("HOT TOPICS", dark).grow(1.0))
                 .child(
                     row_action(&icons::PLUS, "New topic", "new-topic".into(), touch, &t)
                         .on_press_tx(|s: &mut State, tx: &mut Tx| {
@@ -342,8 +342,22 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                 || topic_block(s, g, open, all, touch, dark),
             )
         };
+        // By recency: the topics the user is in, sessions without one, the
+        // other topics, the quiet ones.
         let (quiet, lively): (Vec<_>, Vec<_>) = groups.iter().partition(|g| g.quiet);
-        list = list.children(lively.into_iter().map(block));
+        let (top, rest): (Vec<_>, Vec<_>) = lively
+            .into_iter()
+            .partition(|g| g.hot || g.kind == TopicKind::Loose);
+        list = list.children(top.into_iter().map(block));
+        let (imported, earlier): (Vec<_>, Vec<_>) = rest
+            .into_iter()
+            .partition(|g| g.kind == TopicKind::Imported);
+        if !earlier.is_empty() {
+            list = list
+                .child(el().h(8.0))
+                .child(section("EARLIER", dark))
+                .children(earlier.into_iter().map(block));
+        }
         if !quiet.is_empty() {
             list = list.child(el().h(8.0)).child(
                 fold_row(
@@ -358,6 +372,7 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                 list = list.children(quiet.into_iter().map(block));
             }
         }
+        list = list.children(imported.into_iter().map(block));
         list = list.child(archived_block(s, touch, dark));
     }
 
@@ -419,11 +434,13 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
 /// Trees "Show all" shows at most: the search finds the rest.
 pub(super) const ALL_TREES: usize = 100;
 
-/// Whether a topic's sessions show under it. Quiet topics and imported
-/// sessions start folded.
+/// Whether a topic's sessions show under it: unless the user folded or
+/// opened it, those of hot topics and the loose ones do.
 fn topic_open(s: &State, g: &view::TopicGroup) -> bool {
-    let folded = g.quiet || g.kind == TopicKind::Imported;
-    folded == s.toggled_topics.contains(g.kind.key())
+    let chosen = s.topic_folds.get(g.kind.key());
+    chosen
+        .copied()
+        .unwrap_or(g.hot || g.kind == TopicKind::Loose)
 }
 
 /// Folds a set's group the other way.
@@ -525,14 +542,7 @@ fn topic_row(g: &view::TopicGroup, open: bool, touch: bool, dark: bool) -> El {
         r = r.child(todo_badge(true, &t).help(format!("{} marked to do", g.todo)));
     }
     if g.unread > 0 && !open {
-        r = r.child(
-            text(g.unread.to_string())
-                .font(ty::SMALL)
-                .color(t.bg)
-                .padding(2.0)
-                .radius(6.0)
-                .fill(t.text_secondary),
-        );
+        r = r.child(unread_badge(g.unread, &t));
     }
     r = r.child(
         text(g.trees.len().to_string())
@@ -555,7 +565,18 @@ fn topic_row(g: &view::TopicGroup, open: bool, touch: bool, dark: bool) -> El {
         );
         r = menu::on_topic(r, id);
     }
-    r.on_press(move |s: &mut State| flip(&mut s.toggled_topics, &key))
+    r.on_press(move |s: &mut State| {
+        s.topic_folds.insert(key.clone(), !open);
+    })
+}
+
+pub(super) fn unread_badge(n: usize, t: &th::Theme) -> El {
+    text(n.to_string())
+        .font(ty::SMALL)
+        .color(t.bg)
+        .padding(2.0)
+        .radius(6.0)
+        .fill(t.text_secondary)
 }
 
 /// The heading of a section that folds.

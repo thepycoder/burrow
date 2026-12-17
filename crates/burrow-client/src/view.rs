@@ -1035,6 +1035,8 @@ pub struct TopicGroup<'a> {
     pub unread: usize,
     /// Threads marked to do anywhere in it.
     pub todo: usize,
+    /// One of the topics the user is in these days.
+    pub hot: bool,
     /// Nothing happened in it lately and nothing in it wants attention.
     pub quiet: bool,
 }
@@ -1044,6 +1046,12 @@ pub const TOPIC_TREES: usize = 3;
 
 /// How long without activity makes a topic quiet.
 const QUIET_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+
+/// Topics active this recently are hot: this many at most. After some days
+/// away the latest few still are.
+const HOT_MS: i64 = 3 * 24 * 60 * 60 * 1000;
+const HOT_MAX: usize = 6;
+const HOT_MIN: usize = 3;
 
 impl<'a> TopicGroup<'a> {
     fn new(kind: TopicKind, name: &str, latest: i64) -> Self {
@@ -1056,6 +1064,7 @@ impl<'a> TopicGroup<'a> {
             any_needs_input: false,
             unread: 0,
             todo: 0,
+            hot: false,
             quiet: false,
         }
     }
@@ -1128,6 +1137,10 @@ pub fn topics(model: &Model, now: i64) -> Vec<TopicGroup<'_>> {
         g.quiet = now - g.latest > QUIET_MS && !g.trees.iter().any(TreeNode::wants_attention);
     }
     out.sort_by_key(|g| (g.quiet, std::cmp::Reverse(g.latest)));
+    for (i, g) in out.iter_mut().enumerate() {
+        let recent = now - g.latest < HOT_MS;
+        g.hot = !g.quiet && i < if recent { HOT_MAX } else { HOT_MIN };
+    }
     out.extend(
         [loose, imported]
             .into_iter()
@@ -1201,7 +1214,7 @@ pub fn status_label(status: &TopicStatus, kind: StatusKind, now: i64) -> String 
 /// Lines in each part of [`glance`].
 const GLANCE_LINES: usize = 5;
 
-/// The topics' own lines put together, for the top of the overview: what
+/// The hot topics' own lines put together, for the top of the overview: what
 /// was done today, what is ongoing and what comes next, each with the
 /// topic's name. `groups` gives the topics and their order. Empty until two
 /// topics have something to say: one says it in its panel.
@@ -1212,7 +1225,7 @@ pub fn glance<'a>(
 ) -> Vec<(&'static str, Vec<(&'a str, &'a StatusLine)>)> {
     let known: Vec<(&Topic, &TopicStatus)> = groups
         .iter()
-        .filter(|g| !g.quiet)
+        .filter(|g| g.hot)
         .filter_map(|g| match &g.kind {
             TopicKind::Topic(id) => Some((model.topic(id)?, model.status(id)?)),
             _ => None,
@@ -2160,6 +2173,41 @@ mod tests {
         t.tree_id = id.into();
         t.updated_at = at;
         t
+    }
+
+    /// The topics of the last days are hot, six at most; three always are.
+    #[test]
+    fn hot_topics_are_the_latest() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        let now = 100 * DAY;
+        let names = |ages: &[i64]| -> (Vec<String>, usize) {
+            let mut m = Model::new();
+            let topics_ = (0..ages.len()).map(|i| Topic {
+                id: format!("{i}"),
+                name: format!("{i}"),
+                created_at: now,
+                named_by: None,
+            });
+            m.apply_event(&ServerEvent::Topics {
+                topics: topics_.collect(),
+            });
+            for (i, age) in ages.iter().enumerate() {
+                let mut t = root(&format!("t{i}"), now - age);
+                t.topic = Some(format!("{i}"));
+                // Wanting attention changes no order.
+                t.unread = i == 0;
+                m.apply_event(&ServerEvent::ThreadUpdated { thread: t });
+            }
+            let groups = topics(&m, now);
+            let hot = groups.iter().take_while(|g| g.hot).count();
+            assert!(groups.iter().skip(hot).all(|g| !g.hot));
+            (groups.into_iter().map(|g| g.name).collect(), hot)
+        };
+        let (order, hot) = names(&[5 * DAY, DAY, 2, 2 * DAY, 4 * DAY]);
+        assert_eq!((order.join(""), hot), ("21340".into(), 3));
+        assert_eq!(names(&[1, 2, 3, 4, 5, 6, 7, 8]).1, 6);
+        assert_eq!(names(&[4 * DAY, 5 * DAY, 6 * DAY, 7 * DAY]).1, 3);
+        assert_eq!(names(&[DAY, 20 * DAY, 30 * DAY]).1, 1);
     }
 
     #[test]

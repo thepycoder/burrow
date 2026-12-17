@@ -531,6 +531,58 @@ async fn sessions_are_filed_into_topics() {
     assert_eq!(topics(&h).len(), 1);
 }
 
+/// Reading, renaming or marking a session isn't activity, so it and its
+/// topic keep their place. Stamps older versions left are put right.
+#[tokio::test]
+async fn only_messages_make_a_session_recent() {
+    let mut h = Harness::new().await;
+    let mut c = h.client().await;
+    let id = new_root(&mut c, &h, "Soil", "default").await;
+    c.wait_thread(&id, |t| t.title_source == TitleSource::Generated)
+        .await;
+    let at = |h: &Harness| h.daemon.thread(&id).unwrap().updated_at;
+    let before = at(&h);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for msg in [
+        ClientMsg::MarkRead { thread: id.clone() },
+        ClientMsg::SetTitle {
+            thread: id.clone(),
+            title: "Mine".into(),
+        },
+        ClientMsg::SetTodo {
+            thread: id.clone(),
+            todo: true,
+        },
+        ClientMsg::RerollColor { thread: id.clone() },
+        ClientMsg::SetModel {
+            thread: id.clone(),
+            model: Some("opus".into()),
+        },
+    ] {
+        let ev = c.request(msg).await;
+        assert!(matches!(ev, ServerEvent::Ack { .. }), "{ev:?}");
+    }
+    assert_eq!(at(&h), before);
+
+    let day = 24 * 60 * 60 * 1000;
+    rusqlite::Connection::open(h.data_dir.join("burrow.db"))
+        .unwrap()
+        .execute("UPDATE thread SET updated_at = ?1", [before + day])
+        .unwrap();
+    h.restart().await;
+    assert!(at(&h) <= before, "back to its last message");
+    assert!(at(&h) > before - day);
+    c = h.client().await;
+    c.request(ClientMsg::SendMessage {
+        attachments: Vec::new(),
+        thread: id.clone(),
+        text: "More".into(),
+    })
+    .await;
+    c.wait_turn(&id).await;
+    assert!(at(&h) > before);
+}
+
 /// Statuses are written while a client shows them, and only for topics
 /// where something was said since.
 #[tokio::test]

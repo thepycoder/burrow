@@ -298,6 +298,8 @@ pub fn load_topics(s: &mut State) {
             topic("voice", "Voice bot"),
             topic("garden", "Garden plan"),
             topic("taxes", "Taxes"),
+            topic("heating", "Heat pump"),
+            topic("wiki", "Team wiki"),
             Topic {
                 created_at: now,
                 ..topic("empty", "Holiday")
@@ -371,6 +373,24 @@ pub fn load_topics(s: &mut State) {
             "Three receipts are missing.",
         ),
         (
+            "h1",
+            "Comparing Three Quotes",
+            Some("heating"),
+            "claude",
+            120,
+            "red",
+            "The second one leaves out the buffer tank.",
+        ),
+        (
+            "k1",
+            "Page Tree Clean-up",
+            Some("wiki"),
+            "codex",
+            200,
+            "teal",
+            "Forty pages have no owner.",
+        ),
+        (
             "l1",
             "USB Cable Search",
             None,
@@ -435,6 +455,19 @@ pub fn load_topics(s: &mut State) {
                         "v1",
                     ),
                     (Next, "Print the lid in olive PETG", "v1"),
+                ],
+            ),
+            status(
+                "heating",
+                now - 100 * HOUR,
+                0,
+                &[
+                    (Done, "Three quotes compared", "h1"),
+                    (
+                        Now,
+                        "Second quote is cheapest but lacks the buffer tank",
+                        "h1",
+                    ),
                 ],
             ),
             status(
