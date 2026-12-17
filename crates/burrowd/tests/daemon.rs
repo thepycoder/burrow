@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use burrow_protocol::{
     ClientEnvelope, ClientMsg, ErrorCode, Message, MessageKind, Role, ServerEvent, ServerMsg,
-    StatusKind, Thread, ThreadState, TitleSource,
+    Thread, ThreadState, TitleSource,
 };
 use burrowd::{Daemon, DaemonConfig};
 use futures::{SinkExt, StreamExt};
@@ -627,17 +627,10 @@ async fn topics_get_a_status_while_watched() {
     let lines: Vec<_> = first
         .lines
         .iter()
-        .map(|l| (l.kind, l.text.as_str(), &l.thread))
+        .map(|l| (l.text.as_str(), &l.thread))
         .collect();
-    assert_eq!(
-        lines,
-        [
-            (StatusKind::Done, "Use compost.", &id),
-            (StatusKind::Now, "1 shown", &id)
-        ]
-    );
+    assert_eq!(lines, [("Use compost.", &id), ("1 shown", &id)]);
     assert_eq!((first.by.as_str(), first.left_out), ("claude", 0));
-    assert!(first.day_end > first.written_at);
 
     // Reading a session says nothing new; looking again writes nothing.
     c.request(ClientMsg::MarkRead { thread: id.clone() }).await;
@@ -2100,6 +2093,13 @@ async fn mcp_tree_tools() {
         .ack_thread(fork_msg(&root, &reply, "answer", "branch q"))
         .await;
     c.wait_turn(&child).await;
+    c.request(ClientMsg::CreateTopic {
+        name: "Garden".into(),
+        threads: vec![root.clone()],
+    })
+    .await;
+    let other = new_root(&mut c, &h, "loose q", "default").await;
+    c.wait_turn(&other).await;
 
     // The MCP config handed to claude points at `burrowd mcp`.
     let cfg: serde_json::Value = serde_json::from_slice(
@@ -2150,7 +2150,50 @@ async fn mcp_tree_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["burrow_tree", "burrow_read_thread"]);
+    assert_eq!(
+        names,
+        vec![
+            "burrow_tree",
+            "burrow_read_thread",
+            "burrow_topics",
+            "burrow_topic"
+        ]
+    );
+    let text = |v: serde_json::Value| {
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let topics = text(call!(serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"burrow_topics","arguments":{}}})).await);
+    assert!(topics.contains("name=\"Garden\" sessions=1"), "{topics}");
+    assert!(
+        topics.contains("* topic="),
+        "this one's is marked: {topics}"
+    );
+    assert!(topics.contains("1 sessions have no topic"), "{topics}");
+    for arg in [
+        serde_json::json!({}),
+        serde_json::json!({"topic": "garden"}),
+    ] {
+        let topic = text(call!(serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"burrow_topic","arguments":arg}})).await);
+        assert!(
+            topic.contains(&format!("* id={root}")) && topic.contains("branches=1"),
+            "{topic}"
+        );
+        assert!(topic.contains(&format!("branch id={child}")), "{topic}");
+        assert!(!topic.contains(&other), "{topic}");
+    }
+    let none = text(call!(serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"burrow_topic","arguments":{"topic":"none"}}})).await);
+    assert!(none.contains(&format!("- id={other}")), "{none}");
+    // Another session's tree and transcript.
+    let tree = text(call!(serde_json::json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"burrow_tree","arguments":{"id": other}}})).await);
+    assert!(
+        tree.contains(&format!("- id={other}")) && !tree.contains(&root),
+        "{tree}"
+    );
+    let read = text(call!(serde_json::json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"burrow_read_thread","arguments":{"id": other}}})).await);
+    assert!(read.contains("User: loose q"), "{read}");
     let tree = call!(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"burrow_tree","arguments":{}}})).await;
     let text = tree["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains(&format!("- id={root}")), "{text}");

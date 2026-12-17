@@ -308,9 +308,8 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 - A thread's menu has "Move to topic…", and a topic's menu has New session, Rename and Remove. Removing a topic keeps its sessions.
 - **Filing**: after its first finished turn (and its naming) a loose session is filed by its own agent's small model (`burrowd::filing`), in a one-off run like the one that names it. It goes into a topic that fits, or into a new one together with at least one other loose session of the last 30 days; otherwise it stays loose. The model picks from numbered lists, and any answer that isn't exactly in the asked form is dropped. Once per database, the loose sessions of the last 30 days are filed in one go.
 - Filing leaves alone what the user moved (`Thread::topic_set`), including sessions taken out of a topic and those of a topic the user removed. It never moves a session that has a topic. Imported sessions never continued here, and archived ones, aren't filed.
-- **Status**: a topic's panel opens with at most four short lines: what was done on the last active day (labelled with that day), where it stands, what is ongoing and what is next. Each opens the session it comes from. The small model of the agent used most in the topic writes them (`burrowd::status`), from the latest messages of its latest 8 sessions; if it can't, the next agent used there does. As with filing, lines not in the asked form are dropped.
+- **Status**: a topic's panel opens with a short brief in plain sentences: one when all is done ("Done: the boiler is fixed"), two or three when something is under way or waits for the user (what, and the next step the chats name), four at most. Each sentence opens the session it is about. The small model of the agent used most in the topic writes it (`burrowd::status`), from the latest messages of its latest 8 sessions; if it can't, the next agent used there does. Sentences that don't name a session shown are dropped. An "Earlier" row shows the first sentence.
 - Statuses are written only while a client shows the overview (`WatchStatuses`): those of topics active in the last 14 days where something was said since the last one (a digest of the text tells), when the overview opens and when a turn ends. The stored one shows meanwhile. While a turn runs in a topic, a status under 10 minutes old isn't rewritten.
-- The strip at the top of the overview puts the hot topics' own lines together (done today, ongoing, next; 5 of each), without a model. It shows from two topics with a status on, and not during a search.
 - **Reading rule**: Copilot and Codex sessions are work (`backends::is_work`). Claude and Antigravity aren't told their titles, nor the names of topics that hold only such sessions or that Copilot or Codex named (`Topic::named_by`, cleared when the user renames it). Copilot and Codex may be told everything, but file only each other's sessions. A status that Claude or Antigravity writes leaves work sessions out and says how many.
 - The phone still lists sessions by folder.
 
@@ -324,7 +323,7 @@ Next steps are in `docs/TOPICS.md`.
 
 ### 6.7 Navigation and cues
 
-- Breadcrumb from tree root to current thread, each crumb tinted with its colour; **Up** button/shortcut goes to the parent, scrolled to this thread's highlight.
+- Breadcrumb from tree root to current thread, each crumb tinted with its colour; **Up** button/shortcut goes to the parent, scrolled to this thread's highlight. On a session's main thread, Up (in the same place) goes to the overview.
 - Up/breadcrumb shows a count of done & unread descendants.
 - **What waits below shows on the way to it.** A branch whose descendants (not itself) need input or are done & unread carries a grey cue in its parent: a ring (something needs input) or a dot (something new) after its highlight or checkpoint chip, and "needs input below" / "n new below" on its right-bar card. Every level repeats it, so the cues lead from any thread down to the one that needs you. In the left bar's open trees a done & unread branch shows a dot in its colour. Archived branches show none.
 - Window/tab title `(n) Burrow` with n = done & unread threads.
@@ -349,10 +348,12 @@ Claude Code runs subagents, background commands and workflow runs after its turn
 
 `burrowd` exposes a small read-only MCP server (stdio or HTTP) that every Burrow-launched `claude` gets via `--mcp-config` *in addition to* the user's own servers:
 
-- `burrow_tree()` → this thread's tree: ids, parent, quote, title, state, colour.
-- `burrow_read_thread(id, max_chars?)` → that thread's transcript as text (assistant/user messages; tool calls summarised).
+- `burrow_tree(id?)` → a thread's tree (this thread's by default): ids, parent, quote, title, state, colour.
+- `burrow_read_thread(id, max_chars?)` → any thread's transcript as text (assistant/user messages; tool calls summarised).
+- `burrow_topics()` → the topics, latest first: id, name, sessions, last active, brief; this thread's marked.
+- `burrow_topic(topic?)` → a topic's sessions (this thread's topic by default; an id or a name; `"none"` for sessions without one): each root's id, title, agent, state, last answer and branches, and the topic's brief.
 
-Lets the user say "combine what the three branches under this reply found".
+Lets the user say "combine what the three branches under this reply found", or start a new session on a topic and have the agent gather what earlier sessions did. The reading rule (§6.5b) holds: Claude and Antigravity aren't shown work sessions, topics holding only those or named by a work agent, nor briefs a work agent wrote.
 
 ### 6.10 Mobile (web build first, APK later)
 

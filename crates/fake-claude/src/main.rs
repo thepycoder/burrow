@@ -1105,7 +1105,7 @@ fn fake_filing(prompt: &str) -> String {
 }
 
 /// A topic's status (`burrowd::status`): its first session's last answer,
-/// and how many sessions were shown.
+/// how many sessions were shown, and a line about none.
 fn fake_status(prompt: &str) -> String {
     let n = prompt.lines().filter(|l| l.starts_with("<S")).count();
     let last = prompt
@@ -1114,7 +1114,7 @@ fn fake_status(prompt: &str) -> String {
         .filter_map(|l| l.split_once("Agent] "))
         .last()
         .map_or("nothing", |l| l.1);
-    format!("DONE S1: {last}\n**NOW S{n}:** {n} shown\nLATER S1: no such kind")
+    format!("Brief:\nS1: {last}\n**S{n}:** {n} shown\nS9: no such session")
 }
 
 fn main() {

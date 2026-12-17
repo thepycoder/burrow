@@ -4114,7 +4114,6 @@ impl Daemon {
                 lines: q.read(&reply),
                 by: plan.writer.clone(),
                 written_at: now_ms(),
-                day_end: q.day_end,
                 left_out: plan.left_out,
             };
             let store = self.0.store.lock().unwrap();

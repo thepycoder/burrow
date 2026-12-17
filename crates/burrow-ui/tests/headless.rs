@@ -64,7 +64,18 @@ fn demo_renders_every_highlight_and_card() {
         "the reply is rendered as Markdown"
     );
     assert!(rt.find("branch-toolbar").is_none());
-    assert!(rt.find("up").is_none(), "root has no Up button");
+}
+
+/// A session's Up, where a branch has it, goes to the overview.
+#[test]
+fn up_on_a_session_shows_the_overview() {
+    let mut rt = runtime();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.focused(), Some("root"));
+    click(&mut rt, "up");
+    settle(&mut rt);
+    assert_eq!(rt.state.focused(), None);
+    assert!(rt.state.overview_shows());
 }
 
 /// A prompt's bubble holds all of it: a code block whose long lines wrap
@@ -996,17 +1007,19 @@ fn the_overview_shows_statuses_while_it_is_open() {
     rt.update(|s, _| s.show_overview());
     settle(&mut rt);
     assert_eq!(watched(&rt), [true]);
-    for key in ["glance", "status-storage", "status-voice-Next"] {
+    for key in ["status-storage-2", "status-voice-0"] {
         assert!(rt.find(key).is_some(), "{key}");
     }
+    // The briefs say it; no strip of their lines over them.
+    assert!(rt.find("glance").is_none());
     assert!(rt.find("status-empty").is_none());
     // A search is about sessions: the lines make room.
     rt.update(|s, _| s.overview_filter = rune::TextEdit::new("voice"));
     settle(&mut rt);
-    assert!(rt.find("glance").is_none() && rt.find("status-voice").is_none());
+    assert!(rt.find("status-voice").is_none());
     rt.update(|s, _| s.overview_filter.clear());
     settle(&mut rt);
-    click(&mut rt, "status-voice-Next");
+    click(&mut rt, "status-voice-0");
     settle(&mut rt);
     assert_eq!(rt.state.nav.focus.as_deref(), Some("v1"));
     assert_eq!(watched(&rt), [true, false]);

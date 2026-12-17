@@ -415,70 +415,47 @@ pub fn load_topics(s: &mut State) {
     t.title = Some("From another app".into());
     t.imported = true;
     put(t);
-    let status = |topic: &str, day_end: i64, left_out, lines: &[(StatusKind, &str, &str)]| {
-        let line = |l: &(StatusKind, &str, &str)| StatusLine {
-            kind: l.0,
-            text: l.1.into(),
-            thread: l.2.into(),
+    let status = |topic: &str, left_out, lines: &[(&str, &str)]| {
+        let line = |l: &(&str, &str)| StatusLine {
+            text: l.0.into(),
+            thread: l.1.into(),
         };
         TopicStatus {
             topic: topic.into(),
             lines: lines.iter().map(line).collect(),
             by: "claude".into(),
             written_at: now - HOUR,
-            day_end,
             left_out,
         }
     };
-    use StatusKind::{Done, Next, Now, Ongoing};
     s.model.apply_event(&ServerEvent::TopicStatuses {
         statuses: vec![
             status(
                 "storage",
-                now + HOUR,
                 0,
                 &[
-                    (Done, "Review found torn writes in the journal", "root"),
-                    (Now, "PR works, one blocking bug left", "root"),
-                    (Ongoing, "Migration plan waits for your answer", "root"),
-                    (Next, "Reproduce the torn write in a test", "root"),
+                    (
+                        "Review found torn writes in the journal; one blocking bug left",
+                        "root",
+                    ),
+                    ("The migration plan waits for your answer", "root"),
+                    ("Next: reproduce the torn write in a test", "root"),
                 ],
             ),
             status(
                 "voice",
-                now + HOUR,
                 1,
-                &[
-                    (
-                        Done,
-                        "Enclosure lid redrawn with 2 mm more clearance, ready to print",
-                        "v1",
-                    ),
-                    (Next, "Print the lid in olive PETG", "v1"),
-                ],
+                &[(
+                    "Lid redrawn with 2 mm more clearance; print it in olive PETG",
+                    "v1",
+                )],
             ),
             status(
                 "heating",
-                now - 100 * HOUR,
                 0,
-                &[
-                    (Done, "Three quotes compared", "h1"),
-                    (
-                        Now,
-                        "Second quote is cheapest but lacks the buffer tank",
-                        "h1",
-                    ),
-                ],
+                &[("Second quote is cheapest but lacks the buffer tank", "h1")],
             ),
-            status(
-                "garden",
-                now - 5 * HOUR,
-                0,
-                &[
-                    (Done, "Planting calendar made", "g1"),
-                    (Next, "Sow the beans in May", "g1"),
-                ],
-            ),
+            status("garden", 0, &[("Done: planting calendar made", "g1")]),
         ],
         writing: vec!["garden".into()],
     });

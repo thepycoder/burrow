@@ -5,7 +5,7 @@
 
 use super::theme::{self as th, ty};
 use burrow_client::view::{self, TopicGroup, TopicKind, TreeNode};
-use burrow_protocol::{StatusKind, ThreadState, backends};
+use burrow_protocol::{ThreadState, backends};
 use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use super::{
@@ -102,9 +102,6 @@ pub fn page(s: &State, cx: &mut Cx<State>, c: El, dark: bool, narrow: bool) -> E
             .padding(4.0)
     };
     let mut body = col().w_full().gap(GAP).padding(PAD);
-    if !searching {
-        body = body.children(glance(s, &groups, now, n, dark));
-    }
     if !panels.is_empty() {
         if !searching {
             body = body.child(heading("HOT TOPICS"));
@@ -168,76 +165,23 @@ fn column_width(width: f32, n: usize) -> f32 {
     ((width + GAP) / n as f32 - GAP).floor()
 }
 
-/// The strip over the panels: the topics' lines of today, what is ongoing
-/// and what is next, side by side where there is room.
-fn glance(s: &State, groups: &[TopicGroup], now: i64, n: usize, dark: bool) -> Option<El> {
-    let t = th::theme(dark);
-    let parts = view::glance(&s.model, groups, now);
-    if parts.is_empty() {
-        return None;
-    }
-    let parts = parts.into_iter().map(|(title, lines)| {
-        let lines = lines.into_iter().enumerate().map(|(i, (topic, line))| {
-            let body = row()
-                .key(format!("glance-{title}-{i}"))
-                .w_full()
-                .gap(8.0)
-                .child(text(topic.to_string()).font(ty::SMALL).color(t.text3))
-                .child(
-                    text(line.text.clone())
-                        .font(ty::SMALL)
-                        .color(t.text)
-                        .truncate()
-                        .help_when_truncated(line.text.clone())
-                        .grow(1.0)
-                        .min_w(0.0),
-                );
-            press_row(body, &line.thread, &t)
-        });
-        col()
-            .grow(1.0)
-            .w(0.0)
-            .min_w(0.0)
-            .child(
-                text(title.to_uppercase())
-                    .font(ty::SECTION)
-                    .color(t.text3)
-                    .padding(5.0)
-                    .px(8.0),
-            )
-            .children(lines)
-    });
-    let strip = if n > 1 { row().gap(GAP) } else { col() };
-    Some(strip.key("glance").w_full().children(parts))
-}
-
-/// A topic's status: a few short lines, each opening the session it comes
-/// from.
-fn status(s: &State, id: &str, now: i64, dark: bool) -> Option<El> {
+/// A topic's status: a brief of a sentence or a few, each opening the
+/// session it is about.
+fn status(s: &State, id: &str, dark: bool) -> Option<El> {
     let t = th::theme(dark);
     let st = s.model.status(id).filter(|st| !st.lines.is_empty())?;
     let mut list = col().key(format!("status-{id}")).w_full();
-    for line in &st.lines {
-        let body = row()
-            .key(format!("status-{id}-{:?}", line.kind))
-            .w_full()
-            .gap(8.0)
-            .child(
-                text(view::status_label(st, line.kind, now))
-                    .font(ty::SMALL)
-                    .color(t.text3)
-                    .w(58.0),
-            )
-            .child(
-                text(line.text.clone())
-                    .font(ty::SMALL)
-                    .color(t.text)
-                    .wrap()
-                    .max_lines(2)
-                    .grow(1.0)
-                    .w(0.0)
-                    .min_w(0.0),
-            );
+    for (i, line) in st.lines.iter().enumerate() {
+        let body = row().key(format!("status-{id}-{i}")).w_full().child(
+            text(line.text.clone())
+                .font(ty::SMALL)
+                .color(t.text)
+                .wrap()
+                .max_lines(3)
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0),
+        );
         list = list.child(press_row(body, &line.thread, &t));
     }
     if st.left_out > 0 {
@@ -290,10 +234,8 @@ fn earlier_row(s: &State, g: &TopicGroup, now: i64, dark: bool) -> El {
         TopicKind::Topic(id) => s.model.status(id),
         _ => None,
     };
-    let stands = stands.and_then(|st| {
-        let of = |k| st.lines.iter().find(|l| l.kind == k);
-        of(StatusKind::Now).or(st.lines.first())
-    });
+    // The brief's first sentence says the most.
+    let stands = stands.and_then(|st| st.lines.first());
     line = line.child(
         text(stands.map(|l| l.text.clone()).unwrap_or_default())
             .font(ty::SMALL)
@@ -412,7 +354,7 @@ fn panel(
     let mut list = col().w_full().gap(2.0);
     if let TopicKind::Topic(id) = &g.kind
         && !searching
-        && let Some(lines) = status(s, id, now, dark)
+        && let Some(lines) = status(s, id, dark)
     {
         list = list
             .child(lines.pb(4.0))

@@ -1568,8 +1568,15 @@ impl State {
             return;
         };
         self.set_archived(&child, true);
+        self.go_up(tx);
+    }
+
+    /// Up: a branch's parent at the highlight, a session's overview.
+    pub fn go_up(&mut self, tx: &mut Tx) {
         if let Some(target) = self.nav.up(&self.model) {
             self.go(target, tx);
+        } else if self.focused().is_some() {
+            self.show_overview();
         }
     }
 

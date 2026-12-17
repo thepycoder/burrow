@@ -26,7 +26,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 - **Remote machines.** Open a window on any machine you can `ssh` to: Burrow installs and starts its daemon there by itself, and your agents run on that machine.
 - **Voice dictation** on desktop and phone, through any OpenAI-compatible speech-to-text API.
 - **The usual agent controls:** permission prompts and modes, model and effort per thread, edit a sent prompt in place, queued replies, images and pasted screenshots, archive.
-- **Tree-aware agents.** Each session gets `burrow_tree` and `burrow_read_thread` MCP tools, so an agent can read its sibling branches when you ask it to.
+- **Tree-aware agents.** Each session gets `burrow_tree`, `burrow_read_thread`, `burrow_topics` and `burrow_topic` MCP tools, so an agent can read its sibling branches, or the other sessions of its topic, when you ask it to.
 - **Fast and local.** A Rust daemon with SQLite and a native GPU-rendered UI. Nothing leaves your machine beyond what the agent CLI itself sends (and dictation audio, if you set it up).
 
 <table>

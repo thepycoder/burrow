@@ -924,20 +924,25 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             focus,
             &t,
         ));
+    }
+    // Up: a branch's parent, or from a session to the overview (in the
+    // same place, so the hand finds it).
+    if let Some(th) = th {
         let n = view::unread_descendants(&s.model, focus);
-        let label = if n > 0 {
+        let label = if n > 0 && th.parent_id.is_some() {
             format!("Up \u{00b7} {n}")
         } else {
             "Up".into()
         };
+        let help = if th.parent_id.is_some() {
+            "Back to the parent"
+        } else {
+            "Back to the overview"
+        };
         r = r.child(split_button(
-            theme::secondary(&label, Some(&icons::UP), "up", &t).on_press_tx(
-                |s: &mut State, tx: &mut Tx| {
-                    if let Some(target) = s.nav.up(&s.model) {
-                        s.go(target, tx);
-                    }
-                },
-            ),
+            theme::secondary(&label, Some(&icons::UP), "up", &t)
+                .help(help)
+                .on_press_tx(|s: &mut State, tx: &mut Tx| s.go_up(tx)),
             MenuKind::Up,
             focus,
             &t,
