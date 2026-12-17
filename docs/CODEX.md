@@ -71,7 +71,7 @@ The pill and settings only appear when the daemon has the Codex backend (`Snapsh
 - **No questions form.** Codex's `request_user_input` is refused (it is experimental, and Burrow has no form for it); the agent asks in its replies instead.
 - **Going back to "Codex's default" model** restarts the thread's process; Codex may keep the model the thread last used. Going back to the default effort keeps the last one until the process restarts.
 - **Edit in place needs a paginated thread.** Codex's `thread/revert` only works on current-format threads; on an old one Burrow reports Codex's error.
-- **Model list.** The pickers offer the models Codex CLI 0.172 listed for one account (`view::CODEX_MODELS`, mirrored in `web/model.js`); which ones work depends on the plan.
+- **Model list.** The pickers offer the models Codex CLI 0.177 listed for one account (`view::CODEX_MODELS`, mirrored in `web/model.js`); which ones work depends on the plan.
 - **First mirror scan.** The first scan after the daemon starts parses every rollout once (a few seconds for a few hundred sessions); later scans only read files that changed.
 
 ## Tests

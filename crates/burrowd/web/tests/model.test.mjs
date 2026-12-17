@@ -193,6 +193,7 @@ test("Codex is a third agent: pill order, defaults, labels and modes (view::offe
   assert.equal(m.modelSetting("codex"), "codex_default_model");
   assert.equal(m.modelLabel("gpt-6-luna"), "GPT-6 Luna");
   assert.equal(m.modelLabel("gpt-5.6-luna"), "GPT-5.6 Luna");
+  assert.equal(m.modelLabel("gpt-6.3-astra"), "GPT-6.3 Astra");
   assert.deepEqual(m.codexGroups()[0][1][0], ["gpt-6.2-sol", "6.2 Sol", "GPT-6.2 Sol"]);
   assert.equal(m.modelGroups("codex")[0][1].length, m.CODEX_MODELS.length);
   assert.deepEqual(m.modelGroups("claude"), []);

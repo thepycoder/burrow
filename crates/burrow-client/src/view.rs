@@ -312,10 +312,11 @@ pub const COPILOT_MODELS: &[(&str, &str)] = &[
 ];
 
 /// Models Codex offers, as (id, label): the ids its `turn/start` takes,
-/// in the order Codex CLI 0.172's `model/list` gave them (its default
-/// first). Which ones an account may use depends on its plan.
+/// as Codex CLI 0.177's `model/list` gave them (its default first, then
+/// newest first). Which ones an account may use depends on its plan.
 pub const CODEX_MODELS: &[(&str, &str)] = &[
     ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.3-astra", "GPT-6.3 Astra"),
     ("gpt-6.2-astra", "GPT-6.2 Astra"),
     ("gpt-6.1-terra", "GPT-6.1 Terra"),
     ("gpt-6.1-sol", "GPT-6.1 Sol"),
@@ -1722,6 +1723,7 @@ mod tests {
         assert_eq!(model_label(Some("gemini-4-carbon")), "Gemini 4 Carbon");
         assert_eq!(model_label(Some("gpt-6-luna")), "GPT-6 Luna");
         assert_eq!(model_label(Some("gpt-5.6-luna")), "GPT-5.6 Luna");
+        assert_eq!(model_label(Some("gpt-6.3-astra")), "GPT-6.3 Astra");
         let codex = model_groups("codex");
         assert_eq!(codex.len(), 1);
         assert_eq!(codex[0].1.len(), CODEX_MODELS.len());
