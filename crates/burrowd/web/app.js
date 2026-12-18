@@ -19,6 +19,7 @@ import {
   hasFeature,
   kids,
   label,
+  newSessionTitle,
   resumeCommand,
   setting,
   transcript,
@@ -146,6 +147,10 @@ function onEvent(m, settled, first) {
       if (drawn && conv.redraws(was, t)) invalidate("conv");
       break;
     }
+    case "topics":
+      // A rename, or a topic made or dropped; a new session's header names it.
+      invalidate("drawer", "top");
+      break;
     case "transcript":
       // Only threads with a pane keep their transcript.
       if (!conv.paneOf(m.thread)) S.transcripts.delete(m.thread);
@@ -340,14 +345,14 @@ A.up = () => {
   if (t?.parent_id) show(t.parent_id, { hl: t.id });
 };
 
-/** Writing the first message of a new session in `cwd`; `mode` as for
- * `show`. */
-A.newRoot = (cwd, mode = "push") => {
-  go({ t: S.focus, nr: cwd }, mode);
+/** Writing the first message of a new session in `cwd`, filed under
+ * `topic` when given; `mode` as for `show`. */
+A.newRoot = (cwd, mode = "push", topic = null) => {
+  go({ t: S.focus, nr: cwd, tp: topic }, mode);
   composer.switchDraft(`new:${cwd}`);
   S.newRoot = cwd;
   S.opening = null;
-  S.newOpts = { model: null, effort: null, ultracode: false, backend: null };
+  S.newOpts = { model: null, effort: null, ultracode: false, backend: null, topic };
   S.branch = null;
   setSelection(null);
   conv.clear(
@@ -355,7 +360,7 @@ A.newRoot = (cwd, mode = "push") => {
       "div.empty",
       null,
       h("img", { src: "icon.svg", alt: "", width: 56, height: 56 }),
-      h("h2", { text: `New session in ${folderName(cwd)}` }),
+      h("h2", { text: newSessionTitle(cwd, topic) }),
       h("p", { text: cwd }),
       h("p.note", { text: "The agent runs in this folder with your usual settings, instructions, skills and MCP servers." }),
     ),
@@ -369,7 +374,7 @@ addEventListener("popstate", (e) => {
   closeOverlays();
   if (st.ov) history.replaceState({ ...st, ov: undefined }, "");
   if (st.nr) {
-    if (S.newRoot !== st.nr) A.newRoot(st.nr, "none");
+    if (S.newRoot !== st.nr || S.newOpts.topic !== (st.tp ?? null)) A.newRoot(st.nr, "none", st.tp ?? null);
     return;
   }
   const leftNew = S.newRoot != null;
@@ -619,7 +624,7 @@ function renderTop() {
   if (S.opening) return crumbs.replaceChildren(h("span.title", { text: S.opening.title }));
   if (S.newRoot) {
     crumbs.replaceChildren(
-      h("span.title", { text: `New session in ${folderName(S.newRoot)}` }),
+      h("span.title", { text: newSessionTitle(S.newRoot, S.newOpts.topic) }),
       h("button.btn.ghost", { type: "button", onclick: () => history.back() }, "Cancel"),
     );
     return;

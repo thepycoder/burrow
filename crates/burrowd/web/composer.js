@@ -30,14 +30,15 @@ import {
   agentModelGroups,
   fullModelName,
   searchModels,
-  defaultBackend,
+  defaultBackendFor,
   offeredBackends,
   permissionLabel,
   splitCopilotMode,
+  newSessionTitle,
   withQuote,
 } from "./model.js";
 import { renderTasks } from "./tasks.js";
-import { base64, decode, folderName, h, icon, memo, oneLine, store, toast, utf8, words } from "./util.js";
+import { base64, decode, h, icon, memo, oneLine, store, toast, utf8, words } from "./util.js";
 
 const $ = (id) => document.getElementById(id);
 const input = $("input");
@@ -128,7 +129,7 @@ const optionsThread = () => S.threads.get(S.branch?.parent ?? S.focus);
 function options() {
   if (S.newRoot) {
     const o = S.newOpts;
-    const backend = o.backend ?? defaultBackend();
+    const backend = o.backend ?? defaultBackendFor(o.topic, S.newRoot);
     return {
       backend,
       model: o.model ?? setting(modelSetting(backend)),
@@ -471,6 +472,7 @@ export function submit() {
       effort: o.effort ?? undefined,
       permission_mode: o.permission_mode ?? undefined,
       ultracode: o.ultracode && backend === "claude",
+      topic: o.topic ?? undefined,
       backend,
     };
     kind = "root";
@@ -493,7 +495,7 @@ export function submit() {
   let opening = null;
   if (kind === "root") {
     const [cwd, opts] = [S.newRoot, { ...S.newOpts }];
-    opening = { title: `New session in ${folderName(cwd)}`, restore: () => (A.newRoot(cwd, "none"), (S.newOpts = opts)) };
+    opening = { title: newSessionTitle(cwd, opts.topic), restore: () => (A.newRoot(cwd, "none", opts.topic), (S.newOpts = opts)) };
   } else if (kind === "fork" && A.opensBranch()) {
     const parent = S.branch.parent;
     opening = { title: "New branch", quote: S.branch.checkpoint ? null : S.branch.quote, restore: () => A.open(parent, { mode: "none" }) };

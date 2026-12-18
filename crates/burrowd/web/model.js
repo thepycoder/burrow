@@ -2,7 +2,7 @@
 // burrow_client::Model), and the functions below derive what the views draw
 // (burrow_client::view). No DOM here.
 
-import { oneLine, words } from "./util.js";
+import { folderName, oneLine, words } from "./util.js";
 
 /** `text` as a Markdown blockquote: every line behind `> ` (quote_block). */
 export const quoteBlock = (text) =>
@@ -237,9 +237,12 @@ export const S = {
   attachments: [],
   openActivity: new Set(),
   expanded: new Set(),
-  openProjects: new Set(),
-  closedProjects: new Set(),
-  allProjects: new Set(),
+  /** Topic key → shown open (true) or folded (false), where the user chose;
+   * otherwise hot topics and the loose sessions are open. */
+  topicFolds: new Map(),
+  /** Topics listing all their trees. */
+  allTopics: new Set(),
+  quietOpen: false,
   /** Topics a search shows all matches of. */
   allMatches: new Set(),
   archivedOpen: false,
@@ -647,44 +650,83 @@ export function trees() {
   );
 }
 
-export const SCRATCH = "scratch-chats";
-/** The project a working directory is listed under: the Claude desktop
- * app's folder-less chats share one group. */
-export const projectKey = (cwd) => (cwd.includes("/scratch-workspaces/") ? SCRATCH : cwd);
+/** The Claude desktop app's folder-less chats, which share no folder. */
+const isScratch = (cwd) => cwd.includes("/scratch-workspaces/");
 
-/** Trees grouped by folder, most recent first; folders sharing a name show
- * their parent folder (view::projects). */
-export function projects() {
-  const out = [];
-  const byKey = new Map();
-  for (const tree of trees()) {
-    const key = projectKey(tree.t.cwd);
-    const unread = tree.unread + (doneUnread(tree.t) ? 1 : 0);
-    let p = byKey.get(key);
-    if (!p) {
-      const name = key === SCRATCH ? "Scratch chats" : key.replace(/\/+$/, "").split("/").pop() || key;
-      p = { cwd: key, name, trees: [], running: false, needs: false, unread: 0, todo: 0, latest: tree.latest };
-      byKey.set(key, p);
-      out.push(p);
-    }
-    p.trees.push(tree);
-    p.latest = Math.max(p.latest, tree.latest);
-    p.running ||= tree.running;
-    p.needs ||= tree.needs;
-    p.unread += unread;
-    p.todo += tree.todo;
+/** Done & unread threads in a tree, its root included. */
+const treeUnread = (n) => n.unread + (doneUnread(n.t) ? 1 : 0);
+
+/** Something in it runs, waits on the user, is unread or pinned: it shows
+ * however old it is (TreeNode::wants_attention). */
+export const wantsAttention = (n) => n.running || n.needs || n.todo > 0 || treeUnread(n) > 0;
+
+/** Trees a topic shows before "Show all" (view::TOPIC_TREES). */
+export const TOPIC_TREES = 3;
+const DAY = 24 * 60 * 60 * 1000;
+/** No activity for this long makes a topic quiet. */
+const QUIET_MS = 14 * DAY;
+/** Topics active this recently are hot, this many at most; after some days
+ * away the latest few still are. */
+const HOT_MS = 3 * DAY;
+const HOT_MAX = 6;
+const HOT_MIN = 3;
+
+function group(kind, key, name, latest) {
+  return { kind, key, name, trees: [], latest, running: false, needs: false, unread: 0, todo: 0, hot: false, quiet: false };
+}
+
+function push(g, n) {
+  g.trees.push(n);
+  g.latest = Math.max(g.latest, n.latest);
+  g.running ||= n.running;
+  g.needs ||= n.needs;
+  g.unread += treeUnread(n);
+  g.todo += n.todo;
+}
+
+/** A group's trees to list: the latest `first` and all that want attention,
+ * or every one (`all`) (TopicGroup::shown_first). */
+export const shownTrees = (g, all, first = TOPIC_TREES) => g.trees.filter((n, i) => all || i < first || wantsAttention(n));
+
+/** Every topic, most recently active first, the quiet ones after the rest;
+ * then the loose sessions and the imported ones, when there are any
+ * (view::topics). Each is {kind: "topic" | "loose" | "imported", key, name,
+ * trees, latest, running, needs, unread, todo, hot, quiet}. */
+export function topicGroups(now = Date.now()) {
+  const out = S.topics.map((t) => group("topic", t.id, t.name, 0));
+  const at = new Map(S.topics.map((t, i) => [t.id, out[i]]));
+  const loose = group("loose", "loose", "Loose", 0);
+  const imported = group("imported", "imported", "Imported", 0);
+  // By recency alone: what is pinned shows anyway.
+  for (const n of trees().sort((a, b) => b.latest - a.latest)) {
+    const g = at.get(n.t.topic);
+    // A colour: it ran a turn here since.
+    if (g) push(g, n);
+    else if (n.t.imported && !n.t.color && !n.ch.length && !wantsAttention(n)) push(imported, n);
+    else push(loose, n);
   }
-  // Trees with a pin come first, so order the projects by recency here.
-  out.sort((a, b) => b.latest - a.latest);
-  const count = new Map();
-  for (const p of out) count.set(p.name, (count.get(p.name) || 0) + 1);
-  for (const p of out) {
-    if (p.cwd !== SCRATCH && count.get(p.name) > 1) {
-      const parts = p.cwd.replace(/\/+$/, "").split("/");
-      p.name = `${p.name} · ${parts[parts.length - 2] || "/"}`;
-    }
-  }
-  return out;
+  // Being made isn't activity: filing makes topics for old sessions.
+  S.topics.forEach((t, i) => {
+    const g = out[i];
+    if (!g.trees.length) g.latest = t.created_at;
+    g.quiet = now - g.latest > QUIET_MS && !g.trees.some(wantsAttention);
+  });
+  out.sort((a, b) => a.quiet - b.quiet || b.latest - a.latest);
+  out.forEach((g, i) => (g.hot = !g.quiet && i < (now - g.latest < HOT_MS ? HOT_MAX : HOT_MIN)));
+  return [...out, ...[loose, imported].filter((g) => g.trees.length)];
+}
+
+/** The header of a session being started in `cwd`, filed under `topic`. */
+export const newSessionTitle = (cwd, topic) =>
+  `New session in ${S.topics.find((t) => t.id === topic)?.name ?? folderName(cwd)}`;
+
+/** The folder a new session in topic `id` starts in: that of its latest
+ * session, else the default folder. */
+export function topicFolder(id) {
+  let best = null;
+  for (const t of S.threads.values())
+    if (t.parent_id == null && t.topic === id && !t.archived && (!best || t.updated_at > best.updated_at)) best = t;
+  return best?.cwd || setting("default_folder") || null;
 }
 
 /** The trees whose title, topic, branch quotes, questions and last answer
@@ -740,14 +782,14 @@ export function unreadTotal() {
   return n;
 }
 
-/** Where a thread sits, for a row outside the trees: a root's folder, a
- * branch's tree. */
-const context = (t) =>
-  projectKey(t.cwd) === SCRATCH
-    ? "Scratch chats"
-    : t.parent_id == null
-      ? t.cwd.replace(/\/+$/, "").split("/").pop() || t.cwd
-      : S.threads.get(t.tree_id)?.title || "Untitled";
+/** Where a root sits: its topic, or its folder when it is loose. */
+export const rootContext = (t) =>
+  S.topics.find((x) => x.id === t.topic)?.name ??
+  (isScratch(t.cwd) ? "Scratch chats" : t.cwd.replace(/\/+$/, "").split("/").pop() || t.cwd);
+
+/** Where a thread sits, for a row outside the trees: a root's topic or
+ * folder, a branch's tree (view::context). */
+const context = (t) => (t.parent_id == null ? rootContext(t) : S.threads.get(t.tree_id)?.title || "Untitled");
 
 /** Threads archived themselves, most recently archived first, with where
  * they sit (view::archived_rows). */
@@ -820,6 +862,24 @@ export const defaultBackend = () => {
   const all = offeredBackends();
   return all.includes(want) ? want : all[0];
 };
+/** The agent a new session in `cwd` starts on: that of the last session
+ * started there (imported ones aside: their agent wasn't picked here), or,
+ * for one filed under a `topic` with sessions, that of its last one,
+ * whatever the folder; else the Settings default (view::default_backend_for). */
+export function defaultBackendFor(topic, cwd) {
+  const offered = offeredBackends();
+  const norm = (p) => p.trim().replace(/\/+$/, "");
+  const last = (keep) => {
+    let best = null;
+    for (const t of S.threads.values()) if (!t.imported && keep(t) && (!best || t.created_at > best.created_at)) best = t;
+    return best && offered.includes(best.backend) ? best.backend : null;
+  };
+  return (
+    (topic != null && last((t) => t.topic === topic)) ||
+    (cwd != null && last((t) => t.parent_id == null && norm(t.cwd) === norm(cwd))) ||
+    defaultBackend()
+  );
+}
 export const backendLabel = (b) =>
   ({ copilot: "GitHub Copilot", codex: "Codex", antigravity: "Google Antigravity", opencode: "OpenCode" })[b] ?? "Claude Code";
 /** "Claude", "Copilot", "Codex", "Antigravity", "OpenCode" (backends::short_label). */

@@ -213,6 +213,8 @@ small { font-size: 12px; color: var(--text3); }
 .prow, .trow { display: flex; align-items: center; }
 #dlist .prow > .row, #dlist .trow > .row { flex: 1; width: auto; min-width: 0; }
 .prow .ib { opacity: 0.85; }
+.prow .grow { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prow.aside .grow { color: var(--text2); }
 .trow { padding-left: calc(var(--d) * 14px); border-radius: 9px; }
 .trow.on { background: var(--raised); }
 .trow .sp { width: 30px; flex: none; }
