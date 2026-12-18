@@ -72,7 +72,7 @@ test("a tail drops the streamed blocks whose records it carries", () => {
 });
 
 test("archived threads leave the drawer, Active and the counts", async () => {
-  const { activeRows, archivedRows, projects, trees, unreadBelow, unreadTotal } = await import("../model.js");
+  const { activeRows, archivedRows, topicGroups, trees, unreadBelow, unreadTotal } = await import("../model.js");
   const th = (id, parent, extra = {}) => ({
     id,
     parent_id: parent,
@@ -97,14 +97,14 @@ test("archived threads leave the drawer, Active and the counts", async () => {
   assert.deepEqual(archivedRows().map((r) => [r.t.id, r.context]), [["a", "Root"]]);
 
   apply({ type: "thread_updated", thread: th("r", null, { archived: true }) });
-  assert.deepEqual(projects(), []);
+  assert.deepEqual(topicGroups(), []);
   assert.deepEqual(activeRows(), []);
   assert.deepEqual(archivedRows().map((r) => [r.t.id, r.context]), [["a", "Root"], ["r", "proj"]]);
   S.threads.clear();
 });
 
-test("pinned trees lead their project, and are listed above it (view::todo_rows)", async () => {
-  const { projects, todoRows, trees } = await import("../model.js");
+test("pinned trees come first, and are listed above the topics (view::todo_rows)", async () => {
+  const { todoRows, trees } = await import("../model.js");
   const th = (id, parent, extra = {}) => ({
     id,
     parent_id: parent,
@@ -128,10 +128,6 @@ test("pinned trees lead their project, and are listed above it (view::todo_rows)
   apply({ type: "thread_updated", thread: th("old", null, { todo: true }) });
   apply({ type: "thread_updated", thread: th("a", "r", { todo: true }) });
   assert.deepEqual(trees().map((n) => n.t.id), ["r", "old", "x"]);
-  const ps = projects();
-  assert.deepEqual(ps.map((p) => p.cwd), ["/w/other", "/w/proj"]);
-  assert.equal(ps[1].todo, 2);
-  assert.deepEqual(ps[1].trees.map((n) => n.t.id), ["r", "old"]);
   assert.deepEqual(todoRows().map((r) => [r.t.id, r.context]).sort(), [["a", "r"], ["old", "proj"]]);
 
   apply({ type: "thread_updated", thread: th("r", null, { archived: true }) });
@@ -451,4 +447,76 @@ test("a folded tool step shows a command's first line and paths from its folder"
 test("a tool step keeps the files it names", () => {
   const [a] = items([{ uuid: "u1", kind: "tool_use", name: "Edit", tool_use_id: "t1", markdown: "Edit: /w/a.md", files: ["/w/a.md"] }]);
   assert.deepEqual(a.steps[0].files, ["/w/a.md"]);
+});
+
+test("the drawer lists topics as the desktop's left bar does (view::topics)", async () => {
+  const { topicGroups, shownTrees, topicFolder, newSessionTitle } = await import("../model.js");
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = 100 * DAY;
+  const th = (id, topic, days, extra = {}) => ({
+    id, topic, tree_id: id, parent_id: null, backend: "claude", session_id: `s-${id}`, cwd: `/w/${id}`,
+    title: id, state: "idle", created_at: 1, updated_at: now - days * DAY, color: "c1", ...extra,
+  });
+  S.threads.clear();
+  const names = ["a", "b", "c", "d", "e", "f", "g", "old", "empty"];
+  const topics = names.map((id) => ({ id, name: id.toUpperCase(), created_at: id === "empty" ? now - DAY / 2 : 0 }));
+  const threads = [
+    ...["a", "b", "c", "d", "e", "f", "g"].map((t, i) => th(`${t}1`, t, i * 0.1 + 1)),
+    th("a2", "a", 2), th("a3", "a", 3), th("a4", "a", 4), th("a5", "a", 50, { todo: true }),
+    th("old1", "old", 30), th("loose1", undefined, 5),
+    th("imp", undefined, 1, { imported: true, color: undefined }),
+  ];
+  apply({ type: "snapshot", threads, settings: [["default_folder", "/home"]], topics });
+  const gs = topicGroups(now);
+  const view = gs.map((g) => [g.name, g.hot, g.quiet, g.trees.length]);
+  assert.deepEqual(view, [
+    ["EMPTY", true, false, 0],
+    ["A", true, false, 5],
+    ["B", true, false, 1],
+    ["C", true, false, 1],
+    ["D", true, false, 1],
+    ["E", true, false, 1],
+    ["F", false, false, 1],
+    ["G", false, false, 1],
+    ["OLD", false, true, 1],
+    ["Loose", false, false, 1],
+    ["Imported", false, false, 1],
+  ]);
+  const a = gs[1];
+  assert.equal(a.todo, 1);
+  // The latest three, and the pinned one however old.
+  assert.deepEqual(shownTrees(a, false).map((n) => n.t.id), ["a1", "a2", "a3", "a5"]);
+  assert.equal(shownTrees(a, true).length, 5);
+  // A new session in a topic starts where its latest one ran.
+  assert.equal(topicFolder("a"), "/w/a1");
+  assert.equal(topicFolder("empty"), "/home");
+  assert.equal(newSessionTitle("/w/x", "a"), "New session in A");
+  assert.equal(newSessionTitle("/w/x", null), "New session in x");
+  S.threads.clear();
+  S.topics = [];
+});
+
+test("a new session starts on the agent last used in its topic, else its folder (view::default_backend_for)", async () => {
+  const { defaultBackendFor } = await import("../model.js");
+  const th = (id, backend, created_at, extra = {}) => ({
+    id, tree_id: id, parent_id: null, backend, session_id: `s-${id}`, cwd: "/w", title: id, state: "idle",
+    created_at, updated_at: created_at, ...extra,
+  });
+  const threads = [
+    th("a", "claude", 1, { topic: "work" }),
+    th("b", "copilot", 2, { topic: "work", cwd: "/elsewhere" }),
+    th("c", "codex", 3, { cwd: "/w/" }),
+    th("d", "claude", 4, { topic: "home", cwd: "/x" }),
+    th("e", "copilot", 9, { imported: true }),
+  ];
+  apply({ type: "snapshot", threads, settings: [["default_backend", "claude"]], features: ["copilot", "codex"], topics: [] });
+  assert.equal(defaultBackendFor("work", "/w"), "copilot");
+  assert.equal(defaultBackendFor("home", "/w"), "claude");
+  assert.equal(defaultBackendFor("empty", "/w"), "codex");
+  assert.equal(defaultBackendFor(null, "/w"), "codex");
+  assert.equal(defaultBackendFor(null, "/new"), "claude");
+  // An agent the daemon no longer offers isn't picked.
+  apply({ type: "snapshot", threads, settings: [], features: [], topics: [] });
+  assert.equal(defaultBackendFor("work", "/w"), "claude");
+  S.threads.clear();
 });

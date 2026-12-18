@@ -1,5 +1,5 @@
-// The sessions drawer (SPEC §6.5): Active, a filter, projects with their
-// trees; and the New session and Settings sheets it opens. A permanent left
+// The sessions drawer (SPEC §6.5): Active, Pinned, Recent, a filter, the
+// topics with their latest trees, as in the desktop's left bar; and the New session and Settings sheets it opens. A permanent left
 // column on wide screens.
 
 import { forgetToken, send } from "./conn.js";
@@ -9,7 +9,6 @@ import {
   PERMISSION_MODES,
   COPILOT_AGENT_MODES,
   S,
-  SCRATCH,
   activeRows,
   archivedRows,
   todoRows,
@@ -18,10 +17,12 @@ import {
   backendLabel,
   hasFeature,
   hlKind,
+  rootContext,
   offeredBackends,
   label,
-  projectKey,
-  projects,
+  shownTrees,
+  topicFolder,
+  topicGroups,
   recentRows,
   searchGroups,
   setting,
@@ -29,8 +30,8 @@ import {
 import { ago, folderName, h, icon, memo } from "./util.js";
 
 const list = document.getElementById("dlist");
-/** Trees shown per open project before "Show all". */
-const PROJECT_TREES = 8;
+/** Trees "Show all" lists at most: the search finds the rest. */
+const ALL_TREES = 100;
 
 /** A state marker: identity colour once done, a pulse while running, a
  * ring while it needs input, red on error. */
@@ -90,12 +91,12 @@ export function render() {
         // SPEC §6.5: opens the parent at the highlight, not the branch.
         { type: "button", onclick: () => A.openFromActive(r.t.id) },
         marker(r.t),
-        // A branch says which tree it is in; a session, its folder.
-        h("span.two", null, h("span", { text: r.label || "Untitled" }), h("small", { text: r.t.parent_id ? r.tree : folderName(r.t.cwd) })),
+        // A branch says which tree it is in; a session, its topic or folder.
+        h("span.two", null, h("span", { text: r.label || "Untitled" }), h("small", { text: r.t.parent_id ? r.tree : rootContext(r.t) })),
       ),
     );
   }
-  // Above the projects, so a read thread can't get lost.
+  // Above the topics, so a read thread can't get lost.
   const pinned = q ? [] : todoRows();
   if (pinned.length) out.push(section(`Pinned (${pinned.length})`));
   for (const r of pinned) {
@@ -117,18 +118,35 @@ export function render() {
       if (g.trees.length > TOPIC_MATCHES) out.push(more(S.allMatches, g.key, g.trees.length));
     }
   } else {
-    out.push(section("Projects"));
-    const ps = projects();
-    if (!ps.length) out.push(h("p.note", { text: "No sessions yet." }));
-    const focusKey = S.threads.get(S.focus) && projectKey(S.threads.get(S.focus).cwd);
-    for (const p of ps) {
-      const open = S.openProjects.has(p.cwd) || (p.cwd === focusKey && !S.closedProjects.has(p.cwd));
-      out.push(project(p, open));
-      if (!open) continue;
-      const all = S.allProjects.has(p.cwd);
-      for (const n of all ? p.trees : p.trees.slice(0, PROJECT_TREES)) out.push(tree(n, 1));
-      if (p.trees.length > PROJECT_TREES) out.push(more(S.allProjects, p.cwd, p.trees.length));
+    const groups = topicGroups();
+    if (!groups.length) out.push(section("Topics"), h("p.note", { text: "No sessions yet." }));
+    // By recency: the topics the user is in, sessions without one, the
+    // other topics, the quiet ones; the imported sessions last.
+    const top = groups.filter((g) => !g.quiet && (g.hot || g.kind === "loose"));
+    const earlier = groups.filter((g) => !g.quiet && !g.hot && g.kind === "topic");
+    const quiet = groups.filter((g) => g.quiet);
+    if (top.length) out.push(section("Hot topics"));
+    out.push(top.map(topicBlock));
+    if (earlier.length) out.push(section("Earlier"), earlier.map(topicBlock));
+    if (quiet.length) {
+      out.push(
+        h(
+          "button.row.archhead",
+          {
+            type: "button",
+            "aria-expanded": String(S.quietOpen),
+            onclick: () => {
+              S.quietOpen = !S.quietOpen;
+              render();
+            },
+          },
+          icon(S.quietOpen ? "down" : "right"),
+          h("span.grow", { text: `Quiet (${quiet.length})` }),
+        ),
+      );
+      if (S.quietOpen) out.push(quiet.map(topicBlock));
     }
+    out.push(groups.filter((g) => g.kind === "imported").map(topicBlock));
     out.push(archived());
   }
   list.replaceChildren(...out.flat(Infinity));
@@ -174,36 +192,53 @@ function archived() {
   ];
 }
 
-function project(p, open) {
+/** Whether a topic's sessions show under it: unless the user folded or
+ * opened it, those of hot topics and the loose ones do. */
+const topicOpen = (g) => S.topicFolds.get(g.key) ?? (g.hot || g.kind === "loose");
+
+/** A topic's row and, when open, its latest trees and those that want
+ * attention, or every one after "Show all". */
+function topicBlock(g) {
+  const open = topicOpen(g);
+  const all = S.allTopics.has(g.key);
   const toggle = () => {
-    if (open) {
-      S.openProjects.delete(p.cwd);
-      S.closedProjects.add(p.cwd);
-    } else {
-      S.openProjects.add(p.cwd);
-      S.closedProjects.delete(p.cwd);
-    }
+    S.topicFolds.set(g.key, !open);
     render();
   };
-  const status = !open && (p.needs ? h("i.dot.needs") : p.running ? h("i.dot.running") : null);
-  return h(
-    "div.prow",
+  const status = !open && (g.needs ? h("i.dot.needs") : g.running ? h("i.dot.running") : null);
+  const head = h(
+    "div.prow" + (g.kind === "topic" ? "" : ".aside"),
     null,
     h(
       "button.row",
-      { type: "button", "aria-expanded": String(open), title: p.cwd === SCRATCH ? "" : p.cwd, onclick: toggle },
+      { type: "button", "aria-expanded": String(open), onclick: toggle },
       icon(open ? "down" : "right"),
-      icon("folder"),
-      h("span.grow", { text: p.name }),
+      h("span.grow", { text: g.name }),
       status,
-      !open && p.todo > 0 && pinBadge(true),
-      !open && badge(p.unread),
-      h("small", { text: String(p.trees.length) }),
+      !open && g.todo > 0 && pinBadge(true),
+      !open && badge(g.unread),
+      h("small", { text: String(g.trees.length) }),
     ),
-    // Scratch chats share no folder to start in.
-    p.cwd !== SCRATCH &&
-      h("button.ib.sm", { type: "button", "aria-label": `New session in ${p.name}`, onclick: () => A.newRoot(p.cwd) }, icon("plus")),
+    // A new session files under the topic, in the folder of its latest one.
+    g.kind === "topic" &&
+      h(
+        "button.ib.sm",
+        {
+          type: "button",
+          "aria-label": `New session in ${g.name}`,
+          onclick: () => {
+            const cwd = topicFolder(g.key);
+            if (cwd) A.newRoot(cwd, "push", g.key);
+            else A.sheet("New session", (body) => newSessionSheet(body, g.key));
+          },
+        },
+        icon("plus"),
+      ),
   );
+  if (!open) return head;
+  const rows = shownTrees(g, all).slice(0, ALL_TREES).map((n) => tree(n, 1));
+  const folds = shownTrees(g, false).length < g.trees.length;
+  return [head, ...rows, folds ? more(S.allTopics, g.key, g.trees.length) : []];
 }
 
 /** A tree entry and, when disclosed, its branches. A collapsed entry sums
@@ -251,11 +286,12 @@ function tree(n, depth, sub) {
 
 // -- sheets
 
-/** New session: a typed folder, or one of Claude Code's recent ones. */
-export function newSessionSheet(body) {
+/** New session: a typed folder, or one of Claude Code's recent ones; filed
+ * under `topic` when given. */
+export function newSessionSheet(body, topic = null) {
   send({ type: "list_importable" });
   const path = h("input.field", { type: "text", placeholder: "/path/to/project", "aria-label": "Working directory", autocapitalize: "off", spellcheck: "false" });
-  const go = () => path.value.trim() && A.newRoot(path.value.trim());
+  const go = () => path.value.trim() && A.newRoot(path.value.trim(), "push", topic);
   path.addEventListener("keydown", (e) => e.key === "Enter" && go());
   const recent = h("div.dirs");
   body.append(
@@ -271,7 +307,7 @@ export function newSessionSheet(body) {
       ...dirs.map((p) =>
         h(
           "button.row.dir",
-          { type: "button", onclick: () => A.newRoot(p.cwd) },
+          { type: "button", onclick: () => A.newRoot(p.cwd, "push", topic) },
           icon("folder"),
           h("span.two", null, h("span.b", { text: folderName(p.cwd) }), h("small", { text: p.cwd })),
           h("small", { text: ago(p.updated_at) }),
