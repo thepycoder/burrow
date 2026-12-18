@@ -1018,16 +1018,16 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             .on_press_tx(move |_s: &mut State, tx: &mut Tx| tx.copy(cmd.clone())),
         );
     }
-    // Mark it to do (pinned above the projects in the left bar), or clear it.
+    // Pin it above the topics in the left bar, or unpin it.
     if let Some(th) = th.filter(|t| !t.archived) {
         let id = focus.to_string();
         let todo = th.todo;
         r = r.child(
             if todo {
-                theme::secondary("To do", Some(&icons::PIN), "todo", &t)
-                    .help("Marked to do. Click when done to clear the mark.")
+                theme::secondary("Pinned", Some(&icons::PIN), "todo", &t)
+                    .help("Pinned in the left bar. Click to unpin.")
             } else {
-                theme::icon_button(&icons::PIN, "Mark to do", "todo", &t)
+                theme::icon_button(&icons::PIN, "Pin in the left bar", "todo", &t)
             }
             .on_press(move |s: &mut State| s.set_todo(&id, !todo)),
         );

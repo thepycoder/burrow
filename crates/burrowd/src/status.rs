@@ -165,7 +165,6 @@ impl Question {
                 state = state.or(match t.state {
                     ThreadState::Running => Some("an agent is working on it now"),
                     ThreadState::NeedsInput => Some("waits for the person's answer"),
-                    _ if t.todo => Some("marked to do by the person"),
                     _ => None,
                 });
                 body.push_str(&said);

@@ -128,7 +128,7 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
         overview = overview.fill(t.raised);
     }
 
-    let filter = row()
+    let mut filter = row()
         .w_full()
         .gap(7.0)
         .padding(7.0)
@@ -147,6 +147,24 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                 .on_edit(|s: &mut State| &mut s.tree_filter)
                 .on_escape(|s: &mut State, _tx: &mut Tx| s.tree_filter.clear()),
         );
+    if !s.tree_filter.text.is_empty() {
+        filter = filter.child(
+            el().key("tree-filter-clear")
+                .size(18.0, 18.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(t.card_border)
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label("Clear the search")
+                .help("Clear the search")
+                .child(icon(&icons::CLOSE, 13.0).color(t.text_secondary))
+                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                    s.tree_filter.clear();
+                    tx.focus("tree-filter", false);
+                }),
+        );
+    }
 
     let active = view::active_rows(&s.model);
     if !active.is_empty() {
@@ -197,85 +215,39 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
     }
 
     let query = s.tree_filter.text.trim().to_string();
-    // To do: pinned above the projects, so a read thread can't get lost.
-    let todos = if query.is_empty() {
-        view::todo_rows(&s.model)
-    } else {
-        Vec::new()
-    };
-    if !todos.is_empty() {
-        list = list
-            .child(el().h(8.0))
-            .child(section(&format!("TO DO ({})", todos.len()), dark));
-    }
-    for r in todos {
-        let id = r.thread_id.clone();
-        let clear_id = r.thread_id.clone();
-        let focused = s.focused() == Some(r.thread_id.as_str());
-        let mark = s
-            .model
-            .thread(&r.thread_id)
-            .map(|th| {
-                if th.color.is_some() || th.state != ThreadState::Idle {
-                    super::marker(th, dark, 8.0)
-                } else {
-                    dot(t.separator, 8.0)
-                }
-            })
-            .unwrap_or_else(|| dot(t.separator, 8.0));
-        let mut item = row()
-            .key(format!("todo-{}", r.thread_id))
-            .w_full()
-            .gap(9.0)
-            .padding(6.0)
-            .px(8.0)
-            .radius(8.0)
-            .center_y()
-            .hover_group()
-            .cursor(Cursor::Pointer)
-            .child(mark)
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        text(r.label.clone())
-                            .font(ty::UI)
-                            .color(if focused { t.text } else { t.text_secondary })
-                            .truncate(),
-                    )
-                    .child(
-                        text(r.context.clone())
-                            .font(ty::SMALL)
-                            .color(t.text3)
-                            .truncate(),
-                    ),
-            )
-            .child(
-                row_action(
-                    &icons::PIN,
-                    "Clear to do",
-                    format!("untodo-{}", r.thread_id),
-                    touch,
-                    &t,
-                )
-                .on_press(move |s: &mut State| s.set_todo(&clear_id, false)),
-            )
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open(&id, tx));
-        item = menu::on_thread(item, &r.thread_id);
-        item = if focused {
-            item.fill(t.raised)
-        } else {
-            item.hover_fill(t.hover)
-        };
-        list = list.child(item);
+    // Above the topics, so a read thread can't get lost. A search shows its
+    // matches instead.
+    if query.is_empty() {
+        let pinned = view::todo_rows(&s.model);
+        if !pinned.is_empty() {
+            list = list
+                .child(el().h(8.0))
+                .child(section(&format!("PINNED ({})", pinned.len()), dark));
+        }
+        for r in &pinned {
+            let id = r.thread_id.clone();
+            let unpin = row_action(&icons::PIN, "Unpin", format!("unpin-{id}"), touch, &t)
+                .on_press(move |s: &mut State| s.set_todo(&id, false));
+            list = list.child(thread_row(s, "pinned", r, dark).child(unpin));
+        }
+        // To swap between what the user is working on: also what is listed
+        // above already.
+        let recent = view::recent_rows(&s.model);
+        if !recent.is_empty() {
+            list = list.child(el().h(8.0)).child(section("RECENT", dark));
+        }
+        for r in &recent {
+            list = list.child(thread_row(s, "recent", r, dark));
+        }
     }
 
     if !query.is_empty() {
-        let found = view::search_trees(&s.model, &query);
+        let now = super::overlays::now_ms();
+        let found = view::search_groups(&s.model, &query, now);
+        let count: usize = found.iter().map(|g| g.trees.len()).sum();
         list = list
             .child(el().h(8.0))
-            .child(section(&format!("MATCHES ({})", found.len()), dark));
+            .child(section(&format!("MATCHES ({count})"), dark));
         if found.is_empty() {
             list = list.child(
                 text("No session matches.")
@@ -284,23 +256,33 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                     .padding(4.0),
             );
         }
-        let shown = &found[..found.len().min(60)];
-        let running = shown.iter().any(|n| n.any_running);
+        let running = found.iter().any(|g| g.any_running);
         list = list.child(trees_memo(
             s,
             "matches".into(),
             running,
-            (&query, touch),
+            // The topics' names and which list all, and the ages by the
+            // minute.
+            (
+                &query,
+                touch,
+                now / 60_000,
+                found
+                    .iter()
+                    .map(|g| (&g.name, s.all_topics.contains(g.kind.key())))
+                    .collect::<Vec<_>>(),
+            ),
             dark,
             || {
                 let mut matches = col().w_full().gap(4.0);
-                for tree in shown {
-                    matches = matches.child(tree_row(s, tree, 0, touch, dark)).child(
-                        text(view::folder_name(&tree.thread.cwd))
-                            .font(ty::SMALL)
-                            .color(t.text_secondary)
-                            .px(26.0),
-                    );
+                for g in &found {
+                    let all = s.all_topics.contains(g.kind.key());
+                    matches = matches.child(match_heading(g, dark));
+                    for tree in g.shown_first(all, TOPIC_MATCHES).take(ALL_TREES) {
+                        matches = matches.child(tree_row(s, tree, 0, Some(now), touch, dark));
+                    }
+                    let more = more_link(s, g, TOPIC_MATCHES, dark);
+                    matches = matches.children(more.map(|l| l.px(26.0)));
                 }
                 matches
             },
@@ -431,6 +413,83 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
         .child(footer)
 }
 
+/// Matches a search lists of each topic before "Show all", so one topic
+/// can't push the others out of reach.
+const TOPIC_MATCHES: usize = 8;
+
+/// The topic over its matches.
+fn match_heading(g: &view::TopicGroup, dark: bool) -> El {
+    let t = th::theme(dark);
+    row()
+        .key(format!("match-topic-{}", g.kind.key()))
+        .w_full()
+        .gap(7.0)
+        .px(8.0)
+        .pt(8.0)
+        .pb(2.0)
+        .center_y()
+        .child(
+            text(g.name.clone())
+                .font(ty::SMALL)
+                .color(t.text_secondary)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            text(g.trees.len().to_string())
+                .font(ty::SMALL)
+                .color(t.text3),
+        )
+}
+
+/// A thread outside the trees, with where it sits under its name. `list`
+/// names the section, as one thread can be in several.
+fn thread_row(s: &State, list: &str, r: &view::ThreadRow, dark: bool) -> El {
+    let t = th::theme(dark);
+    let id = r.thread_id.clone();
+    let focused = s.focused() == Some(r.thread_id.as_str());
+    let mark = match s.model.thread(&r.thread_id) {
+        Some(th) if th.color.is_some() || th.state != ThreadState::Idle => marker(th, dark, 8.0),
+        _ => dot(t.separator, 8.0),
+    };
+    let item = row()
+        .key(format!("{list}-{}", r.thread_id))
+        .w_full()
+        .gap(9.0)
+        .padding(6.0)
+        .px(8.0)
+        .radius(8.0)
+        .center_y()
+        .hover_group()
+        .cursor(Cursor::Pointer)
+        .child(mark)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(r.label.clone())
+                        .font(ty::UI)
+                        .color(if focused { t.text } else { t.text_secondary })
+                        .truncate(),
+                )
+                .child(
+                    text(r.context.clone())
+                        .font(ty::SMALL)
+                        .color(t.text3)
+                        .truncate(),
+                ),
+        )
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open(&id, tx));
+    let item = menu::on_thread(item, &r.thread_id);
+    if focused {
+        item.fill(t.raised)
+    } else {
+        item.hover_fill(t.hover)
+    }
+}
+
 /// Trees "Show all" shows at most: the search finds the rest.
 pub(super) const ALL_TREES: usize = 100;
 
@@ -488,7 +547,7 @@ fn topic_block(
         return block;
     }
     for tree in g.shown(all).take(ALL_TREES) {
-        block = block.child(tree_row(s, tree, 1, touch, dark));
+        block = block.child(tree_row(s, tree, 1, None, touch, dark));
     }
     block.children(more_link(s, g, view::TOPIC_TREES, dark).map(|l| l.px(30.0)))
 }
@@ -539,7 +598,7 @@ fn topic_row(g: &view::TopicGroup, open: bool, touch: bool, dark: bool) -> El {
         r = r.child(dot(state_color(ThreadState::Running, dark), 8.0).looping(MARKER.spec()));
     }
     if g.todo > 0 && !open {
-        r = r.child(todo_badge(true, &t).help(format!("{} marked to do", g.todo)));
+        r = r.child(pin_badge(true, &t).help(format!("{} pinned", g.todo)));
     }
     if g.unread > 0 && !open {
         r = r.child(unread_badge(g.unread, &t));
@@ -681,19 +740,10 @@ fn archived_block(s: &State, touch: bool, dark: bool) -> El {
     block
 }
 
-/// The "TODO" pill on a marked thread's row.
-/// `filled`: the thread itself; outlined: a branch below it.
-pub(super) fn todo_badge(filled: bool, t: &th::Theme) -> El {
-    let b = text("TODO")
-        .font(ty::SMALL)
-        .padding(1.0)
-        .px(5.0)
-        .radius(6.0);
-    if filled {
-        b.color(t.on_accent).fill(t.accent)
-    } else {
-        b.color(t.accent).border(1.0, t.accent)
-    }
+/// The pin on a pinned thread's row. `own`: the thread itself is pinned;
+/// greyer: a branch below it.
+pub(super) fn pin_badge(own: bool, t: &th::Theme) -> El {
+    icon(&icons::PIN, 14.0).color(if own { t.accent } else { t.text3 })
 }
 
 /// A small button at the end of a row, shown while the row is hovered (or
@@ -718,7 +768,15 @@ fn row_action(
         .child(icon(glyph, 14.0).color(t.text_secondary))
 }
 
-fn tree_row(s: &State, node: &view::TreeNode, depth: usize, touch: bool, dark: bool) -> El {
+/// `now`: say how long ago something last happened in it (a search).
+fn tree_row(
+    s: &State,
+    node: &view::TreeNode,
+    depth: usize,
+    now: Option<i64>,
+    touch: bool,
+    dark: bool,
+) -> El {
     let t = th::theme(dark);
     let th = &node.thread;
     let open = s.expanded.contains(&th.id);
@@ -786,10 +844,9 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, touch: bool, dark: b
                 .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open(&id, tx)),
         );
     if th.todo {
-        r = r.child(todo_badge(true, &t).help("Marked to do"));
+        r = r.child(pin_badge(true, &t).help("Pinned"));
     } else if node.any_todo && !open {
-        // Collapsed: a branch below is marked; a ring says it's not this one.
-        r = r.child(todo_badge(false, &t).help("A branch below is marked to do"));
+        r = r.child(pin_badge(false, &t).help("A branch below is pinned"));
     }
     // Done & unread itself: its colour's dot, so an open tree shows which
     // branch is new, not only that something below is (SPEC §6.7).
@@ -806,8 +863,16 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, touch: bool, dark: b
                 .fill(t.text_secondary),
         );
     }
-    // Archive only on hover: the badge above stays readable at rest.
-    if !touch {
+    if let Some(now) = now {
+        r = r.child(
+            text(super::overview::age(now - node.latest))
+                .font(ty::SMALL)
+                .color(t.text3),
+        );
+    }
+    // Archive only on hover: the badge above stays readable at rest. Not in
+    // a search, where the age takes its place (the menu has it too).
+    if !touch && now.is_none() {
         r = r.child(
             row_action(
                 &icons::ARCHIVE,
@@ -832,7 +897,7 @@ fn tree_row(s: &State, node: &view::TreeNode, depth: usize, touch: bool, dark: b
     let mut c = col().w_full().child(r);
     if open {
         for ch in &node.children {
-            c = c.child(tree_row(s, ch, depth + 1, touch, dark));
+            c = c.child(tree_row(s, ch, depth + 1, now, touch, dark));
         }
     }
     c

@@ -199,6 +199,7 @@ export const S = {
   /** backend → [{id, name, provider}]: the models agents list at run time
    * (Snapshot `agent_models`, `agent_models` events). */
   agentModels: {},
+  topics: [],
   /** thread → {messages, loaded, sent}; only for threads with a pane (the
    * conversation keeps a few). `sent` is a prompt sent from here whose
    * record hasn't arrived yet (one the daemon queued shows in the queue). */
@@ -239,6 +240,8 @@ export const S = {
   openProjects: new Set(),
   closedProjects: new Set(),
   allProjects: new Set(),
+  /** Topics a search shows all matches of. */
+  allMatches: new Set(),
   archivedOpen: false,
   filter: "",
 };
@@ -283,6 +286,7 @@ export function apply(ev) {
     case "snapshot":
       S.features = ev.features || [];
       S.agentModels = Object.fromEntries((ev.agent_models || []).map((l) => [l.backend, l.models]));
+      S.topics = ev.topics || [];
       S.threads = new Map(ev.threads.map((t) => [t.id, t]));
       S.settings = new Map(ev.settings);
       S.ver++;
@@ -295,6 +299,9 @@ export function apply(ev) {
       break;
     case "agent_models":
       S.agentModels[ev.backend] = ev.models || [];
+      break;
+    case "topics":
+      S.topics = ev.topics;
       break;
     case "thread_updated": {
       const prev = S.threads.get(ev.thread.id);
@@ -622,12 +629,12 @@ function node(t) {
     running: t.state === "running" || ch.some((c) => c.running),
     needs: t.state === "needs_input" || ch.some((c) => c.needs),
     unread: ch.reduce((n, c) => n + c.unread + (doneUnread(c.t) ? 1 : 0), 0),
-    // Marked to do in this subtree, itself included.
+    // Pinned in this subtree, itself included.
     todo: (t.todo ? 1 : 0) + ch.reduce((n, c) => n + c.todo, 0),
   };
 }
 
-/** One entry per tree: those with something marked to do first, then most
+/** One entry per tree: those with something pinned first, then most
  * recently active first (view::trees). */
 export function trees() {
   const roots = [...S.threads.values()].filter((t) => t.parent_id == null && !t.archived).map(node);
@@ -667,7 +674,7 @@ export function projects() {
     p.unread += unread;
     p.todo += tree.todo;
   }
-  // Trees with a to-do come first, so order the projects by recency here.
+  // Trees with a pin come first, so order the projects by recency here.
   out.sort((a, b) => b.latest - a.latest);
   const count = new Map();
   for (const p of out) count.set(p.name, (count.get(p.name) || 0) + 1);
@@ -680,18 +687,25 @@ export function projects() {
   return out;
 }
 
-/** Trees whose title, branch quotes and questions, or folder hold every
- * word of `query` (view::search_trees). */
-export function searchTrees(query) {
+/** The trees whose title, topic, branch quotes, questions and last answer
+ * lines, or folder hold every word of `query`, under their topics: in each
+ * the most recently active first, and the topics by their latest match
+ * (view::search_groups). */
+export function searchGroups(query) {
   const ws = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const hay = (n) =>
-    [n.t.title, n.t.question, n.t.anchor?.quote].filter(Boolean).join("\n").toLowerCase() +
-    "\n" +
-    n.ch.map(hay).join("\n");
-  return trees().filter((n) => {
-    const s = `${n.t.cwd.toLowerCase()}\n${hay(n)}`;
-    return ws.every((w) => s.includes(w));
-  });
+  const names = new Map(S.topics.map((t) => [t.id, t.name]));
+  const hay = (n) => [n.t.title, n.t.question, n.t.anchor?.quote, n.t.last_answer_line, ...n.ch.map(hay)].filter(Boolean).join("\n");
+  const groups = new Map();
+  for (const n of trees().sort((a, b) => b.latest - a.latest)) {
+    const name = names.get(n.t.topic);
+    const s = `${n.t.cwd}\n${name ?? ""}\n${hay(n)}`.toLowerCase();
+    if (!ws.every((w) => s.includes(w))) continue;
+    const key = name == null ? "" : n.t.topic;
+    // The first one in is its latest, so the groups are in order too.
+    if (!groups.has(key)) groups.set(key, { key, name: name ?? "Loose", trees: [] });
+    groups.get(key).trees.push(n);
+  }
+  return [...groups.values()];
 }
 
 /** Running, needs input, or done & unread, across all trees, newest first. */
@@ -744,11 +758,21 @@ export function archivedRows() {
     .map((t) => ({ t, context: context(t) }));
 }
 
-/** Threads marked to do, archived ones aside, oldest first (view::todo_rows). */
+/** Pinned threads, archived ones aside, oldest first (view::todo_rows). */
 export function todoRows() {
   return [...S.threads.values()]
     .filter((t) => t.todo && !isArchived(t))
     .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1))
+    .map((t) => ({ t, context: context(t) }));
+}
+
+/** The five threads the user last opened or wrote in, branches on their
+ * own, latest first (view::recent_rows). */
+export function recentRows() {
+  return [...S.threads.values()]
+    .filter((t) => t.visited_at && !isArchived(t))
+    .sort((a, b) => b.visited_at - a.visited_at || (b.id < a.id ? -1 : 1))
+    .slice(0, 5)
     .map((t) => ({ t, context: context(t) }));
 }
 

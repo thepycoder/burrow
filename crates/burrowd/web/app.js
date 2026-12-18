@@ -212,12 +212,12 @@ function reopen() {
     return;
   }
   const t = history.state?.t;
-  if (t && S.threads.has(t)) return show(t, { mode: "none", hl: history.state.hl });
+  if (t && S.threads.has(t)) return show(t, { mode: "none", hl: history.state.hl, visit: false });
   if (S.newRoot || S.opening) return;
   const first = [...S.threads.values()]
     .filter((x) => x.parent_id == null)
     .sort((a, b) => b.updated_at - a.updated_at)[0];
-  if (first) show(first.id, { mode: "replace" });
+  if (first) show(first.id, { mode: "replace", visit: false });
   else invalidate(...ALL);
 }
 
@@ -264,9 +264,11 @@ function go(state, mode) {
 }
 
 /** Shows a thread: `hl` scrolls to that child's highlight with a flash;
- * `mode` is how history records it (push, replace or none). */
-function show(id, { hl = null, mode = "push" } = {}) {
+ * `mode` is how history records it (push, replace or none); `visit` is
+ * false when the page opens it, not the user. */
+function show(id, { hl = null, mode = "push", visit = true } = {}) {
   if (!S.threads.has(id)) return;
+  if (visit && hasFeature("visits")) send({ type: "visit", thread: id });
   go(hl ? { t: id, hl } : { t: id }, mode);
   composer.switchDraft(id);
   if (S.branch && S.branch.parent !== id) S.branch = null;
@@ -684,7 +686,7 @@ function threadMenu(body) {
     !t.archived &&
       item(
         "pin",
-        t.todo ? "Clear to do" : "Mark to do",
+        t.todo ? "Unpin" : "Pin",
         close(() => send({ type: "set_todo", thread: t.id, todo: !t.todo })),
       ),
     t.archived
@@ -776,10 +778,17 @@ $("sheet").addEventListener("click", (e) => e.target === $("sheet") && dismiss()
 $("drawer-close").onclick = dismiss;
 $("new").onclick = () => A.sheet("New session", drawer.newSessionSheet);
 $("settings").onclick = () => A.sheet("Settings", drawer.settingsSheet);
-$("filter").addEventListener("input", (e) => {
-  S.filter = e.target.value;
+function filter() {
+  S.filter = $("filter").value;
+  $("filter-clear").hidden = !S.filter;
   drawer.render();
-});
+}
+$("filter").addEventListener("input", filter);
+$("filter-clear").onclick = () => {
+  $("filter").value = "";
+  filter();
+  $("filter").focus();
+};
 addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (!$("sheet").hidden || $("drawer").classList.contains("open")) dismiss();

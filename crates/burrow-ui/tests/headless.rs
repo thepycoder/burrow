@@ -3518,19 +3518,19 @@ fn archiving_hides_a_tree_until_restored() {
 }
 
 #[test]
-fn a_thread_marked_to_do_is_pinned_above_the_topics() {
+fn a_pinned_thread_is_listed_above_the_topics() {
     let mut rt = runtime();
-    assert!(rt.find("todo-root").is_none(), "nothing marked yet");
+    assert!(rt.find("pinned-root").is_none(), "nothing marked yet");
     click(&mut rt, "todo");
     let mark = |thread: &str, todo: bool| ClientMsg::SetTodo {
         thread: thread.into(),
         todo,
     };
     assert_eq!(sent(&rt).last(), Some(&mark("root", true)));
-    // The daemon echoes it: listed under To do, above its tree.
+    // The daemon echoes it: listed under Pinned, above its tree.
     rt.update(|s, _| edit_thread(s, "root", |t| t.todo = true));
     rt.frame(1.0 / 60.0);
-    let (_, todo_y) = rt.find("todo-root").expect("listed under To do");
+    let (_, todo_y) = rt.find("pinned-root").expect("listed under Pinned");
     let (_, tree_y) = rt.find("tree-root").expect("still in its group");
     assert!(todo_y < tree_y);
     // Clearing it: from the header, or from the right-click menu.
@@ -3541,12 +3541,57 @@ fn a_thread_marked_to_do_is_pinned_above_the_topics() {
     assert_eq!(sent(&rt).last(), Some(&mark("root", false)));
     rt.update(|s, _| edit_thread(s, "root", |t| t.todo = false));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("todo-root").is_none());
+    assert!(rt.find("pinned-root").is_none());
 
     // A branch from the menu, too.
     right_click(&mut rt, "card-c-read");
     click(&mut rt, "menu-todo");
     assert_eq!(sent(&rt).last(), Some(&mark("c-read", true)));
+}
+
+#[test]
+fn recent_lists_the_threads_opened_last() {
+    let mut rt = runtime();
+    assert!(rt.find("recent-root").is_none(), "nothing opened yet");
+    rt.update(|s, tx| {
+        s.model
+            .features
+            .push(burrow_protocol::features::VISITS.into());
+        s.open_child("c-read", tx);
+    });
+    let visit = ClientMsg::Visit {
+        thread: "c-read".into(),
+    };
+    assert!(sent(&rt).contains(&visit));
+    // The daemon's echo: the branch has its own row, also when it is pinned.
+    rt.update(|s, _| {
+        edit_thread(s, "root", |t| t.visited_at = 1);
+        edit_thread(s, "c-read", |t| {
+            t.visited_at = 2;
+            t.todo = true;
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let y = |key: &str| rt.find(key).unwrap_or_else(|| panic!("no {key}")).1;
+    assert!(y("pinned-c-read") < y("recent-c-read"));
+    assert!(y("recent-c-read") < y("recent-root"));
+    assert!(y("recent-root") < y("tree-root"));
+    click(&mut rt, "recent-root");
+    assert_eq!(rt.state.focused(), Some("root"));
+}
+
+#[test]
+fn a_search_shows_ages_under_topics_and_clears() {
+    let mut rt = topic_runtime((1600.0, 1000.0));
+    assert!(rt.find("tree-filter-clear").is_none());
+    rt.update(|s, _| s.tree_filter = rune::TextEdit::new("torn write"));
+    rt.frame(1.0 / 60.0);
+    let y = |rt: &Runtime<State>, key: &str| rt.find(key).map(|r| r.1);
+    assert!(y(&rt, "match-topic-storage").unwrap() < y(&rt, "tree-root").unwrap());
+    click(&mut rt, "tree-filter-clear");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tree_filter.text.is_empty());
+    assert!(y(&rt, "tree-filter-clear").is_none() && y(&rt, "match-topic-storage").is_none());
 }
 
 fn queue(rt: &mut Runtime<State>, entries: &[(&str, &str)]) {

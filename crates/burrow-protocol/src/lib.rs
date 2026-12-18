@@ -223,11 +223,16 @@ pub struct Thread {
     /// An archived root hides its whole tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
-    /// Marked to do by the user (see [`ClientMsg::SetTodo`]): badged, listed
-    /// in the left bar's To do section and sorted first in its project, until
-    /// the user clears it.
+    /// Pinned by the user (see [`ClientMsg::SetTodo`]): badged, listed in the
+    /// left bar's Pinned section and sorted first in its project, until the
+    /// user unpins it. (Called "to do" at first, and still on the wire.)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub todo: bool,
+    /// When the user last opened it or sent something in it, in Unix
+    /// milliseconds; 0: never. Unlike `updated_at` it ignores what the agent
+    /// does. The left bar's Recent section goes by it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub visited_at: i64,
     /// The topic a root (and so its tree) is filed under; `None`: loose.
     /// Never set on a branch: see [`Topic`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +254,10 @@ pub struct Thread {
     /// once its transcript has been read (opened, or changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 pub type TopicId = String;
@@ -667,6 +676,8 @@ pub mod features {
     pub const TOPICS: &str = "topics";
     /// The daemon writes the topics' statuses (`ClientMsg::WatchStatuses`).
     pub const TOPIC_STATUS: &str = "topic_status";
+    /// The daemon keeps when threads were last opened (`ClientMsg::Visit`).
+    pub const VISITS: &str = "visits";
 }
 
 pub mod backends {
@@ -1299,7 +1310,13 @@ pub enum ClientMsg {
         thread: ThreadId,
         archived: bool,
     },
-    /// Mark a thread to do, or clear the mark. Only the user changes it.
+    /// The user opened this thread (see [`Thread::visited_at`]). Sent when it
+    /// comes on screen by their doing, not when a reconnect loads it again,
+    /// and only when the Snapshot lists [`features::VISITS`].
+    Visit {
+        thread: ThreadId,
+    },
+    /// Pin a thread, or unpin it. Only the user changes it.
     SetTodo {
         thread: ThreadId,
         todo: bool,
@@ -1793,6 +1810,7 @@ mod tests {
             ultracode: false,
             archived: false,
             todo: false,
+            visited_at: 0,
             topic: None,
             topic_set: false,
             queued: Vec::new(),

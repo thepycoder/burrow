@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS thread (
   todo          INTEGER NOT NULL DEFAULT 0,
   title_source  TEXT,                 -- NULL/'derived' | 'generated' | 'user'
   topic_id      TEXT,                 -- roots only; NULL: loose
-  topic_set     INTEGER NOT NULL DEFAULT 0  -- the user chose topic_id
+  topic_set     INTEGER NOT NULL DEFAULT 0, -- the user chose topic_id
+  visited_at    INTEGER NOT NULL DEFAULT 0  -- last opened or written in by the user
 );
 CREATE INDEX IF NOT EXISTS thread_session ON thread(backend, session_id);
 CREATE INDEX IF NOT EXISTS thread_tree ON thread(tree_id);
@@ -126,6 +127,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         ultracode: r.get::<_, i64>("ultracode").unwrap_or(0) != 0,
         archived: r.get::<_, i64>("archived").unwrap_or(0) != 0,
         todo: r.get::<_, i64>("todo").unwrap_or(0) != 0,
+        visited_at: r.get("visited_at").unwrap_or(0),
         topic: r.get("topic_id").unwrap_or(None),
         topic_set: r.get::<_, i64>("topic_set").unwrap_or(0) != 0,
         queued: Vec::new(),
@@ -203,6 +205,14 @@ fn migrate(conn: &Connection) -> Result<()> {
              ALTER TABLE thread ADD COLUMN topic_set INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    if !has_column(conn, "thread", "visited_at")? {
+        // Not known for what was there already: threads that ran a turn here
+        // (they have a colour) start from their last message.
+        conn.execute_batch(
+            "ALTER TABLE thread ADD COLUMN visited_at INTEGER NOT NULL DEFAULT 0;
+             UPDATE thread SET visited_at = updated_at WHERE color IS NOT NULL;",
+        )?;
+    }
     // One thread per passage (D11), but any number of checkpoints per turn.
     conn.execute_batch(
         "DROP INDEX IF EXISTS one_thread_per_passage;
@@ -216,8 +226,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
                              model, effort, permission_mode, imported, created_at, updated_at, ultracode,
-                             archived, todo, title_source, topic_id, topic_set)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                             archived, todo, title_source, topic_id, topic_set, visited_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
     )?
     .execute(params![
             t.id,
@@ -241,7 +251,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
             t.todo as i64,
             t.title_source.as_str(),
             t.topic,
-            t.topic_set as i64
+            t.topic_set as i64,
+            t.visited_at
         ],
     )?;
     Ok(())
@@ -252,7 +263,7 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
                            model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
                            ultracode = ?11, archived = ?12, todo = ?13, title_source = ?14,
-                           topic_id = ?15, topic_set = ?16
+                           topic_id = ?15, topic_set = ?16, visited_at = ?17
          WHERE id = ?1",
     )?
     .execute(params![
@@ -271,7 +282,8 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         t.todo as i64,
         t.title_source.as_str(),
         t.topic,
-        t.topic_set as i64
+        t.topic_set as i64,
+        t.visited_at
     ])?;
     Ok(())
 }
@@ -625,6 +637,7 @@ mod tests {
             ultracode: false,
             archived: false,
             todo: false,
+            visited_at: 0,
             topic: None,
             topic_set: false,
             queued: Vec::new(),
@@ -671,6 +684,7 @@ mod tests {
         root.ultracode = true;
         root.archived = true;
         root.todo = true;
+        root.visited_at = 7;
         s.update_thread(&root).unwrap();
         let all = s.load_threads().unwrap();
         assert_eq!(all.len(), 2);
@@ -680,6 +694,7 @@ mod tests {
         assert!(get("root").ultracode && !get("c1").ultracode);
         assert!(get("root").archived && !get("c1").archived);
         assert!(get("root").todo && !get("c1").todo);
+        assert_eq!((get("root").visited_at, get("c1").visited_at), (7, 0));
         assert_eq!(
             get("c1").anchor.as_ref().unwrap().fork_at_uuid.as_deref(),
             Some("f1")
@@ -735,6 +750,8 @@ mod tests {
                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
                  INSERT INTO thread (id, backend, session_id, cwd, tree_id, state, created_at, updated_at)
                    VALUES ('old', 'claude', 's-old', '/w', 'old', 'idle', 1, 1);
+                 INSERT INTO thread (id, backend, session_id, cwd, tree_id, state, color, created_at, updated_at)
+                   VALUES ('ran', 'claude', 's-ran', '/w', 'ran', 'idle', 'red', 1, 5);
                  CREATE TABLE anchor (child_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL,
                    message_uuid TEXT NOT NULL, fork_at_uuid TEXT, start_offset INTEGER NOT NULL,
                    end_offset INTEGER NOT NULL, quote TEXT NOT NULL, prefix TEXT NOT NULL,
@@ -769,6 +786,8 @@ mod tests {
         assert!(!get("old").ultracode, "existing threads default to off");
         assert!(get("uc").ultracode);
         assert!(!get("old").archived && get("uc").archived);
+        // Recent starts with the threads that ran here.
+        assert_eq!((get("old").visited_at, get("ran").visited_at), (0, 5));
         assert_eq!(s.load_summaries(1).unwrap(), [summary], "kept on reopen");
     }
 

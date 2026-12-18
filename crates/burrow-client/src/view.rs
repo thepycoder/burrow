@@ -976,7 +976,7 @@ pub struct TreeNode<'a> {
     pub any_running: bool,
     pub any_needs_input: bool,
     pub unread_descendants: usize,
-    /// Something in this subtree (including itself) is marked to do.
+    /// Something in this subtree (including itself) is pinned.
     pub any_todo: bool,
 }
 
@@ -1021,7 +1021,7 @@ fn build_node<'a>(model: &'a Model, t: &'a Thread) -> TreeNode<'a> {
     }
 }
 
-/// One entry per tree (root session): those with something marked to do
+/// One entry per tree (root session): those with something pinned
 /// first, then most recently active first.
 pub fn trees(model: &Model) -> Vec<TreeNode<'_>> {
     let mut nodes: Vec<TreeNode> = model
@@ -1053,7 +1053,7 @@ pub fn folder_name(cwd: &str) -> String {
 /// chats (`~/.config/Claude/.../scratch-workspaces/<chat>`).
 const SCRATCH_MARKER: &str = "/scratch-workspaces/";
 
-/// Marked to do in this subtree.
+/// Pinned in this subtree.
 fn todo_count(n: &TreeNode) -> usize {
     usize::from(n.thread.todo) + n.children.iter().map(todo_count).sum::<usize>()
 }
@@ -1065,7 +1065,7 @@ impl TreeNode<'_> {
     }
 
     /// Something in it is running, waits on the user, is unread or is
-    /// marked to do: it shows however old it is.
+    /// pinned: it shows however old it is.
     pub fn wants_attention(&self) -> bool {
         self.any_running || self.any_needs_input || self.any_todo || self.unread() > 0
     }
@@ -1106,7 +1106,7 @@ pub struct TopicGroup<'a> {
     pub any_needs_input: bool,
     /// Done & unread threads anywhere in it.
     pub unread: usize,
-    /// Threads marked to do anywhere in it.
+    /// Threads pinned anywhere in it.
     pub todo: usize,
     /// One of the topics the user is in these days.
     pub hot: bool,
@@ -1185,7 +1185,7 @@ pub fn topics(model: &Model, now: i64) -> Vec<TopicGroup<'_>> {
     let mut loose = TopicGroup::new(TopicKind::Loose, "Loose", 0);
     let mut imported = TopicGroup::new(TopicKind::Imported, "Imported", 0);
     let mut nodes = trees(model);
-    // By recency alone: what is marked to do shows anyway.
+    // By recency alone: what is pinned shows anyway.
     nodes.sort_by_key(|n| std::cmp::Reverse(n.latest));
     for tree in nodes {
         let topic = tree.thread.topic.as_deref().and_then(|id| at.get(id));
@@ -1228,23 +1228,20 @@ pub fn topic_of<'a>(model: &'a Model, thread: &str) -> Option<&'a Topic> {
     model.topic(root.topic.as_deref()?)
 }
 
-/// Trees whose title, topic, folder, or any branch's quote, question or
-/// last answer line contains every word of `query` (case-insensitive),
-/// most recent first.
-pub fn search_trees<'a>(model: &'a Model, query: &str) -> Vec<TreeNode<'a>> {
-    let words = query_words(query);
-    trees(model)
-        .into_iter()
-        .filter(|n| {
-            let topic = n.thread.topic.as_deref().and_then(|id| model.topic(id));
-            tree_matches(n, topic.map(|t| t.name.as_str()), &words)
-        })
-        .collect()
+/// The sessions that match every word of `query`, under their topics: in
+/// each the most recently active first, and the topics by their latest
+/// match. `now`: Unix milliseconds.
+pub fn search_groups<'a>(model: &'a Model, query: &str, now: i64) -> Vec<TopicGroup<'a>> {
+    let mut groups = search_topics(topics(model, now), query);
+    groups.retain(|g| !g.trees.is_empty());
+    groups.sort_by_key(|g| std::cmp::Reverse(g.trees.iter().map(|t| t.latest).max()));
+    groups
 }
 
-/// The groups with a tree that matches `query` the way [`search_trees`]
-/// does, each with only its matching trees. A topic whose name matches
-/// stays even when it holds nothing.
+/// The groups with a tree whose title, topic, folder, or any branch's quote,
+/// question or last answer line contains every word of `query`
+/// (case-insensitive), each with only its matching trees. A topic whose name
+/// matches stays even when it holds nothing.
 pub fn search_topics<'a>(groups: Vec<TopicGroup<'a>>, query: &str) -> Vec<TopicGroup<'a>> {
     let words = query_words(query);
     if words.is_empty() {
@@ -1360,7 +1357,7 @@ pub fn active_rows(model: &Model) -> Vec<ActiveRow> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TodoRow {
+pub struct ThreadRow {
     pub thread_id: ThreadId,
     /// As in the trees: the title, or a few words of a branch's quote.
     pub label: String,
@@ -1386,44 +1383,46 @@ fn context(model: &Model, t: &Thread) -> String {
     }
 }
 
-/// Threads marked to do (archived ones aside), oldest first: the left bar
-/// lists them above the projects so they can't be pushed out of view.
-pub fn todo_rows(model: &Model) -> Vec<TodoRow> {
+fn thread_row(model: &Model, t: &Thread) -> ThreadRow {
+    ThreadRow {
+        thread_id: t.id.clone(),
+        label: label(t, 6),
+        context: context(model, t),
+    }
+}
+
+/// Pinned threads (archived ones aside), oldest first: the left bar lists
+/// them above the topics so they can't be pushed out of view.
+pub fn todo_rows(model: &Model) -> Vec<ThreadRow> {
     let mut v: Vec<&Thread> = model
         .threads()
         .filter(|t| t.todo && !is_archived(model, t))
         .collect();
     v.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-    v.into_iter()
-        .map(|t| TodoRow {
-            thread_id: t.id.clone(),
-            label: label(t, 6),
-            context: context(model, t),
-        })
-        .collect()
+    v.into_iter().map(|t| thread_row(model, t)).collect()
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ArchivedRow {
-    pub thread_id: ThreadId,
-    /// As in the trees: the title, or a few words of a branch's quote.
-    pub label: String,
-    /// Where it sits: the folder for a root, the tree's title for a branch.
-    pub context: String,
+/// Threads the Recent section lists.
+pub const RECENT_THREADS: usize = 5;
+
+/// The threads the user last opened or wrote in, branches on their own,
+/// latest first (archived ones aside). They may be pinned or active too.
+pub fn recent_rows(model: &Model) -> Vec<ThreadRow> {
+    let mut v: Vec<&Thread> = model
+        .threads()
+        .filter(|t| t.visited_at > 0 && !is_archived(model, t))
+        .collect();
+    v.sort_by(|a, b| (b.visited_at, &b.id).cmp(&(a.visited_at, &a.id)));
+    v.truncate(RECENT_THREADS);
+    v.into_iter().map(|t| thread_row(model, t)).collect()
 }
 
 /// Threads archived themselves (not those hidden by an archived ancestor),
 /// most recently archived first.
-pub fn archived_rows(model: &Model) -> Vec<ArchivedRow> {
+pub fn archived_rows(model: &Model) -> Vec<ThreadRow> {
     let mut v: Vec<&Thread> = model.threads().filter(|t| t.archived).collect();
     v.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
-    v.into_iter()
-        .map(|t| ArchivedRow {
-            thread_id: t.id.clone(),
-            label: label(t, 6),
-            context: context(model, t),
-        })
-        .collect()
+    v.into_iter().map(|t| thread_row(model, t)).collect()
 }
 
 /// How a thread is named in rows, crumbs and trees: by the name its agent
@@ -2163,8 +2162,9 @@ mod tests {
         put(&mut m, other);
         // Search looks at titles, branch quotes/questions and folders.
         let ids = |q: &str| -> Vec<String> {
-            search_trees(&m, q)
-                .into_iter()
+            search_groups(&m, q, 0)
+                .iter()
+                .flat_map(|g| &g.trees)
                 .map(|n| n.thread.id.clone())
                 .collect()
         };
@@ -2178,6 +2178,77 @@ mod tests {
         assert_eq!(ids("elsewhere"), ["other"]);
         assert!(ids("nothing like this").is_empty());
         assert_eq!(ids("  ").len(), 2);
+    }
+
+    #[test]
+    fn matches_are_grouped_by_topic_and_sorted_by_recency() {
+        let mut m = Model::new();
+        m.topics = ["house", "garden", "empty beds"]
+            .map(|id| Topic {
+                id: id.into(),
+                name: id.into(),
+                created_at: 0,
+                named_by: None,
+            })
+            .to_vec();
+        for (id, topic, at) in [
+            ("bed a", Some("house"), 10),
+            ("bed b", Some("house"), 40),
+            ("roof", Some("house"), 90),
+            ("bed c", Some("garden"), 50),
+            ("bed d", None, 45),
+        ] {
+            let mut t = root(id, at);
+            t.title = Some(id.into());
+            t.topic = topic.map(Into::into);
+            // A pin doesn't lift a match.
+            t.todo = id == "bed a";
+            put(&mut m, t);
+        }
+        let found: Vec<(String, Vec<&str>)> = search_groups(&m, "bed", 100)
+            .iter()
+            .map(|g| {
+                let ids = g.trees.iter().map(|t| m.thread(&t.thread.id).unwrap());
+                (g.name.clone(), ids.map(|t| t.id.as_str()).collect())
+            })
+            .collect();
+        // By the latest match: the roof, newer, isn't one. A topic without
+        // a matching session isn't a result.
+        assert_eq!(
+            found,
+            [
+                ("garden".to_string(), vec!["bed c"]),
+                ("Loose".to_string(), vec!["bed d"]),
+                ("house".to_string(), vec!["bed b", "bed a"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_lists_the_last_threads_opened() {
+        let mut m = model();
+        assert!(recent_rows(&m).is_empty(), "nothing opened yet");
+        for (i, id) in ["x1", "x2", "x3", "x4"].iter().enumerate() {
+            let mut t = root(id, 1000);
+            t.visited_at = 10 + i as i64;
+            put(&mut m, t);
+        }
+        // A branch has its own row, pinned or not; messages don't count.
+        for (id, at) in [("c", 50), ("root", 5)] {
+            let mut t = m.thread(id).unwrap().clone();
+            t.visited_at = at;
+            t.todo = true;
+            put(&mut m, t);
+        }
+        let ids = |m: &Model| -> Vec<String> {
+            recent_rows(m).into_iter().map(|r| r.thread_id).collect()
+        };
+        assert_eq!(ids(&m), ["c", "x4", "x3", "x2", "x1"], "five at most");
+        assert_eq!(recent_rows(&m)[0].context, "title root");
+        let mut t = m.thread("x4").unwrap().clone();
+        t.archived = true;
+        put(&mut m, t);
+        assert_eq!(ids(&m), ["c", "x3", "x2", "x1", "root"]);
     }
 
     /// A root of its own tree.
@@ -2572,7 +2643,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows.contains(&("c".into(), "title root".into())));
 
-        // An archived to-do leaves the list.
+        // An archived one leaves the list.
         let mut a = m.thread("a").unwrap().clone();
         a.archived = true;
         put(&mut m, a);

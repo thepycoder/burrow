@@ -44,6 +44,7 @@ fn thread(
         ultracode: false,
         archived: false,
         todo: false,
+        visited_at: 0,
         topic: None,
         topic_set: false,
         queued: Vec::new(),

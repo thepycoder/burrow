@@ -251,7 +251,7 @@ fn earlier_row(s: &State, g: &TopicGroup, now: i64, dark: bool) -> El {
         line = line.child(dot(state_color(ThreadState::Running, dark), 8.0).looping(MARKER.spec()));
     }
     if g.todo > 0 {
-        line = line.child(left::todo_badge(true, &t));
+        line = line.child(left::pin_badge(true, &t));
     }
     if g.unread > 0 {
         line = line.child(left::unread_badge(g.unread, &t));
@@ -426,7 +426,7 @@ fn session(tree: &TreeNode, now: i64, dark: bool) -> El {
                 .min_w(0.0),
         );
     if th.todo {
-        top = top.child(left::todo_badge(true, &t));
+        top = top.child(left::pin_badge(true, &t));
     }
     if !view::is_claude(&th.backend) {
         top = top.child(
@@ -560,7 +560,7 @@ fn plain(line: &str) -> String {
 }
 
 /// "now", "12m", "5h", "3d".
-fn age(ms: i64) -> String {
+pub(super) fn age(ms: i64) -> String {
     match ms.max(0) / 60_000 {
         0 => "now".into(),
         m if m < 60 => format!("{m}m"),

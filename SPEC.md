@@ -289,7 +289,9 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 - **Active** section at the top: one row per thread that is running, needs input, or done & unread — across all trees. Row: state/colour swatch, a few words of the quote, tree title.
   - **Clicking a row opens the *parent* thread scrolled to the highlight, with a short flash — it does not open the child.** (Deliberate UX experiment: re-reading the context before entering the branch.) The user then clicks the highlight.
   - A row leaves Active once its thread has been opened.
-- **Filter** box at the top: searches titles, branch questions and quotes, and folders across all trees.
+- **Pinned** section: the threads the user pinned (header button or menu), roots and branches alike, oldest first. (Called "To do" at first; the code and the wire still say `todo`.)
+- **Recent** section: the 5 threads the user last opened or wrote in, latest first, to swap between what they are working on. A branch has its own row, and a thread that is also Active or Pinned shows in both. The daemon keeps the time (`visited_at`, sent as `Visit`), so every client has the same list; what an agent does doesn't change it.
+- **Search** box at the top, with a button to clear it: searches titles, topics, branch questions and quotes, last answer lines and folders across all trees. The matches are grouped by topic, each with its age: the latest first in a topic, and the topics by their latest match. A topic shows 8 before "Show all".
 - **Topics** section: see §6.5b. (It replaced the Projects section of D14, which grouped trees by folder.)
 - **Trees**: **one entry per tree** (root session). Collapsed by default; clicking the disclosure reveals the nested children with their colours. A tree entry shows a pulsing dot if anything inside is running, a ring if anything needs input.
 - **New session**: starts composing at once, in the usual folder (§6.5b).
@@ -300,7 +302,7 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 - A **topic** is a name sessions are filed under, whatever folder they run in. A tree has one topic or none (*loose*); there are no topics inside topics. The left bar lists topics where it used to list folders.
 - Topics are ordered by recency alone: their last message. Reading, renaming or marking a session, or changing its model, isn't activity (`updated_at` stays).
 - **Hot topics** are those active in the last 3 days, 6 at most; the 3 latest always are. The overview gives each a panel, across and then down, and the left bar shows their sessions. The others are a line each under "Earlier" (the overview's line says where the topic stands) and open in place.
-- A topic shows its 3 latest trees, plus every tree that is running, needs input, is unread or is marked to do. "Show all" has the rest. A topic with no activity for 14 days and nothing that wants attention is **quiet**: folded away under "Quiet".
+- A topic shows its 3 latest trees, plus every tree that is running, needs input, is unread or is pinned. "Show all" has the rest. A topic with no activity for 14 days and nothing that wants attention is **quiet**: folded away under "Quiet".
 - Loose sessions come after the topics. Loose sessions started in another app and never continued here are kept apart, folded, under "Imported".
 - The **overview** shows whenever no thread is open: at startup, from its button, or with Ctrl+Shift+O. A panel shows each session with its agent, age and last answer line, and its branches. Loose sessions form one wide panel under the topics, in as many columns as the panels above, read down each column and then the next: the latest are all in the leftmost.
 - The overview's **search** (Ctrl+Shift+O puts the cursor there) keeps the topics and sessions that match every word: a topic's name, or a session's title, folder, branch quotes and questions, or last answer line. Matching quiet and imported sessions show as panels too. Enter opens the first match, Escape clears it. The left bar's search matches the same way.
@@ -311,7 +313,7 @@ Clicking a highlight opens its thread. Highlights must survive restarts (offsets
 - **Status**: a topic's panel opens with a short brief in plain sentences: one when all is done ("Done: the boiler is fixed"), two or three when something is under way or waits for the user (what, and the next step the chats name), four at most. Each sentence opens the session it is about. The small model of the agent used most in the topic writes it (`burrowd::status`), from the latest messages of its latest 8 sessions; if it can't, the next agent used there does. Sentences that don't name a session shown are dropped. An "Earlier" row shows the first sentence.
 - Statuses are written only while a client shows the overview (`WatchStatuses`): those of topics active in the last 14 days where something was said since the last one (a digest of the text tells), when the overview opens and when a turn ends. The stored one shows meanwhile. While a turn runs in a topic, a status under 10 minutes old isn't rewritten.
 - **Reading rule**: Copilot and Codex sessions are work (`backends::is_work`). Claude and Antigravity aren't told their titles, nor the names of topics that hold only such sessions or that Copilot or Codex named (`Topic::named_by`, cleared when the user renames it). Copilot and Codex may be told everything, but file only each other's sessions. A status that Claude or Antigravity writes leaves work sessions out and says how many.
-- The phone still lists sessions by folder.
+- The phone still lists sessions by folder; its search groups by topic.
 
 Next steps are in `docs/TOPICS.md`.
 

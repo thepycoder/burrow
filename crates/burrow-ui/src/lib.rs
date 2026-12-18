@@ -558,6 +558,11 @@ impl State {
             }
             self.send(r);
         }
+        if self.model.has_feature(features::VISITS) {
+            self.send(ClientMsg::Visit {
+                thread: t.focus.clone(),
+            });
+        }
         if self.nav.focus.as_deref() != Some(t.focus.as_str()) || self.new_root.is_some() {
             self.renaming = None;
         }
@@ -1565,7 +1570,7 @@ impl State {
         });
     }
 
-    /// Marks a thread to do, or clears the mark.
+    /// Pins a thread in the left bar, or unpins it.
     pub fn set_todo(&mut self, thread: &str, todo: bool) {
         self.send(ClientMsg::SetTodo {
             thread: thread.to_string(),

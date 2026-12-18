@@ -545,6 +545,7 @@ async fn only_messages_make_a_session_recent() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     for msg in [
         ClientMsg::MarkRead { thread: id.clone() },
+        ClientMsg::Visit { thread: id.clone() },
         ClientMsg::SetTitle {
             thread: id.clone(),
             title: "Mine".into(),
@@ -563,6 +564,9 @@ async fn only_messages_make_a_session_recent() {
         assert!(matches!(ev, ServerEvent::Ack { .. }), "{ev:?}");
     }
     assert_eq!(at(&h), before);
+    // Opening it counts for the Recent list only, and survives a restart.
+    let visited = h.daemon.thread(&id).unwrap().visited_at;
+    assert!(visited > before, "{visited} {before}");
 
     let day = 24 * 60 * 60 * 1000;
     rusqlite::Connection::open(h.data_dir.join("burrow.db"))
@@ -571,6 +575,7 @@ async fn only_messages_make_a_session_recent() {
         .unwrap();
     h.restart().await;
     assert!(at(&h) <= before, "back to its last message");
+    assert_eq!(h.daemon.thread(&id).unwrap().visited_at, visited);
     assert!(at(&h) > before - day);
     c = h.client().await;
     c.request(ClientMsg::SendMessage {
@@ -581,6 +586,7 @@ async fn only_messages_make_a_session_recent() {
     .await;
     c.wait_turn(&id).await;
     assert!(at(&h) > before);
+    assert!(h.daemon.thread(&id).unwrap().visited_at > visited);
 }
 
 /// Statuses are written while a client shows them, and only for topics

@@ -22,7 +22,8 @@ import {
   label,
   projectKey,
   projects,
-  searchTrees,
+  recentRows,
+  searchGroups,
   setting,
 } from "./model.js";
 import { ago, folderName, h, icon, memo } from "./util.js";
@@ -41,9 +42,40 @@ function marker(t, kind = hlKind(t)) {
 
 const badge = (n) => n > 0 && h("span.badge", { text: String(n), "aria-label": `${n} unread` });
 const section = (text) => h("h3.sec", { text });
-/** On a thread marked to do; outlined on a collapsed tree when it's a
- * branch below that is. */
-const todoBadge = (own) => h("span.todo" + (own ? "" : ".below"), { text: "TODO", title: own ? "Marked to do" : "A branch below is marked to do" });
+/** On a pinned thread; greyer on a collapsed tree when it's a branch below
+ * that is. */
+const pinBadge = (own) => h("span.pinned" + (own ? "" : ".below"), { title: own ? "Pinned" : "A branch below is pinned" }, icon("pin"));
+
+/** A thread outside the trees, with where it sits under its name. */
+const threadRow = (r, ...actions) =>
+  h(
+    "div.trow" + (S.focus === r.t.id ? ".on" : ""),
+    null,
+    h(
+      "button.row",
+      { type: "button", onclick: () => A.open(r.t.id) },
+      marker(r.t, r.t.color || r.t.state !== "idle" ? undefined : "none"),
+      h("span.two", null, h("span", { text: label(r.t, 6) }), h("small", { text: r.context })),
+    ),
+    ...actions,
+  );
+
+/** Matches shown of each topic before "Show all". */
+const TOPIC_MATCHES = 8;
+
+/** "Show all 12" / "Show fewer", for the group `key` of the set `open`. */
+const more = (open, key, n) =>
+  h(
+    "button.more",
+    {
+      type: "button",
+      onclick: () => {
+        if (!open.delete(key)) open.add(key);
+        render();
+      },
+    },
+    open.has(key) ? "Show fewer" : `Show all ${n}`,
+  );
 
 export function render() {
   const out = [];
@@ -63,33 +95,27 @@ export function render() {
       ),
     );
   }
-  // To do: above the projects, so a read thread can't get lost.
-  const todos = q ? [] : todoRows();
-  if (todos.length) out.push(section(`To do (${todos.length})`));
-  for (const r of todos) {
-    out.push(
-      h(
-        "div.trow" + (S.focus === r.t.id ? ".on" : ""),
-        null,
-        h(
-          "button.row",
-          { type: "button", onclick: () => A.open(r.t.id) },
-          marker(r.t, r.t.color || r.t.state !== "idle" ? undefined : "none"),
-          h("span.two", null, h("span", { text: label(r.t, 6) }), h("small", { text: r.context })),
-        ),
-        h(
-          "button.ib.sm",
-          { type: "button", "aria-label": "Clear to do", title: "Clear to do", onclick: () => send({ type: "set_todo", thread: r.t.id, todo: false }) },
-          icon("pin"),
-        ),
-      ),
-    );
+  // Above the projects, so a read thread can't get lost.
+  const pinned = q ? [] : todoRows();
+  if (pinned.length) out.push(section(`Pinned (${pinned.length})`));
+  for (const r of pinned) {
+    const unpin = () => send({ type: "set_todo", thread: r.t.id, todo: false });
+    out.push(threadRow(r, h("button.ib.sm", { type: "button", "aria-label": "Unpin", title: "Unpin", onclick: unpin }, icon("pin"))));
   }
+  // To swap between what the user is working on: also what is listed above.
+  const recent = q ? [] : recentRows();
+  if (recent.length) out.push(section("Recent"));
+  for (const r of recent) out.push(threadRow(r));
   if (q) {
-    const found = searchTrees(q);
-    out.push(section(`Matches (${found.length})`));
+    const found = searchGroups(q);
+    out.push(section(`Matches (${found.reduce((n, g) => n + g.trees.length, 0)})`));
     if (!found.length) out.push(h("p.note", { text: "No session matches." }));
-    for (const n of found.slice(0, 60)) out.push(tree(n, 0, folderName(n.t.cwd)));
+    for (const g of found) {
+      out.push(h("div.mtopic", null, h("span", { text: g.name }), h("small", { text: String(g.trees.length) })));
+      const all = S.allMatches.has(g.key);
+      for (const n of all ? g.trees : g.trees.slice(0, TOPIC_MATCHES)) out.push(tree(n, 0, ago(n.latest)));
+      if (g.trees.length > TOPIC_MATCHES) out.push(more(S.allMatches, g.key, g.trees.length));
+    }
   } else {
     out.push(section("Projects"));
     const ps = projects();
@@ -101,20 +127,7 @@ export function render() {
       if (!open) continue;
       const all = S.allProjects.has(p.cwd);
       for (const n of all ? p.trees : p.trees.slice(0, PROJECT_TREES)) out.push(tree(n, 1));
-      if (p.trees.length > PROJECT_TREES)
-        out.push(
-          h(
-            "button.more",
-            {
-              type: "button",
-              onclick: () => {
-                if (!S.allProjects.delete(p.cwd)) S.allProjects.add(p.cwd);
-                render();
-              },
-            },
-            all ? "Show fewer" : `Show all ${p.trees.length}`,
-          ),
-        );
+      if (p.trees.length > PROJECT_TREES) out.push(more(S.allProjects, p.cwd, p.trees.length));
     }
     out.push(archived());
   }
@@ -183,7 +196,7 @@ function project(p, open) {
       icon("folder"),
       h("span.grow", { text: p.name }),
       status,
-      !open && p.todo > 0 && todoBadge(true),
+      !open && p.todo > 0 && pinBadge(true),
       !open && badge(p.unread),
       h("small", { text: String(p.trees.length) }),
     ),
@@ -228,7 +241,7 @@ function tree(n, depth, sub) {
         h(depth ? "span" : "span.b", { text: label(t, depth ? 5 : 6) }),
         sub && h("small", { text: sub }),
       ),
-      t.todo ? todoBadge(true) : !open && n.todo > 0 && todoBadge(false),
+      t.todo ? pinBadge(true) : !open && n.todo > 0 && pinBadge(false),
       !open && badge(n.unread + (depth === 0 && doneUnread(t) ? 1 : 0)),
     ),
   );

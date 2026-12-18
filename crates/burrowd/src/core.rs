@@ -1312,6 +1312,7 @@ impl Daemon {
             proto::features::EDIT_IN_PLACE.to_string(),
             proto::features::TOPICS.to_string(),
             proto::features::TOPIC_STATUS.to_string(),
+            proto::features::VISITS.to_string(),
         ];
         if self.0.dictation.is_some() {
             features.push(proto::features::DICTATION.to_string());
@@ -1379,6 +1380,11 @@ impl Daemon {
         }
         self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
         Some(t)
+    }
+
+    /// The user opened it or sent something in it.
+    fn visit(&self, id: &str) -> Option<Thread> {
+        self.amend(id, |t| t.visited_at = now_ms())
     }
 
     fn topics(&self) -> Vec<Topic> {
@@ -1652,7 +1658,10 @@ impl Daemon {
             } => self
                 .send_message(&thread, &text, &attachments)
                 .await
-                .inspect(|_| self.unarchive(&thread))
+                .inspect(|_| {
+                    self.unarchive(&thread);
+                    self.visit(&thread);
+                })
                 .map(|_| vec![ack(None)]),
             ClientMsg::EditMessage {
                 thread,
@@ -1710,6 +1719,10 @@ impl Daemon {
                 .map(|_| vec![ack(None)]),
             ClientMsg::MarkRead { thread } => self
                 .amend(&thread, |t| t.unread = false)
+                .map(|_| vec![ack(None)])
+                .ok_or_else(|| ApiError::not_found("thread")),
+            ClientMsg::Visit { thread } => self
+                .visit(&thread)
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
             ClientMsg::RerollColor { thread } => {
@@ -2046,6 +2059,7 @@ impl Daemon {
             ultracode: ultracode && backend == backends::CLAUDE,
             archived: false,
             todo: false,
+            visited_at: now,
             topic_set: topic.is_some(),
             topic,
             queued: Vec::new(),
@@ -2439,6 +2453,7 @@ impl Daemon {
             ultracode: parent.ultracode,
             archived: false,
             todo: false,
+            visited_at: now,
             topic: None,
             topic_set: false,
             queued: Vec::new(),
@@ -2567,6 +2582,7 @@ impl Daemon {
             ultracode: parent.ultracode,
             archived: false,
             todo: false,
+            visited_at: now,
             topic: None,
             topic_set: false,
             queued: Vec::new(),
@@ -4922,6 +4938,7 @@ impl Daemon {
                             ultracode: false,
                             archived: false,
                             todo: false,
+                            visited_at: 0,
                             topic: None,
                             topic_set: false,
                             queued: Vec::new(),
@@ -5164,6 +5181,7 @@ impl Daemon {
             ultracode: false,
             archived: false,
             todo: false,
+            visited_at: 0,
             topic: None,
             topic_set: false,
             queued: Vec::new(),
@@ -5498,6 +5516,7 @@ mod tests {
             ultracode: false,
             archived: false,
             todo: false,
+            visited_at: 0,
             topic: None,
             topic_set: false,
             queued: Vec::new(),

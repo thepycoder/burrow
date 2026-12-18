@@ -103,7 +103,7 @@ test("archived threads leave the drawer, Active and the counts", async () => {
   S.threads.clear();
 });
 
-test("to-do trees lead their project, and are listed above it (view::todo_rows)", async () => {
+test("pinned trees lead their project, and are listed above it (view::todo_rows)", async () => {
   const { projects, todoRows, trees } = await import("../model.js");
   const th = (id, parent, extra = {}) => ({
     id,
@@ -399,4 +399,30 @@ test("a tool step has the whole command, or the summary's line of it", () => {
   const whole = `cd /w\necho ${"x".repeat(5000)}`;
   assert.equal(call({ detail: whole }), whole);
   assert.equal(call({}), "cd /w");
+});
+
+test("matches are grouped by topic, the latest first (view::search_groups)", async () => {
+  const { searchGroups, recentRows } = await import("../model.js");
+  const th = (id, topic, at, extra = {}) => ({
+    id, topic, tree_id: id, backend: "claude", session_id: `s-${id}`, cwd: "/w/proj",
+    title: id, state: "idle", created_at: 1, updated_at: at, ...extra,
+  });
+  S.threads.clear();
+  const topics = ["house", "garden"].map((id) => ({ id, name: id, created_at: 0 }));
+  const threads = [
+    th("bed a", "house", 10, { todo: true, visited_at: 3 }),
+    th("bed b", "house", 40),
+    th("roof", "house", 90, { visited_at: 9 }),
+    th("bed c", "garden", 50),
+    th("bed d", undefined, 45),
+  ];
+  apply({ type: "snapshot", threads, settings: [], topics });
+  const found = (q) => searchGroups(q).map((g) => [g.name, g.trees.map((n) => n.t.id)]);
+  assert.deepEqual(found("bed"), [["garden", ["bed c"]], ["Loose", ["bed d"]], ["house", ["bed b", "bed a"]]]);
+  assert.deepEqual(found("GARDEN bed"), [["garden", ["bed c"]]]);
+  apply({ type: "topics", topics: [{ id: "house", name: "home", created_at: 0 }] });
+  assert.deepEqual(found("home roof"), [["home", ["roof"]]]);
+  // Recent: what the user opened, by when.
+  assert.deepEqual(recentRows().map((r) => r.t.id), ["roof", "bed a"]);
+  S.threads.clear();
 });
