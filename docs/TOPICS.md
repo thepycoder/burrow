@@ -6,6 +6,8 @@ Try a checkout beside the installed Burrow with `scripts/playtest.sh`.
 
 ## What agents may read
 
+To be replaced by profiles (docs/PROFILES.md): the split moves from the agent that ran a session to the session's own profile.
+
 Copilot and Codex sessions are work. **Claude and Antigravity never get their titles or contents from Burrow.** The other direction is allowed. This covers Burrow's own features only: an agent with a shell can still open the session files on disk.
 
 ## Step 4: the assistant

@@ -1,5 +1,9 @@
 # Burrow to-do
 
+- [ ] **Profiles, step 1: work/hobby on sessions and topics** (docs/PROFILES.md). Replace the agent-based work split with a profile per session; Codex/Copilot read everything, Claude/Antigravity/OpenCode only hobby. One `may_read`, one leak test over every MCP tool.
+- [ ] **Profiles, step 2: a window per profile:** `burrow --work`, `/?profile=work`, both at once; the work window has dark blue sidebars. Off without `[work]` in config.toml, and no other visible profile controls.
+- [ ] **Profiles, step 3: search and read across sessions:** `burrow_search`, `burrow_sessions`, paged `burrow_read_thread`, `burrowd mcp --profile` for terminal agents.
+- [ ] **Profiles, step 4: continue on another agent:** a branch after the latest reply on a different agent, offered on a used-up quota.
 - [x] **New thread from the sidebar:** a "+" on each project row in the left bar starts a new session in that project's folder (skipping the folder picker).
 - [x] **Default model settings with versions and effort:** Settings › "Model for new sessions" should offer the exact versions (Opus 5.5, Fable 5.2, …) and the effort levels, like the composer's picker. `default_model` and `default_effort` already exist as settings; only the Settings page still shows the old Default/Opus/Sonnet/Haiku list.
 - [x] **File upload button in the prompt box:** make attaching obvious inside the text box. A paperclip already sits under the input (desktop only, sends file paths); decide whether it should move into the input row, accept drag-and-drop, and work from the phone (real uploads to the daemon).
