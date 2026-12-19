@@ -36,7 +36,7 @@ use burrow_adapter::copilot::{CopilotAdapter, CopilotConfig};
 use burrow_adapter::opencode::{OpencodeAdapter, OpencodeConfig};
 use std::collections::HashMap;
 
-use burrow_protocol::{MessageKind, Role, Thread, Topic, TopicStatus, backends};
+use burrow_protocol::{Thread, Topic, TopicStatus, backends};
 use chrono::{Local, TimeZone};
 use serde_json::{Value, json};
 
@@ -753,23 +753,10 @@ impl McpServer {
             )),
             None => {}
         }
-        for m in thread_view(t, &parsed) {
-            let line = match (&m.role, &m.kind) {
-                (Role::User, MessageKind::Text) => format!("User: {}\n\n", m.markdown),
-                (Role::Assistant, MessageKind::Text) => format!("Assistant: {}\n\n", m.markdown),
-                (_, MessageKind::ToolUse { .. }) if tools => format!("[tool] {}\n", m.markdown),
-                (_, MessageKind::ToolResult { is_error, .. }) if tools => {
-                    format!(
-                        "[tool result{}] {}\n",
-                        if *is_error { ", error" } else { "" },
-                        excerpt(&m.markdown, 200)
-                    )
-                }
-                (_, MessageKind::Notice) => format!("[{}]\n", excerpt(&m.markdown, 200)),
-                _ => continue,
-            };
-            out.push_str(&line);
-        }
+        out.push_str(&crate::handover::transcript_text(
+            &thread_view(t, &parsed),
+            tools,
+        ));
         Ok(out)
     }
 

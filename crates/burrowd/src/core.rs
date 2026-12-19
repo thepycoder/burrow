@@ -33,6 +33,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::dictation::{self, Dictation};
 use crate::filing;
+use crate::handover;
 use crate::images::{self, ImageCache};
 use crate::status;
 use crate::store::Store;
@@ -935,6 +936,19 @@ pub fn title_digest(t: &Thread, messages: &[Message]) -> String {
 pub fn thread_view(t: &Thread, parsed: &burrow_adapter::ParsedSession) -> Vec<Message> {
     let mut msgs = match &t.anchor {
         None => parsed.messages_after(None).unwrap_or_default(),
+        // A session of its own on another agent: all of it, its first
+        // message down to what the user asked.
+        Some(a) if a.handover => {
+            let mut msgs = parsed.messages_after(None).unwrap_or_default();
+            if let Some(first) = msgs
+                .iter_mut()
+                .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+                && let Some(q) = proto::strip_handover(&first.markdown)
+            {
+                first.markdown = q.to_string();
+            }
+            return msgs;
+        }
         Some(a) => match &a.fork_at_uuid {
             None => vec![],
             Some(at) => parsed
@@ -1606,6 +1620,12 @@ impl Daemon {
         if self.has_backend(backends::COPILOT) {
             features.push(proto::features::COPILOT.to_string());
         }
+        features.push(proto::features::CONTINUE_ON.to_string());
+        for b in backends::ALL {
+            if self.0.cfg.access.cleared(b) {
+                features.push(proto::features::cleared(b));
+            }
+        }
         if !self.offers(backends::CLAUDE) && !self.offered().is_empty() {
             features.push(proto::features::NO_CLAUDE.to_string());
         }
@@ -2050,6 +2070,16 @@ impl Daemon {
                 .checkpoint(&parent, at.as_deref(), &text, &attachments)
                 .await
                 .inspect(|_| self.unarchive(&parent))
+                .map(|id| vec![ack(Some(id))]),
+            ClientMsg::ContinueOn {
+                thread,
+                backend,
+                text,
+                attachments,
+            } => self
+                .continue_on(&thread, &backend, &text, &attachments)
+                .await
+                .inspect(|_| self.unarchive(&thread))
                 .map(|id| vec![ack(Some(id))]),
             ClientMsg::AnswerPermission {
                 thread,
@@ -2824,6 +2854,7 @@ impl Daemon {
                 prefix,
                 suffix,
                 checkpoint: false,
+                handover: false,
             }),
             question: Some(question.to_string()),
             last_answer_line: None,
@@ -2875,6 +2906,133 @@ impl Daemon {
     /// and is anchored in it then. Until `claude` has recorded the turn's
     /// prompt, the parent's transcript ends with the turn before, which is
     /// not where the user asked to branch.
+    /// Carries thread `parent_id` on with `backend` (SPEC: docs/PROFILES.md
+    /// step 4): a new session of that agent in the parent's folder, a branch
+    /// after the parent's latest reply, whose first message says where
+    /// things stand ([`handover::context`]) and then `text`.
+    pub async fn continue_on(
+        &self,
+        parent_id: &str,
+        backend: &str,
+        text: &str,
+        attachments: &[String],
+    ) -> ApiResult<ThreadId> {
+        let parent = self
+            .thread(parent_id)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        if !backends::ALL.contains(&backend) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!("unknown backend {backend}"),
+            ));
+        }
+        if !self.0.cfg.access.may_run(backend, parent.work) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "{} isn't cleared for work sessions: this one can go on with {}",
+                    backends::label(backend),
+                    self.work_agents_label()
+                ),
+            ));
+        }
+        if !self.offers(backend) {
+            return Err(ApiError::new(
+                ErrorCode::Backend,
+                format!("{} isn't available here", backends::label(backend)),
+            ));
+        }
+        if turn_pending(&self.0.st.lock().unwrap(), parent_id) {
+            return Err(ApiError::new(
+                ErrorCode::Busy,
+                "its turn is still running: stop it first",
+            ));
+        }
+        check_attachments(attachments)?;
+        let view = self
+            .read_view(&parent)
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
+        let at = latest_text(&view).map(|m| m.uuid.clone());
+        let question = match text.trim() {
+            "" => format!(
+                "Carry on where {} left off.",
+                backends::label(&parent.backend)
+            ),
+            t => t.to_string(),
+        };
+        let context = handover::context(&parent, &view, self.0.cfg.mcp_command.is_some());
+        let prompt =
+            build_prompt(&proto::handover_prompt(&context, &question), attachments).await?;
+        let id = ulid::Ulid::new().to_string();
+        let now = now_ms();
+        let child = Thread {
+            id: id.clone(),
+            backend: backend.to_string(),
+            session_id: if backends::assigns_session_ids(backend) {
+                String::new()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            },
+            cwd: parent.cwd.clone(),
+            workspace: parent.workspace.clone(),
+            tree_id: parent.tree_id.clone(),
+            parent_id: Some(parent_id.to_string()),
+            // What the user asked, else what the old session was about.
+            title: Some(match text.trim() {
+                "" => excerpt(parent.title.as_deref().unwrap_or("Continued"), 60),
+                t => prompt_title(t, attachments, 60),
+            }),
+            title_source: TitleSource::Derived,
+            color: None,
+            state: ThreadState::Running,
+            unread: false,
+            model: self.option_or_setting(None, backends::model_setting(backend)),
+            effort: self.option_or_setting(None, settings::DEFAULT_EFFORT),
+            permission_mode: self.default_permission_mode(None, backend),
+            imported: false,
+            created_at: now,
+            updated_at: now,
+            anchor: Some(Anchor {
+                parent_id: parent_id.to_string(),
+                message_uuid: at.clone().unwrap_or_default(),
+                fork_at_uuid: Some(at.unwrap_or_default()),
+                start: 0,
+                end: 0,
+                quote: String::new(),
+                prefix: String::new(),
+                suffix: String::new(),
+                checkpoint: true,
+                handover: true,
+            }),
+            question: Some(question),
+            last_answer_line: None,
+            pending: None,
+            error: None,
+            ultracode: parent.ultracode && backend == backends::CLAUDE,
+            work: parent.work,
+            archived: false,
+            todo: false,
+            visited_at: now,
+            topic: None,
+            topic_set: false,
+            queued: Vec::new(),
+            steerable: false,
+            tasks: Vec::new(),
+            plan: Vec::new(),
+            context: None,
+            efforts: Vec::new(),
+        };
+        let session_id = Some(child.session_id.clone()).filter(|s| !s.is_empty());
+        self.insert_thread(child)?;
+        if let Err(e) = self.spawn(&id, Launch::New, session_id).await {
+            self.fail(&id, format!("{e:#}"));
+            return Err(ApiError::new(ErrorCode::Backend, format!("{e:#}")));
+        }
+        self.start_turn(&id, &prompt)?;
+        Ok(id)
+    }
+
     pub async fn checkpoint(
         &self,
         parent_id: &str,
@@ -2958,6 +3116,7 @@ impl Daemon {
                 prefix: String::new(),
                 suffix: String::new(),
                 checkpoint: true,
+                handover: false,
             }),
             question: Some(question.to_string()),
             last_answer_line: None,
@@ -6632,6 +6791,7 @@ mod tests {
                 prefix: String::new(),
                 suffix: String::new(),
                 checkpoint: true,
+                handover: false,
             }),
             ..root("c", "0a1b2c3d-c", cwd, false)
         };

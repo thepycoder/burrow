@@ -347,6 +347,8 @@ pub enum MenuKind {
     Thread,
     /// The topics to file a thread under ("Move to topic" in its menu).
     MoveTo,
+    /// The agents a thread can continue on ("Continue on another agent").
+    ContinueOn,
     /// Right-click on a topic: `thread` is the topic's id here.
     Topic,
     /// The same menu, from the topic's button in the overview.
@@ -1611,6 +1613,19 @@ impl State {
     }
 
     /// Files a thread's tree under a topic, or under none.
+    /// Carries `thread` on with `backend` (docs/PROFILES.md step 4), and
+    /// opens the new session once the daemon names it.
+    pub fn continue_on(&mut self, thread: &str, backend: &str) {
+        self.thread_menu = None;
+        let r = self.send(ClientMsg::ContinueOn {
+            thread: thread.to_string(),
+            backend: backend.to_string(),
+            text: String::new(),
+            attachments: Vec::new(),
+        });
+        self.pending_nav.push((r, AfterAck::Edited));
+    }
+
     pub fn set_topic(&mut self, thread: &str, topic: Option<TopicId>) {
         self.thread_menu = None;
         self.send(ClientMsg::SetTopic {

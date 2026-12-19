@@ -1,6 +1,6 @@
 # Profiles: work and hobby
 
-Status: agreed design (2026-12-19), not built. Four steps, each usable without the next.
+Status: built (2026-12-19), all four steps. Each is usable without the next.
 
 ## Why
 
@@ -55,6 +55,7 @@ With profiles on, a window belongs to one profile, chosen when it opens; everyth
 - Web / phone: `/?profile=work`, sent on the connection. Two home-screen icons are possible from two start URLs.
 - A window lists only its own profile: left bar, overview, topics, search, Recent, Pinned, the import list. A work window's agent picker offers only cleared agents.
 - Look: Hobby stays exactly as it is. Work gets dark blue sidebars and header (`Theme::app`) instead of the dark grey, a light blue tint in the light theme, and the title "Burrow · Work". That is the only visible difference.
+- `scripts/install-desktop.sh` adds "Burrow for work" to the launcher's menu when config.toml has `[work]`.
 
 ## Step 3: search and read across sessions (MCP)
 
@@ -71,5 +72,6 @@ When an agent is out of credits, carry the session on with another.
 
 - A checkpoint branch after the latest reply that runs on a different agent: same folder, topic and profile, shown in the tree with its agent's badge. This breaks the rule that a branch runs on its parent's agent (`core.rs`, `backend: parent.backend.clone()`).
 - No native fork: a new session whose first message Burrow writes ("You're taking over session X from Codex. The last request was … Read the rest with `burrow_read_thread(X)`.") with the last few turns inline.
-- "Continue on…" in the thread menu, and on a turn that failed on a used-up quota (the `agy-quota-error` branch shows Antigravity's). It offers only the agents the session's profile allows, so a work session never moves to Claude. Useful without profiles too.
+- "Continue on another agent…" in the thread menu (desktop and phone). It offers only the agents the session's profile allows (`features::cleared`), so a work session never moves to Claude. Useful without profiles too. Not done yet: offering it on a turn that failed on a used-up quota.
+- The branch's anchor is a checkpoint with `handover` set; its transcript is the new session's, with the first message shown as what the user asked (`proto::strip_handover`).
 - Rewriting one agent's session file into another's format is left out: tool calls differ too much.

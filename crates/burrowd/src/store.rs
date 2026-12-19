@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS anchor (
   quote             TEXT NOT NULL,
   prefix            TEXT NOT NULL,
   suffix            TEXT NOT NULL,
-  checkpoint        INTEGER NOT NULL DEFAULT 0
+  checkpoint        INTEGER NOT NULL DEFAULT 0,
+  handover          INTEGER NOT NULL DEFAULT 0  -- continued on another agent
 );
 -- one_passage_per_thread (partial, checkpoints excluded) is created by
 -- `migrate`, after older databases gained the `checkpoint` column.
@@ -162,6 +163,7 @@ fn row_to_anchor(r: &rusqlite::Row) -> rusqlite::Result<(String, Anchor)> {
             suffix: r.get("suffix")?,
             // Absent in a database a newer burrowd hasn't migrated yet.
             checkpoint: r.get::<_, i64>("checkpoint").unwrap_or(0) != 0,
+            handover: r.get::<_, i64>("handover").unwrap_or(0) != 0,
         },
     ))
 }
@@ -195,6 +197,9 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 fn migrate(conn: &Connection) -> Result<()> {
     if !has_column(conn, "anchor", "checkpoint")? {
         conn.execute_batch("ALTER TABLE anchor ADD COLUMN checkpoint INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    if !has_column(conn, "anchor", "handover")? {
+        conn.execute_batch("ALTER TABLE anchor ADD COLUMN handover INTEGER NOT NULL DEFAULT 0;")?;
     }
     if !has_column(conn, "thread", "ultracode")? {
         conn.execute_batch("ALTER TABLE thread ADD COLUMN ultracode INTEGER NOT NULL DEFAULT 0;")?;
@@ -410,8 +415,8 @@ impl Store {
 
     pub fn insert_anchor(&self, child_id: &str, a: &Anchor) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO anchor (child_id, parent_id, message_uuid, fork_at_uuid, start_offset, end_offset, quote, prefix, suffix, checkpoint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO anchor (child_id, parent_id, message_uuid, fork_at_uuid, start_offset, end_offset, quote, prefix, suffix, checkpoint, handover)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 child_id,
                 a.parent_id,
@@ -422,7 +427,8 @@ impl Store {
                 a.quote,
                 a.prefix,
                 a.suffix,
-                a.checkpoint as i64
+                a.checkpoint as i64,
+                a.handover as i64
             ],
         )?;
         Ok(())
@@ -722,6 +728,7 @@ mod tests {
             prefix: String::new(),
             suffix: String::new(),
             checkpoint: false,
+            handover: false,
         }
     }
 
@@ -731,6 +738,7 @@ mod tests {
             end: 0,
             quote: String::new(),
             checkpoint: true,
+            handover: false,
             ..anchor(0, 0)
         }
     }

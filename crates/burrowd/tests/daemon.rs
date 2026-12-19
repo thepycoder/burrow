@@ -4736,3 +4736,72 @@ async fn work_windows_refuse_uncleared_agents_and_are_off_by_default() {
     assert!(threads.iter().any(|t| t.id == id));
     assert!(!features.iter().any(|f| f == "work_window"));
 }
+
+/// docs/PROFILES.md step 4: a session continued on another agent is a new
+/// session in the same tree, told where things stand; a work session only
+/// goes on with an agent cleared for work.
+#[tokio::test]
+async fn a_session_continues_on_another_agent() {
+    let h = Harness::with_config(|cfg| {
+        cfg.access = burrowd::access::Access::new(Some(vec!["claude".into()]), true);
+    })
+    .await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "Fix the parser", "default").await;
+    c.wait_turn(&root).await;
+    let id = c
+        .ack_thread(ClientMsg::ContinueOn {
+            thread: root.clone(),
+            backend: "claude".into(),
+            text: "Go on with the lexer".into(),
+            attachments: vec![],
+        })
+        .await;
+    c.wait_turn(&id).await;
+    let t = h.daemon.thread(&id).unwrap();
+    assert_eq!(t.tree_id, root);
+    assert_eq!(t.parent_id.as_deref(), Some(root.as_str()));
+    let a = t.anchor.as_ref().unwrap();
+    assert!(a.checkpoint && a.handover, "{a:?}");
+    assert!(!t.work);
+    // Shown as what the user asked; the agent got the whole hand-over.
+    let view = c.open(&id).await;
+    let first = view.iter().find(|m| m.role == Role::User).unwrap();
+    assert_eq!(first.markdown, "Go on with the lexer");
+    let file = std::fs::read_to_string(
+        burrow_adapter::claude::ClaudeAdapter::new(burrow_adapter::claude::ClaudeConfig {
+            config_dir: Some(h.claude_dir.clone()),
+            ..Default::default()
+        })
+        .session_path(std::path::Path::new(&h.cwd()), &t.session_id),
+    )
+    .unwrap();
+    for s in [
+        burrow_protocol::HANDOVER_HEAD,
+        "Fix the parser",
+        &format!("burrow_read_thread(\\\"{root}\\\")"),
+    ] {
+        assert!(file.contains(s), "{s} not in {file}");
+    }
+
+    // A work session can't go on with an agent that isn't cleared.
+    let mut work = h.client_with("&profile=work").await;
+    let w = new_root(&mut work, &h, "Payroll", "default").await;
+    work.wait_turn(&w).await;
+    let ev = work
+        .request(ClientMsg::ContinueOn {
+            thread: w.clone(),
+            backend: "antigravity".into(),
+            text: String::new(),
+            attachments: vec![],
+        })
+        .await;
+    assert!(
+        matches!(&ev, ServerEvent::Error { message, .. } if message.contains("isn't cleared")),
+        "{ev:?}"
+    );
+    let (_, _, features) = snapshot_of(work.request_reply(ClientMsg::ListTrees).await);
+    assert!(features.iter().any(|f| f == "continue_on"));
+    assert!(features.iter().any(|f| f == "cleared:claude"));
+    assert!(!features.iter().any(|f| f == "cleared:codex"));
+}

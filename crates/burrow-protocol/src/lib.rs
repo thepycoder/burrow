@@ -155,6 +155,13 @@ pub struct Anchor {
     /// passages.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkpoint: bool,
+    /// With `checkpoint`: the session continued on another agent
+    /// ([`ClientMsg::ContinueOn`]). Not a fork: a session of its own whose
+    /// first message ([`handover_prompt`]) tells the agent where things
+    /// stand; `message_uuid` and `fork_at_uuid` are the parent's latest
+    /// reply then (empty when it had none).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handover: bool,
 }
 
 impl Anchor {
@@ -808,6 +815,14 @@ pub mod features {
     /// This connection is a work window (docs/PROFILES.md): it lists work
     /// sessions only, and what it starts is work. Clients tint it.
     pub const WORK_WINDOW: &str = "work_window";
+    /// [`crate::ClientMsg::ContinueOn`] is understood.
+    pub const CONTINUE_ON: &str = "continue_on";
+
+    /// The feature saying `backend` is cleared for work: work sessions may
+    /// continue on it.
+    pub fn cleared(backend: &str) -> String {
+        format!("cleared:{backend}")
+    }
 }
 
 pub mod backends {
@@ -1240,6 +1255,24 @@ pub fn fork_prompt(quote: &str, question: &str) -> String {
     format!("{}\n\n{}", quoted.join("\n"), question)
 }
 
+/// Starts the first message of a session continued on another agent.
+pub const HANDOVER_HEAD: &str = "[Burrow: you are taking over a session]";
+/// Between what Burrow tells the new agent and what the user asks.
+pub const HANDOVER_ASK: &str = "The user's message now:";
+
+/// The first message of a session continued on another agent: `context`
+/// (where things stand) and then the user's `question`.
+pub fn handover_prompt(context: &str, question: &str) -> String {
+    format!("{HANDOVER_HEAD}\n{context}\n\n{HANDOVER_ASK}\n{question}")
+}
+
+/// Inverse of [`handover_prompt`]: the user's part.
+pub fn strip_handover(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(HANDOVER_HEAD)?;
+    let at = rest.rfind(HANDOVER_ASK)?;
+    Some(rest[at + HANDOVER_ASK.len()..].trim_start_matches('\n'))
+}
+
 /// Inverse of [`fork_prompt`]: if `text` starts with exactly the blockquote
 /// of `quote`, returns the question part.
 pub fn strip_fork_prompt<'a>(text: &'a str, quote: &str) -> Option<&'a str> {
@@ -1409,6 +1442,21 @@ pub enum ClientMsg {
         /// machine (local files, or [`ClientMsg::Upload`]ed ones). Images
         /// (see [`image_type_of`]) go to the model as images; other files are
         /// listed after the text for the agent to read with its tools.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
+    },
+    /// Carry `thread` on with another agent (`backend`), e.g. when its own
+    /// is out of credits: a new session in the same folder, a branch after
+    /// its latest reply, told where things stand ([`handover_prompt`]) and
+    /// sent `text`. Answered with an `Ack` naming it. Refused while a turn
+    /// runs, and for a work session ([`Thread::work`]) on an agent that
+    /// isn't cleared for work (`features::cleared`).
+    /// `features::CONTINUE_ON`.
+    ContinueOn {
+        thread: ThreadId,
+        backend: String,
+        #[serde(default)]
+        text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<String>,
     },
@@ -2044,6 +2092,7 @@ mod tests {
             prefix: String::new(),
             suffix: String::new(),
             checkpoint: false,
+            handover: false,
         };
         assert!(a.overlaps("m", 15, 25));
         assert!(a.overlaps("m", 0, 11));
@@ -2054,6 +2103,7 @@ mod tests {
             start: 0,
             end: 0,
             checkpoint: true,
+            handover: false,
             ..a.clone()
         };
         assert!(!cp.overlaps("m", 0, 100), "checkpoints have no passage");

@@ -70,6 +70,7 @@ fn anchored(mut t: Thread, quote: &str, question: &str) -> Thread {
         prefix: String::new(),
         suffix: String::new(),
         checkpoint: false,
+        handover: false,
     });
     t.question = Some(question.into());
     t
@@ -154,6 +155,7 @@ pub fn threads() -> Vec<Thread> {
             prefix: String::new(),
             suffix: String::new(),
             checkpoint: true,
+            handover: false,
         });
         t.question = Some(question.into());
         t.created_at = 1;
@@ -187,6 +189,7 @@ pub fn threads() -> Vec<Thread> {
             prefix: String::new(),
             suffix: String::new(),
             checkpoint: false,
+            handover: false,
         });
         t.question = Some(question.into());
         t

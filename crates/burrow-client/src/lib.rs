@@ -890,6 +890,7 @@ pub(crate) mod fixtures {
             prefix: String::new(),
             suffix: String::new(),
             checkpoint: false,
+            handover: false,
         });
         t
     }

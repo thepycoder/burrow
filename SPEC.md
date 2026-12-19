@@ -408,12 +408,16 @@ The plan is `Thread::plan` (`PlanStep`: text, status, running form), not stored.
 
 `burrowd` exposes a small read-only MCP server (stdio or HTTP) that every Burrow-launched `claude` gets via `--mcp-config` *in addition to* the user's own servers:
 
-- `burrow_tree(id?)` → a thread's tree (this thread's by default): ids, parent, quote, title, state, colour.
-- `burrow_read_thread(id, max_chars?)` → any thread's transcript as text (assistant/user messages; tool calls summarised).
+- `burrow_search(query, agent?, folder?, topic?, state?, since_days?, limit?, full_text?)` → threads whose title, summary, folder, topic or (by default) transcript holds every word, latest first, with a snippet. Transcripts read: the latest 400 within 90 days unless `since_days` says otherwise.
+- `burrow_sessions(agent?, folder?, topic?, state?, since_days?, limit?)` → recent sessions across topics and agents.
+- `burrow_tree(id?)` → a thread's tree (this thread's by default): ids, agent, parent, quote, title, state, colour.
+- `burrow_read_thread(id, max_chars?, offset?, tools?)` → any thread's transcript as text (assistant/user messages; tool calls summarised), in pages: the end by default, from `offset` on when given.
 - `burrow_topics()` → the topics, latest first: id, name, sessions, last active, brief; this thread's marked.
 - `burrow_topic(topic?)` → a topic's sessions (this thread's topic by default; an id or a name; `"none"` for sessions without one): each root's id, title, agent, state, last answer and branches, and the topic's brief.
 
-Lets the user say "combine what the three branches under this reply found", or start a new session on a topic and have the agent gather what earlier sessions did. The reading rule (§6.5b) holds: Claude and Antigravity aren't shown work sessions, topics holding only those or named by a work agent, nor briefs a work agent wrote.
+Lets the user say "combine what the three branches under this reply found", or start a new session on a topic and have the agent gather what earlier sessions did. The reading rule (docs/PROFILES.md) holds: agents that aren't cleared for work (all but Copilot and Codex by default) aren't shown work sessions, work topics, nor their briefs. With work windows on, the lists keep to the caller's own profile unless `profile` asks for `work`, `hobby` or `all`; that argument only exists then.
+
+`burrowd mcp --agent <backend> [--profile work|hobby]` serves the same tools without a thread, for an agent started in a terminal.
 
 ### 6.10 Mobile (web build first, APK later)
 
