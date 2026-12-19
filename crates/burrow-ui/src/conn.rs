@@ -31,7 +31,15 @@ pub fn token_from_config() -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn spawn(addr: String, token: String, app: AppHandle<State>) {
+/// `work`: open a work window (`&profile=work`, docs/PROFILES.md).
+pub fn spawn(addr: String, token: String, work: bool, app: AppHandle<State>) {
+    // The token only goes into the socket's URL, so the window's profile
+    // rides along with it.
+    let token = if work {
+        format!("{token}&profile=work")
+    } else {
+        token
+    };
     let (outbox, queue) = outbox();
     app.update(move |s, _| {
         s.attach(Box::new(move |f| outbox.send(f)));

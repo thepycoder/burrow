@@ -5,6 +5,7 @@
 //! across an `.await`. Transcript refreshes are serialized by an async mutex
 //! so incremental diffs reach clients in order.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -72,6 +73,9 @@ pub struct DaemonConfig {
     pub mirror_sessions: bool,
     /// How often the idle reaper runs.
     pub reap_interval: Duration,
+    /// Who may see what, and whether there are work windows
+    /// (docs/PROFILES.md). `burrowd serve` reads it from config.toml.
+    pub access: crate::access::Access,
     /// Speech-to-text API for `Transcribe`; `None` turns dictation off.
     /// `burrowd serve` fills it from config.toml and the environment
     /// (`dictation::from_env`); nothing else reads the environment, so tests
@@ -95,6 +99,7 @@ impl DaemonConfig {
             watch_sessions: true,
             mirror_sessions: true,
             reap_interval: Duration::from_secs(15),
+            access: crate::access::Access::default(),
             dictation: None,
             usage: false,
         }
@@ -140,6 +145,9 @@ pub struct NewOptions {
     pub permission_mode: Option<String>,
     pub ultracode: bool,
     pub topic: Option<TopicId>,
+    /// The side of the window it was started in (`Some(true)`: work), when
+    /// work windows are on (docs/PROFILES.md).
+    pub window: Option<bool>,
 }
 
 struct Live {
@@ -533,9 +541,71 @@ pub struct Subscriptions {
     open: HashMap<ThreadId, u64>,
     /// It shows the topics' statuses ([`ClientMsg::WatchStatuses`]).
     statuses: bool,
+    /// The side of its window when work windows are on (docs/PROFILES.md):
+    /// it is sent that side's sessions and topics only, and what it starts
+    /// is of that side. `None`: everything, as without profiles.
+    window: Option<bool>,
 }
 
 impl Subscriptions {
+    /// Makes this a work window (`true`) or a hobby one. Ignored unless work
+    /// windows are on (`[work]` in config.toml).
+    pub fn set_window(&mut self, work: bool) {
+        if self.daemon.0.cfg.access.windows() {
+            self.window = Some(work);
+        }
+    }
+
+    pub fn window(&self) -> Option<bool> {
+        self.window
+    }
+
+    /// The Snapshot this connection is sent.
+    pub fn snapshot(&self) -> ServerEvent {
+        self.daemon.snapshot_for(self.window)
+    }
+
+    /// What of a bus event this connection is sent: all of it without a
+    /// window; in one, nothing of the other side's sessions and topics.
+    pub fn shown<'a>(&self, ev: &'a ServerEvent) -> Option<Cow<'a, ServerEvent>> {
+        let Some(w) = self.window else {
+            return Some(Cow::Borrowed(ev));
+        };
+        let thread_side = |id: &str| {
+            let st = self.daemon.0.st.lock().unwrap();
+            st.threads.get(id).map(|t| t.work)
+        };
+        match ev {
+            ServerEvent::ThreadUpdated { thread } => {
+                (thread.work == w).then_some(Cow::Borrowed(ev))
+            }
+            ServerEvent::PermissionRequest { thread, .. }
+            | ServerEvent::TurnComplete { thread, .. }
+            | ServerEvent::ToolEvent { thread, .. }
+            | ServerEvent::Delta { thread, .. }
+            | ServerEvent::MessageComplete { thread, .. }
+            | ServerEvent::BringBackReady { parent: thread, .. } => {
+                (thread_side(thread) != Some(!w)).then_some(Cow::Borrowed(ev))
+            }
+            ServerEvent::Topics { topics } => Some(Cow::Owned(ServerEvent::Topics {
+                topics: topics.iter().filter(|t| t.work == w).cloned().collect(),
+            })),
+            ServerEvent::TopicStatuses { statuses, writing } => {
+                let st = self.daemon.0.st.lock().unwrap();
+                let mine = |id: &str| st.topics.iter().any(|t| t.id == id && t.work == w);
+                Some(Cow::Owned(ServerEvent::TopicStatuses {
+                    statuses: statuses
+                        .iter()
+                        .filter(|s| mine(&s.topic))
+                        .cloned()
+                        .collect(),
+                    writing: writing.iter().filter(|id| mine(id)).cloned().collect(),
+                }))
+            }
+            _ => Some(Cow::Borrowed(ev)),
+        }
+    }
+
     fn watch_statuses(&mut self, on: bool) {
         let d = &self.daemon.0;
         match (self.statuses, on) {
@@ -1343,6 +1413,34 @@ impl Daemon {
             .into()
     }
 
+    /// [`Self::default_backend`], or in a work window the first agent
+    /// cleared for work that is offered (the setting's, if it is one).
+    fn default_backend_for(&self, window: Option<bool>) -> String {
+        let access = &self.0.cfg.access;
+        let default = self.default_backend();
+        if !(access.windows() && window == Some(true)) || access.cleared(&default) {
+            return default;
+        }
+        self.offered()
+            .into_iter()
+            .find(|b| access.cleared(b))
+            .map(String::from)
+            .unwrap_or(default)
+    }
+
+    /// The agents cleared for work, for a message: "GitHub Copilot or Codex".
+    fn work_agents_label(&self) -> String {
+        let names: Vec<&str> = backends::ALL
+            .iter()
+            .filter(|b| self.0.cfg.access.cleared(b))
+            .map(|b| backends::label(b))
+            .collect();
+        match names.len() {
+            0 => "no agent".into(),
+            _ => names.join(" or "),
+        }
+    }
+
     /// Checks the default backend's installation (version, sign-in) and
     /// keeps its problems for clients that connect (see [`Self::problems`]).
     ///
@@ -1379,6 +1477,7 @@ impl Daemon {
             daemon: self.clone(),
             open: HashMap::new(),
             statuses: false,
+            window: None,
         }
     }
 
@@ -1431,15 +1530,30 @@ impl Daemon {
     }
 
     pub fn snapshot(&self) -> ServerEvent {
+        self.snapshot_for(None)
+    }
+
+    /// The Snapshot a window of side `window` is sent (`None`: all).
+    pub fn snapshot_for(&self, window: Option<bool>) -> ServerEvent {
         let st = self.0.st.lock().unwrap();
-        let mut threads: Vec<Thread> = st.threads.values().cloned().collect();
+        let side = |work: bool| window.is_none_or(|w| w == work);
+        let mut threads: Vec<Thread> = st
+            .threads
+            .values()
+            .filter(|t| side(t.work))
+            .cloned()
+            .collect();
         threads.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         let mut active: Vec<&Thread> = threads.iter().filter(|t| t.is_active()).collect();
         active.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let active = active.into_iter().map(|t| t.id.clone()).collect();
         let settings = st.settings.clone();
-        let topics = st.topics.clone();
+        let topics: Vec<Topic> = st.topics.iter().filter(|t| side(t.work)).cloned().collect();
         let (statuses, _) = statuses_of(&st);
+        let statuses = statuses
+            .into_iter()
+            .filter(|s| topics.iter().any(|t| t.id == s.topic))
+            .collect();
         drop(st);
         ServerEvent::Snapshot {
             protocol: proto::PROTOCOL_VERSION,
@@ -1448,10 +1562,30 @@ impl Daemon {
             settings,
             topics,
             statuses,
-            features: self.features(),
+            features: self.features_for(window),
             agent_models: self.agent_models(),
             usage: self.usage_list(),
         }
+    }
+
+    /// [`Self::features`] as a window of side `window` sees them: a work
+    /// window is told it is one, and offered only the agents cleared for
+    /// work.
+    fn features_for(&self, window: Option<bool>) -> Vec<String> {
+        let mut features = self.features();
+        if window != Some(true) {
+            return features;
+        }
+        let access = &self.0.cfg.access;
+        let not_cleared = |f: &str| backends::ALL.contains(&f) && !access.cleared(f);
+        features.retain(|f| !not_cleared(f));
+        if !access.cleared(backends::CLAUDE)
+            && !features.iter().any(|f| f == proto::features::NO_CLAUDE)
+        {
+            features.push(proto::features::NO_CLAUDE.to_string());
+        }
+        features.push(proto::features::WORK_WINDOW.to_string());
+        features
     }
 
     /// Optional capabilities clients may offer (`burrow_protocol::features`).
@@ -1558,20 +1692,36 @@ impl Daemon {
         Ok(out)
     }
 
-    pub fn create_topic(&self, name: &str, threads: &[ThreadId]) -> ApiResult<TopicId> {
-        let id = self.make_topic(name, None)?;
+    /// A topic the user makes, of the side of its first session, else of
+    /// the `window` it is made in.
+    pub fn create_topic(
+        &self,
+        name: &str,
+        threads: &[ThreadId],
+        window: Option<bool>,
+    ) -> ApiResult<TopicId> {
+        let work = threads
+            .first()
+            .and_then(|id| self.thread(id))
+            .map(|t| t.work)
+            .or(window)
+            .unwrap_or(false);
+        let id = self.make_topic(name, None, work)?;
         for t in threads {
             self.set_topic(t, Some(id.clone()))?;
         }
         Ok(id)
     }
 
-    /// The topic called `name`, made if there is none. `by`: the agent that
-    /// named it ([`Topic::named_by`]).
-    fn make_topic(&self, name: &str, by: Option<&str>) -> ApiResult<TopicId> {
+    /// The topic of side `work` called `name`, made if there is none. `by`:
+    /// the agent that named it ([`Topic::named_by`]).
+    fn make_topic(&self, name: &str, by: Option<&str>, work: bool) -> ApiResult<TopicId> {
         let name = topic_name(name)?;
         self.change_topics(|topics, store| {
-            if let Some(t) = topics.iter().find(|t| same_name(&t.name, &name)) {
+            if let Some(t) = topics
+                .iter()
+                .find(|t| t.work == work && same_name(&t.name, &name))
+            {
                 return Ok(t.id.clone());
             }
             let t = Topic {
@@ -1579,6 +1729,7 @@ impl Daemon {
                 name,
                 created_at: now_ms(),
                 named_by: by.map(Into::into),
+                work,
             };
             store.save_topic(&t)?;
             topics.push(t.clone());
@@ -1589,9 +1740,10 @@ impl Daemon {
     fn rename_topic(&self, id: &str, name: &str) -> ApiResult<()> {
         let name = topic_name(name)?;
         self.change_topics(|topics, store| {
+            let work = topics.iter().find(|t| t.id == id).is_some_and(|t| t.work);
             if topics
                 .iter()
-                .any(|t| t.id != id && same_name(&t.name, &name))
+                .any(|t| t.id != id && t.work == work && same_name(&t.name, &name))
             {
                 return Err(ApiError::new(
                     ErrorCode::BadRequest,
@@ -1633,12 +1785,16 @@ impl Daemon {
 
     /// The user files `thread`'s tree under `topic`, or under none.
     fn set_topic(&self, thread: &str, topic: Option<TopicId>) -> ApiResult<()> {
-        let root = self
+        let t = self
             .thread(thread)
-            .ok_or_else(|| ApiError::not_found("thread"))?
-            .tree_id;
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        let root = t.tree_id;
+        // Of the thread's side only: work topics hold work sessions.
         if let Some(id) = &topic
-            && !self.topics().iter().any(|t| t.id == *id)
+            && !self
+                .topics()
+                .iter()
+                .any(|x| x.id == *id && x.work == t.work)
         {
             return Err(ApiError::not_found("topic"));
         }
@@ -1798,7 +1954,7 @@ impl Daemon {
         let req = env.req;
         let ack = |thread: Option<ThreadId>| ServerEvent::Ack { req, thread };
         let res: ApiResult<Vec<ServerEvent>> = match env.msg {
-            ClientMsg::Hello { .. } | ClientMsg::ListTrees => Ok(vec![self.snapshot()]),
+            ClientMsg::Hello { .. } | ClientMsg::ListTrees => Ok(vec![subs.snapshot()]),
             ClientMsg::OpenThread { thread } => subs.open(&thread).await,
             ClientMsg::CloseThread { thread } => {
                 subs.close(&thread);
@@ -1829,6 +1985,7 @@ impl Daemon {
                         permission_mode,
                         ultracode,
                         topic,
+                        window: subs.window(),
                     },
                 )
                 .await
@@ -1948,9 +2105,9 @@ impl Daemon {
                 .amend(&thread, |t| t.todo = todo)
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
-            ClientMsg::CreateTopic { name, threads } => {
-                self.create_topic(&name, &threads).map(|_| vec![ack(None)])
-            }
+            ClientMsg::CreateTopic { name, threads } => self
+                .create_topic(&name, &threads, subs.window())
+                .map(|_| vec![ack(None)]),
             ClientMsg::RenameTopic { topic, name } => {
                 self.rename_topic(&topic, &name).map(|_| vec![ack(None)])
             }
@@ -2011,14 +2168,14 @@ impl Daemon {
                 }]
             }),
             ClientMsg::ListImportable => self
-                .list_importable()
+                .list_importable(subs.window())
                 .await
                 .map(|projects| vec![ServerEvent::Importable { projects }]),
             ClientMsg::Import {
                 backend,
                 session_id,
             } => self
-                .import(&backend, &session_id)
+                .import(&backend, &session_id, subs.window())
                 .await
                 .map(|id| vec![ack(Some(id))]),
             ClientMsg::GetSettings => Ok(vec![ServerEvent::Settings {
@@ -2191,9 +2348,8 @@ impl Daemon {
             permission_mode,
             ultracode,
             topic,
+            window,
         } = opts;
-        // One deleted meanwhile: the session starts all the same, loose.
-        let topic = topic.filter(|id| self.topics().iter().any(|t| t.id == *id));
         let backend = match backend.filter(|b| !b.is_empty()) {
             Some(b) if backends::ALL.contains(&b.as_str()) => b,
             Some(b) => {
@@ -2202,8 +2358,23 @@ impl Daemon {
                     format!("unknown backend {b}"),
                 ));
             }
-            None => self.default_backend(),
+            None => self.default_backend_for(window),
         };
+        let access = &self.0.cfg.access;
+        let work = access.side(&backend, window);
+        if !access.may_run(&backend, work) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "{} isn't cleared for work: a work window starts sessions on {}",
+                    backends::label(&backend),
+                    self.work_agents_label()
+                ),
+            ));
+        }
+        // One deleted meanwhile, or of the other side: the session starts
+        // all the same, loose.
+        let topic = topic.filter(|id| self.topics().iter().any(|t| t.id == *id && t.work == work));
         if !self.has_backend(&backend) {
             return Err(ApiError::new(
                 ErrorCode::Backend,
@@ -2269,6 +2440,7 @@ impl Daemon {
             plan: Vec::new(),
             context: None,
             efforts: Vec::new(),
+            work,
         };
         let session_id = Some(t.session_id.clone()).filter(|s| !s.is_empty());
         self.insert_thread(t)?;
@@ -2658,6 +2830,7 @@ impl Daemon {
             pending: None,
             error: None,
             ultracode: parent.ultracode,
+            work: parent.work,
             archived: false,
             todo: false,
             visited_at: now,
@@ -2791,6 +2964,7 @@ impl Daemon {
             pending: None,
             error: None,
             ultracode: parent.ultracode,
+            work: parent.work,
             archived: false,
             todo: false,
             visited_at: now,
@@ -4425,16 +4599,21 @@ impl Daemon {
             let Some(t) = st.threads.get(root).filter(|t| filing::can_file(t)) else {
                 return Ok(());
             };
+            // Filed with its own side, by its own agent, which may read
+            // that side (a work session runs on a cleared agent).
+            if !self.0.cfg.access.may_see(&t.backend, t) {
+                return Ok(());
+            }
             let mut sessions = vec![t];
             sessions.extend(
-                filing::loose(&st.threads, &t.backend, now_ms())
+                filing::loose(&st.threads, t.work, now_ms())
                     .into_iter()
                     .filter(|o| o.id != root),
             );
-            let topics = filing::topics_for(&st.threads, &st.topics, &t.backend);
+            let topics = filing::topics_for(&st.threads, &st.topics, t.work);
             filing::Question::new(sessions, &topics, Some(&about))
         };
-        self.ask_to_file(question, &t.backend).await
+        self.ask_to_file(question, &t.backend, t.work).await
     }
 
     /// Asks `backend` the question, if there is one, and files what it says.
@@ -4442,6 +4621,7 @@ impl Daemon {
         &self,
         question: Option<filing::Question>,
         backend: &str,
+        work: bool,
     ) -> anyhow::Result<()> {
         let Some(q) = question else {
             return Ok(());
@@ -4463,7 +4643,7 @@ impl Daemon {
                         continue;
                     }
                     let id = self
-                        .make_topic(&name, Some(backend))
+                        .make_topic(&name, Some(backend), work)
                         .map_err(|e| anyhow::anyhow!("making a topic: {}", e.message))?;
                     (id, ids)
                 }
@@ -4490,12 +4670,12 @@ impl Daemon {
         tokio::spawn(async move {
             let _one = d.0.filing_lock.lock().await;
             let sides = [
-                [backends::CLAUDE, backends::ANTIGRAVITY],
-                [backends::COPILOT, backends::CODEX],
+                (false, [backends::CLAUDE, backends::ANTIGRAVITY]),
+                (true, [backends::COPILOT, backends::CODEX]),
             ];
             let mut all = true;
-            for side in sides {
-                if let Err(e) = d.file_side(side).await {
+            for (work, side) in sides {
+                if let Err(e) = d.file_side(work, side).await {
                     all = false;
                     tracing::warn!("filing the sessions so far: {e:#}");
                 }
@@ -4546,7 +4726,10 @@ impl Daemon {
             };
             st.topics
                 .iter()
-                .map(|t| (t.clone(), status::plans(&st.threads, &t.id, now)))
+                .map(|t| {
+                    let plans = status::plans(&st.threads, &t.id, now, &self.0.cfg.access);
+                    (t.clone(), plans)
+                })
                 .filter(|(t, plans)| {
                     plans.first().is_some_and(|p| {
                         st.status_seen.get(&t.id) != Some(&p.key())
@@ -4645,12 +4828,15 @@ impl Daemon {
         self.emit(ServerEvent::TopicStatuses { statuses, writing });
     }
 
-    async fn file_side(&self, side: [&'static str; 2]) -> anyhow::Result<()> {
+    /// Files the loose sessions of side `work`, asking the agent of `side`
+    /// most of them run on, or the other when that one can't. Agents that
+    /// mayn't read the side are never asked.
+    async fn file_side(&self, work: bool, side: [&'static str; 2]) -> anyhow::Result<()> {
         let mut ids: Vec<ThreadId> = Vec::new();
         let mut askers = side;
         {
             let st = self.0.st.lock().unwrap();
-            let loose = filing::loose(&st.threads, side[0], now_ms());
+            let loose = filing::loose(&st.threads, work, now_ms());
             let on = |b: &str| loose.iter().filter(|t| t.backend == b).count();
             if on(side[1]) > on(side[0]) {
                 askers.reverse();
@@ -4660,6 +4846,9 @@ impl Daemon {
         for batch in ids.chunks(filing::BATCH) {
             let mut done = Ok(());
             for by in askers {
+                if !self.0.cfg.access.may_read(by, work) {
+                    continue;
+                }
                 let question = {
                     let st = self.0.st.lock().unwrap();
                     let sessions = batch
@@ -4667,10 +4856,10 @@ impl Daemon {
                         .filter_map(|id| st.threads.get(id))
                         .filter(|t| filing::can_file(t))
                         .collect();
-                    let topics = filing::topics_for(&st.threads, &st.topics, by);
+                    let topics = filing::topics_for(&st.threads, &st.topics, work);
                     filing::Question::new(sessions, &topics, None)
                 };
-                done = self.ask_to_file(question, by).await;
+                done = self.ask_to_file(question, by, work).await;
                 if done.is_ok() {
                     break;
                 }
@@ -5400,6 +5589,7 @@ impl Daemon {
                             plan: Vec::new(),
                             context: None,
                             efforts: Vec::new(),
+                            work: self.0.cfg.access.side(backend, None),
                         });
                     }
                     Some(id) => {
@@ -5549,23 +5739,38 @@ impl Daemon {
 
     // ------------------------------------------------------------ import
 
-    pub async fn list_importable(&self) -> ApiResult<Vec<ImportableProject>> {
+    /// The sessions on disk, by folder. A window (`Some(work)`, with work
+    /// windows on) is offered those it could open: of its side once
+    /// imported, and in a work window only cleared agents'.
+    pub async fn list_importable(&self, window: Option<bool>) -> ApiResult<Vec<ImportableProject>> {
         let mut sessions = self.scan_backends().await?;
         sessions.sort_by_key(|(_, s)| std::cmp::Reverse(s.updated_at));
-        let known: HashMap<(String, String), ThreadId> = {
+        let known: HashMap<(String, String), (ThreadId, bool)> = {
             let st = self.0.st.lock().unwrap();
             st.threads
                 .values()
-                .map(|t| ((t.backend.clone(), t.session_id.clone()), t.id.clone()))
+                .map(|t| {
+                    (
+                        (t.backend.clone(), t.session_id.clone()),
+                        (t.id.clone(), t.work),
+                    )
+                })
                 .collect()
         };
+        let access = &self.0.cfg.access;
+        let window = window.filter(|_| access.windows());
         let mut projects: Vec<ImportableProject> = Vec::new();
         for (backend, s) in sessions {
+            let had = known.get(&(backend.to_string(), s.session_id.clone()));
+            if let Some(w) = window {
+                let side = had.map_or_else(|| access.side(backend, Some(w)), |h| h.1);
+                if side != w || !access.may_run(backend, side) {
+                    continue;
+                }
+            }
             let entry = ImportableSession {
                 backend: backend.into(),
-                thread_id: known
-                    .get(&(backend.to_string(), s.session_id.clone()))
-                    .cloned(),
+                thread_id: had.map(|h| h.0.clone()),
                 session_id: s.session_id,
                 cwd: s.cwd.clone(),
                 title: s.title,
@@ -5588,10 +5793,24 @@ impl Daemon {
         Ok(projects)
     }
 
-    pub async fn import(&self, backend: &str, session_id: &str) -> ApiResult<ThreadId> {
+    /// Opens a session found on disk as a thread, of the side of the
+    /// `window` it is opened from (see [`NewOptions::window`]).
+    pub async fn import(
+        &self,
+        backend: &str,
+        session_id: &str,
+        window: Option<bool>,
+    ) -> ApiResult<ThreadId> {
         let agent = self
             .agent(backend)
             .map_err(|e| ApiError::new(ErrorCode::BadRequest, format!("{e:#}")))?;
+        let work = self.0.cfg.access.side(backend, window);
+        if !self.0.cfg.access.may_run(backend, work) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!("{} isn't cleared for work", backends::label(backend)),
+            ));
+        }
         if let Some(id) = self
             .0
             .store
@@ -5647,6 +5866,7 @@ impl Daemon {
             plan: Vec::new(),
             context: None,
             efforts: Vec::new(),
+            work,
         })?;
         let _ = self.refresh(&id).await;
         Ok(id)
@@ -5987,6 +6207,7 @@ mod tests {
             plan: Vec::new(),
             context: None,
             efforts: Vec::new(),
+            work: false,
         }
     }
 
@@ -6192,7 +6413,7 @@ mod tests {
             .find(|t| t.backend == backends::COPILOT)
             .unwrap();
         assert_ne!(claude.id, copilot.id);
-        let projects = d.list_importable().await.unwrap();
+        let projects = d.list_importable(None).await.unwrap();
         let sessions = &projects.iter().find(|p| p.cwd == cwd).unwrap().sessions;
         assert_eq!(sessions.len(), 3);
         for thread in [claude, copilot, codex] {

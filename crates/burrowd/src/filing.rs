@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use burrow_adapter::title;
-use burrow_protocol::{Thread, ThreadId, Topic, TopicId, backends};
+use burrow_protocol::{Thread, ThreadId, Topic, TopicId};
 
 /// What the model is told.
 pub const INSTRUCTIONS: &str = "You sort a person's chat sessions into topics. A topic is a \
@@ -44,51 +44,37 @@ pub fn can_file(t: &Thread) -> bool {
         && t.title.as_deref().is_some_and(|x| !x.trim().is_empty())
 }
 
-/// The loose sessions an agent like `reader` files, the latest first. Each
-/// side files only its own: work agents name topics after work, which
-/// mustn't end up around other sessions.
-pub fn loose<'a>(
-    threads: &'a HashMap<ThreadId, Thread>,
-    reader: &str,
-    now: i64,
-) -> Vec<&'a Thread> {
+/// The loose sessions of side `work` ([`Thread::work`]), the latest first.
+/// Each side files only its own: topics named after work mustn't end up
+/// around hobby sessions (docs/PROFILES.md).
+pub fn loose(threads: &HashMap<ThreadId, Thread>, work: bool, now: i64) -> Vec<&Thread> {
     let mut out: Vec<&Thread> = threads
         .values()
         .filter(|t| can_file(t) && now - t.created_at < WINDOW_MS)
-        .filter(|t| backends::is_work(&t.backend) == backends::is_work(reader))
+        .filter(|t| t.work == work)
         .collect();
     out.sort_by_key(|t| std::cmp::Reverse((t.updated_at, &t.id)));
     out
 }
 
-/// The topics `reader` may know of, each with the latest titles in it that
-/// it may read. Not those named by an agent it can't read, nor those that
-/// hold only such agents' sessions.
+/// The topics of side `work`, each with the latest titles in it.
 pub fn topics_for<'a>(
     threads: &'a HashMap<ThreadId, Thread>,
     topics: &'a [Topic],
-    reader: &str,
+    work: bool,
 ) -> Vec<(&'a Topic, Vec<&'a str>)> {
     topics
         .iter()
-        .filter(|t| {
-            t.named_by
-                .as_deref()
-                .is_none_or(|by| backends::may_read(reader, by))
-        })
-        .filter_map(|topic| {
+        .filter(|t| t.work == work)
+        .map(|topic| {
             let mut held: Vec<&Thread> = threads
                 .values()
                 .filter(|t| t.is_root() && t.topic.as_deref() == Some(&topic.id))
+                .filter(|t| t.work == work)
                 .collect();
-            let empty = held.is_empty();
-            held.retain(|t| backends::may_read(reader, &t.backend));
-            if held.is_empty() && !empty {
-                return None;
-            }
             held.sort_by_key(|t| std::cmp::Reverse((t.updated_at, &t.id)));
             let titles = held.iter().filter_map(|t| t.title.as_deref());
-            Some((topic, titles.take(EXAMPLES).collect()))
+            (topic, titles.take(EXAMPLES).collect())
         })
         .collect()
 }
@@ -273,6 +259,7 @@ mod tests {
             name: name.into(),
             created_at: 0,
             named_by: named_by.map(Into::into),
+            work: false,
         }
     }
 
@@ -280,53 +267,58 @@ mod tests {
         all.into_iter().map(|t| (t.id.clone(), t)).collect()
     }
 
-    /// The reading rule: Claude and Antigravity get nothing of Copilot's
-    /// and Codex's, topic names included.
+    /// Each side is filed apart: a hobby filing is told nothing of work
+    /// sessions or topics, whichever agents ran them, and the other way
+    /// round.
     #[test]
-    fn work_stays_out_of_personal_agents() {
+    fn work_and_hobby_are_filed_apart() {
+        let work = |mut t: Thread| {
+            t.work = true;
+            t
+        };
         let threads = map(vec![
-            thread("c1", "claude", "Planting beans", Some("mixed")),
-            thread("w1", "copilot", "Secret merger", Some("mixed")),
-            thread("w2", "codex", "Secret payroll", Some("work")),
-            thread("c2", "claude", "Moved in by hand", Some("named")),
-            thread("w3", "copilot", "Secret roadmap", Some("named")),
+            thread("c1", "claude", "Planting beans", Some("garden")),
+            thread("h1", "codex", "Hobby on codex", Some("garden")),
+            work(thread("w1", "copilot", "Secret merger", Some("work"))),
+            work(thread("w2", "codex", "Secret payroll", None)),
             thread("c3", "claude", "Loose garden", None),
-            thread("a1", "antigravity", "Loose shed", None),
-            thread("w4", "codex", "Secret loose", None),
+            thread("h2", "codex", "Loose codex hobby", None),
         ]);
+        let mut secret = topic("work", "Secret topic", Some("copilot"));
+        secret.work = true;
         let topics = [
-            topic("mixed", "Garden", None),
-            topic("work", "Secret topic", None),
-            topic("named", "Secret name", Some("copilot")),
+            topic("garden", "Garden", None),
+            secret,
             topic("empty", "Holiday", None),
         ];
-        for reader in ["claude", "antigravity"] {
-            let q = Question::new(
-                loose(&threads, reader, 2000),
-                &topics_for(&threads, &topics, reader),
-                None,
-            )
-            .unwrap();
-            assert!(!q.prompt.contains("Secret"), "{reader}: {}", q.prompt);
-            for s in [
-                "Garden",
-                "Planting beans",
-                "Holiday",
-                "Loose garden",
-                "Loose shed",
-            ] {
-                assert!(q.prompt.contains(s), "{reader}: {s}");
-            }
+        let q = Question::new(
+            loose(&threads, false, 2000),
+            &topics_for(&threads, &topics, false),
+            None,
+        )
+        .unwrap();
+        assert!(!q.prompt.contains("Secret"), "{}", q.prompt);
+        for s in [
+            "Garden",
+            "Planting beans",
+            "Hobby on codex",
+            "Holiday",
+            "Loose garden",
+            "Loose codex hobby",
+        ] {
+            assert!(q.prompt.contains(s), "{s}");
         }
-        for reader in ["copilot", "codex"] {
-            let known = topics_for(&threads, &topics, reader);
-            assert_eq!(known.len(), 4, "they may read everything");
-            // But they only file their own.
-            let ids: Vec<&str> = loose(&threads, reader, 2000)
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect();
-            assert_eq!(ids, ["w4"]);
+        let q = Question::new(
+            loose(&threads, true, 2000),
+            &topics_for(&threads, &topics, true),
+            None,
+        )
+        .unwrap();
+        assert!(q.prompt.contains("Secret payroll"), "{}", q.prompt);
+        assert!(q.prompt.contains("Secret topic"), "{}", q.prompt);
+        // (The instructions name a "Garden Plan" as an example.)
+        for s in ["Planting", "Hobby on codex", "Holiday", "Loose"] {
+            assert!(!q.prompt.contains(s), "{s}: {}", q.prompt);
         }
     }
 
@@ -346,7 +338,7 @@ mod tests {
         not(|t| t.imported = true);
         not(|t| t.title = None);
         let old = map(vec![base]);
-        assert!(loose(&old, "claude", WINDOW_MS + 1001).is_empty());
+        assert!(loose(&old, false, WINDOW_MS + 1001).is_empty());
     }
 
     #[test]

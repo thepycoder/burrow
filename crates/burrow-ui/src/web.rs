@@ -27,7 +27,7 @@ fn send(frame: String) -> Result<(), String> {
     })
 }
 
-/// `ws(s)://<host>/ws?token=<token from the page URL>`.
+/// `ws(s)://<host>/ws?token=<token from the page URL>`, and its profile.
 fn url() -> Option<String> {
     let loc = web_sys::window()?.location();
     let scheme = if loc.protocol().ok()? == "https:" {
@@ -42,7 +42,13 @@ fn url() -> Option<String> {
         .split('&')
         .find_map(|kv| kv.strip_prefix("token="))
         .unwrap_or("");
-    Some(format!("{scheme}://{host}/ws?token={token}"))
+    // A work window (`?profile=work`, docs/PROFILES.md).
+    let work = search
+        .trim_start_matches('?')
+        .split('&')
+        .any(|kv| kv == "profile=work");
+    let profile = if work { "&profile=work" } else { "" };
+    Some(format!("{scheme}://{host}/ws?token={token}{profile}"))
 }
 
 pub fn connect(app: AppHandle<State>) {

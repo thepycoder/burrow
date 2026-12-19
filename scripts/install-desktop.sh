@@ -103,6 +103,13 @@ mkdir -p "$APPS"
 # hicolor/scalable) only resolves after logging out and in again.
 sed -e "s|@BIN@|$BIN|g" -e "s|^Icon=burrow$|Icon=$ICONS/burrow.svg|" \
   packaging/linux/burrow.desktop.in >"$APPS/burrow.desktop"
+# Work windows on (a [work] section in burrowd's config.toml, see
+# docs/PROFILES.md): the launcher's menu opens one too.
+DATA=${BURROW_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/burrow}
+if grep -q '^\[work\]' "$DATA/config.toml" 2>/dev/null; then
+  sed -i 's/^Actions=\(.*\)$/Actions=open-work;\1/' "$APPS/burrow.desktop"
+  printf '\n[Desktop Action open-work]\nName=Burrow for work\nExec=%s/burrow --work\n' "$BIN" >>"$APPS/burrow.desktop"
+fi
 chmod 644 "$APPS/burrow.desktop"
 refresh
 

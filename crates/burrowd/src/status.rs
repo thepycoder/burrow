@@ -5,10 +5,11 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use crate::access::Access;
 use burrow_adapter::title;
 use burrow_adapter::tool_summary::truncate_chars;
 use burrow_protocol::{
-    Message, MessageKind, Role, StatusLine, Thread, ThreadId, ThreadState, Topic, backends,
+    Message, MessageKind, Role, StatusLine, Thread, ThreadId, ThreadState, Topic,
 };
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 
@@ -62,7 +63,12 @@ pub struct Plan {
 
 /// Who could write `topic`'s status, the agent used most in it first, with
 /// what each may read. Empty: nothing happened in it lately.
-pub fn plans(threads: &HashMap<ThreadId, Thread>, topic: &str, now: i64) -> Vec<Plan> {
+pub fn plans(
+    threads: &HashMap<ThreadId, Thread>,
+    topic: &str,
+    now: i64,
+    access: &Access,
+) -> Vec<Plan> {
     let mut trees: HashMap<&str, Vec<&Thread>> = threads
         .values()
         .filter(|t| t.is_root() && !t.archived && t.topic.as_deref() == Some(topic))
@@ -95,7 +101,7 @@ pub fn plans(threads: &HashMap<ThreadId, Thread>, topic: &str, now: i64) -> Vec<
         .filter_map(|writer| {
             let (read, not): (Vec<_>, Vec<_>) = trees
                 .iter()
-                .partition(|t| t.iter().all(|t| backends::may_read(writer, &t.backend)));
+                .partition(|t| t.iter().all(|t| access.may_see(writer, t)));
             (!read.is_empty()).then(|| Plan {
                 writer: writer.to_string(),
                 trees: read
@@ -309,6 +315,7 @@ fn day_name(d: NaiveDate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burrow_protocol::backends;
 
     const DAY: i64 = 24 * 60 * 60 * 1000;
 
@@ -320,6 +327,8 @@ mod tests {
         }))
         .unwrap();
         t.topic = Some(topic.into());
+        // Work by its agent, as before profiles.
+        t.work = backends::WORK.contains(&backend);
         t
     }
 
@@ -341,6 +350,7 @@ mod tests {
             name: "Garden".into(),
             created_at: 0,
             named_by: None,
+            work: false,
         }
     }
 
@@ -362,20 +372,20 @@ mod tests {
             thread("c3", "claude", "work", now - 3),
             thread("old", "claude", "quiet", now - 15 * DAY),
         ]);
-        let p = plans(&threads, "g", now);
+        let p = plans(&threads, "g", now, &Access::default());
         assert_eq!(p.len(), 2);
         assert_eq!((p[0].writer.as_str(), p[0].left_out), ("claude", 1));
         assert_eq!(ids(&p[0]), ["c1", "c2"]);
         // When Claude can't, Copilot may, and reads all of it.
         assert_eq!((p[1].writer.as_str(), p[1].left_out), ("copilot", 0));
         assert_eq!(ids(&p[1]), ["w1", "c1", "c2"]);
-        let p = plans(&threads, "work", now);
+        let p = plans(&threads, "work", now, &Access::default());
         assert_eq!(p[0].writer, "codex");
         assert_eq!(ids(&p[0]), ["w2", "w3", "c3"]);
         assert_eq!((p[1].writer.as_str(), p[1].left_out), ("claude", 2));
         assert_eq!(ids(&p[1]), ["c3"]);
-        assert!(plans(&threads, "quiet", now).is_empty());
-        assert!(plans(&threads, "none", now).is_empty());
+        assert!(plans(&threads, "quiet", now, &Access::default()).is_empty());
+        assert!(plans(&threads, "none", now, &Access::default()).is_empty());
     }
 
     #[test]
@@ -390,7 +400,7 @@ mod tests {
             ],
         )]);
         let ask = |t: &Thread, texts: &HashMap<_, _>| {
-            let p = plans(&map(vec![t.clone()]), "g", now);
+            let p = plans(&map(vec![t.clone()]), "g", now, &Access::default());
             Question::new(&topic(), &p[0], texts).unwrap()
         };
         let q = ask(&t, &texts);
@@ -411,7 +421,7 @@ mod tests {
             .unwrap()
             .push(said("user", "And water?", now));
         assert_ne!(ask(&t, &texts).digest, q.digest);
-        let p = plans(&map(vec![t]), "g", now);
+        let p = plans(&map(vec![t]), "g", now, &Access::default());
         assert_eq!(Question::new(&topic(), &p[0], &HashMap::new()), None);
     }
 

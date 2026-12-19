@@ -949,7 +949,12 @@ impl State {
             self.font = font;
         }
         // Window title "(n) Burrow" (SPEC §6.7).
+        let work = self.model.has_feature(features::WORK_WINDOW);
+        ui::theme::set_work(work);
         let mut title = burrow_client::view::window_title(&self.model);
+        if work {
+            title.push_str(" · Work");
+        }
         if let Some(r) = &self.remote {
             title = format!("{title} — {}", r.host);
         }

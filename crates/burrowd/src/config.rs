@@ -1,6 +1,6 @@
 //! Data directory and `config.toml` (listen address, access token, and the
-//! optional `[dictation]`, `[copilot]`, `[codex]`, `[antigravity]` and
-//! `[opencode]` sections).
+//! optional `[dictation]`, `[copilot]`, `[codex]`, `[antigravity]`,
+//! `[opencode]` and `[work]` sections).
 
 use std::path::{Path, PathBuf};
 
@@ -38,6 +38,31 @@ pub struct FileConfig {
     /// (Claude, Codex, Copilot, Antigravity). Absent: on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<bool>,
+    /// Work windows (docs/PROFILES.md). Absent: none, and a session's side
+    /// follows its agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkSection>,
+}
+
+/// `[work]` in `config.toml`: turns on work windows (`burrow --work`), in
+/// which everything started is work, whatever the agent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkSection {
+    /// The agents cleared for work: the only ones a work window offers, and
+    /// the only ones Burrow shows work sessions to. Default: Copilot and
+    /// Codex (`backends::WORK`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
+}
+
+impl FileConfig {
+    /// Who may see what, from the `[work]` section.
+    pub fn access(&self) -> crate::access::Access {
+        crate::access::Access::new(
+            self.work.as_ref().and_then(|w| w.agents.clone()),
+            self.work.is_some(),
+        )
+    }
 }
 
 /// `[copilot]` in `config.toml`: where the daemon finds the GitHub Copilot
@@ -200,6 +225,7 @@ pub fn load_or_create(data_dir: &Path) -> Result<(FileConfig, bool)> {
         antigravity: None,
         opencode: None,
         usage: None,
+        work: None,
     };
     save(data_dir, &cfg)?;
     Ok((cfg, true))

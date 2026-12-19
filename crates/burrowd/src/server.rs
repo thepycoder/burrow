@@ -59,6 +59,8 @@ struct WsQuery {
     html: Option<String>,
     /// `1`: large messages are sent compressed, as binary frames.
     z: Option<String>,
+    /// `work`: a work window (docs/PROFILES.md), when work windows are on.
+    profile: Option<String>,
 }
 
 fn token_ok(given: Option<&str>, want: &str) -> bool {
@@ -97,11 +99,12 @@ async fn ws_handler(
     };
     let html = q.html.as_deref() == Some("1");
     let z = q.z.as_deref() == Some("1");
+    let work = q.profile.as_deref() == Some("work");
     ws.max_message_size(WS_MAX_MESSAGE)
         .max_frame_size(WS_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _alive = s.alive;
-            connection(socket, s.daemon, s.closing, html, z).await
+            connection(socket, s.daemon, s.closing, html, z, work).await
         })
 }
 
@@ -227,8 +230,12 @@ impl Conn {
         let copied = streaming_thread(&m.event)
             .and_then(|t| self.reopened.get(t))
             .is_some_and(|&at| m.seq < at);
-        if !replaced && !copied && self.subs.wants(m) {
-            self.out.feed(Cow::Borrowed(&m.event)).await
+        if !replaced
+            && !copied
+            && self.subs.wants(m)
+            && let Some(ev) = self.subs.shown(&m.event)
+        {
+            self.out.feed(ev).await
         } else {
             Ok(())
         }
@@ -248,7 +255,7 @@ impl Conn {
         let mut held: Vec<Arc<ServerMsg>> = Vec::new();
         let snapshot = loop {
             let at = self.daemon.bus_position();
-            let snapshot = self.daemon.snapshot();
+            let snapshot = self.subs.snapshot();
             held.retain(|m| !(m.seq < at && replaced_by_resync(&m.event)));
             let mut lagged = false;
             loop {
@@ -385,6 +392,7 @@ async fn connection(
     mut closing: watch::Receiver<bool>,
     html: bool,
     z: bool,
+    work: bool,
 ) {
     let (tx, mut rx) = socket.split();
     let mut conn = Conn {
@@ -404,7 +412,8 @@ async fn connection(
     // Answers to slow requests (dictation, uploads), which run off this loop
     // so events keep flowing meanwhile.
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<ServerEvent>();
-    let snapshot = Cow::Owned(conn.daemon.snapshot());
+    conn.subs.set_window(work);
+    let snapshot = Cow::Owned(conn.subs.snapshot());
     if conn.out.feed(snapshot).await.is_err() || conn.out.flush().await.is_err() {
         return;
     }

@@ -4,6 +4,8 @@
 #   burrow            start burrowd in the background if it isn't running, then open the window
 #   burrow --stop     stop the background burrowd on its address (running branches are interrupted)
 #   burrow --status   say whether burrowd is running
+#   burrow --work     open a work window (needs a [work] section in burrowd's
+#                     config.toml; see docs/PROFILES.md)
 #   burrow --remote <host>   open a window on <host>'s burrowd over SSH (installed
 #                            and started there as needed; see burrow-ui)
 #
@@ -80,6 +82,11 @@ if ! daemon_up; then
     daemon_up && break
     sleep 0.1
   done
+fi
+
+if [[ "${1:-}" == "--work" ]]; then
+  shift
+  set -- --profile work "$@"
 fi
 
 exec "$BIN_DIR/burrow-ui" --addr "$addr" "$@"

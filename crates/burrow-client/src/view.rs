@@ -2432,6 +2432,7 @@ mod tests {
                 name: id.into(),
                 created_at: 0,
                 named_by: None,
+                work: false,
             })
             .to_vec();
         for (id, topic, at) in [
@@ -2514,6 +2515,7 @@ mod tests {
                 name: format!("{i}"),
                 created_at: now,
                 named_by: None,
+                work: false,
             });
             m.apply_event(&ServerEvent::Topics {
                 topics: topics_.collect(),
@@ -2547,6 +2549,7 @@ mod tests {
             name: id.to_uppercase(),
             created_at,
             named_by: None,
+            work: false,
         };
         // "old" was made last, for a session from before.
         m.apply_event(&ServerEvent::Topics {
@@ -2575,6 +2578,7 @@ mod tests {
             name: name.into(),
             created_at: 0,
             named_by: None,
+            work: false,
         };
         let mut m = Model::new();
         m.apply_event(&ServerEvent::Topics {

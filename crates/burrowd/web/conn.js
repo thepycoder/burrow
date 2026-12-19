@@ -123,7 +123,9 @@ function open() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   // html=1: messages carry their HTML from the first one (the Snapshot) on;
   // z=1: large ones come compressed, in binary frames.
-  const query = `/ws?token=${encodeURIComponent(token)}&html=1${INFLATE ? "&z=1" : ""}`;
+  // profile=work: a work window (`/?profile=work`, docs/PROFILES.md).
+  const work = new URL(location.href).searchParams.get("profile") === "work";
+  const query = `/ws?token=${encodeURIComponent(token)}&html=1${INFLATE ? "&z=1" : ""}${work ? "&profile=work" : ""}`;
   const sock = new WebSocket(`${proto}://${location.host}${query}`);
   sock.binaryType = "arraybuffer";
   ws = sock;

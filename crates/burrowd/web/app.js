@@ -94,7 +94,14 @@ function flush() {
   if (!$("sheet").hidden && (dirty.size > 1 || !dirty.has("live"))) sheetUpdate?.();
   dirty.clear();
   const n = unreadTotal();
-  document.title = n ? `(${n}) Burrow` : "Burrow";
+  // A work window (docs/PROFILES.md): blue sidebars, and said in the title.
+  const work = hasFeature("work_window");
+  if (work !== root.hasAttribute("data-work")) {
+    root.toggleAttribute("data-work", work);
+    applySettings();
+  }
+  const name = work ? "Burrow · Work" : "Burrow";
+  document.title = n ? `(${n}) ${name}` : name;
 }
 
 const ALL = ["conv", "top", "composer", "drawer"];
@@ -246,7 +253,10 @@ function applySettings() {
   const light = s === "light" || (s === "system" && lightPref.matches);
   root.dataset.theme = light ? "light" : "dark";
   store.set("burrow.theme", root.dataset.theme);
-  document.querySelector('meta[name="theme-color"]').content = light ? "#f0eee9" : "#1d1c1a";
+  const work = hasFeature("work_window");
+  document.querySelector('meta[name="theme-color"]').content = work
+    ? light ? "#e3ebf7" : "#16213a"
+    : light ? "#f0eee9" : "#1d1c1a";
   document.body.classList.toggle("serif", setting("reply_font") === "serif");
 }
 lightPref.addEventListener("change", applySettings);

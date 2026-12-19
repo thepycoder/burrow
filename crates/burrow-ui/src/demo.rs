@@ -54,6 +54,7 @@ fn thread(
         plan: Vec::new(),
         context: None,
         efforts: Vec::new(),
+        work: false,
     }
 }
 
@@ -382,6 +383,7 @@ pub fn load_topics(s: &mut State) {
         name: name.into(),
         created_at: now - 900 * HOUR,
         named_by: None,
+        work: false,
     };
     s.model.apply_event(&ServerEvent::Topics {
         topics: vec![

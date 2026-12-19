@@ -104,7 +104,12 @@ impl Harness {
     }
 
     async fn client(&self) -> Client {
-        let url = format!("ws://{}/ws?token={}", self.addr, self.token);
+        self.client_with("").await
+    }
+
+    /// A client whose `/ws` URL has `extra` added (`&profile=work`).
+    async fn client_with(&self, extra: &str) -> Client {
+        let url = format!("ws://{}/ws?token={}{extra}", self.addr, self.token);
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut c = Client {
             ws,
@@ -204,6 +209,13 @@ impl Client {
         skipped.extend(self.pending.drain(..));
         self.pending = skipped;
         found
+    }
+
+    /// Sends a request answered by a Snapshot (`ListTrees`) and returns it.
+    async fn request_reply(&mut self, msg: ClientMsg) -> ServerEvent {
+        self.send(msg).await;
+        self.wait_for(|ev| matches!(ev, ServerEvent::Snapshot { .. }))
+            .await
     }
 
     async fn ack_thread(&mut self, msg: ClientMsg) -> String {
@@ -2267,6 +2279,8 @@ async fn mcp_tree_tools() {
     assert_eq!(
         names,
         vec![
+            "burrow_search",
+            "burrow_sessions",
             "burrow_tree",
             "burrow_read_thread",
             "burrow_topics",
@@ -3659,7 +3673,7 @@ type Listed = Vec<(String, String, String, i64, u32)>;
 /// The import list, as the summaries it was made from.
 async fn importable(d: &Daemon) -> Listed {
     let mut out: Listed = d
-        .list_importable()
+        .list_importable(None)
         .await
         .unwrap()
         .into_iter()
@@ -4591,4 +4605,134 @@ async fn threads_are_named_after_their_first_turn() {
         TitleSource::Generated,
         "and it is stored"
     );
+}
+
+fn snapshot_of(ev: ServerEvent) -> (Vec<Thread>, Vec<burrow_protocol::Topic>, Vec<String>) {
+    match ev {
+        ServerEvent::Snapshot {
+            threads,
+            topics,
+            features,
+            ..
+        } => (threads, topics, features),
+        other => panic!("expected a Snapshot, got {other:?}"),
+    }
+}
+
+/// docs/PROFILES.md: with work windows on, each window lists and starts
+/// sessions of its own side only, and neither is sent the other's.
+#[tokio::test]
+async fn work_windows_keep_to_their_side() {
+    // Claude cleared for work, so a work window can run it here.
+    let h = Harness::with_config(|cfg| {
+        cfg.access = burrowd::access::Access::new(Some(vec!["claude".into()]), true);
+    })
+    .await;
+    let mut hobby = h.client().await;
+    let mut work = h.client_with("&profile=work").await;
+
+    let w = new_root(&mut work, &h, "Payroll export", "default").await;
+    work.wait_turn(&w).await;
+    assert!(h.daemon.thread(&w).unwrap().work);
+    let hb = new_root(&mut hobby, &h, "Plant beans", "default").await;
+    hobby.wait_turn(&hb).await;
+    assert!(!h.daemon.thread(&hb).unwrap().work);
+
+    let ok = |ev: ServerEvent| assert!(matches!(ev, ServerEvent::Ack { .. }), "{ev:?}");
+    ok(work
+        .request(ClientMsg::CreateTopic {
+            name: "Garden".into(),
+            threads: vec![w.clone()],
+        })
+        .await);
+    // The same name on the other side is another topic.
+    ok(hobby
+        .request(ClientMsg::CreateTopic {
+            name: "Garden".into(),
+            threads: vec![hb.clone()],
+        })
+        .await);
+    let topics = match h.daemon.snapshot() {
+        ServerEvent::Snapshot { topics, .. } => topics,
+        _ => unreachable!(),
+    };
+    assert_eq!(topics.len(), 2);
+    let work_topic = topics.iter().find(|t| t.work).unwrap().id.clone();
+    // A hobby session can't go under a work topic.
+    assert!(matches!(
+        hobby
+            .request(ClientMsg::SetTopic {
+                thread: hb.clone(),
+                topic: Some(work_topic.clone()),
+            })
+            .await,
+        ServerEvent::Error { .. }
+    ));
+
+    // Each window's view: a fresh Snapshot, and what the bus sent it.
+    let (threads, topics, features) = snapshot_of(hobby.request_reply(ClientMsg::ListTrees).await);
+    assert_eq!(threads.iter().map(|t| &t.id).collect::<Vec<_>>(), [&hb]);
+    assert!(topics.iter().all(|t| !t.work) && topics.len() == 1);
+    assert!(!features.iter().any(|f| f == "work_window"));
+    assert!(
+        !hobby.threads.contains_key(&w),
+        "the bus told the hobby window of work"
+    );
+    let (threads, topics, features) = snapshot_of(work.request_reply(ClientMsg::ListTrees).await);
+    assert_eq!(threads.iter().map(|t| &t.id).collect::<Vec<_>>(), [&w]);
+    assert!(topics.iter().all(|t| t.work) && topics.len() == 1);
+    assert!(features.iter().any(|f| f == "work_window"));
+    assert!(!work.threads.contains_key(&hb));
+    // A checkpoint branch of a work session is work.
+    let b = work
+        .ack_thread(ClientMsg::Checkpoint {
+            parent: w.clone(),
+            at: None,
+            text: "And the tax side?".into(),
+            attachments: vec![],
+        })
+        .await;
+    work.wait_turn(&b).await;
+    assert!(h.daemon.thread(&b).unwrap().work);
+}
+
+/// A work window offers only agents cleared for work: Claude isn't, by
+/// default. Without `[work]` there are no work windows at all.
+#[tokio::test]
+async fn work_windows_refuse_uncleared_agents_and_are_off_by_default() {
+    let h = Harness::with_config(|cfg| {
+        cfg.access = burrowd::access::Access::new(None, true);
+    })
+    .await;
+    let mut work = h.client_with("&profile=work").await;
+    let ev = work
+        .request(ClientMsg::NewSession {
+            topic: None,
+            attachments: Vec::new(),
+            cwd: h.cwd(),
+            text: "Payroll".into(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
+            backend: Some("claude".into()),
+        })
+        .await;
+    assert!(
+        matches!(&ev, ServerEvent::Error { message, .. } if message.contains("isn't cleared for work")),
+        "{ev:?}"
+    );
+    let (_, _, features) = snapshot_of(work.request_reply(ClientMsg::ListTrees).await);
+    assert!(features.iter().any(|f| f == "no_claude"), "{features:?}");
+
+    let h = Harness::new().await;
+    let mut c = h.client_with("&profile=work").await;
+    let id = new_root(&mut c, &h, "Anything", "default").await;
+    c.wait_turn(&id).await;
+    // Off: the side is the agent's, and the window lists everything.
+    assert!(!h.daemon.thread(&id).unwrap().work);
+    let mut other = h.client().await;
+    let (threads, _, features) = snapshot_of(other.request_reply(ClientMsg::ListTrees).await);
+    assert!(threads.iter().any(|t| t.id == id));
+    assert!(!features.iter().any(|f| f == "work_window"));
 }

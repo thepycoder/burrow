@@ -1,4 +1,6 @@
-//! Read-only MCP server over stdio (SPEC §6.9): `burrowd mcp --thread <id>`.
+//! Read-only MCP server over stdio (SPEC §6.9): `burrowd mcp --thread <id>`,
+//! or `burrowd mcp --agent <backend> [--profile work|hobby]` for an agent
+//! started outside Burrow.
 //!
 //! Every Burrow-launched agent (`claude` via `--mcp-config`, `copilot` via
 //! `--additional-mcp-config`, `codex` as a `-c mcp_servers.burrow`
@@ -7,12 +9,17 @@
 //! * `burrow_topics()` — the user's topics, latest first, with their briefs.
 //! * `burrow_topic(topic?)` — a topic's sessions and their branches (this
 //!   thread's topic by default).
+//! * `burrow_sessions(...)` — recent sessions across topics, filtered.
+//! * `burrow_search(query, ...)` — sessions whose titles or text match.
 //! * `burrow_tree(id?)` — a thread's tree (this one's by default): ids,
 //!   parent, quote, title, state, colour.
-//! * `burrow_read_thread(id, max_chars?)` — a thread's transcript as text.
+//! * `burrow_read_thread(id, max_chars?, offset?, tools?)` — a thread's
+//!   transcript as text, in pages.
 //!
-//! Work (Copilot, Codex) stays out of the personal agents' view, as
-//! everywhere in Burrow ([`backends::may_read`]).
+//! Work sessions stay out of the view of agents that aren't cleared for
+//! work, as everywhere in Burrow ([`Access`], docs/PROFILES.md). With work
+//! windows on, the lists keep to the caller's own side unless asked for
+//! another (`profile`).
 //!
 //! JSON-RPC 2.0, one message per line. Reads burrow.db read-only and the
 //! session JSONL; never writes.
@@ -33,12 +40,23 @@ use burrow_protocol::{MessageKind, Role, Thread, Topic, TopicStatus, backends};
 use chrono::{Local, TimeZone};
 use serde_json::{Value, json};
 
+use crate::access::Access;
 use crate::core::thread_view;
 use crate::store::Store;
 
+/// Who is asking.
+#[derive(Debug, Clone)]
+pub enum Caller {
+    /// The agent of a Burrow thread.
+    Thread(String),
+    /// An agent started outside Burrow, on the given side.
+    Agent { backend: String, work: bool },
+}
+
 pub struct McpServer {
-    thread_id: String,
+    caller: Caller,
     db_path: PathBuf,
+    access: Access,
     adapter: ClaudeAdapter,
     copilot: CopilotAdapter,
     codex: CodexAdapter,
@@ -46,117 +64,169 @@ pub struct McpServer {
     opencode: OpencodeAdapter,
 }
 
+/// Where the agent's session stores are; `None`: the default ones.
+#[derive(Debug, Clone, Default)]
+pub struct Homes {
+    pub claude_config_dir: Option<PathBuf>,
+    pub copilot_home: Option<PathBuf>,
+    pub codex_home: Option<PathBuf>,
+    pub gemini_home: Option<PathBuf>,
+    pub opencode_data_dir: Option<PathBuf>,
+}
+
 const DEFAULT_MAX_CHARS: usize = 20_000;
+/// Results listed by burrow_sessions and burrow_search unless asked.
+const DEFAULT_LIMIT: usize = 20;
+/// How far back burrow_search reads transcripts, unless asked.
+const SEARCH_DAYS: i64 = 90;
+/// Transcripts burrow_search reads at most, the latest first.
+const SEARCH_READS: usize = 400;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What the caller may see.
+struct View {
+    /// The threads it may read.
+    threads: Vec<Thread>,
+    /// Its agent.
+    me: String,
+    /// Its side.
+    side: bool,
+    /// Its thread, if it has one.
+    this: Option<String>,
+    /// The topics it may be told of.
+    topics: Vec<Topic>,
+    /// Their briefs.
+    statuses: HashMap<String, TopicStatus>,
+}
+
+impl View {
+    fn thread(&self, id: &str) -> Option<&Thread> {
+        self.threads.iter().find(|t| t.id == id)
+    }
+
+    fn topic_name(&self, id: Option<&str>) -> Option<&str> {
+        let id = id?;
+        self.topics
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.name.as_str())
+    }
+
+    /// This thread's topic: its tree's (only roots are filed).
+    fn my_topic(&self) -> Option<String> {
+        let me = self.thread(self.this.as_deref()?)?;
+        let root = self.thread(&me.tree_id).unwrap_or(me);
+        root.topic.clone()
+    }
+
+    fn is_mine(&self, t: &Thread) -> bool {
+        self.this.as_deref() == Some(t.id.as_str())
+    }
+}
 
 impl McpServer {
-    pub fn new(
-        thread_id: String,
-        data_dir: &Path,
-        claude_config_dir: Option<PathBuf>,
-        copilot_home: Option<PathBuf>,
-        codex_home: Option<PathBuf>,
-        gemini_home: Option<PathBuf>,
-        opencode_data_dir: Option<PathBuf>,
-    ) -> Self {
+    pub fn new(caller: Caller, data_dir: &Path, homes: Homes) -> Self {
+        let access = match crate::config::load(data_dir) {
+            Ok(Some(f)) => f.access(),
+            Ok(None) => Access::default(),
+            Err(e) => {
+                // The strict default: Copilot and Codex cleared, as always.
+                eprintln!("burrowd mcp: config.toml: {e:#}");
+                Access::default()
+            }
+        };
+        Self::with_access(caller, data_dir, homes, access)
+    }
+
+    pub fn with_access(caller: Caller, data_dir: &Path, homes: Homes, access: Access) -> Self {
         let cfg = ClaudeConfig {
-            config_dir: claude_config_dir,
+            config_dir: homes.claude_config_dir,
             ..ClaudeConfig::default()
         };
         Self {
-            thread_id,
+            caller,
             db_path: data_dir.join("burrow.db"),
+            access,
             adapter: ClaudeAdapter::new(cfg),
             copilot: CopilotAdapter::new(CopilotConfig {
-                home: copilot_home,
+                home: homes.copilot_home,
                 ..CopilotConfig::default()
             }),
             codex: CodexAdapter::new(CodexConfig {
-                home: codex_home,
+                home: homes.codex_home,
                 ..CodexConfig::default()
             }),
             antigravity: AntigravityAdapter::new(AntigravityConfig {
-                home: gemini_home,
+                home: homes.gemini_home,
                 ..AntigravityConfig::default()
             }),
             opencode: OpencodeAdapter::new(OpencodeConfig {
-                data_dir: opencode_data_dir,
+                data_dir: homes.opencode_data_dir,
                 ..OpencodeConfig::default()
             }),
         }
     }
 
-    /// The threads this thread's agent may see, and that agent.
-    fn threads(&self) -> Result<(Vec<Thread>, String)> {
-        let (seen, me, _) = self.load()?;
-        Ok((seen, me))
-    }
-
-    /// [`Self::threads`], and the topics that hold sessions, none of which
-    /// that agent may see.
-    fn load(&self) -> Result<(Vec<Thread>, String, std::collections::HashSet<String>)> {
-        let all = Store::open_readonly(&self.db_path)?.load_threads()?;
-        let me = all
-            .iter()
-            .find(|t| t.id == self.thread_id)
-            .context("this thread is not in burrow.db")?
-            .backend
-            .clone();
-        let (seen, unseen): (Vec<Thread>, Vec<Thread>) = all
-            .into_iter()
-            .partition(|t| backends::may_read(&me, &t.backend));
-        let shown: std::collections::HashSet<&str> =
-            seen.iter().filter_map(|t| t.topic.as_deref()).collect();
-        let only_unseen = unseen
-            .iter()
-            .filter_map(|t| t.topic.as_deref())
-            .filter(|t| !shown.contains(t))
-            .map(str::to_string)
-            .collect();
-        Ok((seen, me, only_unseen))
-    }
-
-    /// This thread's topic: its tree's (only roots are filed).
-    fn my_topic(&self, threads: &[Thread]) -> Result<Option<String>> {
-        let me = threads
-            .iter()
-            .find(|t| t.id == self.thread_id)
-            .context("this thread is not in burrow.db")?;
-        let root = threads.iter().find(|t| t.id == me.tree_id).unwrap_or(me);
-        Ok(root.topic.clone())
-    }
-
-    /// The threads `me` may see, the topics it may be told of and their
-    /// briefs. Left out: topics that only hold sessions it mayn't see, or
-    /// that an agent it mayn't read named, and briefs such an agent wrote.
-    #[allow(clippy::type_complexity)]
-    fn view(
-        &self,
-    ) -> Result<(
-        Vec<Thread>,
-        String,
-        Vec<Topic>,
-        HashMap<String, TopicStatus>,
-    )> {
-        let (threads, me, hidden) = self.load()?;
+    /// Everything the caller may see. The one place that decides it:
+    /// [`Access::may_read`] on every thread, topic and brief.
+    fn view(&self) -> Result<View> {
         let store = Store::open_readonly(&self.db_path)?;
-        let topics = store
+        let all = store.load_threads()?;
+        let (me, side, this) = match &self.caller {
+            Caller::Thread(id) => {
+                let t = all
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .context("this thread is not in burrow.db")?;
+                (t.backend.clone(), t.work, Some(id.clone()))
+            }
+            Caller::Agent { backend, work } => (backend.clone(), *work, None),
+        };
+        let threads: Vec<Thread> = all
+            .into_iter()
+            .filter(|t| self.access.may_see(&me, t))
+            .collect();
+        let topics: Vec<Topic> = store
             .topics()?
             .into_iter()
-            .filter(|t| !hidden.contains(&t.id))
-            .filter(|t| {
-                t.named_by
-                    .as_deref()
-                    .is_none_or(|b| backends::may_read(&me, b))
-            })
+            .filter(|t| self.access.may_read(&me, t.work))
             .collect();
         let statuses = store
             .statuses()?
             .into_iter()
             .map(|(s, _)| s)
-            .filter(|s| backends::may_read(&me, &s.by))
+            .filter(|s| topics.iter().any(|t| t.id == s.topic))
             .map(|s| (s.topic.clone(), s))
             .collect();
-        Ok((threads, me, topics, statuses))
+        Ok(View {
+            threads,
+            me,
+            side,
+            this,
+            topics,
+            statuses,
+        })
+    }
+
+    /// Which sides a list shows: with work windows on, the caller's own
+    /// unless `profile` asks for "work", "hobby" or "all"; without them,
+    /// all it may see. (What it may not see is out of the view already.)
+    fn scope(&self, v: &View, profile: &str) -> Result<[bool; 2]> {
+        let (hobby, work) = match profile.trim().to_ascii_lowercase().as_str() {
+            "" if self.access.windows() => (!v.side, v.side),
+            "" | "all" => (true, true),
+            "work" => (false, true),
+            "hobby" => (true, false),
+            other => anyhow::bail!("profile is \"work\", \"hobby\" or \"all\", not {other:?}"),
+        };
+        if work && !self.access.may_read(&v.me, true) && !hobby {
+            anyhow::bail!("this agent isn't cleared for work sessions");
+        }
+        Ok([hobby, work])
+    }
+
+    fn in_scope(scope: [bool; 2], work: bool) -> bool {
+        scope[work as usize]
     }
 
     /// The sessions (trees) of `topic` (`None`: those without one), latest
@@ -168,6 +238,23 @@ impl McpServer {
                 trees.insert(t.tree_id.as_str(), Vec::new());
             }
         }
+        Self::fill(threads, trees)
+    }
+
+    /// Every tree whose root passes `keep`, as [`Self::sessions`].
+    fn trees_where(threads: &[Thread], keep: impl Fn(&Thread) -> bool) -> Vec<(i64, Vec<&Thread>)> {
+        let trees = threads
+            .iter()
+            .filter(|t| t.is_root() && !t.archived && keep(t))
+            .map(|t| (t.tree_id.as_str(), Vec::new()))
+            .collect();
+        Self::fill(threads, trees)
+    }
+
+    fn fill<'a>(
+        threads: &'a [Thread],
+        mut trees: HashMap<&'a str, Vec<&'a Thread>>,
+    ) -> Vec<(i64, Vec<&'a Thread>)> {
         for t in threads.iter().filter(|t| !t.archived) {
             if let Some(tree) = trees.get_mut(t.tree_id.as_str()) {
                 tree.push(t);
@@ -175,17 +262,25 @@ impl McpServer {
         }
         let mut out: Vec<(i64, Vec<&Thread>)> = trees
             .into_values()
+            .filter(|tree| !tree.is_empty())
             .map(|tree| (tree.iter().map(|t| t.updated_at).max().unwrap_or(0), tree))
             .collect();
         out.sort_by_key(|(at, tree)| std::cmp::Reverse((*at, tree[0].tree_id.clone())));
         out
     }
 
-    pub fn tool_topics(&self) -> Result<String> {
-        let (threads, _, topics, statuses) = self.view()?;
-        let mine = self.my_topic(&threads)?;
+    pub fn tool_topics(&self, profile: &str) -> Result<String> {
+        let v = self.view()?;
+        let scope = self.scope(&v, profile)?;
+        let threads: Vec<Thread> = v
+            .threads
+            .iter()
+            .filter(|t| Self::in_scope(scope, t.work))
+            .cloned()
+            .collect();
+        let mine = v.my_topic();
         let mut rows: Vec<(i64, String)> = Vec::new();
-        for t in &topics {
+        for t in v.topics.iter().filter(|t| Self::in_scope(scope, t.work)) {
             let sessions = Self::sessions(&threads, Some(&t.id));
             let latest = sessions.first().map_or(t.created_at, |s| s.0);
             let marker = if mine.as_deref() == Some(t.id.as_str()) {
@@ -194,13 +289,14 @@ impl McpServer {
                 "-"
             };
             let mut row = format!(
-                "{marker} topic={} name={:?} sessions={} last_active={}\n",
+                "{marker} topic={} name={:?}{} sessions={} last_active={}\n",
                 t.id,
                 t.name,
+                self.side_label(t.work),
                 sessions.len(),
                 when(latest)
             );
-            if let Some(st) = statuses.get(&t.id).filter(|s| !s.lines.is_empty()) {
+            if let Some(st) = v.statuses.get(&t.id).filter(|s| !s.lines.is_empty()) {
                 let brief: Vec<&str> = st.lines.iter().map(|l| l.text.as_str()).collect();
                 row.push_str(&format!("  brief: {}\n", brief.join(" ")));
             }
@@ -208,8 +304,10 @@ impl McpServer {
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.0));
         let mut out = String::from(
-            "The user's topics in Burrow: each groups the sessions about one subject, the most recently active first. The topic of this conversation is marked with *. A brief is a short status written from the topic's latest sessions.\n\n",
+            "The user's topics in Burrow: each groups the sessions about one subject, the most recently active first. The topic of this conversation is marked with *. A brief is a short status written from the topic's latest sessions.\n",
         );
+        out.push_str(&self.scope_note(&v, scope));
+        out.push('\n');
         for (_, row) in rows {
             out.push_str(&row);
         }
@@ -219,21 +317,53 @@ impl McpServer {
                 "\n{loose} sessions have no topic: burrow_topic(\"none\") lists them.\n"
             ));
         }
-        out.push_str("\nUse burrow_topic(topic) to list a topic's sessions.\n");
+        out.push_str("\nUse burrow_topic(topic) to list a topic's sessions, burrow_search(query) to find sessions by what was said.\n");
         Ok(out)
+    }
+
+    /// " (work)" / " (hobby)" beside a topic or session, with work windows
+    /// on; nothing without them.
+    fn side_label(&self, work: bool) -> &'static str {
+        match (self.access.windows(), work) {
+            (false, _) => "",
+            (true, true) => " profile=work",
+            (true, false) => " profile=hobby",
+        }
+    }
+
+    /// A line on what a list covers, with work windows on.
+    fn scope_note(&self, v: &View, scope: [bool; 2]) -> String {
+        if !self.access.windows() {
+            return String::new();
+        }
+        let shown = match scope {
+            [true, true] => "both profiles",
+            [false, true] => "the work profile",
+            _ => "the hobby profile",
+        };
+        let other = if self.access.may_read(&v.me, true) {
+            " Pass profile=\"all\" (or \"work\", \"hobby\") for others."
+        } else {
+            ""
+        };
+        format!(
+            "Listed: {shown}; this conversation is in the {} profile.{other}\n",
+            if v.side { "work" } else { "hobby" }
+        )
     }
 
     /// `topic`: an id or a name; empty, this thread's; "none", sessions
     /// without one.
-    pub fn tool_topic(&self, topic: &str) -> Result<String> {
+    pub fn tool_topic(&self, topic: &str, profile: &str) -> Result<String> {
         /// Branches listed under a session before "and N more".
         const BRANCHES: usize = 12;
-        let (threads, _, topics, statuses) = self.view()?;
+        let v = self.view()?;
+        let scope = self.scope(&v, profile)?;
         let topic = topic.trim();
         let found = if topic.is_empty() {
-            match &self.my_topic(&threads)? {
+            match &v.my_topic() {
                 Some(id) => Some(
-                    topics
+                    v.topics
                         .iter()
                         .find(|t| &t.id == id)
                         .context("this conversation's topic can't be listed")?,
@@ -244,24 +374,33 @@ impl McpServer {
             None
         } else {
             let lower = topic.to_lowercase();
+            // An id, then a name, of the sides listed first.
+            let mut order: Vec<&Topic> = v.topics.iter().collect();
+            order.sort_by_key(|t| !Self::in_scope(scope, t.work));
             Some(
-                topics
+                order
                     .iter()
                     .find(|t| t.id == topic)
-                    .or_else(|| topics.iter().find(|t| t.name.to_lowercase() == lower))
+                    .or_else(|| order.iter().find(|t| t.name.to_lowercase() == lower))
                     .or_else(|| {
-                        topics
+                        order
                             .iter()
                             .find(|t| t.name.to_lowercase().contains(&lower))
                     })
+                    .copied()
                     .context("no topic with that id or name; burrow_topics() lists them")?,
             )
         };
         let mut out = match found {
-            Some(t) => format!("Topic {:?} (topic={})\n", t.name, t.id),
+            Some(t) => format!(
+                "Topic {:?} (topic={}){}\n",
+                t.name,
+                t.id,
+                self.side_label(t.work)
+            ),
             None => "Sessions without a topic\n".to_string(),
         };
-        if let Some(st) = found.and_then(|t| statuses.get(&t.id)) {
+        if let Some(st) = found.and_then(|t| v.statuses.get(&t.id)) {
             for l in &st.lines {
                 out.push_str(&format!("brief: {} (from {})\n", l.text, l.thread));
             }
@@ -269,6 +408,13 @@ impl McpServer {
         out.push_str(
             "\nIts sessions, the most recently active first (this conversation is marked with *). Each is a tree: a main thread and the branches forked from passages of it.\n\n",
         );
+        // A topic holds one side; loose sessions are listed by scope.
+        let threads: Vec<Thread> = v
+            .threads
+            .iter()
+            .filter(|t| found.is_some() || Self::in_scope(scope, t.work))
+            .cloned()
+            .collect();
         let sessions = Self::sessions(&threads, found.map(|t| t.id.as_str()));
         if sessions.is_empty() {
             out.push_str("(none)\n");
@@ -277,7 +423,7 @@ impl McpServer {
             let Some(root) = tree.iter().find(|t| t.is_root()) else {
                 continue;
             };
-            let marker = if tree.iter().any(|t| t.id == self.thread_id) {
+            let marker = if tree.iter().any(|t| v.is_mine(t)) {
                 "*"
             } else {
                 "-"
@@ -297,17 +443,11 @@ impl McpServer {
             let mut branches: Vec<&&Thread> = tree.iter().filter(|t| !t.is_root()).collect();
             branches.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
             for b in branches.iter().take(BRANCHES) {
-                let about = b
-                    .title
-                    .as_deref()
-                    .or(b.question.as_deref())
-                    .or(b.anchor.as_ref().map(|a| a.quote.as_str()))
-                    .unwrap_or("untitled");
                 out.push_str(&format!(
                     "    branch id={} state={} {:?}\n",
                     b.id,
                     b.state.as_str(),
-                    excerpt(about, 120)
+                    excerpt(about(b), 120)
                 ));
             }
             if branches.len() > BRANCHES {
@@ -324,22 +464,217 @@ impl McpServer {
         Ok(out)
     }
 
+    /// Recent sessions across topics, filtered.
+    pub fn tool_sessions(&self, f: &Filter) -> Result<String> {
+        let v = self.view()?;
+        let scope = self.scope(&v, &f.profile)?;
+        let since = f.since(now_ms());
+        let topic_ids = self.topic_filter(&v, &f.topic)?;
+        let sessions = Self::trees_where(&v.threads, |t| {
+            Self::in_scope(scope, t.work) && f.keeps(t, &topic_ids)
+        });
+        let sessions: Vec<_> = sessions
+            .into_iter()
+            .filter(|(at, _)| since.is_none_or(|s| *at >= s))
+            .collect();
+        let mut out = format!(
+            "{} sessions match, the most recently active first{}.\n",
+            sessions.len(),
+            if sessions.len() > f.limit {
+                format!(" (the first {} shown; pass limit for more)", f.limit)
+            } else {
+                String::new()
+            }
+        );
+        out.push_str(&self.scope_note(&v, scope));
+        out.push('\n');
+        for (latest, tree) in sessions.iter().take(f.limit) {
+            let Some(root) = tree.iter().find(|t| t.is_root()) else {
+                continue;
+            };
+            self.session_row(&mut out, &v, root, *latest, tree.len() - 1);
+        }
+        out.push_str(
+            "\nUse burrow_read_thread(id) to read one, burrow_tree(id) for its branches.\n",
+        );
+        Ok(out)
+    }
+
+    fn session_row(&self, out: &mut String, v: &View, root: &Thread, latest: i64, branches: usize) {
+        let marker = if v.is_mine(root) { "*" } else { "-" };
+        out.push_str(&format!(
+            "{marker} id={} title={:?} agent={}{} state={} last_active={} folder={} topic={:?} branches={branches}\n",
+            root.id,
+            root.title.as_deref().unwrap_or("Untitled"),
+            root.backend,
+            self.side_label(root.work),
+            root.state.as_str(),
+            when(latest),
+            root.cwd,
+            v.topic_name(root.topic.as_deref()).unwrap_or("none"),
+        ));
+        if let Some(l) = &root.last_answer_line {
+            out.push_str(&format!("    last answer: {:?}\n", excerpt(l, 160)));
+        }
+    }
+
+    /// The topics a `topic` filter names (by id or a part of the name).
+    fn topic_filter(&self, v: &View, topic: &str) -> Result<Option<Vec<String>>> {
+        let topic = topic.trim();
+        if topic.is_empty() {
+            return Ok(None);
+        }
+        if topic.eq_ignore_ascii_case("none") {
+            return Ok(Some(vec![String::new()]));
+        }
+        let lower = topic.to_lowercase();
+        let ids: Vec<String> = v
+            .topics
+            .iter()
+            .filter(|t| t.id == topic || t.name.to_lowercase().contains(&lower))
+            .map(|t| t.id.clone())
+            .collect();
+        anyhow::ensure!(
+            !ids.is_empty(),
+            "no topic with that id or name; burrow_topics() lists them"
+        );
+        Ok(Some(ids))
+    }
+
+    /// Sessions whose title, question, last answer, folder or topic, or
+    /// whose text, has every word of `query`.
+    pub async fn tool_search(&self, query: &str, f: &Filter, full_text: bool) -> Result<String> {
+        use futures::StreamExt;
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|w| w.trim_matches('"').to_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect();
+        anyhow::ensure!(!terms.is_empty(), "give a query: one or more words");
+        let v = self.view()?;
+        let scope = self.scope(&v, &f.profile)?;
+        let now = now_ms();
+        let since = f.since(now);
+        let topic_ids = self.topic_filter(&v, &f.topic)?;
+        // The threads it may search, the latest first.
+        let mut threads: Vec<&Thread> = v
+            .threads
+            .iter()
+            .filter(|t| !t.archived && Self::in_scope(scope, t.work))
+            .filter(|t| {
+                let root = v.thread(&t.tree_id).unwrap_or(t);
+                f.keeps(root, &topic_ids)
+            })
+            .filter(|t| since.is_none_or(|s| t.updated_at >= s))
+            .collect();
+        threads.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.id.clone())));
+        let has_all = |hay: &str| {
+            let hay = hay.to_lowercase();
+            terms.iter().all(|w| hay.contains(w))
+        };
+        // Each thread that matches → where.
+        let mut hits: Vec<(&Thread, String)> = Vec::new();
+        let mut rest: Vec<&Thread> = Vec::new();
+        for t in &threads {
+            let root = v.thread(&t.tree_id).unwrap_or(t);
+            let meta = format!(
+                "{} {} {} {} {}",
+                t.title.as_deref().unwrap_or(""),
+                t.question.as_deref().unwrap_or(""),
+                t.last_answer_line.as_deref().unwrap_or(""),
+                t.cwd,
+                v.topic_name(root.topic.as_deref()).unwrap_or(""),
+            );
+            if has_all(&meta) {
+                hits.push((t, "title or summary".into()));
+            } else {
+                rest.push(t);
+            }
+        }
+        let mut read = 0;
+        let window = since.unwrap_or(now - SEARCH_DAYS * DAY_MS);
+        if full_text {
+            let todo: Vec<&Thread> = rest
+                .into_iter()
+                .filter(|t| t.updated_at >= window && !t.session_id.is_empty())
+                .take(SEARCH_READS)
+                .collect();
+            read = todo.len();
+            let terms = &terms;
+            let found: Vec<Option<(&Thread, String)>> = futures::stream::iter(todo)
+                .map(|t| async move {
+                    let text = self.render(t, true).await.ok()?;
+                    snippet(&text, terms).map(|s| (t, s))
+                })
+                .buffered(8)
+                .collect()
+                .await;
+            hits.extend(found.into_iter().flatten());
+        }
+        hits.sort_by_key(|(t, _)| std::cmp::Reverse((t.updated_at, t.id.clone())));
+        let mut out = format!(
+            "{} threads match {:?}, the most recently active first{}.\n",
+            hits.len(),
+            terms.join(" "),
+            if hits.len() > f.limit {
+                format!(" (the first {} shown; pass limit for more)", f.limit)
+            } else {
+                String::new()
+            }
+        );
+        if full_text {
+            out.push_str(&format!(
+                "Text searched: the {read} latest threads active since {} that didn't match by title; pass since_days to go further back.\n",
+                when(window).split(" (").next().unwrap_or("")
+            ));
+        }
+        out.push_str(&self.scope_note(&v, scope));
+        out.push('\n');
+        for (t, at) in hits.iter().take(f.limit) {
+            let root = v.thread(&t.tree_id).unwrap_or(t);
+            let kind = if t.is_root() {
+                String::new()
+            } else {
+                format!(" branch of session {}", root.id)
+            };
+            out.push_str(&format!(
+                "- id={} title={:?} agent={}{}{kind} last_active={} topic={:?}\n    match: {}\n",
+                t.id,
+                t.title.as_deref().unwrap_or_else(|| about(t)),
+                t.backend,
+                self.side_label(t.work),
+                when(t.updated_at),
+                v.topic_name(root.topic.as_deref()).unwrap_or("none"),
+                at,
+            ));
+        }
+        out.push_str(
+            "\nUse burrow_read_thread(id) to read a thread (offset= to page through it).\n",
+        );
+        Ok(out)
+    }
+
     /// The tree `id` is in (this thread's when empty).
     pub fn tool_tree(&self, id: &str) -> Result<String> {
-        let (threads, _) = self.threads()?;
-        let id = if id.is_empty() { &self.thread_id } else { id };
-        let tree_id = threads
-            .iter()
-            .find(|t| t.id == id)
+        let v = self.view()?;
+        let id = match (id.trim(), &v.this) {
+            ("", Some(this)) => this.clone(),
+            ("", None) => anyhow::bail!("give a thread id (burrow_sessions lists them)"),
+            (id, _) => id.to_string(),
+        };
+        let tree_id = v
+            .thread(&id)
             .context("no thread with that id (burrow_topic lists sessions)")?
             .tree_id
             .clone();
-        let tree: Vec<Thread> = threads
-            .into_iter()
+        let tree: Vec<Thread> = v
+            .threads
+            .iter()
             .filter(|t| t.tree_id == tree_id)
+            .cloned()
             .collect();
         let mut out = String::from(
-            "Burrow thread tree (you are marked with *). Each branch was forked from a quoted passage of its parent.\n\n",
+            "Burrow thread tree (you are marked with *). Each branch was forked from a quoted passage of its parent, or continued on another agent.\n\n",
         );
         if let Some(root) = tree.iter().find(|t| t.is_root()) {
             out.insert_str(
@@ -354,10 +689,11 @@ impl McpServer {
             for t in all.iter().filter(|t| t.parent_id.as_deref() == parent) {
                 let marker = if t.id == me { "*" } else { "-" };
                 out.push_str(&format!(
-                    "{}{} id={} state={} color={}\n",
+                    "{}{} id={} agent={} state={} color={}\n",
                     "  ".repeat(depth),
                     marker,
                     t.id,
+                    t.backend,
                     t.state.as_str(),
                     t.color.as_deref().unwrap_or("none")
                 ));
@@ -381,25 +717,25 @@ impl McpServer {
                 walk(out, all, Some(&t.id), depth + 1, me);
             }
         }
-        walk(&mut out, &tree, None, 0, &self.thread_id);
+        walk(
+            &mut out,
+            &tree,
+            None,
+            0,
+            v.this.as_deref().unwrap_or_default(),
+        );
         out.push_str("\nUse burrow_read_thread(id) to read a branch.\n");
         Ok(out)
     }
 
-    pub async fn tool_read(&self, id: &str, max_chars: usize) -> Result<String> {
-        let (threads, _) = self.threads()?;
-        let t = threads
-            .iter()
-            .find(|t| t.id == id)
-            .context("no thread with that id (burrow_tree and burrow_topic list them)")?;
-        if t.session_id.is_empty() {
-            return Ok("(this thread has not started yet)".into());
-        }
+    /// A thread's transcript as text. `tools`: with the tool calls and
+    /// (excerpts of) their results.
+    async fn render(&self, t: &Thread, tools: bool) -> Result<String> {
         let agent: &dyn AgentAdapter = match t.backend.as_str() {
-            burrow_protocol::backends::COPILOT => &self.copilot,
-            burrow_protocol::backends::CODEX => &self.codex,
-            burrow_protocol::backends::ANTIGRAVITY => &self.antigravity,
-            burrow_protocol::backends::OPENCODE => &self.opencode,
+            backends::COPILOT => &self.copilot,
+            backends::CODEX => &self.codex,
+            backends::ANTIGRAVITY => &self.antigravity,
+            backends::OPENCODE => &self.opencode,
             _ => &self.adapter,
         };
         let parsed = agent
@@ -421,8 +757,8 @@ impl McpServer {
             let line = match (&m.role, &m.kind) {
                 (Role::User, MessageKind::Text) => format!("User: {}\n\n", m.markdown),
                 (Role::Assistant, MessageKind::Text) => format!("Assistant: {}\n\n", m.markdown),
-                (_, MessageKind::ToolUse { .. }) => format!("[tool] {}\n", m.markdown),
-                (_, MessageKind::ToolResult { is_error, .. }) => {
+                (_, MessageKind::ToolUse { .. }) if tools => format!("[tool] {}\n", m.markdown),
+                (_, MessageKind::ToolResult { is_error, .. }) if tools => {
                     format!(
                         "[tool result{}] {}\n",
                         if *is_error { ", error" } else { "" },
@@ -434,15 +770,125 @@ impl McpServer {
             };
             out.push_str(&line);
         }
-        if out.chars().count() > max_chars {
-            // Keep the end: the latest findings matter most.
-            let skip = out.chars().count() - max_chars;
-            out = format!(
-                "[… {skip} earlier characters omitted …]\n{}",
-                out.chars().skip(skip).collect::<String>()
-            );
-        }
         Ok(out)
+    }
+
+    /// `offset`: the character to start at (`None`: the end's last
+    /// `max_chars`, where the latest findings are).
+    pub async fn tool_read(
+        &self,
+        id: &str,
+        max_chars: usize,
+        offset: Option<usize>,
+        tools: bool,
+    ) -> Result<String> {
+        let v = self.view()?;
+        let t = v
+            .thread(id)
+            .context("no thread with that id (burrow_tree and burrow_topic list them)")?;
+        if t.session_id.is_empty() {
+            return Ok("(this thread has not started yet)".into());
+        }
+        let text = self.render(t, tools).await?;
+        Ok(page(&text, max_chars.max(1), offset))
+    }
+    /// The tools, as `tools/list` gives them. `profile` arguments only
+    /// with work windows on.
+    fn tools(&self) -> Value {
+        let profile = json!({ "type": "string", "enum": ["work", "hobby", "all"], "description": "Which profile's sessions to list. Default: this conversation's." });
+        let with_profile = |mut props: Value| {
+            if self.access.windows() {
+                props["profile"] = profile.clone();
+            }
+            props
+        };
+        let filters = |mut props: Value| {
+            for (k, d) in [
+                (
+                    "agent",
+                    "Only sessions on this agent: claude, codex, copilot, antigravity or opencode.",
+                ),
+                ("folder", "Only sessions whose folder contains this text."),
+                (
+                    "topic",
+                    "Only sessions in this topic (id or part of its name; \"none\": without one).",
+                ),
+                (
+                    "state",
+                    "Only sessions in this state: idle, running, needs_input or error.",
+                ),
+            ] {
+                props[k] = json!({ "type": "string", "description": d });
+            }
+            props["since_days"] = json!({ "type": "integer", "description": "Only sessions active in the last N days." });
+            props["limit"] =
+                json!({ "type": "integer", "description": "How many to list. Default 20." });
+            with_profile(props)
+        };
+        json!([
+            {
+                "name": "burrow_search",
+                "description": "Search the user's Burrow sessions (any agent's) by what was said: every word of the query must appear in a thread's title, summary, folder, topic or text. Gives the matching threads, latest first, with a snippet. Use it to find earlier work on something before reading threads.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": filters(json!({
+                        "query": { "type": "string", "description": "Words that must all appear (case-insensitive)." },
+                        "full_text": { "type": "boolean", "description": "Also read the transcripts (the latest 400 threads within since_days, default 90 days). Default true; false matches titles and summaries only, at once." }
+                    })),
+                    "required": ["query"]
+                },
+                "annotations": { "readOnlyHint": true }
+            },
+            {
+                "name": "burrow_sessions",
+                "description": "List the user's recent Burrow sessions across topics and agents, the most recently active first: id, title, agent, state, folder, topic and last answer. Filter by agent, folder, topic, state or age.",
+                "inputSchema": { "type": "object", "properties": filters(json!({})) },
+                "annotations": { "readOnlyHint": true }
+            },
+            {
+                "name": "burrow_tree",
+                "description": "List a Burrow branch tree: every thread's id, agent, parent, the quoted passage it branched from, state and colour. Without an id, the tree this conversation belongs to.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Any thread id of the tree (from burrow_topic). Default: this conversation." }
+                    }
+                },
+                "annotations": { "readOnlyHint": true }
+            },
+            {
+                "name": "burrow_read_thread",
+                "description": "Read a Burrow thread (a session or a branch of one) as text: user and assistant messages, tool calls summarised. Long threads come in pages: without offset the end, with offset from that character on.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Thread id from burrow_tree, burrow_topic, burrow_sessions or burrow_search" },
+                        "max_chars": { "type": "integer", "description": "Page size in characters. Default 20000." },
+                        "offset": { "type": "integer", "description": "Start at this character (0: the beginning). Default: the last max_chars." },
+                        "tools": { "type": "boolean", "description": "Include tool calls and their results. Default true." }
+                    },
+                    "required": ["id"]
+                },
+                "annotations": { "readOnlyHint": true }
+            },
+            {
+                "name": "burrow_topics",
+                "description": "List the user's topics: each groups their sessions about one subject (a project, a purchase, a repair). Gives each topic's id, name, number of sessions, when it was last active and a short status brief; marks this conversation's topic.",
+                "inputSchema": { "type": "object", "properties": with_profile(json!({})) },
+                "annotations": { "readOnlyHint": true }
+            },
+            {
+                "name": "burrow_topic",
+                "description": "List the sessions of one topic, the most recently active first: each session's id, title, agent, state, last answer and its branches, plus the topic's status brief. Use it to gather what was done on a subject before reading threads.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": with_profile(json!({
+                        "topic": { "type": "string", "description": "Topic id or name (from burrow_topics); \"none\" for sessions without a topic. Default: this conversation's topic." }
+                    }))
+                },
+                "annotations": { "readOnlyHint": true }
+            }
+        ])
     }
 
     async fn handle(&self, req: &Value) -> Option<Value> {
@@ -458,53 +904,11 @@ impl McpServer {
                     "protocolVersion": pv,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "burrow", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Read-only access to the user's Burrow sessions: the branch tree this conversation belongs to, and the topics that group sessions by subject. To pick up a subject, list its sessions with burrow_topic and read the relevant threads."
+                    "instructions": "Read-only access to the user's Burrow sessions, whichever agent ran them: the branch tree this conversation belongs to, the topics that group sessions by subject, a search over what was said, and the transcripts. To pick up earlier work, burrow_search for it or list a topic's sessions with burrow_topic, then read the relevant threads."
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": [
-                {
-                    "name": "burrow_tree",
-                    "description": "List a Burrow branch tree: every thread's id, parent, the quoted passage it branched from, state and colour. Without an id, the tree this conversation belongs to.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string", "description": "Any thread id of the tree (from burrow_topic). Default: this conversation." }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "burrow_read_thread",
-                    "description": "Read a Burrow thread (a session or a branch of one) as text: user and assistant messages, tool calls summarised.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string", "description": "Thread id from burrow_tree or burrow_topic" },
-                            "max_chars": { "type": "integer", "description": "Truncate to this many characters (keeps the end). Default 20000." }
-                        },
-                        "required": ["id"]
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "burrow_topics",
-                    "description": "List the user's topics: each groups their sessions about one subject (a project, a purchase, a repair). Gives each topic's id, name, number of sessions, when it was last active and a short status brief; marks this conversation's topic.",
-                    "inputSchema": { "type": "object", "properties": {} },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "burrow_topic",
-                    "description": "List the sessions of one topic, the most recently active first: each session's id, title, agent, state, last answer and its branches, plus the topic's status brief. Use it to gather what was done on a subject before reading threads.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "topic": { "type": "string", "description": "Topic id or name (from burrow_topics); \"none\" for sessions without a topic. Default: this conversation's topic." }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                }
-            ]})),
+            "tools/list" => Ok(json!({ "tools": self.tools() })),
             "tools/call" => {
                 let name = req
                     .pointer("/params/name")
@@ -514,22 +918,30 @@ impl McpServer {
                     .pointer("/params/arguments")
                     .cloned()
                     .unwrap_or(json!({}));
+                let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+                let num_arg = |k: &str| args.get(k).and_then(Value::as_u64).map(|n| n as usize);
+                let bool_arg = |k: &str, d: bool| args.get(k).and_then(Value::as_bool).unwrap_or(d);
                 let out = match name {
-                    "burrow_tree" => {
-                        self.tool_tree(args.get("id").and_then(Value::as_str).unwrap_or(""))
-                    }
-                    "burrow_topics" => self.tool_topics(),
-                    "burrow_topic" => {
-                        self.tool_topic(args.get("topic").and_then(Value::as_str).unwrap_or(""))
+                    "burrow_tree" => self.tool_tree(str_arg("id")),
+                    "burrow_topics" => self.tool_topics(str_arg("profile")),
+                    "burrow_topic" => self.tool_topic(str_arg("topic"), str_arg("profile")),
+                    "burrow_sessions" => self.tool_sessions(&Filter::from_args(&args)),
+                    "burrow_search" => {
+                        self.tool_search(
+                            str_arg("query"),
+                            &Filter::from_args(&args),
+                            bool_arg("full_text", true),
+                        )
+                        .await
                     }
                     "burrow_read_thread" => {
-                        let tid = args.get("id").and_then(Value::as_str).unwrap_or("");
-                        let max = args
-                            .get("max_chars")
-                            .and_then(Value::as_u64)
-                            .map(|n| n as usize)
-                            .unwrap_or(DEFAULT_MAX_CHARS);
-                        self.tool_read(tid, max).await
+                        self.tool_read(
+                            str_arg("id"),
+                            num_arg("max_chars").unwrap_or(DEFAULT_MAX_CHARS),
+                            num_arg("offset"),
+                            bool_arg("tools", true),
+                        )
+                        .await
                     }
                     other => Err(anyhow::anyhow!("unknown tool {other}")),
                 };
@@ -585,6 +997,136 @@ impl McpServer {
     }
 }
 
+/// The filters of burrow_sessions and burrow_search.
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub agent: String,
+    pub folder: String,
+    pub topic: String,
+    pub state: String,
+    pub since_days: Option<i64>,
+    pub limit: usize,
+    pub profile: String,
+}
+
+impl Filter {
+    fn from_args(args: &Value) -> Self {
+        let s = |k: &str| {
+            args.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        Self {
+            agent: s("agent").to_lowercase(),
+            folder: s("folder"),
+            topic: s("topic"),
+            state: s("state").to_lowercase(),
+            since_days: args
+                .get("since_days")
+                .and_then(Value::as_i64)
+                .filter(|d| *d > 0),
+            limit: args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(DEFAULT_LIMIT, |n| (n as usize).max(1)),
+            profile: s("profile"),
+        }
+    }
+
+    fn since(&self, now: i64) -> Option<i64> {
+        self.since_days.map(|d| now - d * DAY_MS)
+    }
+
+    /// Whether a session (its root) passes the agent, folder, state and
+    /// topic filters. `topics`: the topic ids `topic` names ("" for none).
+    fn keeps(&self, root: &Thread, topics: &Option<Vec<String>>) -> bool {
+        (self.agent.is_empty() || root.backend == self.agent)
+            && (self.folder.is_empty() || root.cwd.contains(&self.folder))
+            && (self.state.is_empty() || root.state.as_str() == self.state)
+            && topics.as_ref().is_none_or(|ids| {
+                ids.iter()
+                    .any(|id| root.topic.as_deref().unwrap_or("") == id)
+            })
+    }
+}
+
+/// What a thread is about, for a list: its title, question or quote.
+fn about(t: &Thread) -> &str {
+    t.title
+        .as_deref()
+        .or(t.question.as_deref())
+        .or(t.anchor.as_ref().map(|a| a.quote.as_str()))
+        .unwrap_or("untitled")
+}
+
+/// Around the first place in `text` where a line holds every term, or
+/// failing that the first term; `None` when `text` lacks a term.
+fn snippet(text: &str, terms: &[String]) -> Option<String> {
+    let lower = text.to_lowercase();
+    if !terms.iter().all(|w| lower.contains(w.as_str())) {
+        return None;
+    }
+    let line = text
+        .lines()
+        .find(|l| {
+            let l = l.to_lowercase();
+            terms.iter().all(|w| l.contains(w.as_str()))
+        })
+        .or_else(|| {
+            text.lines()
+                .find(|l| l.to_lowercase().contains(terms[0].as_str()))
+        })?;
+    let l = line.to_lowercase();
+    // Byte offsets of the lowercased line match the line's only for ASCII;
+    // count characters instead.
+    let at = l
+        .find(terms[0].as_str())
+        .map_or(0, |b| l[..b].chars().count());
+    let start = at.saturating_sub(80);
+    let piece: String = line.chars().skip(start).take(240).collect();
+    Some(format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        excerpt(&piece, 240),
+        if line.chars().count() > start + 240 {
+            "…"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// A page of `text`: `max` characters from `offset`, or the last `max`.
+fn page(text: &str, max: usize, offset: Option<usize>) -> String {
+    let total = text.chars().count();
+    let (from, to) = match offset {
+        Some(o) => (o.min(total), (o.min(total) + max).min(total)),
+        None => (total.saturating_sub(max), total),
+    };
+    if from == 0 && to == total {
+        return text.to_string();
+    }
+    let body: String = text.chars().skip(from).take(to - from).collect();
+    let mut out = format!("[characters {from}–{to} of {total}");
+    if from > 0 {
+        out.push_str(&format!("; earlier: offset={}", from.saturating_sub(max)));
+    }
+    if to < total {
+        out.push_str(&format!("; next: offset={to}"));
+    }
+    out.push_str("]\n");
+    out.push_str(&body);
+    out
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 /// A time for the agent: the local date and how long ago.
 fn when(ms: i64) -> String {
     let Some(at) = Local.timestamp_millis_opt(ms).single() else {
@@ -611,84 +1153,345 @@ mod tests {
     use super::*;
     use burrow_protocol::StatusLine;
 
-    fn thread(id: &str, backend: &str, topic: Option<&str>, at: i64) -> Thread {
+    fn thread(id: &str, backend: &str, topic: Option<&str>, at: i64, work: bool) -> Thread {
         let mut t: Thread = serde_json::from_value(json!({
-            "id": id, "backend": backend, "session_id": id, "cwd": "/w", "tree_id": id,
+            "id": id, "backend": backend, "session_id": format!("sess-{id}-0000"), "cwd": "/w", "tree_id": id,
             "title": format!("Title {id}"), "state": "idle",
             "created_at": at, "updated_at": at,
         }))
         .unwrap();
         t.topic = topic.map(Into::into);
+        t.work = work;
         t
     }
 
-    /// Work sessions, and what work agents wrote or named, stay out of
-    /// a personal agent's view; a work agent sees all.
-    #[test]
-    fn personal_agents_dont_see_work() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("burrow.db")).unwrap();
-        for t in [
-            thread("me", "claude", Some("g"), 3),
-            thread("w", "copilot", Some("g"), 2),
-            thread("w2", "codex", Some("job"), 1),
-        ] {
-            store.insert_thread(&t).unwrap();
-        }
-        let topic = |id: &str, name: &str, by: Option<&str>| Topic {
+    fn topic(id: &str, name: &str, work: bool) -> Topic {
+        Topic {
             id: id.into(),
             name: name.into(),
             created_at: 0,
-            named_by: by.map(Into::into),
+            named_by: None,
+            work,
+        }
+    }
+
+    /// A Claude Code session file saying `user` and `answer`.
+    fn transcript(claude_dir: &Path, sid: &str, user: &str, answer: &str) {
+        let a = ClaudeAdapter::new(ClaudeConfig {
+            config_dir: Some(claude_dir.to_path_buf()),
+            ..ClaudeConfig::default()
+        });
+        let path = a.session_path(Path::new("/w"), sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rec = |kind: &str, uuid: &str, parent: Option<&str>, message: Value| {
+            json!({
+                "type": kind, "uuid": uuid, "parentUuid": parent, "sessionId": sid,
+                "cwd": "/w", "timestamp": "2026-12-01T10:00:00.000Z", "isSidechain": false,
+                "userType": "external", "message": message,
+            })
+            .to_string()
         };
-        store.save_topic(&topic("g", "Garden", None)).unwrap();
+        let lines = [
+            rec("user", "u1", None, json!({"role": "user", "content": user})),
+            rec(
+                "assistant",
+                "a1",
+                Some("u1"),
+                json!({"id": "m1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+                       "content": [{"type": "text", "text": answer}], "stop_reason": "end_turn"}),
+            ),
+        ];
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    /// A data dir with hobby sessions (on Claude and on Codex) and work
+    /// sessions (on Codex and Copilot), every work thing named "Secret".
+    fn setup() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let now = now_ms();
+        let store = Store::open(&dir.path().join("burrow.db")).unwrap();
+        // On Claude's store, so its transcript could be read: only the work
+        // mark keeps it out.
+        let mut work_answer = thread("w1", "claude", Some("job"), now - 1000, true);
+        work_answer.last_answer_line = Some("Secret answer about payroll".into());
+        for t in [
+            thread("me", "claude", Some("g"), now - 3000, false),
+            thread("h2", "codex", Some("g"), now - 2000, false),
+            thread("loose", "claude", None, now - 4000, false),
+            work_answer,
+            thread("w2", "copilot", None, now - 500, true),
+        ] {
+            store.insert_thread(&t).unwrap();
+        }
+        // A branch of the work session.
+        let mut b = thread("w1b", "claude", None, now - 900, true);
+        b.tree_id = "w1".into();
+        b.parent_id = Some("w1".into());
+        b.title = Some("Secret branch".into());
+        store.insert_thread(&b).unwrap();
+        store.save_topic(&topic("g", "Garden", false)).unwrap();
         store
-            .insert_thread(&thread("w3", "codex", Some("tax"), 1))
+            .save_topic(&topic("job", "Secret payroll export", true))
             .unwrap();
-        store.save_topic(&topic("tax", "Tax return", None)).unwrap();
-        store
-            .save_topic(&topic("job", "Payroll export", Some("codex")))
-            .unwrap();
+        // Same name, other side: allowed.
+        store.save_topic(&topic("g2", "Garden", true)).unwrap();
         let status = |topic: &str, by: &str, text: &str| TopicStatus {
             topic: topic.into(),
             lines: vec![StatusLine {
                 text: text.into(),
-                thread: "w".into(),
+                thread: "w1".into(),
             }],
             by: by.into(),
             written_at: 0,
             left_out: 0,
         };
         store
-            .save_status(&status("g", "copilot", "Copilot's brief"), "d")
+            .save_status(&status("job", "codex", "Secret brief"), "d")
+            .unwrap();
+        store
+            .save_status(&status("g", "claude", "Beans are in"), "d")
             .unwrap();
         drop(store);
-        let server = |id: &str| McpServer::new(id.into(), dir.path(), None, None, None, None, None);
+        for (id, user, answer) in [
+            ("me", "Which beans?", "Plant the runner beans in May."),
+            ("h2", "Trellis plan", "Bamboo trellis for the beans."),
+            ("loose", "Shed roof", "Use EPDM on the shed."),
+            (
+                "w1",
+                "Secret payroll",
+                "Secret salaries table in payroll.rs",
+            ),
+            ("w1b", "Secret branch", "Secret more payroll"),
+            ("w2", "Secret merger", "Secret merger code"),
+        ] {
+            transcript(&claude, &format!("sess-{id}-0000"), user, answer);
+        }
+        (dir, claude)
+    }
 
-        let claude = server("me");
-        let topics = claude.tool_topics().unwrap();
-        assert!(
-            topics.contains("* topic=g name=\"Garden\" sessions=1"),
-            "{topics}"
-        );
-        assert!(
-            !topics.contains("Payroll") && !topics.contains("Copilot's"),
-            "{topics}"
-        );
-        assert!(!topics.contains("Tax"), "only work in it: {topics}");
-        let garden = claude.tool_topic("").unwrap();
-        assert!(
-            garden.contains("* id=me") && !garden.contains("id=w "),
-            "{garden}"
-        );
-        assert!(claude.tool_tree("w").is_err());
-        assert!(claude.tool_topic("payroll").is_err());
+    fn server(dir: &Path, claude: &Path, caller: Caller, windows: bool) -> McpServer {
+        // Work sessions on Codex and Copilot read their transcripts through
+        // those agents' stores, which these tests don't have: point them at
+        // nothing. Hobby Codex threads fail to read the same way, which is
+        // fine for what is tested.
+        McpServer::with_access(
+            caller,
+            dir,
+            Homes {
+                claude_config_dir: Some(claude.to_path_buf()),
+                copilot_home: Some(dir.join("none")),
+                codex_home: Some(dir.join("none")),
+                gemini_home: Some(dir.join("none")),
+                opencode_data_dir: Some(dir.join("none")),
+            },
+            Access::new(None, windows),
+        )
+    }
 
-        let copilot = server("w");
-        let topics = copilot.tool_topics().unwrap();
-        assert!(topics.contains("name=\"Garden\" sessions=2"), "{topics}");
-        assert!(topics.contains("Payroll export") && topics.contains("brief: Copilot's brief"));
-        let job = copilot.tool_topic("payroll").unwrap();
-        assert!(job.contains("- id=w2"), "{job}");
+    /// Every tool, every way of asking: nothing of a work session, topic
+    /// or brief reaches an agent that isn't cleared for work, with work
+    /// windows on or off.
+    #[tokio::test]
+    async fn nothing_of_work_reaches_uncleared_agents() {
+        let (dir, claude) = setup();
+        for windows in [false, true] {
+            for caller in [
+                Caller::Thread("me".into()),
+                Caller::Thread("loose".into()),
+                Caller::Agent {
+                    backend: "claude".into(),
+                    work: false,
+                },
+                Caller::Agent {
+                    backend: "antigravity".into(),
+                    work: true,
+                },
+                Caller::Agent {
+                    backend: "opencode".into(),
+                    work: false,
+                },
+            ] {
+                let s = server(dir.path(), &claude, caller.clone(), windows);
+                let mut outs: Vec<String> = Vec::new();
+                let mut push = |r: Result<String>| {
+                    outs.push(match r {
+                        Ok(t) => t,
+                        Err(e) => format!("{e:#}"),
+                    })
+                };
+                for profile in ["", "all", "work", "hobby"] {
+                    push(s.tool_topics(profile));
+                    for t in ["", "none", "job", "secret", "Garden", "g2", "payroll"] {
+                        push(s.tool_topic(t, profile));
+                    }
+                    for f in [
+                        json!({}),
+                        json!({"agent": "codex"}),
+                        json!({"agent": "copilot"}),
+                        json!({"topic": "job"}),
+                        json!({"limit": 100, "since_days": 3650}),
+                    ] {
+                        let mut f = Filter::from_args(&f);
+                        f.profile = profile.into();
+                        push(s.tool_sessions(&f));
+                        for q in ["secret", "payroll", "merger", "title", "w"] {
+                            push(s.tool_search(q, &f, true).await);
+                        }
+                    }
+                }
+                for id in ["", "me", "w1", "w1b", "w2", "job"] {
+                    push(s.tool_tree(id));
+                    push(s.tool_read(id, 100_000, None, true).await);
+                    push(s.tool_read(id, 10, Some(0), true).await);
+                }
+                // (The query is echoed, so not just "secret".)
+                let marks = [
+                    "salaries",
+                    "merger code",
+                    "more payroll",
+                    "secret payroll",
+                    "secret brief",
+                    "secret answer",
+                    "secret branch",
+                    "secret merger",
+                    "id=w1",
+                    "id=w2",
+                    "topic=job",
+                    "topic=g2",
+                ];
+                for out in outs {
+                    let low = out.to_lowercase();
+                    for m in marks {
+                        assert!(
+                            !low.contains(m),
+                            "{caller:?} windows={windows}: {m} in {out}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Codex and Copilot see everything, in hobby sessions too; with work
+    /// windows on, the lists keep to their own side unless asked.
+    #[tokio::test]
+    async fn cleared_agents_see_both_sides() {
+        let (dir, claude) = setup();
+        // A hobby session on Codex.
+        let s = server(dir.path(), &claude, Caller::Thread("h2".into()), true);
+        let own = s.tool_topics("").unwrap();
+        assert!(own.contains("* topic=g name=\"Garden\""), "{own}");
+        assert!(!own.contains("Secret"), "own side by default: {own}");
+        let all = s.tool_topics("all").unwrap();
+        assert!(
+            all.contains("Secret payroll export") && all.contains("Secret brief"),
+            "{all}"
+        );
+        let work = s.tool_sessions(&Filter {
+            profile: "work".into(),
+            limit: 10,
+            ..Filter::default()
+        });
+        let work = work.unwrap();
+        assert!(work.contains("id=w1 ") && work.contains("id=w2 "), "{work}");
+        assert!(!work.contains("id=me "), "{work}");
+        assert!(s.tool_tree("w1").unwrap().contains("id=w1b"));
+        let hits = s
+            .tool_search(
+                "secret",
+                &Filter {
+                    profile: "all".into(),
+                    limit: 10,
+                    ..Filter::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            hits.contains("id=w1 ") && hits.contains("id=w1b "),
+            "{hits}"
+        );
+        // Without work windows: everything at once, and no profile talk.
+        let s = server(dir.path(), &claude, Caller::Thread("h2".into()), false);
+        let all = s.tool_topics("").unwrap();
+        assert!(
+            all.contains("Secret payroll export") && all.contains("Garden"),
+            "{all}"
+        );
+        assert!(!all.contains("profile"), "{all}");
+        let tools = s.tools().to_string();
+        assert!(!tools.contains("\"profile\""), "{tools}");
+        let tools = server(dir.path(), &claude, Caller::Thread("h2".into()), true)
+            .tools()
+            .to_string();
+        assert!(tools.contains("\"profile\""), "{tools}");
+    }
+
+    #[tokio::test]
+    async fn search_reads_the_text_and_reading_pages() {
+        let (dir, claude) = setup();
+        let s = server(dir.path(), &claude, Caller::Thread("me".into()), false);
+        let f = Filter {
+            limit: 10,
+            ..Filter::default()
+        };
+        let hits = s.tool_search("EPDM shed", &f, true).await.unwrap();
+        assert!(hits.contains("id=loose "), "{hits}");
+        assert!(hits.contains("Use EPDM on the shed"), "{hits}");
+        assert!(!hits.contains("id=me "), "{hits}");
+        // Titles only.
+        let hits = s.tool_search("epdm", &f, false).await.unwrap();
+        assert!(hits.starts_with("0 threads"), "{hits}");
+        let hits = s.tool_search("Title loose", &f, false).await.unwrap();
+        assert!(hits.contains("id=loose "), "{hits}");
+        // Filters.
+        let only_g = Filter {
+            topic: "garden".into(),
+            limit: 10,
+            ..Filter::default()
+        };
+        let hits = s.tool_search("beans", &only_g, true).await.unwrap();
+        assert!(
+            hits.contains("id=me ") && !hits.contains("id=loose"),
+            "{hits}"
+        );
+        let listed = s.tool_sessions(&only_g).unwrap();
+        assert!(
+            listed.contains("* id=me ") && !listed.contains("id=loose"),
+            "{listed}"
+        );
+
+        let whole = s.tool_read("loose", 100_000, None, true).await;
+        let whole = whole.unwrap();
+        assert!(
+            whole.contains("User: Shed roof") && whole.contains("EPDM"),
+            "{whole}"
+        );
+        let first = s.tool_read("loose", 10, Some(0), true).await.unwrap();
+        assert!(first.starts_with("[characters 0–10 of "), "{first}");
+        assert!(first.contains("next: offset=10"), "{first}");
+        let last = s.tool_read("loose", 10, None, true).await.unwrap();
+        assert!(last.contains("earlier: offset="), "{last}");
+    }
+
+    #[test]
+    fn pages_and_snippets() {
+        assert_eq!(page("abcdef", 10, None), "abcdef");
+        assert_eq!(
+            page("abcdef", 2, Some(2)),
+            "[characters 2–4 of 6; earlier: offset=0; next: offset=4]\ncd"
+        );
+        assert_eq!(
+            page("abcdef", 4, None),
+            "[characters 2–6 of 6; earlier: offset=0]\ncdef"
+        );
+        let terms = vec!["beans".to_string(), "may".to_string()];
+        assert_eq!(
+            snippet("Hello\nPlant the Beans in May.\n", &terms).as_deref(),
+            Some("Plant the Beans in May.")
+        );
+        assert_eq!(snippet("beans only", &terms), None);
     }
 }

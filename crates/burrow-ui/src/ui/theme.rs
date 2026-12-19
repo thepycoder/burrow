@@ -42,12 +42,26 @@ impl Theme {
     }
 }
 
+/// This window is a work window (docs/PROFILES.md): its sidebars and header
+/// are blue. One window per process, so one flag.
+static WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tints the window for work (`features::WORK_WINDOW`), or not.
+pub fn set_work(on: bool) {
+    WORK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_work() -> bool {
+    WORK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn theme(dark: bool) -> Theme {
+    let work = is_work();
     if dark {
         Theme {
             dark,
             bg: hex(0x262624),
-            app: hex(0x1d1c1a),
+            app: hex(if work { 0x16213a } else { 0x1d1c1a }),
             card: hex(0x302f2c),
             raised: hex(0x383733),
             hover: hex(0x3a3935),
@@ -71,7 +85,7 @@ pub fn theme(dark: bool) -> Theme {
         Theme {
             dark,
             bg: hex(0xfaf9f6),
-            app: hex(0xf0eee9),
+            app: hex(if work { 0xe3ebf7 } else { 0xf0eee9 }),
             card: hex(0xffffff),
             raised: hex(0xefece5),
             hover: hex(0xe8e4dc),
@@ -137,7 +151,7 @@ pub fn markdown(t: &Theme, serif: bool) -> MarkdownStyle {
         .heading_font(2, TextStyle::new(17.0, 630.0).lh(26.0))
         .heading_font(3, TextStyle::new(15.5, 620.0).lh(24.0))
         .inline_code_bg(t.raised)
-        .code_block(if t.dark { t.app } else { t.raised }, t.separator)
+        .code_block(if t.dark { hex(0x1d1c1a) } else { t.raised }, t.separator)
         .code_block_radius(10.0)
         .code_block_font(TextStyle::new(13.0, 420.0).lh(20.0).mono())
         .quote_rule(t.card_border)

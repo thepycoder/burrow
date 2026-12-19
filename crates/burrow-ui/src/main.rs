@@ -3,6 +3,7 @@
 //!   burrow-ui                       # connect to burrowd on 127.0.0.1:7878 (token from its config.toml)
 //!   burrow-ui --addr host:port --token T
 //!   burrow-ui --remote <ssh host>   # a host's burrowd over SSH, installed and started as needed
+//!   burrow-ui --profile work        # a work window (with `[work]` in burrowd's config.toml)
 //!   burrow-ui --demo                # canned content, no daemon
 //!   burrow-ui --snap out.png --scene demo   # headless screenshot (Rune tooling)
 //!   burrow-ui --live --realtime --at 3 --settle --snap out.png --addr …  # screenshot against a daemon
@@ -59,7 +60,8 @@ fn main() {
         let token = arg("--token")
             .or_else(conn::token_from_config)
             .unwrap_or_default();
-        conn::spawn(addr, token, handle);
+        let work = arg("--profile").as_deref() == Some("work");
+        conn::spawn(addr, token, work, handle);
     }
     app.run();
 }

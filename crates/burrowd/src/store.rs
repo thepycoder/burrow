@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use burrow_adapter::SessionSummary;
 use burrow_adapter::claude::{CachedSummary, SummaryChanges};
-use burrow_protocol::{Anchor, Thread, ThreadState, TitleSource, Topic, TopicStatus};
+use burrow_protocol::{Anchor, Thread, ThreadState, TitleSource, Topic, TopicStatus, backends};
 use rusqlite::{Connection, OptionalExtension, params};
 
 const SCHEMA: &str = r#"
@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS thread (
   title_source  TEXT,                 -- NULL/'derived' | 'generated' | 'user'
   topic_id      TEXT,                 -- roots only; NULL: loose
   topic_set     INTEGER NOT NULL DEFAULT 0, -- the user chose topic_id
-  visited_at    INTEGER NOT NULL DEFAULT 0  -- last opened or written in by the user
+  visited_at    INTEGER NOT NULL DEFAULT 0, -- last opened or written in by the user
+  work          INTEGER NOT NULL DEFAULT 0  -- a work session (docs/PROFILES.md)
 );
 CREATE INDEX IF NOT EXISTS thread_session ON thread(backend, session_id);
 CREATE INDEX IF NOT EXISTS thread_tree ON thread(tree_id);
@@ -54,9 +55,11 @@ CREATE TABLE IF NOT EXISTS anchor (
 
 CREATE TABLE IF NOT EXISTS topic (
   id            TEXT PRIMARY KEY,
-  name          TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  name          TEXT NOT NULL COLLATE NOCASE,
   created_at    INTEGER NOT NULL,
-  named_by      TEXT                  -- the backend that made it; NULL: the user
+  named_by      TEXT,                 -- the backend that made it; NULL: the user
+  work          INTEGER NOT NULL DEFAULT 0, -- holds work sessions only
+  UNIQUE (name, work)
 );
 
 CREATE TABLE IF NOT EXISTS topic_status (
@@ -137,6 +140,11 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         plan: Vec::new(),
         context: None,
         efforts: Vec::new(),
+        work: match r.get::<_, i64>("work") {
+            Ok(w) => w != 0,
+            // A database not migrated yet: the old rule, by the agent.
+            Err(_) => backends::WORK.contains(&r.get::<_, String>("backend")?.as_str()),
+        },
     })
 }
 
@@ -217,6 +225,44 @@ fn migrate(conn: &Connection) -> Result<()> {
              UPDATE thread SET visited_at = updated_at WHERE color IS NOT NULL;",
         )?;
     }
+    if !has_column(conn, "thread", "work")? {
+        // Profiles (docs/PROFILES.md): sessions split as before, by agent.
+        // A topic is work when an agent cleared for work named it or it
+        // holds only work sessions; sessions filed under a topic of the
+        // other side are loose again, and refiled. A brief such an agent
+        // wrote of a topic that is now hobby goes (it is written again).
+        let work = backends::WORK
+            .iter()
+            .map(|b| format!("'{b}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute_batch(&format!(
+            "BEGIN;
+             ALTER TABLE thread ADD COLUMN work INTEGER NOT NULL DEFAULT 0;
+             UPDATE thread SET work = 1 WHERE backend IN ({work});
+             CREATE TABLE topic_v2 (
+               id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE,
+               created_at INTEGER NOT NULL, named_by TEXT,
+               work INTEGER NOT NULL DEFAULT 0, UNIQUE (name, work));
+             INSERT INTO topic_v2 (id, name, created_at, named_by, work)
+               SELECT id, name, created_at, named_by,
+                 CASE WHEN named_by IN ({work}) THEN 1
+                      WHEN EXISTS (SELECT 1 FROM thread t WHERE t.topic_id = topic.id)
+                       AND NOT EXISTS (SELECT 1 FROM thread t
+                                       WHERE t.topic_id = topic.id AND t.work = 0) THEN 1
+                      ELSE 0 END
+               FROM topic;
+             DROP TABLE topic;
+             ALTER TABLE topic_v2 RENAME TO topic;
+             UPDATE thread SET topic_id = NULL, topic_set = 0
+               WHERE topic_id IS NOT NULL
+                 AND work != (SELECT work FROM topic WHERE topic.id = thread.topic_id);
+             DELETE FROM topic_status
+               WHERE topic_id NOT IN (SELECT id FROM topic WHERE work = 1)
+                 AND json_extract(status, '$.by') IN ({work});
+             COMMIT;"
+        ))?;
+    }
     // One thread per passage (D11), but any number of checkpoints per turn.
     conn.execute_batch(
         "DROP INDEX IF EXISTS one_thread_per_passage;
@@ -230,8 +276,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
                              model, effort, permission_mode, imported, created_at, updated_at, ultracode,
-                             archived, todo, title_source, topic_id, topic_set, visited_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                             archived, todo, title_source, topic_id, topic_set, visited_at, work)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
     )?
     .execute(params![
             t.id,
@@ -256,7 +302,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
             t.title_source.as_str(),
             t.topic,
             t.topic_set as i64,
-            t.visited_at
+            t.visited_at,
+            t.work as i64
         ],
     )?;
     Ok(())
@@ -267,7 +314,7 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
                            model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
                            ultracode = ?11, archived = ?12, todo = ?13, title_source = ?14,
-                           topic_id = ?15, topic_set = ?16, visited_at = ?17
+                           topic_id = ?15, topic_set = ?16, visited_at = ?17, work = ?18
          WHERE id = ?1",
     )?
     .execute(params![
@@ -287,7 +334,8 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         t.title_source.as_str(),
         t.topic,
         t.topic_set as i64,
-        t.visited_at
+        t.visited_at,
+        t.work as i64
     ])?;
     Ok(())
 }
@@ -426,13 +474,21 @@ impl Store {
     pub fn topics(&self) -> Result<Vec<Topic>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, created_at, named_by FROM topic ORDER BY created_at, id")?;
+            .prepare("SELECT * FROM topic ORDER BY created_at, id")?;
         let rows = stmt.query_map([], |r| {
+            let named_by: Option<String> = r.get("named_by")?;
             Ok(Topic {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                created_at: r.get(2)?,
-                named_by: r.get(3)?,
+                work: match r.get::<_, i64>("work") {
+                    Ok(w) => w != 0,
+                    // Not migrated yet: the old rule.
+                    Err(_) => named_by
+                        .as_deref()
+                        .is_some_and(|b| backends::WORK.contains(&b)),
+                },
+                id: r.get("id")?,
+                name: r.get("name")?,
+                created_at: r.get("created_at")?,
+                named_by,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -441,9 +497,9 @@ impl Store {
     /// Adds the topic, or renames it if it is there.
     pub fn save_topic(&self, t: &Topic) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO topic (id, name, created_at, named_by) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO topic (id, name, created_at, named_by, work) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, named_by = excluded.named_by",
-            params![t.id, t.name, t.created_at, t.named_by],
+            params![t.id, t.name, t.created_at, t.named_by, t.work as i64],
         )?;
         Ok(())
     }
@@ -651,6 +707,7 @@ mod tests {
             plan: Vec::new(),
             context: None,
             efforts: Vec::new(),
+            work: false,
         }
     }
 
@@ -676,6 +733,97 @@ mod tests {
             checkpoint: true,
             ..anchor(0, 0)
         }
+    }
+
+    /// A database from before profiles: Copilot and Codex sessions become
+    /// work, with their topics; a topic holding both sides keeps the hobby
+    /// ones, and a brief a work agent wrote of a hobby topic goes.
+    #[test]
+    fn profiles_split_an_old_database_by_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("burrow.db");
+        let old = SCHEMA
+            .replace(
+                "visited_at    INTEGER NOT NULL DEFAULT 0, -- last opened or written in by the user\n  work          INTEGER NOT NULL DEFAULT 0  -- a work session (docs/PROFILES.md)",
+                "visited_at    INTEGER NOT NULL DEFAULT 0",
+            )
+            .replace(
+                "name          TEXT NOT NULL COLLATE NOCASE,",
+                "name          TEXT NOT NULL UNIQUE COLLATE NOCASE,",
+            )
+            .replace(
+                "named_by      TEXT,                 -- the backend that made it; NULL: the user\n  work          INTEGER NOT NULL DEFAULT 0, -- holds work sessions only\n  UNIQUE (name, work)",
+                "named_by      TEXT",
+            );
+        assert!(!old.contains(" work "), "{old}");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&old).unwrap();
+            let row = |id: &str, backend: &str, topic: &str| {
+                conn.execute(
+                    "INSERT INTO thread (id, backend, session_id, cwd, tree_id, state, created_at, updated_at, topic_id)
+                     VALUES (?1, ?2, ?1, '/w', ?1, 'idle', 1, 1, ?3)",
+                    params![id, backend, topic],
+                )
+                .unwrap();
+            };
+            row("c1", "claude", "mixed");
+            row("w1", "copilot", "mixed");
+            row("w2", "codex", "job");
+            row("c2", "claude", "named");
+            for (id, name, by) in [
+                ("mixed", "Garden", None),
+                ("job", "Payroll", None),
+                ("named", "Named by codex", Some("codex")),
+            ] {
+                conn.execute(
+                    "INSERT INTO topic (id, name, created_at, named_by) VALUES (?1, ?2, 0, ?3)",
+                    params![id, name, by],
+                )
+                .unwrap();
+            }
+            for (topic, by) in [("mixed", "copilot"), ("job", "codex"), ("named", "claude")] {
+                conn.execute(
+                    "INSERT INTO topic_status (topic_id, status, digest) VALUES (?1, ?2, 'd')",
+                    params![
+                        topic,
+                        format!(r#"{{"topic":"{topic}","lines":[],"by":"{by}","written_at":0}}"#)
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        let threads = store.load_threads().unwrap();
+        let t = |id: &str| threads.iter().find(|t| t.id == id).unwrap();
+        assert!(!t("c1").work && t("w1").work && t("w2").work && !t("c2").work);
+        assert_eq!(t("c1").topic.as_deref(), Some("mixed"));
+        assert_eq!(t("w1").topic, None, "out of the hobby topic");
+        assert_eq!(t("w2").topic.as_deref(), Some("job"));
+        assert_eq!(t("c2").topic, None, "out of the work topic");
+        let topics = store.topics().unwrap();
+        let side = |id: &str| topics.iter().find(|t| t.id == id).unwrap().work;
+        assert!(!side("mixed") && side("job") && side("named"));
+        let briefs: Vec<String> = store
+            .statuses()
+            .unwrap()
+            .into_iter()
+            .map(|(s, _)| s.topic)
+            .collect();
+        assert_eq!(briefs, ["job", "named"]);
+        // Names are unique per side now.
+        store
+            .save_topic(&Topic {
+                id: "g2".into(),
+                name: "garden".into(),
+                created_at: 0,
+                named_by: None,
+                work: true,
+            })
+            .unwrap();
+        // And it opens again without migrating twice.
+        drop(store);
+        Store::open(&path).unwrap();
     }
 
     #[test]

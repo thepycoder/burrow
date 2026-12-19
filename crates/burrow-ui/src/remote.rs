@@ -52,7 +52,7 @@ fn supervise(host: &str, app: &AppHandle<State>) {
                 app.update(move |s, _| s.remote_ready(&host_, report));
                 if !connected {
                     connected = true;
-                    crate::conn::spawn(format!("127.0.0.1:{p}"), token, app.clone());
+                    crate::conn::spawn(format!("127.0.0.1:{p}"), token, false, app.clone());
                 }
                 let started = Instant::now();
                 let why = tunnel_end(&mut tunnel);

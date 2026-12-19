@@ -5,6 +5,7 @@
 //! `dictation` for the speech-to-text API behind the dictation button, `web`
 //! and `html` for the phone client.
 
+pub mod access;
 pub mod config;
 pub mod core;
 pub mod dictation;

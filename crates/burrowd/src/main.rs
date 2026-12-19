@@ -110,10 +110,17 @@ enum Cmd {
     /// its address, token and how each agent CLI looks here. Run over SSH by
     /// the desktop app's "Connect to a remote host".
     RemoteUp,
-    /// MCP server for one thread (spawned by the agent via its MCP config).
+    /// MCP server for one thread (spawned by the agent via its MCP config),
+    /// or with `--agent` for an agent started outside Burrow.
     Mcp {
+        #[arg(long, required_unless_present = "agent")]
+        thread: Option<String>,
+        /// The agent asking, when there is no thread: claude, codex, ...
         #[arg(long)]
-        thread: String,
+        agent: Option<String>,
+        /// Its profile, with `--agent`: work or hobby (default hobby).
+        #[arg(long)]
+        profile: Option<String>,
         #[arg(long)]
         claude_config_dir: Option<PathBuf>,
         #[arg(long)]
@@ -228,6 +235,8 @@ async fn run() -> anyhow::Result<()> {
 
     if let Cmd::Mcp {
         thread,
+        agent,
+        profile,
         claude_config_dir,
         copilot_home,
         codex_home,
@@ -235,15 +244,30 @@ async fn run() -> anyhow::Result<()> {
         opencode_data_dir,
     } = cmd
     {
+        use burrowd::mcp::{Caller, Homes, McpServer};
+        let caller = match (thread, agent) {
+            (Some(t), _) => Caller::Thread(t),
+            (None, Some(backend)) => {
+                let work = match profile.as_deref() {
+                    None | Some("hobby") => false,
+                    Some("work") => true,
+                    Some(p) => anyhow::bail!("--profile is work or hobby, not {p}"),
+                };
+                Caller::Agent { backend, work }
+            }
+            (None, None) => anyhow::bail!("give --thread or --agent"),
+        };
         // stdout is the MCP channel: no logging there.
-        let server = burrowd::mcp::McpServer::new(
-            thread,
+        let server = McpServer::new(
+            caller,
             &data_dir,
-            claude_config_dir,
-            copilot_home,
-            codex_home,
-            gemini_home,
-            opencode_data_dir,
+            Homes {
+                claude_config_dir,
+                copilot_home,
+                codex_home,
+                gemini_home,
+                opencode_data_dir,
+            },
         );
         return server.run_stdio().await;
     }
@@ -323,6 +347,10 @@ async fn run() -> anyhow::Result<()> {
             if !no_mcp {
                 cfg.mcp_command = std::env::current_exe().ok();
             }
+            cfg.access = file.access();
+            if cfg.access.windows() {
+                tracing::info!("work windows on (config.toml [work])");
+            }
             let stt = dictation::from_env(file.dictation.as_ref());
             tracing::info!("dictation: {}", dictation::describe(&stt));
             cfg.dictation = stt.ok();
@@ -336,6 +364,8 @@ async fn run() -> anyhow::Result<()> {
                 tracing::info!("agent: {v}");
             }
             let token = file.token.clone();
+            #[cfg(target_os = "linux")]
+            let work_windows = file.work.is_some();
             // Fired by the tray's "Stop" item.
             let stop_requested = std::sync::Arc::new(tokio::sync::Notify::new());
             #[cfg(target_os = "linux")]
@@ -343,7 +373,7 @@ async fn run() -> anyhow::Result<()> {
             let on_bound = |addr| {
                 #[cfg(target_os = "linux")]
                 if let Some(stop) = tray_stop {
-                    tokio::spawn(tray::spawn(addr, stop));
+                    tokio::spawn(tray::spawn(addr, stop, work_windows));
                 }
                 tracing::info!("listening on http://{addr}  (data: {})", data_dir.display());
                 if created {

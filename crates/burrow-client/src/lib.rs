@@ -867,6 +867,7 @@ pub(crate) mod fixtures {
             plan: Vec::new(),
             context: None,
             efforts: Vec::new(),
+            work: false,
         }
     }
 

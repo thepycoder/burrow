@@ -14,11 +14,18 @@ struct BurrowTray {
     /// Where burrow-ui should connect.
     addr: String,
     stop: Arc<Notify>,
+    /// Work windows are on: the menu offers one (docs/PROFILES.md).
+    work: bool,
 }
 
 impl BurrowTray {
     /// Always a new window, never a raise of an open one (SPEC D16).
     fn open_window(&self) {
+        self.open(false)
+    }
+
+    /// A window; `work`: a work window.
+    fn open(&self, work: bool) {
         // On Wayland a new window only takes focus with the activation token
         // of the click; KDE may deliver it just after the event.
         let token = ksni::current_xdg_activation_token().or_else(|| {
@@ -27,6 +34,9 @@ impl BurrowTray {
         });
         let mut cmd = std::process::Command::new(ui_bin());
         cmd.arg("--addr").arg(&self.addr);
+        if work {
+            cmd.args(["--profile", "work"]);
+        }
         if let Some(t) = token {
             cmd.env("XDG_ACTIVATION_TOKEN", t);
         }
@@ -76,7 +86,7 @@ impl ksni::Tray for BurrowTray {
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::{MenuItem, StandardItem};
-        vec![
+        let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
                 label: "Open Burrow".into(),
                 icon_name: "window-new".into(),
@@ -84,6 +94,19 @@ impl ksni::Tray for BurrowTray {
                 ..Default::default()
             }
             .into(),
+        ];
+        if self.work {
+            items.push(
+                StandardItem {
+                    label: "Open Burrow for work".into(),
+                    icon_name: "window-new".into(),
+                    activate: Box::new(|this: &mut Self| this.open(true)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.extend([
             MenuItem::Separator,
             StandardItem {
                 label: "Stop the Burrow daemon".into(),
@@ -92,7 +115,8 @@ impl ksni::Tray for BurrowTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+        items
     }
 }
 
@@ -126,7 +150,7 @@ static ICONS: LazyLock<Vec<ksni::Icon>> = LazyLock::new(|| {
 /// Shows the tray icon until the process exits; `stop` fires when its menu
 /// asks the daemon to stop. Without a session bus (a headless machine) it
 /// logs why and the daemon carries on without one.
-pub async fn spawn(listen: SocketAddr, stop: Arc<Notify>) {
+pub async fn spawn(listen: SocketAddr, stop: Arc<Notify>, work: bool) {
     // A wildcard listen address is reached over loopback.
     let addr = if listen.ip().is_unspecified() {
         SocketAddr::new(
@@ -143,6 +167,7 @@ pub async fn spawn(listen: SocketAddr, stop: Arc<Notify>) {
     let tray = BurrowTray {
         addr: addr.to_string(),
         stop,
+        work,
     };
     match tray.spawn().await {
         // The item stays up after its handle is dropped.

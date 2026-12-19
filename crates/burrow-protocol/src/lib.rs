@@ -277,6 +277,10 @@ pub struct Thread {
     /// as its live agent last reported them. Not stored, like `plan`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    /// A work session (docs/PROFILES.md): only agents cleared for work see
+    /// it through Burrow. Set when it starts, the same for a whole tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work: bool,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -295,10 +299,13 @@ pub struct Topic {
     /// Unix milliseconds.
     pub created_at: i64,
     /// The agent that made up the name, when filing made the topic; `None`:
-    /// the user. Agents that mayn't read that one aren't told the name
-    /// ([`backends::may_read`]).
+    /// the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_by: Option<String>,
+    /// Holds work sessions ([`Thread::work`]), and only those: hidden from
+    /// agents that aren't cleared for work. Names are unique per side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work: bool,
 }
 
 /// Where a topic stands: a brief of a sentence or a few, by an agent's
@@ -310,13 +317,13 @@ pub struct TopicStatus {
     /// The brief's sentences, in reading order: one when all is done,
     /// a few when work is under way.
     pub lines: Vec<StatusLine>,
-    /// The agent that wrote it. Agents that mayn't read that one aren't
-    /// shown it ([`backends::may_read`]).
+    /// The agent that wrote it, from sessions of the topic's own side
+    /// ([`Topic::work`]).
     pub by: String,
     /// Unix milliseconds.
     pub written_at: i64,
     /// Recent sessions in the topic that `by` mayn't read, so it says
-    /// nothing of them.
+    /// nothing of them. (None since topics are one side's.)
     #[serde(default)]
     pub left_out: usize,
 }
@@ -798,6 +805,9 @@ pub mod features {
     pub const STOP_TASK: &str = "stop_task";
     /// The daemon accepts `GetLinkedImage`.
     pub const LINKED_IMAGES: &str = "linked_images";
+    /// This connection is a work window (docs/PROFILES.md): it lists work
+    /// sessions only, and what it starts is work. Clients tint it.
+    pub const WORK_WINDOW: &str = "work_window";
 }
 
 pub mod backends {
@@ -821,16 +831,9 @@ pub mod backends {
         backend == OPENCODE
     }
 
-    /// Whether the agent's sessions are the user's work.
-    pub fn is_work(backend: &str) -> bool {
-        matches!(backend, COPILOT | CODEX)
-    }
-
-    /// Whether Burrow may show `reader` the titles and contents of
-    /// `other`'s sessions: work stays out of the personal agents.
-    pub fn may_read(reader: &str, other: &str) -> bool {
-        is_work(reader) || !is_work(other)
-    }
+    /// The agents cleared for work unless `config.toml` says otherwise
+    /// (`[work] agents`, docs/PROFILES.md).
+    pub const WORK: &[&str] = &[COPILOT, CODEX];
 
     /// The agent's name, for the UI.
     pub fn label(backend: &str) -> &'static str {
@@ -2097,6 +2100,7 @@ mod tests {
             plan: Vec::new(),
             context: None,
             efforts: Vec::new(),
+            work: false,
         };
         let s = serde_json::to_string(&t).unwrap();
         assert_eq!(
