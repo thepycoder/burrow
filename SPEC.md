@@ -221,7 +221,7 @@ Dark theme first. All text in conversations is rendered Markdown (code with synt
 - The composer has attach, a model, effort and permissions picker (exact versions per family; the agent's own permission modes), Branch from here, Stop and Send.
 - Each thread (and the New session page) keeps its own draft: text, attachments and a pending branch typed but not sent stay with it when you switch to another thread, and come back when you return. Drafts live in the client, not the daemon.
 - A long prompt scrolls inside the input once it reaches 40% of the window height. Past that point, a Maximize button lets the composer fill the centre column. The conversation is collapsed, keeping its scroll position, and it is restored when the message is sent or the button is pressed again.
-- Links in messages open in the browser. Links to files (`src/a.rs`, `src/a.rs:12`, `#L12`, `~/…`, `file://`) open in the code editor at their line (§6.8c); pictures, documents, 3D models and archives in their default app. Relative ones are looked for where the agent works, then in the session's folder.
+- Links in messages open in the browser. Links to files (`src/a.rs`, `src/a.rs:12`, `#L12`, `~/…`, `file://`) open in the code editor at their line (§6.8c); pictures, documents, 3D models and archives in their default app. Relative ones are looked for where the agent works, then in the session's folder. Codex's file citations (`:codex-file-citation{path=… purpose=…}`, which its document skills write instead of a link) show as such a link, named by the file name and the sheet, range or page they point at; inside code they stay as written.
 
 ### 6.1 Layout (desktop)
 

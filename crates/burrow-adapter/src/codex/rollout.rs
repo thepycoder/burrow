@@ -633,7 +633,8 @@ impl RolloutLines {
                     return;
                 }
                 let id = self.legacy_id(line);
-                let mut r = rec(id.clone(), "assistant", RecKind::AssistantText, text.into());
+                let text = super::citations::links(text);
+                let mut r = rec(id.clone(), "assistant", RecKind::AssistantText, text);
                 r.api_id = Some(id);
                 r.block_index = Some(ITEM_BLOCK);
                 self.push(r);
@@ -687,6 +688,7 @@ impl RolloutLines {
                 if text.trim().is_empty() {
                     return;
                 }
+                let text = super::citations::links(&text);
                 let mut r = rec(id.clone(), "assistant", RecKind::AssistantText, text);
                 r.api_id = Some(id);
                 r.block_index = Some(ITEM_BLOCK);
