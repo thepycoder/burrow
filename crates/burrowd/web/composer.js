@@ -27,6 +27,7 @@ import {
   setting,
   modelGroups,
   agentModels,
+  usageSummary,
   agentModelGroups,
   fullModelName,
   searchModels,
@@ -542,6 +543,16 @@ function pickBackend(b) {
   render();
 }
 
+/** How much of `b`'s quota is used, red from 90%: the line (`detail`
+ * on hover), or every limit with its reset time (`full`); null when the
+ * daemon doesn't know. */
+function usageNote(b, tag, full = false) {
+  const u = usageSummary(b);
+  if (!u) return null;
+  const hot = u.maxUsed >= 90 ? ".hot" : "";
+  return h(`${tag}.usage${hot}`, { text: full ? u.detail : u.line, title: full ? null : u.detail });
+}
+
 /** The agents the daemon offers for the new session, the current one
  * marked: a list rather than a pill that cycles, as there can be five. */
 function agentSheet(body) {
@@ -552,7 +563,7 @@ function agentSheet(body) {
         "button.row.mi",
         { type: "button", "aria-pressed": String(b === cur), onclick: () => (pickBackend(b), history.back()) },
         icon(b === cur ? "check" : "agents"),
-        h("span", { text: backendLabel(b) }),
+        h("span.ag", null, h("span", { text: backendLabel(b) }), usageNote(b, "span")),
       ),
     ),
     h("p.note", { text: "Branches always run on their parent's agent." }),
@@ -739,7 +750,7 @@ export function effortRow(cur, pick, backend = "claude") {
  * next turn (branches inherit it), or to the new session. */
 function modelSheet(body) {
   // A listed agent's models arriving while it is open redraw it.
-  const update = memo(() => JSON.stringify([options(), S.newRoot, agentModels(options().backend).length]), () => {
+  const update = memo(() => JSON.stringify([options(), S.newRoot, agentModels(options().backend).length, S.usage[options().backend]]), () => {
     const o = options();
     const set = (key, type) => (v) => {
       if (S.newRoot) S.newOpts[key] = v ?? "";
@@ -764,6 +775,7 @@ function modelSheet(body) {
       render();
     };
     body.replaceChildren(
+      ...[usageNote(o.backend, "p", true)].filter(Boolean),
       ...modelRows(o.model, set("model", "set_model"), o.backend),
       ...(effortsOf(o.backend).length
         ? [h("h3", { text: "Effort" }), effortRow(o.effort, set("effort", "set_effort"), o.backend)]

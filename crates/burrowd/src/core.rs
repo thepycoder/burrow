@@ -36,6 +36,7 @@ use crate::images::{self, ImageCache};
 use crate::status;
 use crate::store::Store;
 use crate::uploads::{self, UploadError};
+use crate::usage;
 
 pub const BRING_BACK_PROMPT: &str = "Summarize what this branch of the conversation found, for the parent \
 conversation it was forked from. Be concise: 2-6 sentences or a short bullet list, no preamble, and do not \
@@ -76,6 +77,9 @@ pub struct DaemonConfig {
     /// (`dictation::from_env`); nothing else reads the environment, so tests
     /// never pick up a developer's API keys.
     pub dictation: Option<dictation::Provider>,
+    /// Reads the agents' quota use from their accounts (see [`usage`]);
+    /// only `burrowd serve` turns it on, so tests never use a sign-in.
+    pub usage: bool,
 }
 
 impl DaemonConfig {
@@ -92,6 +96,7 @@ impl DaemonConfig {
             mirror_sessions: true,
             reap_interval: Duration::from_secs(15),
             dictation: None,
+            usage: false,
         }
     }
 }
@@ -649,6 +654,11 @@ struct Inner {
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
     /// Transcript images recently sent to clients.
     images: Mutex<ImageCache>,
+    /// The agents' quota use, by backend (see [`Daemon::spawn_usage`]).
+    usage: Mutex<HashMap<String, proto::AgentUsage>>,
+    /// Agents to read the quota use of soon: one just ended a turn.
+    usage_due: Mutex<HashSet<String>>,
+    usage_wake: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone)]
@@ -658,6 +668,11 @@ pub struct Daemon(Arc<Inner>);
 /// clients (a workflow's agents report every tool call); starts and ends
 /// go out at once.
 const TASK_PROGRESS_EVERY: Duration = Duration::from_secs(1);
+
+/// How often every agent's quota use is read (`DaemonConfig::usage`).
+const USAGE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How long after a turn ends its agent's quota use is read again.
+const USAGE_AFTER_TURN: Duration = Duration::from_secs(3);
 
 /// Quiet period before a mirror sync runs after Claude Code writes a session.
 const MIRROR_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -963,6 +978,9 @@ impl Daemon {
             problems: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
             images: Mutex::new(ImageCache::default()),
+            usage: Mutex::new(HashMap::new()),
+            usage_due: Mutex::new(HashSet::new()),
+            usage_wake: Arc::new(tokio::sync::Notify::new()),
         }));
         // Fill in derived fields (question, last answer) from the transcripts.
         // Mirrored roots need neither, and parsing hundreds of them would
@@ -1019,6 +1037,9 @@ impl Daemon {
         }
         if let Some(c) = d.0.opencode.clone() {
             d.spawn_opencode_models(c);
+        }
+        if d.0.cfg.usage {
+            d.spawn_usage();
         }
         if d.mirroring() {
             let d2 = d.clone();
@@ -1084,6 +1105,129 @@ impl Daemon {
                 Err(e) => tracing::warn!("asking OpenCode for its models: {e:#}"),
             }
         });
+    }
+
+    /// The agents whose quota use can be read: Claude, and Copilot, Codex
+    /// and Antigravity when this daemon runs them.
+    fn usage_backends(&self) -> Vec<&'static str> {
+        [
+            backends::CLAUDE,
+            backends::COPILOT,
+            backends::CODEX,
+            backends::ANTIGRAVITY,
+        ]
+        .into_iter()
+        .filter(|b| self.has_backend(b))
+        .collect()
+    }
+
+    /// Reads every agent's quota use now and every [`USAGE_EVERY`], and an
+    /// agent's again shortly after one of its turns ends.
+    fn spawn_usage(&self) {
+        let weak = Arc::downgrade(&self.0);
+        let wake = self.0.usage_wake.clone();
+        tokio::spawn(async move {
+            let mut next_all = tokio::time::Instant::now();
+            loop {
+                {
+                    let Some(inner) = weak.upgrade() else { return };
+                    let d = Daemon(inner);
+                    let mut due: Vec<String> = d.0.usage_due.lock().unwrap().drain().collect();
+                    if tokio::time::Instant::now() >= next_all {
+                        due = d.usage_backends().into_iter().map(String::from).collect();
+                        next_all = tokio::time::Instant::now() + USAGE_EVERY;
+                    }
+                    for b in due {
+                        d.read_usage(&b).await;
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(next_all) => {}
+                    _ = wake.notified() => {
+                        // Let the agent write what the turn used.
+                        tokio::time::sleep(USAGE_AFTER_TURN).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Reads `backend`'s quota use again soon (its turn just ended).
+    fn usage_after_turn(&self, thread: &str) {
+        if !self.0.cfg.usage {
+            return;
+        }
+        let Some(b) = self.thread(thread).map(|t| t.backend) else {
+            return;
+        };
+        if self.usage_backends().contains(&b.as_str()) {
+            self.0.usage_due.lock().unwrap().insert(b);
+            self.0.usage_wake.notify_one();
+        }
+    }
+
+    /// Reads `backend`'s quota use and tells the clients when it changed.
+    /// A failed read keeps the last numbers, with the error.
+    async fn read_usage(&self, backend: &str) {
+        let now = now_ms();
+        type Job = Box<dyn FnOnce() -> anyhow::Result<usage::Reading> + Send>;
+        let job: Job = match backend {
+            backends::CLAUDE => {
+                let dir = self.0.adapter.config_dir();
+                Box::new(move || usage::claude(&dir, now))
+            }
+            backends::CODEX => {
+                let Some(c) = &self.0.codex else { return };
+                let dir = c.sessions_dir();
+                Box::new(move || usage::codex(&dir))
+            }
+            backends::COPILOT => Box::new(move || usage::copilot(now)),
+            backends::ANTIGRAVITY => {
+                let Some(c) = &self.0.antigravity else { return };
+                let (bin, env) = (c.cfg.bin.clone(), c.cfg.extra_env.clone());
+                Box::new(move || usage::antigravity(&bin, &env, now))
+            }
+            _ => return,
+        };
+        let res = match tokio::task::spawn_blocking(job).await {
+            Ok(r) => r,
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+        let all = {
+            let mut map = self.0.usage.lock().unwrap();
+            let entry = map
+                .entry(backend.to_string())
+                .or_insert_with(|| proto::AgentUsage {
+                    backend: backend.to_string(),
+                    ..Default::default()
+                });
+            let before = entry.clone();
+            match res {
+                Ok(r) => {
+                    entry.limits = r.limits;
+                    entry.checked_at = r.at;
+                    entry.error = None;
+                }
+                Err(e) => {
+                    tracing::info!("reading {backend}'s usage: {e:#}");
+                    entry.error = Some(format!("{e:#}"));
+                }
+            }
+            if *entry == before {
+                return;
+            }
+            drop(map);
+            self.usage_list()
+        };
+        self.emit(ServerEvent::AgentUsage { usage: all });
+    }
+
+    /// The agents' quota use, for a Snapshot.
+    fn usage_list(&self) -> Vec<proto::AgentUsage> {
+        let map = self.0.usage.lock().unwrap();
+        let mut v: Vec<proto::AgentUsage> = map.values().cloned().collect();
+        v.sort_by(|a, b| a.backend.cmp(&b.backend));
+        v
     }
 
     /// The models of agents that list theirs at run time, for a Snapshot.
@@ -1302,6 +1446,7 @@ impl Daemon {
             statuses,
             features: self.features(),
             agent_models: self.agent_models(),
+            usage: self.usage_list(),
         }
     }
 
@@ -3784,6 +3929,7 @@ impl Daemon {
         if !failed {
             self.name_after_turn(id);
         }
+        self.usage_after_turn(id);
         self.0.status_wake.notify_one();
         self.start_deferred_forks(id).await;
         self.deliver_held(id).await;

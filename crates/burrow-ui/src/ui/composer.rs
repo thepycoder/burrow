@@ -770,6 +770,25 @@ fn ultracode_pill(on: bool, help: &str, narrow: bool, t: &th::Theme) -> El {
 /// versions, the effort levels, then the agent's permission modes. Applies
 /// to `focus`'s next turns (branches started from it inherit it), or to
 /// the new session being written.
+/// How much of `backend`'s quota is used ("5h 2% · week 17%"), with
+/// the reset times on hover; red from 90%. None when the daemon doesn't
+/// know.
+fn usage_line(s: &State, backend: &str, dark: bool) -> Option<El> {
+    let t = th::theme(dark);
+    let u = view::usage_summary(&s.model, backend, super::overlays::now_ms())?;
+    Some(
+        text(u.line)
+            .font(ty::SMALL)
+            .color(if u.max_used >= 90.0 {
+                t.danger
+            } else {
+                t.text3
+            })
+            .wrap()
+            .help(u.detail),
+    )
+}
+
 /// The agents a new session can run on, the current one marked: the
 /// agent pill's list. Picking one switches the session being composed.
 fn agent_menu(s: &State, current: &str, dark: bool) -> El {
@@ -801,14 +820,17 @@ fn agent_menu(s: &State, current: &str, dark: bool) -> El {
             .role("button")
             .label(backends::label(b))
             .key(format!("agent-{b}"))
-            .hover_fill(t.hover)
-            .child(
-                text(backends::label(b))
-                    .font(ty::UI)
-                    .color(t.text)
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
+            .hover_fill(t.hover);
+        let mut name = col()
+            .gap(2.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .child(text(backends::label(b)).font(ty::UI).color(t.text));
+        if let Some(u) = usage_line(s, b, dark) {
+            name = name.child(u);
+        }
+        item = item
+            .child(name)
             .on_press(move |s: &mut State| s.set_new_backend(b));
         if on {
             item = item
@@ -891,6 +913,11 @@ fn model_menu(
                         .on_press(|s: &mut State| s.model_menu = false),
                 ),
         );
+    // What the agent's quota has left, as models and effort spend it.
+    let panel = match usage_line(s, backend, dark) {
+        Some(u) => panel.child(u),
+        None => panel,
+    };
     // Taller than `cap` (a small window), the choices scroll under the
     // header.
     let mut body = col()

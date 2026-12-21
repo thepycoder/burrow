@@ -175,6 +175,10 @@ function onEvent(m, settled, first) {
       // Model names in the composer's pill, the pickers.
       invalidate("composer", "sheet");
       break;
+    case "agent_usage":
+      // The agent and model sheets show it.
+      invalidate("sheet");
+      break;
     case "error":
       // A request's own error is reported by whoever sent it.
       if (!settled && m.code !== "overlap") showError(m.message);

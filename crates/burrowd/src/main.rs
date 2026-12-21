@@ -326,6 +326,7 @@ async fn run() -> anyhow::Result<()> {
             let stt = dictation::from_env(file.dictation.as_ref());
             tracing::info!("dictation: {}", dictation::describe(&stt));
             cfg.dictation = stt.ok();
+            cfg.usage = file.usage != Some(false);
             let daemon = Daemon::start(cfg).await?;
             let status = daemon.check_backends().await;
             for p in &status.problems {

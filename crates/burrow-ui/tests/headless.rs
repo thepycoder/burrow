@@ -2045,6 +2045,62 @@ fn pick_agent(rt: &mut Runtime<State>, backend: &str) {
 }
 
 #[test]
+fn the_agent_and_model_pickers_show_quota_use() {
+    use burrow_protocol::{AgentUsage, UsageLimit};
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::CODEX.into());
+        s.model.apply_event(&ServerEvent::AgentUsage {
+            usage: vec![AgentUsage {
+                backend: "codex".into(),
+                checked_at: 1,
+                limits: vec![
+                    UsageLimit {
+                        group: String::new(),
+                        window: "5h".into(),
+                        used: 30.0,
+                        resets_at: None,
+                    },
+                    UsageLimit {
+                        group: String::new(),
+                        window: "week".into(),
+                        used: 92.4,
+                        resets_at: None,
+                    },
+                ],
+                error: None,
+            }],
+        });
+    });
+    // The pill fades in and the row makes room: let it settle.
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "backend");
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("agent-menu").is_some(), "the pill opens a list");
+    let codex = rt.find("agent-codex").expect("Codex is offered");
+    let line = text_rect(&rt, "5h 30% · week 92%");
+    assert!(
+        (line[1] + line[3] / 2.0 - codex.1).abs() < 20.0,
+        "in Codex's row"
+    );
+    click(&mut rt, "agent-codex");
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "model");
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("model-menu").is_some());
+    text_rect(&rt, "5h 30% · week 92%");
+}
+
+#[test]
 fn a_new_session_can_run_on_copilot() {
     let mut rt = runtime_sized((1280.0, 1000.0));
     rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));
@@ -2657,6 +2713,7 @@ fn snapshot(rt: &Runtime<State>) -> burrow_protocol::ServerEvent {
         topics: Vec::new(),
         statuses: Vec::new(),
         agent_models: Vec::new(),
+        usage: Vec::new(),
     }
 }
 
@@ -3286,6 +3343,7 @@ fn an_empty_snapshot_empties_the_search_results() {
         topics: Vec::new(),
         statuses: Vec::new(),
         agent_models: Vec::new(),
+        usage: Vec::new(),
     };
     server(&mut rt, empty);
     assert!(

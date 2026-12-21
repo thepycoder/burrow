@@ -269,6 +269,7 @@ pub fn load(s: &mut State) {
         topics: vec![],
         statuses: vec![],
         agent_models: vec![],
+        usage: Vec::new(),
     };
     s.model.apply_event(&snapshot);
     s.model.apply_event(&ServerEvent::Transcript {

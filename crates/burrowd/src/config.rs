@@ -34,6 +34,10 @@ pub struct FileConfig {
     /// in ~/.opencode/bin, where its installer puts it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode: Option<OpencodeSection>,
+    /// Reads how much of each agent's quota is used from its account
+    /// (Claude, Codex, Copilot, Antigravity). Absent: on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<bool>,
 }
 
 /// `[copilot]` in `config.toml`: where the daemon finds the GitHub Copilot
@@ -195,6 +199,7 @@ pub fn load_or_create(data_dir: &Path) -> Result<(FileConfig, bool)> {
         codex: None,
         antigravity: None,
         opencode: None,
+        usage: None,
     };
     save(data_dir, &cfg)?;
     Ok((cfg, true))

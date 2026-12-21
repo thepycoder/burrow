@@ -1399,6 +1399,38 @@ pub struct ServerMsg {
     pub event: ServerEvent,
 }
 
+// ---------------------------------------------------------------- agent usage
+
+/// How much of an agent's subscription quota is used, as the agent's
+/// account reports it (Claude, Codex, Copilot, Antigravity; not OpenCode,
+/// whose providers each bill their own way).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AgentUsage {
+    pub backend: String,
+    /// When the numbers were read, Unix milliseconds.
+    pub checked_at: i64,
+    pub limits: Vec<UsageLimit>,
+    /// Why there are no (fresh) numbers: not signed in, offline, ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One quota of [`AgentUsage`]: a window ("5h", "week", "month") of a
+/// group of models, or of all of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimit {
+    /// The models it covers ("Gemini"); empty when it covers them all.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// "5h", "week" or "month".
+    pub window: String,
+    /// Percent used, 0–100 (more when over the limit).
+    pub used: f64,
+    /// When it is reset, Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)] // wire type; boxing would leak into every match
@@ -1423,11 +1455,18 @@ pub enum ServerEvent {
         /// (`backends::lists_models`), as far as known.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         agent_models: Vec<AgentModels>,
+        /// The agents' quota use, for those that report it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        usage: Vec<AgentUsage>,
     },
     /// An agent's models changed (`backends::lists_models`): all of them.
     AgentModels {
         #[serde(flatten)]
         list: AgentModels,
+    },
+    /// The agents' quota use changed: all of it.
+    AgentUsage {
+        usage: Vec<AgentUsage>,
     },
     /// The topics changed: all of them, oldest first.
     Topics {

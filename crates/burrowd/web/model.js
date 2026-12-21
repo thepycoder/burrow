@@ -199,6 +199,9 @@ export const S = {
   /** backend → [{id, name, provider}]: the models agents list at run time
    * (Snapshot `agent_models`, `agent_models` events). */
   agentModels: {},
+  /** backend → {backend, checked_at, limits, error}: the agents' quota
+   * use (Snapshot `usage`, `agent_usage` events). */
+  usage: {},
   topics: [],
   /** thread → {messages, loaded, sent}; only for threads with a pane (the
    * conversation keeps a few). `sent` is a prompt sent from here whose
@@ -286,6 +289,7 @@ export function apply(ev) {
     case "snapshot":
       S.features = ev.features || [];
       S.agentModels = Object.fromEntries((ev.agent_models || []).map((l) => [l.backend, l.models]));
+      S.usage = Object.fromEntries((ev.usage || []).map((u) => [u.backend, u]));
       S.topics = ev.topics || [];
       S.threads = new Map(ev.threads.map((t) => [t.id, t]));
       S.settings = new Map(ev.settings);
@@ -299,6 +303,9 @@ export function apply(ev) {
       break;
     case "agent_models":
       S.agentModels[ev.backend] = ev.models || [];
+      break;
+    case "agent_usage":
+      S.usage = Object.fromEntries((ev.usage || []).map((u) => [u.backend, u]));
       break;
     case "topics":
       S.topics = ev.topics;
@@ -820,6 +827,43 @@ export const defaultBackend = () => {
   const all = offeredBackends();
   return all.includes(want) ? want : all[0];
 };
+/** A length of time in words: "under a minute", "45 min", "3 h 20 min",
+ * "2 d 4 h" (view::span_words). */
+const spanWords = (ms) => {
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return "under a minute";
+  if (m < 60) return `${m} min`;
+  if (m < 1440) return m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m / 60} h`;
+  const h = Math.floor(m / 60) % 24;
+  return h ? `${Math.floor(m / 1440)} d ${h} h` : `${Math.floor(m / 1440)} d`;
+};
+
+/** `backend`'s quota use (view::usage_summary): `line` in a few words
+ * ("5h 2% · week 17%"), `detail` one line per limit with its reset, and
+ * `maxUsed`; null when the daemon reports none. A limit reset since it
+ * was read counts as unused. */
+export function usageSummary(backend, now = Date.now()) {
+  const u = S.usage[backend];
+  if (!u) return null;
+  const used = (l) => (l.resets_at != null && l.resets_at <= now ? 0 : l.used);
+  const parts = [];
+  const detail = [];
+  let group = null;
+  for (const l of u.limits) {
+    const g = l.group || "";
+    const pct = `${Math.round(used(l))}%`;
+    parts.push(group !== g && g ? `${g} ${l.window} ${pct}` : `${l.window} ${pct}`);
+    group = g;
+    const reset =
+      l.resets_at == null ? "" : l.resets_at > now ? `, resets in ${spanWords(l.resets_at - now)}` : " (reset since)";
+    detail.push(`${g ? `${g} ${l.window}` : l.window}: ${pct} used${reset}`);
+  }
+  const line = parts.length ? parts.join(" · ") : u.error ? `Usage unknown: ${u.error}` : "No limits reported";
+  if (u.checked_at > 0) detail.push(`Checked ${spanWords(Math.max(0, now - u.checked_at))} ago`);
+  if (u.error && u.limits.length) detail.push(`Last check failed: ${u.error}`);
+  return { line, detail: detail.join("\n"), maxUsed: Math.max(0, ...u.limits.map(used)) };
+}
+
 export const backendLabel = (b) =>
   ({ copilot: "GitHub Copilot", codex: "Codex", antigravity: "Google Antigravity", opencode: "OpenCode" })[b] ?? "Claude Code";
 /** "Claude", "Copilot", "Codex", "Antigravity", "OpenCode" (backends::short_label). */

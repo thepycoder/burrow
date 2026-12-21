@@ -534,6 +534,95 @@ pub fn model_groups(backend: &str) -> Vec<ModelGroup> {
     }
 }
 
+/// An agent's quota use, for the agent and model pickers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageSummary {
+    /// In a few words: "5h 2% · week 17%", by group when the agent has
+    /// several ("Gemini 5h 74% · week 51% · Claude & GPT 5h 0% · …").
+    pub line: String,
+    /// One line per limit with its reset time, then when it was read.
+    pub detail: String,
+    /// The fullest limit, percent: 90 or more is worth a warning colour.
+    pub max_used: f64,
+}
+
+/// `backend`'s quota use as the daemon last read it, or None when it
+/// doesn't report any. A limit whose reset time has passed since counts
+/// as unused.
+pub fn usage_summary(m: &Model, backend: &str, now_ms: i64) -> Option<UsageSummary> {
+    let u = m.usage.get(backend)?;
+    let used = |l: &burrow_protocol::UsageLimit| {
+        if l.resets_at.is_some_and(|r| r <= now_ms) {
+            0.0
+        } else {
+            l.used
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut detail: Vec<String> = Vec::new();
+    let mut group: Option<&str> = None;
+    for l in &u.limits {
+        let pct = format!("{:.0}%", used(l));
+        if group != Some(l.group.as_str()) && !l.group.is_empty() {
+            parts.push(format!("{} {} {pct}", l.group, l.window));
+        } else {
+            parts.push(format!("{} {pct}", l.window));
+        }
+        group = Some(&l.group);
+        let name = if l.group.is_empty() {
+            l.window.clone()
+        } else {
+            format!("{} {}", l.group, l.window)
+        };
+        let reset = match l.resets_at {
+            Some(r) if r > now_ms => format!(", resets in {}", span_words(r - now_ms)),
+            Some(_) => " (reset since)".to_string(),
+            None => String::new(),
+        };
+        detail.push(format!("{name}: {pct} used{reset}"));
+    }
+    let line = if parts.is_empty() {
+        u.error.as_deref().map_or_else(
+            || "No limits reported".to_string(),
+            |e| format!("Usage unknown: {e}"),
+        )
+    } else {
+        parts.join(" · ")
+    };
+    if u.checked_at > 0 {
+        detail.push(format!(
+            "Checked {} ago",
+            span_words((now_ms - u.checked_at).max(0))
+        ));
+    }
+    if let (Some(e), false) = (&u.error, u.limits.is_empty()) {
+        detail.push(format!("Last check failed: {e}"));
+    }
+    Some(UsageSummary {
+        line,
+        detail: detail.join("\n"),
+        max_used: u.limits.iter().map(used).fold(0.0, f64::max),
+    })
+}
+
+/// A length of time in words: "under a minute", "45 min", "3 h 20 min",
+/// "2 d 4 h".
+fn span_words(ms: i64) -> String {
+    let mins = ms / 60_000;
+    match mins {
+        0 => "under a minute".into(),
+        m if m < 60 => format!("{m} min"),
+        m if m < 24 * 60 => match m % 60 {
+            0 => format!("{} h", m / 60),
+            r => format!("{} h {r} min", m / 60),
+        },
+        m => match (m / 60) % 24 {
+            0 => format!("{} d", m / (24 * 60)),
+            h => format!("{} d {h} h", m / (24 * 60)),
+        },
+    }
+}
+
 /// The backends the daemon runs new sessions on, in the order the
 /// composer's pill cycles through them: Claude Code always, the others
 /// when the daemon lists their feature.
@@ -1697,6 +1786,65 @@ pub fn right_bar_offset(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn usage_summary_lines() {
+        use burrow_protocol::{AgentUsage, ServerEvent, UsageLimit};
+        let lim = |group: &str, window: &str, used: f64, resets_at: Option<i64>| UsageLimit {
+            group: group.into(),
+            window: window.into(),
+            used,
+            resets_at,
+        };
+        let mut m = Model::default();
+        assert_eq!(usage_summary(&m, "claude", 0), None);
+        m.apply_event(&ServerEvent::AgentUsage {
+            usage: vec![
+                AgentUsage {
+                    backend: "claude".into(),
+                    checked_at: 1_000,
+                    limits: vec![
+                        lim("", "5h", 1.9, Some(1_000 + 3_600_000 + 20 * 60_000)),
+                        lim("", "week", 17.0, Some(500)),
+                    ],
+                    error: None,
+                },
+                AgentUsage {
+                    backend: "antigravity".into(),
+                    checked_at: 1_000,
+                    limits: vec![
+                        lim("Gemini", "5h", 74.3, None),
+                        lim("Gemini", "week", 51.2, None),
+                        lim("Claude & GPT", "5h", 0.0, None),
+                    ],
+                    error: Some("timed out".into()),
+                },
+                AgentUsage {
+                    backend: "copilot".into(),
+                    checked_at: 0,
+                    limits: vec![],
+                    error: Some("not signed in".into()),
+                },
+            ],
+        });
+        let c = usage_summary(&m, "claude", 1_000).unwrap();
+        // The week was reset after it was read: unused now.
+        assert_eq!(c.line, "5h 2% · week 0%");
+        assert_eq!(
+            c.detail,
+            "5h: 2% used, resets in 1 h 20 min\nweek: 0% used (reset since)\nChecked under a minute ago"
+        );
+        assert_eq!(c.max_used, 1.9);
+        let a = usage_summary(&m, "antigravity", 1_000).unwrap();
+        assert_eq!(a.line, "Gemini 5h 74% · week 51% · Claude & GPT 5h 0%");
+        assert!(a.detail.ends_with("Last check failed: timed out"));
+        assert_eq!(a.max_used, 74.3);
+        assert_eq!(
+            usage_summary(&m, "copilot", 1_000).unwrap().line,
+            "Usage unknown: not signed in"
+        );
+        assert_eq!(span_words(2 * 86_400_000 + 4 * 3_600_000), "2 d 4 h");
+    }
     use super::*;
     use crate::fixtures::*;
     use burrow_protocol::{Role, ServerEvent};
