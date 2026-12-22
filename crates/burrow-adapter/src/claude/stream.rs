@@ -16,6 +16,11 @@ pub struct StreamParser {
     usage_of: Option<String>,
     model: Option<String>,
     used: Option<u64>,
+    /// `TodoWrite` calls waiting for their result, by tool use id. The
+    /// task tools (`TaskCreate`, `TaskUpdate`) change one task each, so
+    /// their list needs the tasks an earlier process made: the daemon
+    /// reads it from the transcript instead (re-read after each message).
+    todo_writes: std::collections::HashMap<String, Value>,
 }
 
 /// What the reader should do with one stdout line.
@@ -109,6 +114,12 @@ impl StreamParser {
                     .unwrap_or_default();
                 for b in &blocks {
                     if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        if b.get("name").and_then(Value::as_str) == Some("TodoWrite") {
+                            self.todo_writes.insert(
+                                s(b, "id").unwrap_or_default(),
+                                b.get("input").cloned().unwrap_or(Value::Null),
+                            );
+                        }
                         out.events.push(AgentEvent::ToolUse {
                             id: s(b, "id").unwrap_or_default(),
                             name: s(b, "name").unwrap_or_default(),
@@ -125,12 +136,18 @@ impl StreamParser {
                 if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
                     for b in blocks {
                         if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let tool_use_id = s(b, "tool_use_id").unwrap_or_default();
+                            let is_error =
+                                b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                            if let Some(input) = self.todo_writes.remove(&tool_use_id)
+                                && !is_error
+                            {
+                                out.events
+                                    .push(AgentEvent::Plan(crate::plan::todos(&input)));
+                            }
                             out.events.push(AgentEvent::ToolResult {
-                                tool_use_id: s(b, "tool_use_id").unwrap_or_default(),
-                                is_error: b
-                                    .get("is_error")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
+                                tool_use_id,
+                                is_error,
                             });
                         }
                     }
@@ -696,5 +713,28 @@ mod tests {
     fn non_json_line_is_an_error_event() {
         let ev = parse_all(&["Error: unknown option '--bogus'"]);
         assert!(matches!(&ev[0], AgentEvent::Error { message } if message.contains("--bogus")));
+    }
+
+    #[test]
+    fn a_todo_write_sets_the_plan_once_it_worked() {
+        let ev = parse_all(&[
+            r#"{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"t1","name":"TodoWrite","input":{"todos":[{"content":"Read","status":"completed","activeForm":"Reading"},{"content":"Fix","status":"in_progress","activeForm":"Fixing"}]}}]},"uuid":"A1","parent_tool_use_id":null}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Todos have been modified successfully."}]},"uuid":"U1","parent_tool_use_id":null}"#,
+            // A subagent's list is its own.
+            r#"{"type":"assistant","message":{"id":"msg_2","content":[{"type":"tool_use","id":"t2","name":"TodoWrite","input":{"todos":[]}}]},"uuid":"A2","parent_tool_use_id":"task_1"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]},"uuid":"U2","parent_tool_use_id":"task_1"}"#,
+        ]);
+        let plans: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Plan(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plans.len(), 1, "{ev:?}");
+        assert_eq!(plans[0].len(), 2);
+        assert_eq!(plans[0][1].label(), "Fixing");
+        // The plan comes before the result that made it.
+        assert!(matches!(ev[2], AgentEvent::Plan(_)), "{ev:?}");
     }
 }

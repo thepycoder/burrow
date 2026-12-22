@@ -117,6 +117,9 @@ pub struct ParsedSession {
     /// compaction) of the active conversation, where the session file
     /// keeps it.
     pub context: Option<burrow_protocol::ContextUsage>,
+    /// The agent's plan (to-do list) as the session file leaves it, when
+    /// it keeps one; `None` when it says nothing about a plan.
+    pub plan: Option<Vec<burrow_protocol::PlanStep>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,6 +475,10 @@ pub struct LineState {
     /// Records (index in `all`) that say how full the context was: an
     /// assistant record's usage with its model, a compaction's result.
     usage: Vec<(usize, u64, Option<Box<str>>)>,
+    /// The to-do tool calls' inputs (see [`super::plan`]), by tool use id,
+    /// and their structured results: replayed along the chain by `finish`.
+    plan_calls: std::collections::HashMap<String, Value>,
+    plan_results: std::collections::HashMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -543,6 +550,21 @@ impl LineState {
             let parent_node = parent.map_or(NONE, |p| self.node(p));
             self.parent_of[node as usize] = parent_node;
             let (kind, text) = classify(&v);
+            match &kind {
+                RecKind::ToolUse { tool_use_id, name } if super::plan::is_plan_tool(name) => {
+                    if let Some(input) = v.pointer("/message/content/0/input") {
+                        self.plan_calls.insert(tool_use_id.clone(), input.clone());
+                    }
+                }
+                RecKind::ToolResult { tool_use_id, .. }
+                    if self.plan_calls.contains_key(tool_use_id) =>
+                {
+                    if let Some(r) = v.get("toolUseResult") {
+                        self.plan_results.insert(tool_use_id.clone(), r.clone());
+                    }
+                }
+                _ => {}
+            }
             let detail = match &kind {
                 RecKind::ToolUse { name, .. } => v
                     .pointer("/message/content/0/input")
@@ -639,6 +661,32 @@ impl LineState {
                 questions: Vec::new(),
             });
         }
+    }
+
+    /// The plan the to-do tool calls on `chain` leave, in order; `None`
+    /// when none worked.
+    fn plan_along(&self, chain: &[ChainRecord]) -> Option<Vec<burrow_protocol::PlanStep>> {
+        if self.plan_calls.is_empty() {
+            return None;
+        }
+        let mut t = super::plan::PlanTracker::default();
+        for r in chain {
+            match &r.kind {
+                RecKind::ToolUse { tool_use_id, name } => {
+                    if let Some(input) = self.plan_calls.get(tool_use_id) {
+                        t.tool_use(tool_use_id, name, input);
+                    }
+                }
+                RecKind::ToolResult {
+                    tool_use_id,
+                    is_error,
+                } => {
+                    t.tool_result(tool_use_id, *is_error, self.plan_results.get(tool_use_id));
+                }
+                _ => {}
+            }
+        }
+        t.plan()
     }
 
     fn node(&mut self, uuid: &str) -> u32 {
@@ -744,6 +792,7 @@ impl LineState {
                 chain.push(r);
             }
         }
+        out.plan = self.plan_along(&chain);
         out.title = self.custom_title.clone().or_else(|| {
             chain
                 .iter()
@@ -1306,6 +1355,86 @@ mod tests {
         );
         assert_eq!(p.fork_point("u1", false), Ok(ForkPoint::At("a".into())));
         assert_eq!(p.fork_point("a", false), Ok(ForkPoint::At("a".into())));
+    }
+
+    #[test]
+    fn the_plan_follows_the_task_tools_on_the_chain() {
+        // Claude Code 2.1.353's records (trimmed).
+        let call = |uuid: &str, parent: &str, id: &str, name: &str, input: &str| {
+            format!(
+                r#"{{"parentUuid":"{parent}","type":"assistant","uuid":"{uuid}","message":{{"id":"m{uuid}","content":[{{"type":"tool_use","id":"{id}","name":"{name}","input":{input}}}]}}}}"#
+            )
+        };
+        let result = |uuid: &str, parent: &str, id: &str, r: &str| {
+            format!(
+                r#"{{"parentUuid":"{parent}","type":"user","uuid":"{uuid}","message":{{"role":"user","content":[{{"tool_use_id":"{id}","type":"tool_result","content":"ok"}}]}},"toolUseResult":{r}}}"#
+            )
+        };
+        let records = [
+            r#"{"parentUuid":null,"type":"user","uuid":"u1","message":{"content":"Plan it"}}"#
+                .to_string(),
+            call(
+                "a1",
+                "u1",
+                "c1",
+                "TaskCreate",
+                r#"{"subject":"Say hello","description":"Say hello"}"#,
+            ),
+            result(
+                "r1",
+                "a1",
+                "c1",
+                r#"{"task":{"id":"1","subject":"Say hello"}}"#,
+            ),
+            call(
+                "a2",
+                "r1",
+                "c2",
+                "TaskCreate",
+                r#"{"subject":"Say bye","description":"Say bye"}"#,
+            ),
+            result(
+                "r2",
+                "a2",
+                "c2",
+                r#"{"task":{"id":"2","subject":"Say bye"}}"#,
+            ),
+            call(
+                "a3",
+                "r2",
+                "c3",
+                "TaskUpdate",
+                r#"{"taskId":"1","status":"completed"}"#,
+            ),
+            result("r3", "a3", "c3", r#"{"success":true,"taskId":"1"}"#),
+            // A rewound branch that marked the second done too.
+            call(
+                "x1",
+                "r3",
+                "c4",
+                "TaskUpdate",
+                r#"{"taskId":"2","status":"completed"}"#,
+            ),
+            result("x2", "x1", "c4", r#"{"success":true,"taskId":"2"}"#),
+            call(
+                "a4",
+                "r3",
+                "c5",
+                "TaskUpdate",
+                r#"{"taskId":"2","status":"in_progress"}"#,
+            ),
+            result("r4", "a4", "c5", r#"{"success":true,"taskId":"2"}"#),
+        ];
+        let p = ParsedSession::parse_str(&(records.join("\n") + "\n"));
+        let plan = p.plan.unwrap();
+        let got: Vec<_> = plan.iter().map(|s| (s.text.as_str(), s.status)).collect();
+        use burrow_protocol::PlanStatus::*;
+        assert_eq!(got, [("Say hello", Completed), ("Say bye", InProgress)]);
+        // No to-do tool: no plan.
+        assert_eq!(
+            ParsedSession::parse_str(&(records[0].clone() + "\n")).plan,
+            None
+        );
     }
 
     #[test]

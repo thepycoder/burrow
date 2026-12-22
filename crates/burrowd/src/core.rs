@@ -258,6 +258,10 @@ impl Live {
 struct State {
     threads: HashMap<ThreadId, Thread>,
     live: HashMap<ThreadId, Live>,
+    /// Threads whose running process has sent their plan, with that
+    /// process's generation: while it runs, its plan wins over the one
+    /// read from the transcript (which may lag behind it).
+    plan_live: HashMap<ThreadId, u64>,
     next_generation: u64,
     /// Numbers [`Thread::queued`] entries (the messages waiting for the
     /// current turn to end, which live on their thread).
@@ -3694,7 +3698,16 @@ impl Daemon {
                 };
                 self.tasks_changed(id, change);
             }
-            AgentEvent::Plan(plan) => self.volatile(id, |t| t.plan = plan),
+            AgentEvent::Plan(plan) if current => {
+                self.0
+                    .st
+                    .lock()
+                    .unwrap()
+                    .plan_live
+                    .insert(id.to_string(), generation);
+                self.volatile(id, |t| t.plan = plan)
+            }
+            AgentEvent::Plan(_) => {}
             AgentEvent::ContextUsage(c) => self.volatile(id, |t| t.context = Some(c)),
             AgentEvent::TextDelta {
                 api_id,
@@ -4571,6 +4584,9 @@ impl Daemon {
         let parsed = self.read_parsed(t).await?;
         let view = self.view_from(t, &parsed);
         self.context_from_transcript(t, parsed.context);
+        if let Some(plan) = parsed.plan.clone() {
+            self.plan_from_transcript(&t.id, plan);
+        }
         self.locate_workspace(t, parsed);
         Ok(view)
     }
@@ -4602,6 +4618,24 @@ impl Daemon {
             c.window = c.window.or(th.context.and_then(|k| k.window));
             th.context = Some(c);
         });
+    }
+
+    /// The plan read from `id`'s transcript (after a restart, for a
+    /// mirrored session, for agents whose plan only the session files
+    /// keep): it goes on the thread unless the thread's running process
+    /// has sent one itself, which is as new or newer.
+    fn plan_from_transcript(&self, id: &str, plan: Vec<burrow_protocol::PlanStep>) {
+        {
+            let st = self.0.st.lock().unwrap();
+            let live_sent = st
+                .plan_live
+                .get(id)
+                .is_some_and(|g| st.live.get(id).is_some_and(|l| l.generation == *g));
+            if live_sent {
+                return;
+            }
+        }
+        self.volatile(id, |t| t.plan = plan);
     }
 
     /// Works out where `t`'s agent works from `parsed`, in the background:

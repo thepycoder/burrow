@@ -357,6 +357,43 @@ pub fn ask_args(prompt: &str, model: Option<&str>) -> Vec<String> {
     a
 }
 
+/// Copilot's to-do list: the `todos` table of the session's own SQLite
+/// database (`<session>/session.db`), which its `sql` tool keeps
+/// (`id`, `title`, `status`: pending, in_progress, done, blocked), in the
+/// order the todos were made. `None` without one, or while it's empty.
+fn todos(dir: &Path) -> Option<Vec<burrow_protocol::PlanStep>> {
+    let db = dir.join("session.db");
+    if !db.is_file() {
+        return None;
+    }
+    let c = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut q = c
+        .prepare("SELECT title, status FROM todos ORDER BY created_at, rowid")
+        .ok()?;
+    let rows = q
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .ok()?;
+    let plan: Vec<_> = rows
+        .flatten()
+        .filter_map(|(title, status)| {
+            let status = crate::plan::status(status.as_deref().unwrap_or("pending"))?;
+            let text = title.trim();
+            (!text.is_empty()).then(|| burrow_protocol::PlanStep {
+                text: text.to_string(),
+                status,
+                active: None,
+            })
+        })
+        .collect();
+    (!plan.is_empty()).then_some(plan)
+}
+
 /// A session Burrow made for a one-off question ([`crate::title::is_own`]).
 fn is_title_run(parsed: &ParsedSession) -> bool {
     parsed.title.as_deref().is_some_and(crate::title::is_own)
@@ -552,7 +589,10 @@ impl AgentAdapter for CopilotAdapter {
         let dir = path.parent().unwrap().to_path_buf();
         let reader = self.reader.clone();
         let (mut parsed, ws) = tokio::task::spawn_blocking(move || {
-            reader.parse(&path).map(|p| (p, Self::workspace(&dir)))
+            reader.parse(&path).map(|mut p| {
+                p.plan = todos(&dir);
+                (p, Self::workspace(&dir))
+            })
         })
         .await??;
         parsed.title = title_of(&parsed, &ws);
@@ -625,6 +665,41 @@ impl AgentAdapter for CopilotAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_todos_table_is_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(todos(dir.path()), None);
+        let c = rusqlite::Connection::open(dir.path().join("session.db")).unwrap();
+        // Copilot 1.0.118's table.
+        c.execute_batch(
+            "CREATE TABLE todos (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+                status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'in_progress', 'done', 'blocked')),
+                created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')));",
+        )
+        .unwrap();
+        assert_eq!(todos(dir.path()), None, "empty");
+        c.execute_batch(
+            "INSERT INTO todos (id, title, status, created_at) VALUES
+               ('b', 'Implement', 'in_progress', '2026-12-22 10:00:01'),
+               ('a', 'Analyse', 'done', '2026-12-22 10:00:00'),
+               ('c', 'Ship', 'blocked', '2026-12-22 10:00:02');",
+        )
+        .unwrap();
+        drop(c);
+        let plan = todos(dir.path()).unwrap();
+        let got: Vec<_> = plan.iter().map(|s| (s.text.as_str(), s.status)).collect();
+        use burrow_protocol::PlanStatus::*;
+        assert_eq!(
+            got,
+            [
+                ("Analyse", Completed),
+                ("Implement", InProgress),
+                ("Ship", Pending)
+            ]
+        );
+    }
 
     #[test]
     fn version_and_permission_modes() {

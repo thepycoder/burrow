@@ -391,6 +391,8 @@ impl EventLines {
             updated_at: self.updated_at,
             chain: self.chain.clone(),
             context: self.context,
+            // Copilot keeps its to-do list in `session.db`, not here.
+            plan: None,
         }
     }
 

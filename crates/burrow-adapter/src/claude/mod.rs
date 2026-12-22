@@ -8,6 +8,7 @@
 pub mod clean;
 mod fxhash;
 pub mod incremental;
+pub mod plan;
 pub mod process;
 mod record;
 pub mod stream;
@@ -54,6 +55,9 @@ const SCRUB_ENV: &[&str] = &[
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_PID",
 ];
+
+/// Turns on Claude Code's to-do tools (`TaskCreate`, `TaskUpdate`, ...).
+const TODO_TOOLS_ENV: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
 
 #[derive(Debug, Clone)]
 pub struct ClaudeConfig {
@@ -193,6 +197,12 @@ impl ClaudeAdapter {
         }
         if let Some(e) = &self.cfg.entrypoint {
             cmd.env("CLAUDE_CODE_ENTRYPOINT", e);
+        }
+        // Claude Code 2.1.353 offers no to-do tool unless asked; with it,
+        // it keeps a task list the plan panel shows (`plan.rs`). One set
+        // in the daemon's environment or `extra_env` wins.
+        if std::env::var_os(TODO_TOOLS_ENV).is_none() || self.cfg.env_clear {
+            cmd.env(TODO_TOOLS_ENV, "1");
         }
         for (k, v) in &self.cfg.extra_env {
             cmd.env(k, v);

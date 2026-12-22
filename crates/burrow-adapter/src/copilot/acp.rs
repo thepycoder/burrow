@@ -490,7 +490,10 @@ impl Shared {
                     self.emit(AgentEvent::ContextUsage(c));
                 }
             }
-            // user_message_chunk (our own prompt), plan, modes, commands,
+            // ACP's plan, should Copilot send one. Its own to-do list is
+            // the `todos` table of `session.db`, read with the transcript.
+            "plan" => self.emit(AgentEvent::Plan(crate::plan::acp(u))),
+            // user_message_chunk (our own prompt), modes, commands,
             // config options, title: nothing to show live.
             _ => {}
         }

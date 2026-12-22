@@ -500,6 +500,10 @@ impl Shared {
             }
             "tool_call" => {
                 let id = str_of(u, "toolCallId");
+                // `update_steps` sets the plan as it is called.
+                if let Some(plan) = crate::plan::acp_tool_call(&raw_tool_name(u), u) {
+                    self.emit(AgentEvent::Plan(plan));
+                }
                 let (name, input) = tool_of(u);
                 self.calls
                     .lock()
@@ -550,7 +554,9 @@ impl Shared {
                     self.emit(AgentEvent::ContextUsage(c));
                 }
             }
-            // Our own prompt, plans, commands, titles.
+            // ACP's own plan (agy 1.6.1 sends none; `update_steps` is its).
+            "plan" => self.emit(AgentEvent::Plan(crate::plan::acp(u))),
+            // Our own prompt, commands, titles.
             _ => {}
         }
     }
@@ -1226,6 +1232,25 @@ mod tests {
             (n.as_str(), i["command"].as_str()),
             ("bash", Some("cargo test"))
         );
+    }
+
+    #[test]
+    fn update_steps_and_acp_plans_set_the_plan() {
+        let (s, mut ev, _input) = shared();
+        // agy 1.6.1's call, as sent.
+        s.on_line(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "call_1", "name": "update_steps", "args": {"steps": [{"status": "done", "title": "Say hello"}, {"status": "in_progress", "title": "Say bye"}]}, "status": "in_progress", "kind": "other", "title": "Run update_steps", "rawInput": {"steps": [{"status": "done", "title": "Say hello"}, {"status": "in_progress", "title": "Say bye"}]}})));
+        s.on_line(&update(json!({"sessionUpdate": "plan", "entries": [{"content": "One", "priority": "high", "status": "pending"}]})));
+        let plans: Vec<_> = drain(&mut ev)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::Plan(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0][0].status, burrow_protocol::PlanStatus::Completed);
+        assert_eq!(plans[0][1].text, "Say bye");
+        assert_eq!(plans[1][0].text, "One");
     }
 
     #[test]

@@ -53,7 +53,6 @@ const OPT_OUT: &[&str] = &[
     "command/exec/outputDelta",
     "process/outputDelta",
     "turn/diff/updated",
-    "turn/plan/updated",
     "account/rateLimits/updated",
     "account/updated",
     "mcpServer/startupStatus/updated",
@@ -532,6 +531,8 @@ impl Shared {
                     }));
                 }
             }
+            // The whole plan, each time `update_plan` is called.
+            "turn/plan/updated" => self.emit(AgentEvent::Plan(crate::plan::codex(params))),
             "thread/compacted" => self.emit(AgentEvent::MessageComplete {
                 uuid: None,
                 role: "system".into(),
@@ -845,9 +846,14 @@ fn open_params(cwd: &str, options: &ThreadOptions) -> serde_json::Map<String, Va
     if let Some(r) = perms.reviewer {
         p.insert("approvalsReviewer".into(), json!(r));
     }
+    // Codex 0.179 offers `update_plan` only when asked: the plan it keeps
+    // with it is the plan panel's (`turn/plan/updated`).
+    let mut config = serde_json::Map::new();
+    config.insert("tools.update_plan.enabled".into(), json!(true));
     if let Some(e) = &options.effort {
-        p.insert("config".into(), json!({"model_reasoning_effort": e}));
+        config.insert("model_reasoning_effort".into(), json!(e));
     }
+    p.insert("config".into(), Value::Object(config));
     p
 }
 
@@ -1361,6 +1367,26 @@ mod tests {
             );
             assert_eq!(r.is_ok(), ok, "{r:?}");
         }
+    }
+
+    #[test]
+    fn the_plan_comes_with_each_update_and_update_plan_is_offered() {
+        let (s, mut ev, _out) = shared();
+        // Codex 0.179's notification, as sent.
+        s.on_line(&json!({"method": "turn/plan/updated", "params": {"threadId": "T", "turnId": "U", "explanation": null, "plan": [{"step": "Say hello", "status": "completed"}, {"step": "Say bye", "status": "inProgress"}]}}).to_string());
+        s.on_line(&json!({"method": "turn/plan/updated", "params": {"threadId": "OTHER", "turnId": "V", "plan": []}}).to_string());
+        let plans: Vec<_> = drain(&mut ev)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::Plan(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0][1].status, burrow_protocol::PlanStatus::InProgress);
+        assert!(!OPT_OUT.contains(&"turn/plan/updated"));
+        let p = open_params("/w", &ThreadOptions::default());
+        assert_eq!(p["config"]["tools.update_plan.enabled"], true);
     }
 
     #[tokio::test]

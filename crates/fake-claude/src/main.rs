@@ -43,6 +43,8 @@
 //!   [[slow]]          stream a long reply slowly (interrupt tests)
 //!   [[tool:CMD]]      call Bash with CMD (asks permission unless the mode never prompts)
 //!   [[question]]      call AskUserQuestion (always asks)
+//!   [[todo]]          call TodoWrite with a three-step list, the first done
+//!                     and the second in progress (never asks)
 //!   [[tools:A|B|…]]   call Bash once per command in one message, asking
 //!                     every permission at once (as parallel subagents do)
 //!                     before waiting for the answers, in any order
@@ -991,6 +993,14 @@ impl Session {
                 "AskUserQuestion".to_string(),
                 json!({"questions": [{"question": "Which option?", "header": "Pick", "options": [{"label": "A", "description": "first"}, {"label": "B", "description": "second"}], "multiSelect": false}]}),
             ))
+        } else if has("[[todo]]") {
+            Some((
+                "TodoWrite".to_string(),
+                json!({"todos": [
+                    {"content": "Read the code", "status": "completed", "activeForm": "Reading the code"},
+                    {"content": "Fix the bug", "status": "in_progress", "activeForm": "Fixing the bug"},
+                    {"content": "Run the tests", "status": "pending", "activeForm": "Running the tests"}]}),
+            ))
         } else {
             directive("tool").map(|cmd| {
                 (
@@ -1007,7 +1017,8 @@ impl Session {
                 return self.interrupted();
             }
             let source = self.last_uuid.clone().unwrap_or_default();
-            let must_ask = name == "AskUserQuestion" || !self.mode_never_prompts();
+            let must_ask =
+                name == "AskUserQuestion" || (name != "TodoWrite" && !self.mode_never_prompts());
             let outcome = if must_ask {
                 if self.mode == "dontAsk" || self.args.prompt_tool.as_deref() != Some("stdio") {
                     Some((
@@ -1024,7 +1035,9 @@ impl Session {
             match outcome {
                 None => return self.interrupted(),
                 Some((true, upd, _)) => {
-                    let out = if name == "AskUserQuestion" {
+                    let out = if name == "TodoWrite" {
+                        "Todos have been modified successfully.".to_string()
+                    } else if name == "AskUserQuestion" {
                         format!(
                             "User answered: {}",
                             upd.get("answers")

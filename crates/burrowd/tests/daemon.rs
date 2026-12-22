@@ -3159,6 +3159,38 @@ async fn background_tasks_are_listed_and_keep_claude_alive() {
     assert_eq!(h.daemon.thread(&root).unwrap().tasks.len(), 2);
 }
 
+/// The agent's plan (its to-do list) goes on its thread as the stream
+/// brings it, and comes back from the transcript once the thread is read
+/// after a restart.
+#[tokio::test]
+async fn the_plan_comes_live_and_back_from_the_transcript() {
+    use burrow_protocol::{PlanStatus, plan_current, plan_progress};
+    let mut h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "plan it [[todo]]", "auto").await;
+    let t = c.wait_thread(&root, |t| !t.plan.is_empty()).await;
+    assert_eq!(plan_progress(&t.plan), (1, 3));
+    assert_eq!(
+        plan_current(&t.plan).map(|s| s.label()),
+        Some("Fixing the bug")
+    );
+    assert!(!c.wait_turn(&root).await);
+
+    h.restart().await;
+    let mut c = h.client().await;
+    c.open(&root).await;
+    let t = c.wait_thread(&root, |t| !t.plan.is_empty()).await;
+    let got: Vec<_> = t.plan.iter().map(|s| (s.text.as_str(), s.status)).collect();
+    assert_eq!(
+        got,
+        [
+            ("Read the code", PlanStatus::Completed),
+            ("Fix the bug", PlanStatus::InProgress),
+            ("Run the tests", PlanStatus::Pending)
+        ]
+    );
+}
+
 /// Runs one turn of `claude` outside Burrow: a new session `sid` (or a
 /// resumed one with `resume`) in the harness cwd.
 async fn outside_turn(h: &Harness, sid: &str, resume: bool, text: &str) {

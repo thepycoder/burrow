@@ -210,6 +210,12 @@ pub fn parse(raw: &str) -> ParsedSession {
                 let calls = v.get("tool_calls").and_then(Value::as_array);
                 for (n, c) in calls.into_iter().flatten().enumerate() {
                     let name = str_of(c, "name").unwrap_or("tool");
+                    // The plan: the last `update_steps` call's.
+                    if let Some(plan) =
+                        crate::plan::from_tool(name, c.get("args").unwrap_or(&Value::Null))
+                    {
+                        out.plan = Some(plan);
+                    }
                     let (name, input) = normalize(name, c.get("args").unwrap_or(&Value::Null));
                     let id = format!("{step}{PART_SEP}t{n}");
                     waiting.push_back(id.clone());
@@ -281,6 +287,21 @@ mod tests {
 {"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-08T08:01:00Z","content":"<USER_REQUEST>\nThanks\n</USER_REQUEST>"}
 {"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-12-08T08:01:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 60"}}]}
 "#;
+
+    #[test]
+    fn the_last_update_steps_is_the_plan() {
+        assert_eq!(parse(LOG).plan, None);
+        // agy 1.6.1's steps, trimmed.
+        let log = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nGo\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"in_progress","title":"Survey"},{"status":"pending","title":"Build"}]}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"Survey"},{"status":"in_progress","title":"Build"}]}},{"name":"run_command","args":{"CommandLine":"make"}}]}
+"#;
+        let plan = parse(log).plan.unwrap();
+        let got: Vec<_> = plan.iter().map(|s| (s.text.as_str(), s.status)).collect();
+        use burrow_protocol::PlanStatus::*;
+        assert_eq!(got, [("Survey", Completed), ("Build", InProgress)]);
+    }
 
     #[test]
     fn steps_become_records() {

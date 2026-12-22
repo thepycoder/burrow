@@ -15,6 +15,7 @@ pub mod codex;
 pub mod context;
 pub mod copilot;
 pub mod opencode;
+pub mod plan;
 pub mod testing;
 pub mod title;
 pub mod tool_summary;

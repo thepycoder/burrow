@@ -132,6 +132,9 @@ struct Call {
     input: Value,
     /// Its `ToolUse` went out (once its input was known).
     announced: bool,
+    /// The plan a `todowrite` call sets, once its input is known: it
+    /// counts when the call completes.
+    plan: Option<Vec<burrow_protocol::PlanStep>>,
 }
 
 struct Shared {
@@ -500,6 +503,7 @@ impl Shared {
                 let raw = raw_tool_name(u);
                 let (name, input) = tool_of(&raw, u);
                 let call = Call {
+                    plan: crate::plan::acp_tool_call(&raw, u),
                     raw,
                     name,
                     input,
@@ -521,6 +525,9 @@ impl Shared {
                         ..Default::default()
                     });
                     if u.get("rawInput").is_some() {
+                        if let Some(plan) = crate::plan::acp_tool_call(&call.raw, u) {
+                            call.plan = Some(plan);
+                        }
                         let (name, input) = tool_of(&call.raw, u);
                         if !call.announced || says_what(&input) {
                             call.name = name;
@@ -532,7 +539,12 @@ impl Shared {
                 if done {
                     // A call that never said more is shown as it is.
                     self.announce_now(&id);
-                    self.calls.lock().unwrap().remove(&id);
+                    let call = self.calls.lock().unwrap().remove(&id);
+                    if status == Some("completed")
+                        && let Some(plan) = call.and_then(|c| c.plan)
+                    {
+                        self.emit(AgentEvent::Plan(plan));
+                    }
                     self.emit(AgentEvent::ToolResult {
                         tool_use_id: id,
                         is_error: status == Some("failed"),
@@ -564,7 +576,10 @@ impl Shared {
                     self.emit(AgentEvent::ContextUsage(c));
                 }
             }
-            // Our own prompt, plans, commands, titles.
+            // ACP's plan, should OpenCode send one (2.6.7 doesn't; its
+            // `todowrite` calls are read above).
+            "plan" => self.emit(AgentEvent::Plan(crate::plan::acp(u))),
+            // Our own prompt, commands, titles.
             _ => {}
         }
     }
@@ -1384,6 +1399,33 @@ mod tests {
             {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode,
              "options": [{"value": "build", "name": "build"}, {"value": "plan", "name": "plan"}]},
         ])
+    }
+
+    #[test]
+    fn a_completed_todowrite_sets_the_plan() {
+        let (s, mut ev, _input) = shared();
+        // Announced empty, as OpenCode 2.6.7 announces calls; the input
+        // comes with an update.
+        s.on_line(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "todowrite", "title": "todowrite", "kind": "other", "status": "pending", "locations": [], "rawInput": {}})));
+        s.on_line(&update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress", "kind": "other", "title": "todowrite", "rawInput": {"todos": [{"content": "Say hello", "status": "completed", "priority": "high"}, {"content": "Wave", "status": "in_progress", "priority": "low"}]}})));
+        let early = drain(&mut ev);
+        assert!(
+            !early.iter().any(|e| matches!(e, AgentEvent::Plan(_))),
+            "{early:?}"
+        );
+        s.on_line(&update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "content": []})));
+        s.on_line(&update(json!({"sessionUpdate": "plan", "entries": []})));
+        let plans: Vec<_> = drain(&mut ev)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::Plan(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0][1].text, "Wave");
+        assert_eq!(plans[0][1].status, burrow_protocol::PlanStatus::InProgress);
+        assert!(plans[1].is_empty());
     }
 
     #[test]

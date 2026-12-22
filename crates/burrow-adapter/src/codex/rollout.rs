@@ -459,6 +459,8 @@ pub struct RolloutLines {
     legacy_calls: HashSet<String>,
     /// The last `token_count`'s context use.
     context: Option<burrow_protocol::ContextUsage>,
+    /// The last plan an `update_plan` call set (see [`crate::plan`]).
+    plan: Option<Vec<burrow_protocol::PlanStep>>,
 }
 
 impl RolloutLines {
@@ -808,6 +810,23 @@ impl RolloutLines {
                         serde_json::json!({"query": p.pointer("/action/query").cloned().unwrap_or(Value::Null)}),
                     ),
                 };
+                // The plan: an `update_plan` call, or one inside code mode's
+                // `exec` (the rollout keeps no event for it).
+                match (t, name.as_str()) {
+                    ("function_call", "update_plan") => {
+                        self.plan = Some(crate::plan::codex(&input))
+                    }
+                    ("custom_tool_call", _) => {
+                        if let Some(p) = input
+                            .get("input")
+                            .and_then(Value::as_str)
+                            .and_then(crate::plan::codex_exec)
+                        {
+                            self.plan = Some(p);
+                        }
+                    }
+                    _ => {}
+                }
                 // Codex's shell tools take the command as an argv.
                 let input = match input.get("command") {
                     Some(c @ Value::Array(_)) => {
@@ -868,6 +887,7 @@ impl RolloutLines {
             updated_at: self.updated_at,
             chain: self.chain.clone(),
             context: self.context,
+            plan: self.plan.clone(),
         }
     }
 }
@@ -950,6 +970,7 @@ pub fn join(base: &ParsedSession, own: ParsedSession) -> ParsedSession {
         updated_at: base.updated_at.max(own.updated_at),
         chain,
         context: own.context.or(base.context),
+        plan: own.plan.or_else(|| base.plan.clone()),
     }
 }
 
@@ -1238,6 +1259,45 @@ pub(crate) mod tests {
         assert_eq!(uuids(&p), ["u1", "u2", "t1:aborted"]);
         assert_eq!(p.chain[1].kind, RecKind::MidTurnPrompt);
         assert_eq!(p.chain[2].kind, RecKind::Interrupted);
+    }
+
+    /// The plan: the last `update_plan` call, direct or in code mode's
+    /// `exec` (as Codex 0.179 writes it).
+    #[test]
+    fn the_last_update_plan_is_the_plan() {
+        let raw = [
+            line(
+                0,
+                "session_meta",
+                json!({"id": THREAD, "cwd": "/w", "history_mode": "legacy"}),
+            ),
+            line(
+                1,
+                "event_msg",
+                json!({"type": "task_started", "turn_id": "t1"}),
+            ),
+            line(
+                2,
+                "response_item",
+                json!({"type": "function_call", "name": "update_plan", "arguments": "{\"plan\":[{\"step\":\"Read\",\"status\":\"in_progress\"},{\"step\":\"Fix\",\"status\":\"pending\"}]}", "call_id": "c1"}),
+            ),
+        ];
+        let (p, _) = parse_str(&raw.join("\n"));
+        let plan = p.plan.unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].status, burrow_protocol::PlanStatus::InProgress);
+        let more = line(
+            3,
+            "response_item",
+            json!({"type": "custom_tool_call", "status": "completed", "call_id": "c2", "name": "exec", "input": "const r = await tools.update_plan({plan:[\n  {step:\"Read\",status:\"completed\"},\n  {step:\"Fix\",status:\"completed\"}\n]});\ntext(r);\n"}),
+        );
+        let (p, _) = parse_str(&[raw.join("\n"), more].join("\n"));
+        let plan = p.plan.unwrap();
+        assert!(
+            plan.iter()
+                .all(|s| s.status == burrow_protocol::PlanStatus::Completed)
+        );
+        assert_eq!(parse_str(&raw[..2].join("\n")).0.plan, None);
     }
 
     /// A session from before items: events and response items, ids made

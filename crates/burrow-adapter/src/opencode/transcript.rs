@@ -318,6 +318,16 @@ pub fn parse(msgs: &[MessageRow], parts: &Parts) -> ParsedSession {
                             r.detail = full_tool_detail(&name, &input);
                             r.touch = Touch::of(&name, &input);
                             let status = str_of(state, "status").unwrap_or("");
+                            // The plan: the last completed `todowrite`'s, as
+                            // OpenCode's own sidebar shows it.
+                            if status == "completed"
+                                && let Some(plan) = crate::plan::from_tool(
+                                    raw,
+                                    state.get("input").unwrap_or(&Value::Null),
+                                )
+                            {
+                                out.plan = Some(plan);
+                            }
                             if matches!(status, "completed" | "error") {
                                 push(
                                     &mut out,
@@ -454,6 +464,35 @@ pub(crate) mod tests {
             params![msg, sid, ordinal, data["type"].as_str().unwrap_or(""), data.to_string()],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_last_completed_todowrite_is_the_plan() {
+        let row = |id: &str, mtype: &str, data: Value| MessageRow {
+            id: id.into(),
+            mtype: mtype.into(),
+            time_created: 1,
+            data,
+        };
+        let todo = |id: &str, status: &str, todos: Value| json!({"type": "tool", "id": id, "name": "todowrite", "state": {"status": status, "input": {"todos": todos}}});
+        let msgs = [
+            row("m1", "user", json!({"text": "Go"})),
+            row(
+                "m2",
+                "assistant",
+                json!({"content": [
+                    todo("c1", "completed", json!([{"content": "Read", "status": "in_progress", "priority": "high"}, {"content": "Fix", "status": "pending", "priority": "high"}])),
+                    todo("c2", "completed", json!([{"content": "Read", "status": "completed", "priority": "high"}, {"content": "Fix", "status": "in_progress", "priority": "high"}])),
+                    todo("c3", "error", json!([])),
+                ]}),
+            ),
+        ];
+        let p = parse(&msgs, &Parts::new());
+        let plan = p.plan.unwrap();
+        let got: Vec<_> = plan.iter().map(|s| (s.text.as_str(), s.status)).collect();
+        use burrow_protocol::PlanStatus::*;
+        assert_eq!(got, [("Read", Completed), ("Fix", InProgress)]);
+        assert_eq!(parse(&msgs[..1], &Parts::new()).plan, None);
     }
 
     #[test]

@@ -381,6 +381,24 @@ pub fn plan_progress(plan: &[PlanStep]) -> (usize, usize) {
     (done, plan.len())
 }
 
+/// The step the plan is at: the first one in progress, else the first
+/// still pending. None once every step is done.
+pub fn plan_current(plan: &[PlanStep]) -> Option<&PlanStep> {
+    plan.iter()
+        .find(|s| s.status == PlanStatus::InProgress)
+        .or_else(|| plan.iter().find(|s| s.status == PlanStatus::Pending))
+}
+
+impl PlanStep {
+    /// What to show for the step: its running form while it runs.
+    pub fn label(&self) -> &str {
+        match (&self.active, self.status) {
+            (Some(a), PlanStatus::InProgress) if !a.trim().is_empty() => a,
+            _ => &self.text,
+        }
+    }
+}
+
 /// [`Thread::context`]: tokens in the context window, as of the last
 /// model call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2005,5 +2023,22 @@ mod tests {
                 text: "next?".into()
             }
         );
+    }
+
+    #[test]
+    fn plan_wire_shape_and_current_step() {
+        let plan: Vec<PlanStep> = serde_json::from_str(
+            r#"[{"text":"Read","status":"completed"},
+                {"text":"Fix","status":"in_progress","active":"Fixing"},
+                {"text":"Test","status":"pending"}]"#,
+        )
+        .unwrap();
+        assert_eq!(plan_progress(&plan), (1, 3));
+        assert_eq!(plan_current(&plan).map(PlanStep::label), Some("Fixing"));
+        let mut rest = plan.clone();
+        rest[1].status = PlanStatus::Completed;
+        assert_eq!(plan_current(&rest).map(PlanStep::label), Some("Test"));
+        rest[2].status = PlanStatus::Completed;
+        assert_eq!(plan_current(&rest), None);
     }
 }
