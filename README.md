@@ -26,6 +26,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 - **Phone client.** The daemon serves a light web client, so you can read, branch and reply from your phone over Tailscale.
 - **Remote machines.** Open a window on any machine you can `ssh` to: Burrow installs and starts its daemon there by itself, and your agents run on that machine.
 - **Quota at a glance.** The agent list and the model picker show how much of each agent's subscription limits is used (5-hour, weekly, monthly), red from 90%, with the reset times. See [Agent usage](#agent-usage).
+- **Context at a glance.** A ring beside the model picker fills as the thread's context window fills, amber from 70% and red from 90%; hover it (or tap it on the phone) for "84k of 200k tokens". Every agent reports it.
 - **Voice dictation** on desktop and phone, through any OpenAI-compatible speech-to-text API.
 - **The usual agent controls:** permission prompts and modes, question forms (every agent's multiple-choice questions show as a card), model and effort per thread, edit a sent prompt in place, queued replies, images and pasted screenshots, archive.
 - **Tree-aware agents.** Each session gets `burrow_tree`, `burrow_read_thread`, `burrow_topics` and `burrow_topic` MCP tools, so an agent can read its sibling branches, or the other sessions of its topic, when you ask it to.
