@@ -17,7 +17,9 @@
 //!
 //! The output is safe for `innerHTML`: text and attributes are escaped, raw
 //! HTML shows as text, links only get an `href` for http(s) and mailto, and
-//! images become links labelled with their alt text (nothing loads).
+//! images become links labelled with their alt text (nothing loads). An
+//! image file on this machine becomes `<a class="image" data-src="…">`,
+//! which the client swaps for the picture (`GetLinkedImage`).
 //!
 //! It uses the parser and options of `burrow_client::locate` and Rune's
 //! Markdown, so every client sees the same structure.
@@ -26,6 +28,7 @@ use std::borrow::Cow;
 use std::fmt::Write;
 use std::ops::Range;
 
+use burrow_protocol::file_link::is_local_image;
 use burrow_protocol::{MessageKind, ServerEvent};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
@@ -193,7 +196,14 @@ impl<'a> Writer<'a> {
                 title,
                 ..
             } => {
-                self.link(" class=\"image\"", link_type, &dest_url, &title);
+                if !self.links.contains(&true) && is_local_image(&dest_url) {
+                    self.links.push(true);
+                    self.tag("<a class=\"image\" data-src=\"");
+                    escape(&mut self.out, &dest_url, true);
+                    self.out.push_str("\">");
+                } else {
+                    self.link(" class=\"image\"", link_type, &dest_url, &title);
+                }
                 self.images
                     .push((self.out.len(), range, dest_url.into_string()));
             }
@@ -413,7 +423,7 @@ mod tests {
     ];
     const ATTRS: &[&str] = &[
         "data-s", "data-e", "class", "href", "title", "rel", "target", "start", "style", "type",
-        "disabled", "checked",
+        "disabled", "checked", "data-src",
     ];
     const BLOCKS: &[&str] = &[
         "p",
@@ -682,6 +692,23 @@ mod tests {
              <pre><code class=\"language-sh\"><span data-s=\"35\">ls &lt;dir&gt;\n</span></code></pre>\
              <pre class=\"raw-html\"><code><span data-s=\"48\">&lt;div&gt;raw&lt;/div&gt;</span></code></pre>"
         );
+    }
+
+    #[test]
+    fn local_images_name_their_file() {
+        assert_eq!(
+            render("![Front \"view\"](/w/a&b.png)"),
+            "<p><a class=\"image\" data-src=\"/w/a&amp;b.png\">\
+             <span data-s=\"2\">Front \"view\"</span></a></p>"
+        );
+        // In a link, on the web, or no image: as before.
+        for md in [
+            "[![a](b.png)](https://l)",
+            "![a](https://i/b.png)",
+            "![a](b.rs)",
+        ] {
+            assert!(!render(md).contains("data-src"), "{md}");
+        }
     }
 
     #[test]

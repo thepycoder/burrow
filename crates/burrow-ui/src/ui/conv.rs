@@ -9,9 +9,11 @@ use super::theme::{self as th, ty};
 use burrow_client::locate;
 use burrow_client::selection::{self, SelectionError};
 use burrow_client::view::{self, HighlightKind};
+use burrow_protocol::file_link::is_local_image;
 use burrow_protocol::settings::REPLY_FONT;
 use burrow_protocol::{
     ClientMsg, DeltaKind, Message, MessageKind, PermissionRequest, Role, Thread, ThreadState,
+    features,
 };
 use rune::{
     Cursor, Cx, El, ElementInfo, PointerPress, ScrollPos, ScrollSpec, SelectionChange, TextStyle,
@@ -21,6 +23,7 @@ use rune_kit::markdown::{Highlight, Markdown, MarkdownStyle};
 use serde_json::Value;
 
 use super::{dot, icons, link, menu, rgb, thread_color};
+use crate::images::Pic;
 use crate::{MenuKind, State};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +272,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                             user && view::edit_target(&s.model, thread, &m.uuid).is_some(),
                             // Its thumbnails, as they arrive.
                             (!m.images.is_empty()).then_some(s.images.generation),
+                            s.images.linked_version(&m.uuid),
                             dark,
                             serif,
                             s.comments_in(thread, &m.uuid),
@@ -315,11 +319,18 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                     )
                     .child(text(tail).font(ty::SMALL).color(t.text3).wrap().px(22.0))
             } else {
-                Markdown::new(l.text.clone())
+                let mut md = Markdown::new(l.text.clone())
                     .streaming(!l.done)
                     .selectable(true)
-                    .on_link_tx(open_link(thread))
-                    .render(&reply_md)
+                    .on_link_tx(open_link(thread));
+                // Its images come once the message is written.
+                if l.text.contains("![")
+                    && s.model.has_feature(features::LINKED_IMAGES)
+                    && let Some(blank) = s.images.blank.clone()
+                {
+                    md = md.images(move |src| is_local_image(src).then(|| blank.clone()));
+                }
+                md.render(&reply_md)
             };
             conv = conv.child(body.key(format!("live-{}", l.live_id)));
         }
@@ -595,7 +606,7 @@ fn thumb(key: String, img: Option<&rune::Image>, t: &th::Theme) -> El {
 /// one whole.
 fn prompt_images(s: &State, thread: &str, m: &Message, t: &th::Theme) -> Option<El> {
     thumbs((0..m.images.len() as u32).map(|i| {
-        let key = (thread.to_string(), m.uuid.clone(), i, false);
+        let key = (thread.to_string(), m.uuid.clone(), Pic::Index(i), false);
         let mut cell = thumb(format!("img-{}-{i}", m.uuid), s.images.get(&key), t)
             .cursor(Cursor::Pointer)
             .role("button")
@@ -604,7 +615,7 @@ fn prompt_images(s: &State, thread: &str, m: &Message, t: &th::Theme) -> Option<
             cell = cell.border(1.0, t.danger);
         }
         let (thr, uuid) = (thread.to_string(), m.uuid.clone());
-        cell.on_press(move |s: &mut State| s.show_image(&thr, &uuid, i))
+        cell.on_press(move |s: &mut State| s.show_image(&thr, &uuid, Pic::Index(i)))
     }))
 }
 
@@ -618,7 +629,7 @@ fn tool_images(s: &State, thread: &str, messages: &[Message], t: &th::Theme) -> 
         .filter(|m| matches!(m.kind, MessageKind::ToolResult { .. }))
         .flat_map(|m| (0..m.images.len() as u32).map(move |i| (m, i)))
         .map(|(m, i)| {
-            let key = (thread.to_string(), m.uuid.clone(), i, false);
+            let key = (thread.to_string(), m.uuid.clone(), Pic::Index(i), false);
             let img = s.images.get(&key);
             // At most PREVIEW_PT high and PREVIEW_MAX_W wide, never
             // enlarged; a box of that height while it comes.
@@ -647,9 +658,36 @@ fn tool_images(s: &State, thread: &str, messages: &[Message], t: &th::Theme) -> 
                 cell = cell.border(1.0, t.danger);
             }
             let (thr, uuid) = (thread.to_string(), m.uuid.clone());
-            cell.on_press(move |s: &mut State| s.show_image(&thr, &uuid, i))
+            cell.on_press(move |s: &mut State| s.show_image(&thr, &uuid, Pic::Index(i)))
         });
     row().gap(8.0).flex_wrap().px(10.0).children(cells)
+}
+
+/// Draws the image files a message's text shows (`![alt](path)`) in their
+/// place, as wide as the text and `LINKED_MAX_H` high at most; a click
+/// shows one whole.
+fn linked_images(
+    md: Markdown,
+    images: std::collections::HashMap<String, rune::Image>,
+    thread: &str,
+    uuid: &str,
+) -> Markdown {
+    let (thread, uuid) = (thread.to_string(), uuid.to_string());
+    md.images(move |src| images.get(src).cloned())
+        .image_frame(move |img, frame| {
+            let Some([w, h]) = frame.image.size() else {
+                return img;
+            };
+            // Still on its way: nothing to see or click.
+            if (w, h) == (1, 1) {
+                return img;
+            }
+            let (w, h) = (w as f32, h as f32);
+            let (thr, uuid, src) = (thread.clone(), uuid.clone(), frame.src.to_string());
+            img.max_w((crate::images::LINKED_MAX_H * w / h).min(w))
+                .role("button")
+                .on_press(move |s: &mut State| s.show_image(&thr, &uuid, Pic::Linked(src.clone())))
+        })
 }
 
 /// The image shown whole (see [`State::show_image`]), over everything,
@@ -733,6 +771,10 @@ fn message(
                 // where there can be a link.
                 if may_link(&m.markdown) {
                     md = md.on_link_tx(open_link(thread));
+                }
+                let linked = s.images.linked(&m.uuid);
+                if !linked.is_empty() {
+                    md = linked_images(md, linked, thread, &m.uuid);
                 }
                 md.render(md_style).key(md_key(&m.uuid))
             };

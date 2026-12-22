@@ -1464,6 +1464,7 @@ impl Daemon {
             proto::features::VISITS.to_string(),
             proto::features::TASK_TRACE.to_string(),
             proto::features::STOP_TASK.to_string(),
+            proto::features::LINKED_IMAGES.to_string(),
         ];
         if self.0.dictation.is_some() {
             features.push(proto::features::DICTATION.to_string());
@@ -1981,6 +1982,20 @@ impl Daemon {
                         message,
                         index,
                         max_px,
+                        media_type: image.media_type,
+                        data: image.data,
+                    }]
+                }),
+            ClientMsg::GetLinkedImage {
+                thread,
+                src,
+                max_px,
+            } => self
+                .get_linked_image(&thread, &src, max_px)
+                .await
+                .map(|image| {
+                    vec![ServerEvent::LinkedImage {
+                        req,
                         media_type: image.media_type,
                         data: image.data,
                     }]
@@ -4239,6 +4254,45 @@ impl Daemon {
         };
         self.0.images.lock().unwrap().put(key, image.clone());
         Ok(image)
+    }
+
+    /// The image file `src` names in a message of thread `id` (see
+    /// [`ClientMsg::GetLinkedImage`]), scaled to fit `max_px` square if
+    /// given. Relative paths are looked for where the agent works now, then
+    /// in the folder it started in.
+    pub async fn get_linked_image(
+        &self,
+        id: &str,
+        src: &str,
+        max_px: Option<u32>,
+    ) -> ApiResult<images::Encoded> {
+        let t = self
+            .thread(id)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        if !proto::file_link::is_local_image(src) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!("{src} is not a local image"),
+            ));
+        }
+        let bases: Vec<PathBuf> = t
+            .workspace
+            .map(|w| w.folder)
+            .into_iter()
+            .chain([t.cwd])
+            .map(PathBuf::from)
+            .collect();
+        let src = src.to_string();
+        tokio::task::spawn_blocking(move || {
+            let home = dirs::home_dir();
+            // Regular files only: reading a pipe would never end.
+            let (path, _) =
+                proto::file_link::resolve(&src, &bases, home.as_deref(), &|p| p.is_file())
+                    .ok_or_else(|| ApiError::not_found("image file"))?;
+            images::linked(&path, max_px).map_err(|e| ApiError::new(ErrorCode::BadRequest, e))
+        })
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("reading an image: {e}")))?
     }
 
     // ------------------------------------------------------------ uploads

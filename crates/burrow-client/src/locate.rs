@@ -240,6 +240,25 @@ pub fn locate_point(
     Some(proj.map[i].start)
 }
 
+/// The sources of the images in `src` (`![alt](source)`) that are files on
+/// the agent's machine, each once, in order.
+pub fn local_images(src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // Cheap test first: few messages have any.
+    if !src.contains("![") {
+        return out;
+    }
+    for ev in Parser::new_ext(src, options()) {
+        if let Event::Start(Tag::Image { dest_url, .. }) = ev
+            && burrow_protocol::file_link::is_local_image(&dest_url)
+            && !out.iter().any(|o| **o == *dest_url)
+        {
+            out.push(dest_url.into_string());
+        }
+    }
+    out
+}
+
 /// Source ranges of the top-level blocks (Rune keys them `b0`, `b1`, ...).
 pub fn top_level_blocks(src: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
@@ -287,6 +306,14 @@ mod tests {
 
     fn q(src: &str, r: Range<usize>) -> &str {
         &src[r]
+    }
+
+    #[test]
+    fn local_images_of_a_message() {
+        let md = "![a](/w/a.png) and ![b](https://x.org/b.png)\n\n- ![c][r]\n\n\
+                  ![again](/w/a.png) `![no](n.png)`\n\n[r]: <out/c d.jpg>";
+        assert_eq!(local_images(md), ["/w/a.png", "out/c d.jpg"]);
+        assert!(local_images("no pictures").is_empty());
     }
 
     #[test]

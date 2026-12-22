@@ -294,6 +294,11 @@ small { font-size: 12px; color: var(--text3); }
 .md li > input { margin: 0 0.45em 0 0; vertical-align: -0.1em; }
 .md a { color: var(--accent); text-underline-offset: 2px; }
 .md a.image::before { content: "▣ "; }
+/* An image file, once here: the picture over its alt text. */
+.md a.image.shown::before { content: none; }
+.md a.image.shown > :not(.linked) { display: none; }
+.linked { display: block; padding: 0; border: 0; border-radius: 8px; overflow: hidden; background: none; max-width: 100%; }
+.linked img { display: block; max-width: 100%; max-height: 60vh; width: auto; height: auto; }
 .md code { font-family: var(--mono); font-size: 0.86em; background: var(--raised); padding: 0.1em 0.35em; border-radius: 5px; }
 .md pre {
   font: 13px/1.55 var(--mono); padding: 10px 12px; overflow-x: auto; border-radius: 10px;

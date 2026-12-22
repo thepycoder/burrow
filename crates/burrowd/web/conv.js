@@ -6,7 +6,7 @@
 // painted onto the daemon's HTML without re-rendering it.
 
 import { request, send } from "./conn.js";
-import { imageStrip, pendingPrompt, toolImages } from "./images.js";
+import { imageStrip, linkedImages, pendingPrompt, toolImages } from "./images.js";
 import { paint } from "./marks.js";
 import {
   A,
@@ -388,7 +388,10 @@ function liveNode(kind) {
  * daemon's HTML. */
 function message(thread, m, editable) {
   const md = h("div.md", { dataset: { uuid: m.uuid } });
-  if (m.html != null) md.innerHTML = m.html;
+  if (m.html != null) {
+    md.innerHTML = m.html;
+    linkedImages(thread, m.uuid, md);
+  }
   // Without HTML the text is its own source: one span from offset 0.
   else md.append(h("p.plain", null, h("span", { dataset: { s: 0 }, text: m.markdown })));
   const n =

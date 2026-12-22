@@ -1,8 +1,10 @@
-// Images in prompts and tool results. A transcript lists each message's
+// Images in prompts, tool results and replies. A transcript lists each message's
 // images (media types only); the bytes stay in the agent's session file and
 // come from the daemon by message and index (`get_image`), scaled down: a
 // prompt's as square thumbnails, a tool result's (a screenshot, an image
 // file Claude read) as larger previews at their own shape.
+// An image file a message shows with `![alt](path)` comes from the daemon's
+// disk (`get_linked_image`) and is drawn in the text.
 // A prompt not yet written shows its local copies (object URLs).
 
 import { request } from "./conn.js";
@@ -18,13 +20,19 @@ const KEEP = 120;
 const cache = new Map();
 
 /** A data URL of image `index` of message `uuid` (`px`: scaled to fit). */
-function load(thread, uuid, index, px) {
-  const key = `${thread}\n${uuid}\n${index}\n${px ?? ""}`;
+const load = (thread, uuid, index, px) =>
+  fetched(`${thread}\n${uuid}\n${index}\n${px ?? ""}`, { type: "get_image", thread, message: uuid, index, max_px: px });
+
+/** A data URL of the image file `src` in the text of message `uuid`. Kept
+ * per message: a later one may show the file as written again. */
+const loadLinked = (thread, uuid, src, px) =>
+  fetched(`${thread}\n${uuid}\n${src}\n${px ?? ""}`, { type: "get_linked_image", thread, src, max_px: px });
+
+/** The answer to `msg` as a data URL, asked once per `key`. */
+function fetched(key, msg) {
   let p = cache.get(key);
   if (!p) {
-    p = request({ type: "get_image", thread, message: uuid, index, max_px: px ?? undefined }).then(
-      (ev) => `data:${ev.media_type};base64,${ev.data}`,
-    );
+    p = request(msg).then((ev) => `data:${ev.media_type};base64,${ev.data}`);
     p.catch(() => cache.delete(key));
     cache.set(key, p);
     if (cache.size > KEEP) cache.delete(cache.keys().next().value);
@@ -71,6 +79,29 @@ export function toolImages(thread, msgs) {
       }),
     ),
   );
+}
+
+/** Puts the image files shown in the text `md` of message `uuid` in their
+ * place, over their alt text (which stays when one can't be had); a tap
+ * shows one whole. */
+export function linkedImages(thread, uuid, md) {
+  const px = Math.round(Math.min(window.innerWidth, 720) * Math.min(window.devicePixelRatio || 1, 2));
+  for (const a of md.querySelectorAll("a.image[data-src]")) {
+    const src = a.dataset.src;
+    loadLinked(thread, uuid, src, px).then(
+      (url) => {
+        const alt = a.textContent;
+        const img = h("img", { src: url, alt, decoding: "async" });
+        const open = (e) => {
+          e.stopPropagation();
+          show(loadLinked(thread, uuid, src));
+        };
+        a.prepend(h("button.linked", { type: "button", "aria-label": `Show ${alt}`, onclick: open }, img));
+        a.classList.add("shown");
+      },
+      () => a.classList.add("err"),
+    );
+  }
 }
 
 /** A prompt on its way: `text` and the local thumbnails `urls`. */

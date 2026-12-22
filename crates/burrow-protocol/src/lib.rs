@@ -30,6 +30,7 @@
 //!
 //! This crate is dependency-light (serde only) so it compiles for wasm.
 
+pub mod file_link;
 pub mod palette;
 pub mod remote;
 pub mod tasks;
@@ -781,6 +782,8 @@ pub mod features {
     /// The daemon takes `StopTask` for threads whose agent can stop one of
     /// its subagents (`backends::can_stop_task`).
     pub const STOP_TASK: &str = "stop_task";
+    /// The daemon accepts `GetLinkedImage`.
+    pub const LINKED_IMAGES: &str = "linked_images";
 }
 
 pub mod backends {
@@ -1511,6 +1514,18 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_px: Option<u32>,
     },
+    /// The image file a message in `thread` shows with `![alt](src)`: `src`
+    /// as written, a path on the daemon's machine (see
+    /// [`file_link::is_local_image`]), relative to where the agent works.
+    /// `max_px` as in `GetImage`. Read afresh each time: the agent may
+    /// have written it again. Answered with [`ServerEvent::LinkedImage`]
+    /// (requester only).
+    GetLinkedImage {
+        thread: ThreadId,
+        src: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_px: Option<u32>,
+    },
 }
 
 /// Largest recording [`ClientMsg::Transcribe`] accepts, in bytes (decoded).
@@ -1714,6 +1729,13 @@ pub enum ServerEvent {
         index: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_px: Option<u32>,
+        media_type: String,
+        data: String,
+    },
+    /// Answer to [`ClientMsg::GetLinkedImage`]: the image's bytes in
+    /// standard base64, of type `media_type`.
+    LinkedImage {
+        req: Option<u64>,
         media_type: String,
         data: String,
     },

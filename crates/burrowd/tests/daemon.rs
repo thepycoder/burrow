@@ -192,6 +192,7 @@ impl Client {
                 ServerEvent::Ack { req: Some(r), .. }
                 | ServerEvent::Uploaded { req: Some(r), .. }
                 | ServerEvent::Image { req: Some(r), .. }
+                | ServerEvent::LinkedImage { req: Some(r), .. }
                 | ServerEvent::Error { req: Some(r), .. }
                     if *r == req =>
                 {
@@ -3077,6 +3078,60 @@ async fn images_go_to_the_model_and_come_back() {
     match c.request(get(1, None)).await {
         ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::NotFound),
         other => panic!("expected NotFound, got {other:?}"),
+    }
+}
+
+/// Image files a reply shows with `![alt](path)` come from the daemon's
+/// disk: by absolute path or relative to the session's folder, scaled, and
+/// afresh when written again. Nothing but images is served.
+#[tokio::test]
+async fn linked_images_are_read_from_disk() {
+    use base64::Engine;
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let cwd = std::path::PathBuf::from(h.cwd());
+    let write = |w: u32, hgt: u32| {
+        image::RgbImage::from_pixel(w, hgt, image::Rgb([9, 9, 9]))
+            .save(cwd.join("shot 1.png"))
+            .unwrap()
+    };
+    write(64, 32);
+    std::fs::write(cwd.join("secret.txt"), "no").unwrap();
+    std::fs::write(cwd.join("fake.png"), "not a png").unwrap();
+    let root = new_root(&mut c, &h, "hello", "auto").await;
+    let get = |src: &str, max_px| ClientMsg::GetLinkedImage {
+        thread: root.clone(),
+        src: src.into(),
+        max_px,
+    };
+    let size = |ev: ServerEvent| match ev {
+        ServerEvent::LinkedImage { data, .. } => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            let i = image::load_from_memory(&bytes).unwrap();
+            (i.width(), i.height())
+        }
+        other => panic!("expected LinkedImage, got {other:?}"),
+    };
+    let abs = cwd.join("shot 1.png").display().to_string();
+    assert_eq!(size(c.request(get(&abs, None)).await), (64, 32));
+    assert_eq!(
+        size(c.request(get("shot%201.png", Some(16))).await),
+        (16, 8)
+    );
+    write(20, 40);
+    assert_eq!(size(c.request(get("./shot 1.png", None)).await), (20, 40));
+    for (src, want) in [
+        ("gone.png", ErrorCode::NotFound),
+        ("secret.txt", ErrorCode::BadRequest),
+        ("fake.png", ErrorCode::BadRequest),
+        ("https://x.org/a.png", ErrorCode::BadRequest),
+    ] {
+        match c.request(get(src, None)).await {
+            ServerEvent::Error { code, .. } => assert_eq!(code, want, "{src}"),
+            other => panic!("{src}: expected an error, got {other:?}"),
+        }
     }
 }
 

@@ -654,6 +654,7 @@ impl Model {
             | ServerEvent::ToolEvent { .. }
             | ServerEvent::Uploaded { .. }
             | ServerEvent::Image { .. }
+            | ServerEvent::LinkedImage { .. }
             | ServerEvent::Transcription { .. } => {}
             ServerEvent::BringBackReady { parent, chip } => {
                 let asked = self

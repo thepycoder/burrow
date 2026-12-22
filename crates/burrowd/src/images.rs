@@ -158,6 +158,22 @@ pub fn thumbnail(media_type: &str, data: &str, max_px: u32) -> Result<Encoded, S
     })
 }
 
+/// The image file at `path`, which a message shows, for a client: scaled
+/// down to fit `max_px` square if given, else as [`prepare`] has it.
+pub fn linked(path: &Path, max_px: Option<u32>) -> Result<Encoded, String> {
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    if len > burrow_protocol::MAX_UPLOAD_BYTES as u64 {
+        return Err(format!("{} is too large to show", path.display()));
+    }
+    let image = prepare(path)?;
+    match max_px {
+        Some(px) => thumbnail(&image.media_type, &image.data, px),
+        None => Ok(image),
+    }
+}
+
 /// Which image: thread, message uuid, index in the message, thumbnail size
 /// (`None`: as sent).
 pub type ImageKey = (String, String, u32, Option<u32>);

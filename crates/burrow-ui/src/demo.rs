@@ -351,6 +351,7 @@ pub fn load(s: &mut State) {
         features: vec![
             burrow_protocol::features::UPLOAD.into(),
             burrow_protocol::features::DICTATION.into(),
+            burrow_protocol::features::LINKED_IMAGES.into(),
         ],
         topics: vec![],
         statuses: vec![],

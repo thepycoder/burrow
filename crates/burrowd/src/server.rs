@@ -465,10 +465,13 @@ async fn connection(
 }
 
 /// Requests that may take seconds (a speech-to-text call, writing a large
-/// upload): handled in their own task, answered through the connection's
+/// upload, scaling a large picture down): handled in their own task, answered through the connection's
 /// direct channel.
 fn is_slow(msg: &ClientMsg) -> bool {
-    matches!(msg, ClientMsg::Transcribe { .. } | ClientMsg::Upload { .. })
+    matches!(
+        msg,
+        ClientMsg::Transcribe { .. } | ClientMsg::Upload { .. } | ClientMsg::GetLinkedImage { .. }
+    )
 }
 
 /// Binds and serves until the future is dropped. Returns the bound address

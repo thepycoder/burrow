@@ -903,7 +903,7 @@ impl State {
                 }
                 if self.opening.as_ref().is_some_and(|o| Some(o.req) == *req) {
                     self.retry_opening(message.clone());
-                } else if *code != ErrorCode::Overlap {
+                } else if *code != ErrorCode::Overlap && !self.images.is_linked(*req) {
                     self.error = Some(message.clone());
                 }
             }
@@ -1025,26 +1025,22 @@ impl State {
     /// Asks the daemon for the thumbnails of `thread`'s images it hasn't
     /// sent yet.
     fn want_images(&mut self, thread: &str) {
+        let linked = self.model.has_feature(features::LINKED_IMAGES);
         let Some(tr) = self.model.transcript(thread) else {
             return;
         };
-        let wanted: Vec<_> = self.images.missing(thread, tr.messages()).collect();
+        let wanted = self.images.missing(thread, tr.messages(), linked);
         for (key, msg) in wanted {
             let r = self.send(msg);
             self.images.asked(key, r);
         }
     }
 
-    /// Shows image `index` of message `uuid` whole (asking for it first).
-    pub fn show_image(&mut self, thread: &str, uuid: &str, index: u32) {
-        let key = (thread.to_string(), uuid.to_string(), index, true);
+    /// Shows image `pic` of message `uuid` whole (asking for it first).
+    pub fn show_image(&mut self, thread: &str, uuid: &str, pic: images::Pic) {
+        let key = (thread.to_string(), uuid.to_string(), pic, true);
         if !self.images.has(&key) {
-            let r = self.send(ClientMsg::GetImage {
-                thread: thread.to_string(),
-                message: uuid.to_string(),
-                index,
-                max_px: None,
-            });
+            let r = self.send(images::request(&key, None));
             self.images.asked(key.clone(), r);
         }
         self.images.shown = Some(key);
@@ -2180,8 +2176,10 @@ fn demo_images_scene(s: &mut State) {
         thread: "root".into(),
         messages: vec![m],
     });
-    s.images
-        .insert(("root".into(), "m-pic".into(), 0, false), bytes);
+    s.images.insert(
+        ("root".into(), "m-pic".into(), images::Pic::Index(0), false),
+        bytes,
+    );
     s.add_attachments([std::path::absolute(shot)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| shot.into())]);

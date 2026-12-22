@@ -3,6 +3,7 @@
 //! source locator and the overlap check into a Fork request.
 
 use burrow_protocol::{ClientMsg, MessageKind, Role, ServerEvent};
+use burrow_ui::images::Pic;
 use burrow_ui::{State, demo, view};
 use rune::{Env, Runtime};
 
@@ -3975,7 +3976,12 @@ fn prompt_images_show_as_thumbnails() {
         data: PNG_1PX.into(),
     };
     assert!(server(&mut rt, image(req, Some(192))));
-    let key = ("root".to_string(), "m-pic".to_string(), 0, false);
+    let key = (
+        "root".to_string(),
+        "m-pic".to_string(),
+        Pic::Index(0),
+        false,
+    );
     assert!(rt.state.images.get(&key).is_some());
     assert!(rt.find("img-m-pic-0").is_some());
 
@@ -4055,7 +4061,12 @@ fn tool_result_images_show_under_the_activity() {
             data: PNG_1PX.into(),
         }
     ));
-    let key = ("root".to_string(), "m-shot".to_string(), 0, false);
+    let key = (
+        "root".to_string(),
+        "m-shot".to_string(),
+        Pic::Index(0),
+        false,
+    );
     assert!(rt.state.images.get(&key).is_some());
     // Once decoded it takes its own size: let the layout settle.
     for _ in 0..30 {
@@ -4065,6 +4076,88 @@ fn tool_result_images_show_under_the_activity() {
     assert!(matches!(
         sent(&rt).last(),
         Some(ClientMsg::GetImage { max_px: None, .. })
+    ));
+    assert!(rt.find("image-viewer").is_some());
+}
+
+/// An image file a reply shows (`![alt](path)`): fetched from the daemon,
+/// drawn in the text at its own shape once decoded, shown whole on a click.
+/// One that is gone leaves its alt text, without an error; web images
+/// aren't loaded.
+#[test]
+fn image_files_in_a_reply_show_in_its_text() {
+    use base64::Engine;
+    let mut rt = runtime();
+    let mut m = demo::messages()[1].clone();
+    m.uuid = "m-fig".into();
+    m.markdown = "Look:\n\n![Front](/w/front.png)\n\n![Gone](gone.png)\n\n\
+                  ![Web](https://x.org/a.png)"
+        .into();
+    server(
+        &mut rt,
+        ServerEvent::MessagesAppended {
+            thread: "root".into(),
+            messages: vec![m],
+        },
+    );
+    let asked: Vec<String> = sent(&rt)
+        .into_iter()
+        .filter_map(|m| match m {
+            ClientMsg::GetLinkedImage {
+                src,
+                max_px: Some(_),
+                ..
+            } => Some(src),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, ["/w/front.png", "gone.png"]);
+    // Drawn 300×100 points: its own size, narrower than the text.
+    let shown = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .map(|e| e.rect)
+            .find(|r| (r[2], r[3]) == (300.0, 100.0))
+    };
+    assert_eq!(shown(&rt), None);
+    let last = last_req(&rt);
+    server(
+        &mut rt,
+        ServerEvent::Error {
+            req: Some(last),
+            code: burrow_protocol::ErrorCode::NotFound,
+            message: "image file not found".into(),
+            thread: None,
+        },
+    );
+    assert_eq!(rt.state.error, None);
+    // A 300×100 picture.
+    let png = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wide.png")).unwrap();
+    let answer = |req| ServerEvent::LinkedImage {
+        req: Some(req),
+        media_type: "image/png".into(),
+        data: base64::engine::general_purpose::STANDARD.encode(&png),
+    };
+    assert!(server(&mut rt, answer(last - 1)));
+    // It is decoded off this thread, after the message was drawn with its
+    // bytes there: the message is drawn again all the same.
+    for _ in 0..200 {
+        if shown(&rt).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+    }
+    let [x, y, w, h] = shown(&rt).expect("the picture is drawn");
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(matches!(
+        sent(&rt).last(),
+        Some(ClientMsg::GetLinkedImage { src, max_px: None, .. }) if src == "/w/front.png"
     ));
     assert!(rt.find("image-viewer").is_some());
 }
