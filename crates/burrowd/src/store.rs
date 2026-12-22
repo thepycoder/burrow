@@ -136,6 +136,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         workspace: None,
         plan: Vec::new(),
         context: None,
+        efforts: Vec::new(),
     })
 }
 
@@ -649,6 +650,7 @@ mod tests {
             workspace: None,
             plan: Vec::new(),
             context: None,
+            efforts: Vec::new(),
         }
     }
 

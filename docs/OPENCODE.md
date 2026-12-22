@@ -49,7 +49,7 @@ OpenCode talks to many providers (OpenRouter, OpenAI, GitHub Copilot, its own Op
 | Questions | `initialize` advertises `elicitation.form`, so the `question` tool arrives as `elicitation/create`: `q0`, `q1`, ... with the header as `title`, the question as `description`, `oneOf` (one choice) or `items.anyOf` (several), and a write-in `qN_custom`. The shared `acp_form.rs` turns it into Burrow's questions card and the answers into `accept` (a typed answer goes in `qN_custom`); Skip is `decline`. In the transcript the tool shows as `AskUserQuestion`. The request shape was checked live on 2.6.7. |
 | Permission mode | OpenCode's primary agent, the `mode` config option, setting `opencode_permission_mode`: **OpenCode's default**, **Build**, **Plan**. |
 | Model | The `model` config option. |
-| Effort | None: OpenCode has no effort option over ACP, so the picker hides it. |
+| Effort | The `effort` config option (category `thought_level`, OpenCode 2.6+), offered only while the model has variants: its values are that model's variant ids plus `default`, and they differ per model (`low`..`max` for Claude, `none`..`xhigh` or `max` for GPT, `low`/`high`/`max` for GLM, `persistent` for GPT-6.3 Astra; 12 of 79 models on 2026-12-22 have none). The adapter reports them (`EffortsReported` → `Thread::efforts`, not stored) and the picker lists them; a model without variants hides it. A model change drops OpenCode back to `default`, and the answer to `session/set_config_option` carries the new options (no `config_option_update` comes), so the adapter reads that answer and sets Burrow's level again where the new model offers it. A level the model lacks is kept for a later model, not sent; Burrow's "Default" is sent as `default`. Verified live on 2.6.7 (`tests/live_opencode.rs`). |
 | Tree MCP tools | ACP `mcpServers` (stdio). |
 | Transcript | `transcript.rs` reads OpenCode's SQLite store `~/.local/share/opencode/opencode.db` read-only: `session_v2`, `session_message` and `session_part`. |
 | Plan (SPEC §6.8g) | Completed `todowrite` calls (`todos: [{content, status, priority}]`; `cancelled` steps are left out), live and from `session_part`, as OpenCode's own sidebar shows it. OpenCode 2.6.7 offers `todowrite` only with `"experimental": {"todo": true}` in `opencode.jsonc` (or `OPENCODE_FLAGS=todo`); Burrow leaves that to you. It sends no ACP `plan` update (handled if it does). |
@@ -63,7 +63,7 @@ OpenCode talks to many providers (OpenRouter, OpenAI, GitHub Copilot, its own Op
 
 - **Branches from earlier turns** aren't possible (see above). Editing a sent prompt makes a branch, so it works on the last prompt only.
 - **Deny messages and edited input** don't reach the agent: ACP answers a permission request with an option only.
-- **No effort levels, no ultracode.**
+- **No ultracode.** Effort levels depend on the model (see above); a new session's picker shows them once the session runs.
 - **A subagent can't be stopped alone**: ACP has no call for it. Interrupt stops the whole turn.
 
 `RUST_LOG=burrow_adapter=debug burrowd serve` logs the CLI's stderr.
@@ -71,5 +71,6 @@ OpenCode talks to many providers (OpenRouter, OpenAI, GitHub Copilot, its own Op
 ## Tests
 
 - `cargo test -p burrow-adapter opencode`: the store reader, tool mapping, ACP translation and fork rules (no CLI needed).
+- `BURROW_REAL_OPENCODE=1 cargo test -p burrow-adapter --test live_opencode`: effort on a new session, kept across a model change, and back to `default`, against the real CLI (no turns, so no usage; the session is deleted).
 - `cargo test -p burrow-client opencode`: grouping, search and labels of the model list.
 - `cd crates/burrowd/web && node --test tests/`: the web client's agent list and model search.

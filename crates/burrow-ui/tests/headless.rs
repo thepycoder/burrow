@@ -1236,6 +1236,43 @@ fn model_and_effort_picker() {
 }
 
 #[test]
+fn opencode_offers_its_models_levels() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    rt.update(|s, _| {
+        edit_thread(s, "root", |t| {
+            t.backend = "opencode".into();
+            t.model = Some("github-copilot/claude-opus-5.5".into());
+            t.effort = Some("high".into());
+            t.efforts = Vec::new();
+        })
+    });
+    click(&mut rt, "model");
+    // No levels reported (yet, or the model has none): no effort row.
+    assert!(rt.find("effort-default").is_none());
+    assert!(rt.find("effort-high").is_none());
+    // The model's variants, as its live session reported them.
+    rt.update(|s, _| {
+        edit_thread(s, "root", |t| {
+            t.efforts = ["none", "low", "high", "persistent"]
+                .map(String::from)
+                .to_vec()
+        })
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(chosen(&rt, "effort-high"));
+    assert!(rt.find("effort-none").is_some());
+    assert!(rt.find("effort-max").is_none(), "not this model's");
+    text_rect(&rt, "Persistent");
+    click(&mut rt, "effort-persistent");
+    assert!(sent(&rt).contains(&ClientMsg::SetEffort {
+        thread: "root".into(),
+        effort: Some("persistent".into())
+    }));
+}
+
+#[test]
 fn the_model_picker_sets_the_permission_mode() {
     let mut rt = runtime_sized((1280.0, 1000.0));
     click(&mut rt, "model");

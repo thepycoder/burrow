@@ -683,13 +683,8 @@ fn settings_page(s: &State, dark: bool) -> El {
     let on_off = [("true", "On"), ("false", "Off")];
     let model = m.setting(settings::DEFAULT_MODEL);
     let effort = m.setting(settings::DEFAULT_EFFORT);
-    // A model or effort choice stores its setting ("" = Claude Code's default).
-    let pick = |key: &'static str| {
-        move |value: Option<&'static str>| {
-            move |s: &mut State| set_setting(s, key, value.unwrap_or(""))
-        }
-    };
-    // A model id, which may be one the agent listed at run time.
+    // A model or effort choice stores its setting ("" = the agent's
+    // default); a model id may be one the agent listed at run time.
     let pick_model = |key: &'static str| {
         move |value: Option<String>| {
             move |s: &mut State| set_setting(s, key, value.as_deref().unwrap_or(""))
@@ -933,8 +928,8 @@ fn settings_page(s: &State, dark: bool) -> El {
             Some(effort),
             "set-default_effort-",
             dark,
-            backends::CLAUDE,
-            pick(settings::DEFAULT_EFFORT),
+            &view::thread_efforts(backends::CLAUDE, &[]),
+            pick_model(settings::DEFAULT_EFFORT),
         )],
         dark,
         narrow,

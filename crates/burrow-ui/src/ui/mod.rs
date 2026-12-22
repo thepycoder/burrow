@@ -563,15 +563,16 @@ pub(crate) fn permission_rows<H: Fn(&mut State) + 'static>(
     rows
 }
 
-/// "Default" and the effort levels `backend` accepts, after `caption`
-/// (`None`: none); keyed like [`model_rows`].
+/// "Default" and the effort `levels` (value, label: see
+/// [`view::thread_efforts`]), after `caption` (`None`: none); keyed like
+/// [`model_rows`].
 pub(crate) fn effort_row<H: Fn(&mut State) + 'static>(
     caption: Option<&str>,
     current: Option<&str>,
     prefix: &str,
     dark: bool,
-    backend: &str,
-    pick: impl Fn(Option<&'static str>) -> H,
+    levels: &[(String, String)],
+    pick: impl Fn(Option<String>) -> H,
 ) -> El {
     let current = current.unwrap_or("");
     let mut choices = vec![
@@ -583,10 +584,10 @@ pub(crate) fn effort_row<H: Fn(&mut State) + 'static>(
         )
         .on_press(pick(None)),
     ];
-    for (value, name) in view::efforts(backend) {
+    for (value, name) in levels {
         choices.push(
-            choice(name, format!("{prefix}{value}"), current == *value, dark)
-                .on_press(pick(Some(value))),
+            choice(name, format!("{prefix}{value}"), current == value, dark)
+                .on_press(pick(Some(value.clone()))),
         );
     }
     choice_row(caption, choices, dark)

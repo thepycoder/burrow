@@ -428,6 +428,12 @@ pub fn composer(
                 .unwrap_or_else(|| view::default_permission_mode(&s.model, &backend)),
         ),
     };
+    // The levels on offer: the agent's, or (OpenCode) the model's as its
+    // live session reported them; none known yet for a new session there.
+    let levels = view::thread_efforts(
+        &backend,
+        options_thread.map(|t| t.efforts.as_slice()).unwrap_or(&[]),
+    );
     let (model, effort) = match options_thread {
         Some(th_) => (th_.model.clone(), th_.effort.clone()),
         None => (
@@ -451,6 +457,7 @@ pub fn composer(
             options,
             model.as_deref(),
             effort.as_deref(),
+            &levels,
             permission.as_deref(),
             &backend,
             cap.max(MENU_CAP),
@@ -487,11 +494,13 @@ pub fn composer(
         );
     }
     let mut pill_label = view::model_label_for(&s.model, &backend, model.as_deref());
-    if !view::efforts(&backend).is_empty()
-        && let Some(e) = view::effort_label(effort.as_deref())
+    // Only a level the model offers now (an OpenCode model without it
+    // runs on its default).
+    if let Some(e) = effort.as_deref()
+        && let Some((_, name)) = levels.iter().find(|(v, _)| v == e)
     {
         pill_label.push_str(" \u{00b7} ");
-        pill_label.push_str(e);
+        pill_label.push_str(name);
     }
     if let Some(p) = backends::permission_label(&backend, permission.as_deref()) {
         pill_label.push_str(" \u{00b7} ");
@@ -865,6 +874,7 @@ fn model_menu(
     focus: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    levels: &[(String, String)],
     permission: Option<&str>,
     backend: &str,
     cap: f32,
@@ -886,10 +896,10 @@ fn model_menu(
             }
         }
     };
-    let set_effort = |value: Option<&'static str>| {
+    let set_effort = |value: Option<String>| {
         let id = focus.map(str::to_string);
         move |s: &mut State| {
-            let effort = value.map(str::to_string);
+            let effort = value.clone();
             match &id {
                 Some(thread) => {
                     s.send(ClientMsg::SetEffort {
@@ -947,15 +957,15 @@ fn model_menu(
             s, model, "model-", dark, backend, true, set_model,
         ))
         .child(el().h(1.0).w_full().fill(t.separator));
-    // OpenCode offers no reasoning levels over ACP.
-    if !view::efforts(backend).is_empty() {
+    // An OpenCode model without variants has no levels.
+    if !levels.is_empty() {
         body = body
             .child(effort_row(
                 Some("Effort"),
                 effort,
                 "effort-",
                 dark,
-                backend,
+                levels,
                 set_effort,
             ))
             .child(el().h(1.0).w_full().fill(t.separator));
@@ -969,7 +979,7 @@ fn model_menu(
             set_permission,
         ))
         .child(
-            text(if view::efforts(backend).is_empty() {
+            text(if levels.is_empty() {
                 "Takes effect from the next turn; branches started here inherit it. Permissions decide what the agent may do without asking you."
             } else {
                 "Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage. Permissions decide what the agent may do without asking you."

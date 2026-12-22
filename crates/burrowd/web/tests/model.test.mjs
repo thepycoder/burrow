@@ -232,6 +232,14 @@ test("OpenCode is a fifth agent, its models listed by the daemon", async () => {
     ["inherit", "build", "plan"],
   );
   assert.deepEqual(m.effortsOf("opencode"), []);
+  // Its levels are the ones its model reported.
+  assert.deepEqual(m.threadEfforts("opencode", ["none", "xhigh", "persistent"]), [
+    ["none", "None"],
+    ["xhigh", "Extra high"],
+    ["persistent", "Persistent"],
+  ]);
+  assert.deepEqual(m.threadEfforts("opencode", undefined), []);
+  assert.equal(m.threadEfforts("claude", ["none"]).length, 5);
   assert.equal(m.canRewind("opencode"), false);
   assert.equal(m.agentModels("opencode").length, 4);
   assert.equal(m.modelLabel("openrouter/anthropic/claude-opus-5"), "Claude Opus 5");

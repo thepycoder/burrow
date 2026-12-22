@@ -92,6 +92,12 @@ pub enum AgentEvent {
     PermissionModeReported {
         mode: String,
     },
+    /// The reasoning levels the session's current model offers, for agents
+    /// whose levels depend on the model (OpenCode's variants), in the
+    /// agent's order and without its "default". Empty: this model has none.
+    EffortsReported {
+        levels: Vec<String>,
+    },
     /// A background task event (`system/task_*`, `background_tasks_changed`;
     /// see [`claude::tasks`]), as sent.
     Task(serde_json::Value),

@@ -272,6 +272,11 @@ pub struct Thread {
     /// reported it. Not stored, like `plan`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    /// The reasoning levels the session's model offers, for agents whose
+    /// levels depend on the model (OpenCode; see [`backends::efforts`]),
+    /// as its live agent last reported them. Not stored, like `plan`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -873,8 +878,8 @@ pub mod backends {
 
     /// The reasoning efforts a session on `backend` takes, as (value,
     /// label). Codex adds `ultra` to Claude Code's five; Antigravity's
-    /// `thought_level` has four; OpenCode offers none over ACP (its
-    /// models' variants aren't options there).
+    /// `thought_level` has four. OpenCode's depend on the model (its
+    /// variants), so they come from the session: see [`thread_efforts`].
     pub fn efforts(backend: &str) -> &'static [(&'static str, &'static str)] {
         const CLAUDE_EFFORTS: &[(&str, &str)] = &[
             ("low", "Low"),
@@ -902,6 +907,45 @@ pub mod backends {
             ANTIGRAVITY => ANTIGRAVITY_EFFORTS,
             OPENCODE => &[],
             _ => CLAUDE_EFFORTS,
+        }
+    }
+
+    /// Whether a session's reasoning levels depend on its model, so its
+    /// live agent reports them (`Thread::efforts`): OpenCode's variants
+    /// (`low`..`max`, some models `none`, `minimal`, `persistent`; some
+    /// none at all).
+    pub fn efforts_per_model(backend: &str) -> bool {
+        backend == OPENCODE
+    }
+
+    /// The reasoning levels a session on `backend` offers now, as (value,
+    /// label): the agent's own ([`efforts`]), or those its model reported
+    /// (`reported`, `Thread::efforts`) where they depend on the model.
+    pub fn thread_efforts(backend: &str, reported: &[String]) -> Vec<(String, String)> {
+        if efforts_per_model(backend) {
+            reported
+                .iter()
+                .map(|v| (v.clone(), effort_name(v)))
+                .collect()
+        } else {
+            efforts(backend)
+                .iter()
+                .map(|(v, l)| (v.to_string(), l.to_string()))
+                .collect()
+        }
+    }
+
+    /// A reasoning level's label: Burrow's own for the usual ones, else the
+    /// value capitalised (`minimal` → "Minimal", `x_high` → "X high").
+    pub fn effort_name(value: &str) -> String {
+        if let Some((_, l)) = efforts(CODEX).iter().find(|(v, _)| *v == value) {
+            return l.to_string();
+        }
+        let words = value.replace(['_', '-'], " ");
+        let mut c = words.chars();
+        match c.next() {
+            Some(f) => f.to_uppercase().chain(c).collect(),
+            None => String::new(),
         }
     }
 
@@ -1775,6 +1819,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opencode_efforts_come_from_its_model() {
+        let reported = ["none", "low", "xhigh", "persistent"].map(String::from);
+        assert_eq!(
+            backends::thread_efforts(backends::OPENCODE, &reported),
+            [
+                ("none", "None"),
+                ("low", "Low"),
+                ("xhigh", "Extra high"),
+                ("persistent", "Persistent"),
+            ]
+            .map(|(v, l)| (v.to_string(), l.to_string()))
+        );
+        assert!(backends::thread_efforts(backends::OPENCODE, &[]).is_empty());
+        // The others keep their own, whatever was reported.
+        assert_eq!(
+            backends::thread_efforts(backends::CLAUDE, &reported).len(),
+            backends::efforts(backends::CLAUDE).len()
+        );
+    }
+
+    #[test]
     fn copilot_mode_pairs() {
         use backends::{copilot_mode, split_copilot_mode};
         for (m, _) in backends::COPILOT_AGENT_MODES {
@@ -2022,6 +2087,7 @@ mod tests {
             workspace: None,
             plan: Vec::new(),
             context: None,
+            efforts: Vec::new(),
         };
         let s = serde_json::to_string(&t).unwrap();
         assert_eq!(

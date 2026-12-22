@@ -53,6 +53,7 @@ fn thread(
         workspace: None,
         plan: Vec::new(),
         context: None,
+        efforts: Vec::new(),
     }
 }
 

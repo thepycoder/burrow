@@ -2268,6 +2268,7 @@ impl Daemon {
             workspace: None,
             plan: Vec::new(),
             context: None,
+            efforts: Vec::new(),
         };
         let session_id = Some(t.session_id.clone()).filter(|s| !s.is_empty());
         self.insert_thread(t)?;
@@ -2626,6 +2627,7 @@ impl Daemon {
             workspace: parent.workspace.clone(),
             plan: Vec::new(),
             context: None,
+            efforts: Vec::new(),
             tree_id: parent.tree_id.clone(),
             parent_id: Some(parent_id.to_string()),
             title: Some(excerpt(quote, 60)),
@@ -2759,6 +2761,7 @@ impl Daemon {
             workspace: parent.workspace.clone(),
             plan: Vec::new(),
             context: None,
+            efforts: Vec::new(),
             tree_id: parent.tree_id.clone(),
             parent_id: Some(parent_id.to_string()),
             title: Some(prompt_title(question, attachments, 60)),
@@ -3381,17 +3384,21 @@ impl Daemon {
     }
 
     /// Sets the effort for a thread's next turns, like [`Self::set_model`].
-    /// Only the agent's own levels are accepted (`backends::efforts`): a
-    /// live `claude` takes any string silently.
+    /// Only the agent's own levels are accepted (`backends::efforts`; for
+    /// OpenCode those its model reported, `Thread::efforts`): a live
+    /// `claude` takes any string silently.
     pub fn set_effort(&self, id: &str, effort: Option<String>) -> ApiResult<()> {
         let effort = effort
             .map(|e| e.trim().to_string())
             .filter(|e| !e.is_empty());
-        let backend = self.thread(id).map(|t| t.backend).unwrap_or_default();
+        let (backend, reported) = self
+            .thread(id)
+            .map(|t| (t.backend, t.efforts))
+            .unwrap_or_default();
         if let Some(e) = &effort
-            && !backends::efforts(&backend)
+            && !backends::thread_efforts(&backend, &reported)
                 .iter()
-                .any(|(v, _)| *v == e.as_str())
+                .any(|(v, _)| v == e)
         {
             return Err(ApiError::new(
                 ErrorCode::BadRequest,
@@ -3765,6 +3772,12 @@ impl Daemon {
                 self.permission_mode_reported(id, mode)
             }
             AgentEvent::PermissionModeReported { .. } => {}
+            // Kept when the process ends, so the picker still offers them
+            // until the next one reports.
+            AgentEvent::EffortsReported { levels } if current => {
+                self.volatile(id, |t| t.efforts = levels)
+            }
+            AgentEvent::EffortsReported { .. } => {}
             AgentEvent::Task(v) => {
                 let change = {
                     let mut st = self.0.st.lock().unwrap();
@@ -4033,9 +4046,9 @@ impl Daemon {
     fn volatile(&self, id: &str, f: impl FnOnce(&mut Thread)) {
         let mut st = self.0.st.lock().unwrap();
         if let Some(t) = st.threads.get_mut(id) {
-            let before = (t.plan.clone(), t.context);
+            let before = (t.plan.clone(), t.context, t.efforts.clone());
             f(t);
-            if (&t.plan, &t.context) != (&before.0, &before.1) {
+            if (&t.plan, &t.context, &t.efforts) != (&before.0, &before.1, &before.2) {
                 self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
             }
         }
@@ -5372,6 +5385,7 @@ impl Daemon {
                             workspace: None,
                             plan: Vec::new(),
                             context: None,
+                            efforts: Vec::new(),
                         });
                     }
                     Some(id) => {
@@ -5618,6 +5632,7 @@ impl Daemon {
             workspace: None,
             plan: Vec::new(),
             context: None,
+            efforts: Vec::new(),
         })?;
         let _ = self.refresh(&id).await;
         Ok(id)
@@ -5957,6 +5972,7 @@ mod tests {
             workspace: None,
             plan: Vec::new(),
             context: None,
+            efforts: Vec::new(),
         }
     }
 

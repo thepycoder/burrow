@@ -181,15 +181,30 @@ export const EFFORTS = [
   ["max", "Max"],
 ];
 /** The effort levels a backend takes (backends::efforts): Codex adds
- * `ultra`; Antigravity stops at `xhigh`. */
+ * `ultra`; Antigravity stops at `xhigh`; OpenCode's depend on the model
+ * (see threadEfforts). */
 export const effortsOf = (backend) =>
   backend === "codex"
     ? [...EFFORTS, ["ultra", "Ultra"]]
     : backend === "antigravity"
       ? EFFORTS.slice(0, 4)
       : backend === "opencode"
-        ? [] // its models' variants aren't ACP options
+        ? []
         : EFFORTS;
+
+/** A level's label (backends::effort_name): Burrow's own, else the value
+ * capitalised (`minimal` → "Minimal"). */
+export const effortName = (v) => {
+  const known = effortsOf("codex").find((x) => x[0] === v)?.[1];
+  if (known) return known;
+  const w = v.replace(/[_-]/g, " ");
+  return w.charAt(0).toUpperCase() + w.slice(1);
+};
+
+/** The effort levels a thread offers now (backends::thread_efforts): the
+ * backend's, or for OpenCode those its model reported (`Thread::efforts`). */
+export const threadEfforts = (backend, reported) =>
+  backend === "opencode" ? (reported ?? []).map((v) => [v, effortName(v)]) : effortsOf(backend);
 
 /** Everything the client knows: daemon state, then UI state. */
 export const S = {

@@ -749,6 +749,12 @@ pub fn effort_label(effort: Option<&str>) -> Option<&'static str> {
         .map(|(_, l)| *l)
 }
 
+/// The effort levels a thread offers now: [`efforts`], or the ones its
+/// model reported where they depend on the model (OpenCode).
+pub fn thread_efforts(backend: &str, reported: &[String]) -> Vec<(String, String)> {
+    burrow_protocol::backends::thread_efforts(backend, reported)
+}
+
 // ---------------------------------------------------------------- editing a message
 
 /// Where an edited message goes. Like Claude's apps, an edit rewrites the

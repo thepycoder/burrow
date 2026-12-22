@@ -17,8 +17,8 @@ import {
   backendShortLabel,
   copilotMode,
   defaultPermissionMode,
-  effortLabel,
-  effortsOf,
+  EFFORTS,
+  threadEfforts,
   hasFeature,
   isBusy,
   label,
@@ -138,6 +138,8 @@ function options() {
       backend,
       model: o.model ?? setting(modelSetting(backend)),
       effort: o.effort ?? setting("default_effort"),
+      // OpenCode's depend on the model: unknown until the session runs.
+      efforts: threadEfforts(backend, []),
       permission_mode: o.permission_mode ?? defaultPermissionMode(backend),
       ultracode: o.ultracode && backend === "claude",
     };
@@ -147,6 +149,7 @@ function options() {
     backend: t?.backend ?? "claude",
     model: t?.model,
     effort: t?.effort,
+    efforts: threadEfforts(t?.backend ?? "claude", t?.efforts),
     permission_mode: t?.permission_mode,
     ultracode: !!t?.ultracode,
   };
@@ -194,8 +197,8 @@ export function render() {
         ? "Queue a reply… (sent when the current turn ends)"
         : "Reply…";
   const o = options();
-  // An agent without efforts (OpenCode) ignores the default one.
-  const eff = effortsOf(o.backend).length ? effortLabel(o.effort) : null;
+  // Only a level on offer: an OpenCode model without it runs on its default.
+  const eff = o.efforts.find(([v]) => v === o.effort)?.[1] ?? null;
   const perm = permissionLabel(o.backend, o.permission_mode);
   $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "") + (perm ? ` · ${perm}` : "");
   // How full the thread's context window is (not for a new session).
@@ -746,13 +749,13 @@ export function permissionRows(cur, pick, backend = "claude") {
   ];
 }
 
-/** "Default" and the effort levels `backend` takes (backends::efforts). */
-export function effortRow(cur, pick, backend = "claude") {
+/** "Default" and the effort `levels` ([value, label]: threadEfforts). */
+export function effortRow(cur, pick, levels = EFFORTS) {
   return h(
     "div.chs",
     null,
     choice("Default", !cur, () => pick(null)),
-    effortsOf(backend).map(([v, l]) => choice(l, cur === v, () => pick(v))),
+    levels.map(([v, l]) => choice(l, cur === v, () => pick(v))),
   );
 }
 
@@ -787,9 +790,7 @@ function modelSheet(body) {
     body.replaceChildren(
       ...[usageNote(o.backend, "p", true)].filter(Boolean),
       ...modelRows(o.model, set("model", "set_model"), o.backend),
-      ...(effortsOf(o.backend).length
-        ? [h("h3", { text: "Effort" }), effortRow(o.effort, set("effort", "set_effort"), o.backend)]
-        : []),
+      ...(o.efforts.length ? [h("h3", { text: "Effort" }), effortRow(o.effort, set("effort", "set_effort"), o.efforts)] : []),
       ...permissionRows(o.permission_mode, setMode, o.backend),
       h("p.note", {
         text: S.newRoot

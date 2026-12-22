@@ -48,9 +48,13 @@ const STEER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Block indexes of the live stream: thinking, then text.
 pub const THINKING_BLOCK: u32 = 0;
 pub const TEXT_BLOCK: u32 = 1;
-/// Config options that may hold a reasoning level, in the order tried
-/// (OpenCode 2.5 has none).
+/// Config options that may hold a reasoning level, in the order tried.
+/// OpenCode 2.6 has `effort` (category `thought_level`) while the model has
+/// variants, its values the variant ids plus [`EFFORT_DEFAULT`]; 2.5 has
+/// none.
 pub const EFFORT_OPTIONS: &[&str] = &["thought_level", "effort", "reasoning_effort", "variant"];
+/// The effort option's value for "the model's own default".
+pub const EFFORT_DEFAULT: &str = "default";
 /// The config option holding the primary agent (`build`, `plan`).
 pub const MODE_OPTION: &str = "mode";
 
@@ -163,6 +167,12 @@ struct Shared {
     config_ids: Mutex<Vec<String>>,
     /// The `mode` option's value as last reported.
     mode: Mutex<Option<String>>,
+    /// The reasoning level Burrow wants (`None`: the model's default).
+    /// OpenCode resets it to the default on each model change, so it is
+    /// set again whenever the model offers it.
+    effort: Mutex<Option<String>>,
+    /// The levels last reported ([`AgentEvent::EffortsReported`]).
+    efforts: Mutex<Option<Vec<String>>>,
     on_models: Option<OnModels>,
     /// Subagents (child sessions, by id), and the agent each `subagent`
     /// call asked for, by the description it gave (a child's title).
@@ -458,10 +468,19 @@ impl Shared {
             Pending::Call(tx) => {
                 let _ = tx.send(result);
             }
-            Pending::Option(request_id) => self.emit(AgentEvent::OptionAnswered {
-                request_id,
-                error: result.err().map(|e| e.message),
-            }),
+            Pending::Option(request_id) => {
+                // A model change answers with the new model's options
+                // (OpenCode sends no `config_option_update` for it).
+                if let Ok(opts) = result.as_ref().map(|r| r.get("configOptions"))
+                    && let Some(opts) = opts
+                {
+                    self.on_config(opts, true);
+                }
+                self.emit(AgentEvent::OptionAnswered {
+                    request_id,
+                    error: result.err().map(|e| e.message),
+                })
+            }
             Pending::Prompt => {
                 self.calls.lock().unwrap().clear();
                 self.end_stream();
@@ -710,8 +729,9 @@ impl Shared {
         }
     }
 
-    /// Takes in a `configOptions` list: its ids, the models it lists, and
-    /// (with `report`) a change of primary agent.
+    /// Takes in a `configOptions` list: its ids, the models it lists, the
+    /// model's reasoning levels (setting Burrow's again where the model
+    /// change dropped it), and (with `report`) a change of primary agent.
     fn on_config(&self, opts: &Value, report: bool) {
         *self.config_ids.lock().unwrap() = config_ids(opts);
         if let Some(f) = &self.on_models {
@@ -720,6 +740,7 @@ impl Shared {
                 f(models);
             }
         }
+        self.on_efforts(opts);
         let Some(mode) = config_value(opts, MODE_OPTION) else {
             return;
         };
@@ -731,6 +752,39 @@ impl Shared {
             if report && changed {
                 self.emit(AgentEvent::PermissionModeReported { mode });
             }
+        }
+    }
+
+    /// Reports the model's reasoning levels when they change, and sets
+    /// Burrow's level where the model offers it but runs on another one
+    /// (OpenCode falls back to the default on a model change).
+    fn on_efforts(&self, opts: &Value) {
+        let (option, levels, current) = match effort_state(opts) {
+            Some((o, l, c)) => (Some(o), l, c),
+            None => (None, Vec::new(), None),
+        };
+        {
+            let mut last = self.efforts.lock().unwrap();
+            if last.as_ref() != Some(&levels) {
+                *last = Some(levels.clone());
+                drop(last);
+                self.emit(AgentEvent::EffortsReported {
+                    levels: levels.clone(),
+                });
+            }
+        }
+        let want = self.effort.lock().unwrap().clone();
+        if let (Some(option), Some(want)) = (option, want)
+            && levels.contains(&want)
+            && current.as_deref() != Some(want.as_str())
+        {
+            // Not awaited: its answer comes back through `on_response`
+            // without a pending entry and is dropped.
+            let id = self.alloc_id();
+            let _ = self.write(json!({
+                "jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+                "params": {"sessionId": self.sid(), "configId": option, "value": want},
+            }));
         }
     }
 
@@ -845,6 +899,33 @@ impl Shared {
             }
         }
     }
+}
+
+/// The reasoning option of a `configOptions` list: its id, its levels
+/// (without [`EFFORT_DEFAULT`]) and its current value. `None`: the model
+/// has no levels.
+fn effort_state(opts: &Value) -> Option<(String, Vec<String>, Option<String>)> {
+    let o = opts.as_array()?.iter().find(|o| {
+        o.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| EFFORT_OPTIONS.contains(&id))
+            || o.get("category").and_then(Value::as_str) == Some("thought_level")
+    })?;
+    let id = o.get("id")?.as_str()?.to_string();
+    let levels = o
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.get("value").and_then(Value::as_str))
+        .filter(|v| *v != EFFORT_DEFAULT)
+        .map(str::to_string)
+        .collect();
+    let current = o
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some((id, levels, current))
 }
 
 /// The current value of config option `id` in a `configOptions` list.
@@ -1086,14 +1167,28 @@ impl SessionControl for AcpControl {
 
     fn apply_settings(&self, settings: Value) -> anyhow::Result<String> {
         if let Some(effort) = settings.get("effortLevel") {
+            let want = effort.as_str().map(str::to_string);
+            *self.shared.effort.lock().unwrap() = want.clone();
             let ids = self.shared.config_ids.lock().unwrap().clone();
-            let (Some(e), Some(option)) = (effort.as_str(), effort_option(&ids)) else {
-                // No reasoning option (OpenCode 2.5), or no live way back
-                // to "the model's default": nothing to do.
-                return Ok(self.answer_now(None));
-            };
-            let params = json!({"sessionId": self.shared.sid(), "configId": option, "value": e});
-            return self.send_option("session/set_config_option", params);
+            let offered = self
+                .shared
+                .efforts
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default();
+            let value = want.unwrap_or_else(|| EFFORT_DEFAULT.to_string());
+            match effort_option(&ids) {
+                // Kept for a model that offers it (see `on_efforts`).
+                Some(option) if value == EFFORT_DEFAULT || offered.contains(&value) => {
+                    let params =
+                        json!({"sessionId": self.shared.sid(), "configId": option, "value": value});
+                    return self.send_option("session/set_config_option", params);
+                }
+                // This model has no such level (or none at all, or this is
+                // OpenCode 2.5): it is set once the model offers it.
+                _ => return Ok(self.answer_now(None)),
+            }
         }
         let error = match settings.get("ultracode") {
             Some(Value::Bool(true)) => {
@@ -1252,6 +1347,8 @@ impl Shared {
             steering: AtomicBool::new(false),
             config_ids: Mutex::new(Vec::new()),
             mode: Mutex::new(None),
+            effort: Mutex::new(None),
+            efforts: Mutex::new(None),
             on_models,
             children: Mutex::default(),
             agents: Mutex::default(),
@@ -1386,6 +1483,8 @@ async fn handshake(
         }
     };
     *shared.session_id.lock().unwrap() = session_id.clone();
+    // Set on each model that offers it, starting with this one.
+    *shared.effort.lock().unwrap() = options.effort.clone();
     if let Some(opts) = opened.get("configOptions") {
         shared.on_config(opts, false);
     }
@@ -1415,15 +1514,6 @@ async fn handshake(
         calls.push((format!("the model to {m}"), method, params));
     }
     let ids = shared.config_ids.lock().unwrap().clone();
-    if let Some(e) = &options.effort
-        && let Some(option) = effort_option(&ids)
-    {
-        calls.push((
-            format!("the reasoning level to {e}"),
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": option, "value": e}),
-        ));
-    }
     if let Some(mode) = &options.mode {
         let offered = mode_ids(&opened);
         if ids.iter().any(|i| i == MODE_OPTION) || offered.is_empty() || offered.contains(mode) {
@@ -1439,11 +1529,19 @@ async fn handshake(
         }
     }
     for (what, method, params) in calls {
-        if let Err(e) = shared.call(method, params).await {
-            tracing::warn!("opencode: could not set {what}: {e:#}");
-            shared.emit(AgentEvent::Error {
-                message: format!("OpenCode could not set {what}: {e:#}"),
-            });
+        match shared.call(method, params).await {
+            // The model's options (and its levels) come with the answer.
+            Ok(r) => {
+                if let Some(opts) = r.get("configOptions") {
+                    shared.on_config(opts, false);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("opencode: could not set {what}: {e:#}");
+                shared.emit(AgentEvent::Error {
+                    message: format!("OpenCode could not set {what}: {e:#}"),
+                });
+            }
         }
     }
     Ok(())
@@ -1712,6 +1810,8 @@ mod tests {
         assert_eq!(
             drain(&mut ev),
             vec![
+                // The first options: this model has no levels.
+                AgentEvent::EffortsReported { levels: vec![] },
                 AgentEvent::OptionAnswered {
                     request_id: ids[0].clone(),
                     error: None
@@ -1732,6 +1832,86 @@ mod tests {
                 error: None
             }]
         );
+    }
+
+    /// `options` with OpenCode 2.6.7's `effort` option, as it lists it
+    /// for a model with variants (`current`: its value).
+    fn options_with_effort(model: &str, levels: &[&str], current: &str) -> Value {
+        let mut o = options(model, "build");
+        if !levels.is_empty() {
+            let values: Vec<Value> = levels
+                .iter()
+                .chain([&EFFORT_DEFAULT])
+                .map(|v| json!({"value": v, "name": v}))
+                .collect();
+            o.as_array_mut().unwrap().insert(
+                1,
+                json!({"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                       "currentValue": current, "options": values}),
+            );
+        }
+        o
+    }
+
+    #[test]
+    fn effort_follows_the_models_variants() {
+        let (s, mut ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        let opus = "github-copilot/claude-opus-5.5";
+        s.on_config(&options_with_effort("local/m", &[], ""), false);
+        assert_eq!(
+            drain(&mut ev),
+            vec![AgentEvent::EffortsReported { levels: vec![] }]
+        );
+        // A level this model lacks is kept for later, not sent.
+        let id = c.apply_settings(json!({"effortLevel": "high"})).unwrap();
+        assert!(drain(&mut input).is_empty());
+        assert_eq!(
+            drain(&mut ev),
+            vec![AgentEvent::OptionAnswered {
+                request_id: id,
+                error: None
+            }]
+        );
+        // A model with variants: its levels are reported and Burrow's is
+        // set (OpenCode answers a model change with the new options).
+        let id = c.set_model(opus).unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        let levels = ["low", "medium", "high", "xhigh", "max"];
+        s.on_line(&json!({"jsonrpc": "2.0", "id": sent["id"], "result": {"configOptions": options_with_effort(opus, &levels, "default")}}).to_string());
+        assert_eq!(
+            drain(&mut ev),
+            vec![
+                AgentEvent::EffortsReported {
+                    levels: levels.iter().map(|l| l.to_string()).collect()
+                },
+                AgentEvent::OptionAnswered {
+                    request_id: id,
+                    error: None
+                },
+            ]
+        );
+        let sent: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(sent["method"], "session/set_config_option");
+        assert_eq!(sent["params"]["configId"], "effort");
+        assert_eq!(sent["params"]["value"], "high");
+        // Its answer is dropped, and with the level on, nothing more goes.
+        s.on_line(&json!({"jsonrpc": "2.0", "id": sent["id"], "result": {"configOptions": options_with_effort(opus, &levels, "high")}}).to_string());
+        assert!(drain(&mut ev).is_empty());
+        assert!(drain(&mut input).is_empty());
+        // Back to the model's default: sent as OpenCode's "default".
+        let id = c.apply_settings(json!({"effortLevel": null})).unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(sent["params"]["value"], EFFORT_DEFAULT);
+        s.on_line(&json!({"jsonrpc": "2.0", "id": sent["id"], "result": {"configOptions": options_with_effort(opus, &levels, "default")}}).to_string());
+        assert_eq!(
+            drain(&mut ev),
+            vec![AgentEvent::OptionAnswered {
+                request_id: id,
+                error: None
+            }]
+        );
+        assert!(drain(&mut input).is_empty());
     }
 
     #[test]
