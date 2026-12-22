@@ -13,6 +13,7 @@
 
 mod comments;
 mod composer;
+mod context;
 mod conv;
 pub(crate) mod icons;
 mod left;

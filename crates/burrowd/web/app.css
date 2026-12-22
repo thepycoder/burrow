@@ -546,6 +546,16 @@ mark.hl.unread.end::after {
 #input::placeholder { color: var(--text3); }
 .ctl { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .ctl .pill { flex: 0 1 auto; }
+/* The context meter: a ring filling as the context window fills. */
+.ctx { width: 32px; height: 32px; flex: none; border-radius: 999px; display: grid; place-items: center; color: var(--text2); }
+.ctx:hover { background: var(--hover); }
+.ctx svg { width: 17px; height: 17px; transform: rotate(-90deg); }
+.ctx circle { fill: none; stroke-width: 2.6; }
+.ctx .track { stroke: var(--border); }
+.ctx .fill { stroke: currentColor; stroke-linecap: round; }
+.ctx.warn { color: #e0a43a; }
+:root[data-theme="light"] .ctx.warn { color: #b7791f; }
+.ctx.full { color: var(--danger); }
 .send {
   width: 40px; height: 40px; flex: none; border-radius: 12px; display: grid; place-items: center;
   background: var(--accent); color: var(--on-accent);

@@ -2154,6 +2154,60 @@ fn the_agent_and_model_pickers_show_quota_use() {
 }
 
 #[test]
+fn the_composer_shows_how_full_the_context_is() {
+    use burrow_protocol::ContextUsage;
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    assert_eq!(rt.state.focused(), Some("root"));
+    assert!(rt.find("context-meter").is_none(), "hidden while unknown");
+    rt.update(|s, _| {
+        edit_thread(s, "root", |t| {
+            t.context = Some(ContextUsage {
+                used: 84_000,
+                window: Some(200_000),
+            })
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    let meter = rt.find("context-meter").expect("the ring shows");
+    let model = rt.find("model").unwrap();
+    assert!(
+        (meter.1 - model.1).abs() < 4.0 && meter.0 > model.0,
+        "beside the model picker"
+    );
+    let label = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("context-meter"))
+            .and_then(|e| e.label)
+    };
+    assert_eq!(label(&rt).as_deref(), Some("Context: 84k of 200k tokens"));
+    // Resting the pointer on it says the same.
+    rt.pointer_move(meter.0, meter.1);
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.help_tooltip().map(|(h, _)| h.to_string()).as_deref(),
+        Some("84k of 200k tokens")
+    );
+    // No window known: the count alone.
+    rt.update(|s, _| {
+        edit_thread(s, "root", |t| {
+            t.context = Some(ContextUsage {
+                used: 15_389,
+                window: None,
+            })
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(label(&rt).as_deref(), Some("Context: 15k tokens"));
+    // Another thread's composer shows its own (none).
+    open(&mut rt, "c-read");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("context-meter").is_none());
+}
+
+#[test]
 fn a_new_session_can_run_on_copilot() {
     let mut rt = runtime_sized((1280.0, 1000.0));
     rt.update(|s, tx| s.begin_new_root("/home/me/b".into(), tx));

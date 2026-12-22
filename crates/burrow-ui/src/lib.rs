@@ -2029,6 +2029,20 @@ fn demo_tasks_scene(s: &mut State) {
         .apply_event(&ServerEvent::ThreadUpdated { thread: t });
 }
 
+/// The root's context window 76 % full: the composer's ring in amber.
+fn demo_context_scene(s: &mut State) {
+    demo::load(s);
+    let Some(mut t) = s.model.thread("root").cloned() else {
+        return;
+    };
+    t.context = Some(burrow_protocol::ContextUsage {
+        used: 152_000,
+        window: Some(200_000),
+    });
+    s.model
+        .apply_event(&ServerEvent::ThreadUpdated { thread: t });
+}
+
 /// The composer while dictating (native; elsewhere the plain demo).
 fn demo_dictation_scene(s: &mut State) {
     demo::load(s);
@@ -2079,6 +2093,7 @@ pub fn spec() -> AppSpec<State> {
             ("demo-opencode-search", demo_opencode_search_scene),
             ("demo-editor", demo_editor_scene),
             ("demo-tasks", demo_tasks_scene),
+            ("demo-context", demo_context_scene),
             ("demo-images", demo_images_scene),
             ("demo-remote", demo_remote_scene),
             ("demo-remote-connecting", demo_remote_connecting_scene),

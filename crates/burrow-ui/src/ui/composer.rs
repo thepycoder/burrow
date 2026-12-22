@@ -509,6 +509,10 @@ pub fn composer(
                 }
             }),
     );
+    // How full the thread's context window is.
+    if let Some(m) = options_thread.and_then(|th_| super::context::meter(th_, &t)) {
+        controls = controls.child(m);
+    }
     let (ultracode, help) = match (options_thread, &s.branch) {
         (None, _) => (
             s.new_ultracode,

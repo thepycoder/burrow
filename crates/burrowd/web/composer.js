@@ -38,6 +38,7 @@ import {
   withQuote,
 } from "./model.js";
 import { renderTasks } from "./tasks.js";
+import { renderContext } from "./context.js";
 import { base64, decode, folderName, h, icon, memo, oneLine, store, toast, utf8, words } from "./util.js";
 
 const $ = (id) => document.getElementById(id);
@@ -193,6 +194,8 @@ export function render() {
   const eff = effortsOf(o.backend).length ? effortLabel(o.effort) : null;
   const perm = permissionLabel(o.backend, o.permission_mode);
   $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "") + (perm ? ` · ${perm}` : "");
+  // How full the thread's context window is (not for a new session).
+  renderContext($("ctxmeter"), !S.newRoot && optionsThread());
   $("ultra").setAttribute("aria-checked", String(o.ultracode));
   // Ultracode is a Claude Code mode; a new session picks its agent.
   $("ultra").hidden = o.backend !== "claude";

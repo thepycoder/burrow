@@ -11,6 +11,7 @@
 //!
 //! The UI layer (Rune, or a fallback) owns only rendering and input mapping.
 
+pub mod context;
 pub mod locate;
 pub mod nav;
 pub mod selection;
