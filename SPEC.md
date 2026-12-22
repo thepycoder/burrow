@@ -346,6 +346,12 @@ Claude Code runs subagents, background commands and workflow runs after its turn
 - Files in tool steps open on a click, at the line read or first changed.
 - The editor for files, and for folders no app was picked for, is this computer's choice (Settings; `~/.config/burrow-ui/editor`, the picks beside it in `open-with.json`), among those on PATH: VS Code, Cursor, VSCodium, Windsurf, Zed, Sublime Text, Kate, Neovim in a terminal. In a remote window, VS Code and its relatives and Zed open the host's files over SSH, and the file manager over SFTP; the others say they can't.
 
+### 6.8d Questions
+
+When an agent asks the user multiple-choice questions and waits, both clients show a questions card under the conversation: per question its header, the question, its options (one or several picks) and an "Other" field; then Answer and Skip. Claude Code's `AskUserQuestion` comes as a permission request answered with `updated_input = {...input, answers: {question: answer}}`. The other agents' questions are turned into that same request by their adapters: ACP forms (`elicitation/create` with a `requestedSchema`: Antigravity's `ask_question`, Copilot's `ask_user`, OpenCode's `question`) by the shared `burrow-adapter/src/acp_form.rs`, whose answers go back as the form's `accept` content (Skip is `decline`, an interrupt `cancel`), and Codex's `request_user_input` by its app-server client. What the agent says with its questions (Copilot's `message`) shows above them, as the card's intention.
+
+Codex can also ask without waiting (`request_user_input_async`): its reply lists the questions, and `Message::questions` keeps them (`[{title, options}]`). Under the last turn's reply, each question's options show as buttons; one sends the option as the next message, with the question quoted above it when the reply asks several with options. Free-text questions are answered from the composer.
+
 ### 6.9 Agent tree tools (MCP)
 
 `burrowd` exposes a small read-only MCP server (stdio or HTTP) that every Burrow-launched `claude` gets via `--mcp-config` *in addition to* the user's own servers:

@@ -220,6 +220,7 @@ pub fn threads() -> Vec<Thread> {
 
 pub fn messages() -> Vec<Message> {
     let msg = |uuid: &str, role: Role, md: &str| Message {
+        questions: Vec::new(),
         uuid: uuid.into(),
         role,
         kind: MessageKind::Text,

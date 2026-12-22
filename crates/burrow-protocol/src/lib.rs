@@ -518,6 +518,20 @@ pub struct Message {
     /// transcript; fetch image `i` with [`ClientMsg::GetImage`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageRef>,
+    /// Questions the agent asks with this reply and doesn't wait for
+    /// (Codex's `request_user_input_async`): the clients show each one's
+    /// options under the reply as buttons that send the option.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<ReplyQuestion>,
+}
+
+/// A question asked along with a reply ([`Message::questions`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyQuestion {
+    pub title: String,
+    /// Suggested answers; none for a question answered in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
 }
 
 /// One image of a [`Message`].
@@ -1815,6 +1829,7 @@ mod tests {
     #[test]
     fn message_kind_flattens() {
         let m = Message {
+            questions: Vec::new(),
             images: Vec::new(),
             uuid: "u".into(),
             role: Role::Assistant,
@@ -1928,6 +1943,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Thread>(old).unwrap(), t);
 
         let m = Message {
+            questions: Vec::new(),
             images: Vec::new(),
             uuid: "u".into(),
             role: Role::User,

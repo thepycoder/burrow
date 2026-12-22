@@ -2,7 +2,7 @@
 //! and a real drag-selection travels through Rune's selection events, the
 //! source locator and the overlap check into a Fork request.
 
-use burrow_protocol::{ClientMsg, ServerEvent};
+use burrow_protocol::{ClientMsg, MessageKind, Role, ServerEvent};
 use burrow_ui::{State, demo, view};
 use rune::{Env, Runtime};
 
@@ -641,13 +641,23 @@ fn ask_user_question_form_answers_with_updated_input() {
         summary: "AskUserQuestion".into(),
         detail: None,
         is_question: true,
-        context: Default::default(),
+        // What the agent says about them (Copilot's `ask_user` message).
+        context: burrow_protocol::PermissionContext {
+            intention: Some("Two choices before I start.".into()),
+            ..Default::default()
+        },
     });
     rt.update(move |s, _| {
         put_thread(s, t);
     });
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Two choices before I start.")),
+        "the card shows the agent's message"
+    );
     click(&mut rt, "q0-B");
     click(&mut rt, "q-submit");
     match sent(&rt).last() {
@@ -664,6 +674,49 @@ fn ask_user_question_form_answers_with_updated_input() {
         }
         other => panic!("expected an answer, got {other:?}"),
     }
+}
+
+/// Questions a reply asks without waiting (Codex's async questions): their
+/// options are buttons under the reply that send the option.
+#[test]
+fn reply_question_options_send_the_option() {
+    let mut rt = runtime_sized((1280.0, 1200.0));
+    rt.update(|s, _| {
+        let mut messages = s.model.transcript("root").unwrap().messages().to_vec();
+        let last = messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == Role::Assistant && m.kind == MessageKind::Text)
+            .unwrap();
+        last.questions = vec![
+            burrow_protocol::ReplyQuestion {
+                title: "Which design first?".into(),
+                options: vec!["Front pad".into(), "Both sides".into()],
+            },
+            burrow_protocol::ReplyQuestion {
+                title: "What is your bed size?".into(),
+                options: Vec::new(),
+            },
+        ];
+        s.model
+            .apply_event(&burrow_protocol::ServerEvent::Transcript {
+                thread: "root".into(),
+                messages,
+            });
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("reply-q0-0").is_some(), "the first option shows");
+    click(&mut rt, "reply-q0-1");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SendMessage {
+            attachments: Vec::new(),
+            thread: "root".into(),
+            text: "Both sides".into()
+        })
+    );
 }
 
 /// A permission card shows what the call is for and the Assisted review's

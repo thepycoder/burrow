@@ -936,6 +936,21 @@ pub fn tool_name(raw: &str) -> (Option<String>, String) {
     (None, raw.to_string())
 }
 
+/// The message a reply question's option sends: the option itself, or,
+/// when the reply asks several questions with options, the question quoted
+/// above it (mirrored in `web/conv.js`).
+pub fn reply_choice(
+    questions: &[burrow_protocol::ReplyQuestion],
+    qi: usize,
+    option: &str,
+) -> String {
+    let several = questions.iter().filter(|q| !q.options.is_empty()).count() > 1;
+    match questions.get(qi) {
+        Some(q) if several => format!("> {}\n\n{option}", q.title.trim().replace('\n', "\n> ")),
+        _ => option.to_string(),
+    }
+}
+
 /// Whitespace collapsed to single spaces, cut at `max` characters (the
 /// first `max - 1` and an ellipsis). Stops reading once it has cut, so a
 /// long tool output costs no more than a short one.
@@ -1786,6 +1801,21 @@ pub fn right_bar_offset(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_reply_choice_quotes_its_question_when_there_are_several() {
+        let q = |title: &str, options: &[&str]| burrow_protocol::ReplyQuestion {
+            title: title.into(),
+            options: options.iter().map(|o| o.to_string()).collect(),
+        };
+        let one = [q("Which design?", &["Front", "Both"]), q("Bed size?", &[])];
+        assert_eq!(reply_choice(&one, 0, "Both"), "Both");
+        let two = [
+            q("Which design?", &["Front"]),
+            q("Tea\nor coffee?", &["Tea"]),
+        ];
+        assert_eq!(reply_choice(&two, 1, "Tea"), "> Tea\n> or coffee?\n\nTea");
+    }
 
     #[test]
     fn usage_summary_lines() {

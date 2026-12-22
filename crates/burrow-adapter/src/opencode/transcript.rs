@@ -221,6 +221,7 @@ pub fn parse(msgs: &[MessageRow], parts: &Parts) -> ParsedSession {
                     off_path: false,
                     line,
                     images: Vec::new(),
+                    questions: Vec::new(),
                 });
                 line += 1;
             };

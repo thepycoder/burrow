@@ -27,7 +27,7 @@ A good agent reply raises several questions at once. In a linear chat you ask th
 - **Remote machines.** Open a window on any machine you can `ssh` to: Burrow installs and starts its daemon there by itself, and your agents run on that machine.
 - **Quota at a glance.** The agent list and the model picker show how much of each agent's subscription limits is used (5-hour, weekly, monthly), red from 90%, with the reset times. See [Agent usage](#agent-usage).
 - **Voice dictation** on desktop and phone, through any OpenAI-compatible speech-to-text API.
-- **The usual agent controls:** permission prompts and modes, model and effort per thread, edit a sent prompt in place, queued replies, images and pasted screenshots, archive.
+- **The usual agent controls:** permission prompts and modes, question forms (every agent's multiple-choice questions show as a card), model and effort per thread, edit a sent prompt in place, queued replies, images and pasted screenshots, archive.
 - **Tree-aware agents.** Each session gets `burrow_tree`, `burrow_read_thread`, `burrow_topics` and `burrow_topic` MCP tools, so an agent can read its sibling branches, or the other sessions of its topic, when you ask it to.
 - **Fast and local.** A Rust daemon with SQLite and a native GPU-rendered UI. Nothing leaves your machine beyond what the agent CLI itself sends (and dictation audio, if you set it up).
 

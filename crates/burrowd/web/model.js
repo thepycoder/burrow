@@ -530,6 +530,15 @@ export function replyForkPoints(thread) {
   return out;
 }
 
+/** The message a reply question's option sends (view::reply_choice): the
+ * option, or, when the reply asks several questions with options, the
+ * question quoted above it. */
+export function replyChoice(questions, qi, option) {
+  const several = questions.filter((q) => q.options?.length).length > 1;
+  const q = questions[qi];
+  return several && q ? `> ${q.title.trim().replaceAll("\n", "\n> ")}\n\n${option}` : option;
+}
+
 /** How editing user message `uuid` goes (view::edit_target): {inPlace}
  * to rewrite the thread from it on, else {parent, at} for a checkpoint,
  * {cwd} for a new session, or null when it can't be edited. */

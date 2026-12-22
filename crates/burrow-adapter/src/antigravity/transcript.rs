@@ -163,6 +163,7 @@ pub fn parse(raw: &str) -> ParsedSession {
             off_path: false,
             line,
             images: Vec::new(),
+            questions: Vec::new(),
         };
         match str_of(&v, "type").unwrap_or("") {
             "USER_INPUT" => {

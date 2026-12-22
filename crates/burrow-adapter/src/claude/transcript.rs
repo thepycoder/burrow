@@ -85,6 +85,8 @@ pub struct ChainRecord {
     pub line: usize,
     /// Media types of the record's images ([`record_images`]).
     pub images: Vec<String>,
+    /// Questions asked along with a reply ([`burrow_protocol::Message::questions`]).
+    pub questions: Vec<burrow_protocol::ReplyQuestion>,
 }
 
 impl ChainRecord {
@@ -615,6 +617,7 @@ impl LineState {
                 off_path: false,
                 line: line_no,
                 images,
+                questions: Vec::new(),
             });
         }
     }
@@ -904,6 +907,7 @@ impl ParsedSession {
                         media_type: t.clone(),
                     })
                     .collect(),
+                questions: r.questions.clone(),
             });
         }
         out

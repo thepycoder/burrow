@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, canContinue, editCutsBranches, editTarget, items, replyForkPoints, transcript, withQuote } from "../model.js";
+import { S, apply, canContinue, editCutsBranches, editTarget, items, replyChoice, replyForkPoints, transcript, withQuote } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -425,4 +425,11 @@ test("matches are grouped by topic, the latest first (view::search_groups)", asy
   // Recent: what the user opened, by when.
   assert.deepEqual(recentRows().map((r) => r.t.id), ["roof", "bed a"]);
   S.threads.clear();
+});
+
+test("a reply question's option sends itself, quoting the question when there are several", () => {
+  const one = [{ title: "Which design?", options: ["Front", "Both"] }, { title: "Bed size?" }];
+  assert.equal(replyChoice(one, 0, "Both"), "Both");
+  const two = [{ title: "Which design?", options: ["Front"] }, { title: "Tea\nor coffee?", options: ["Tea"] }];
+  assert.equal(replyChoice(two, 1, "Tea"), "> Tea\n> or coffee?\n\nTea");
 });

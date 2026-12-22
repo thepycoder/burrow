@@ -1107,6 +1107,31 @@ impl State {
         self.composer_max = false;
     }
 
+    /// Sends `text` to `thread` as if typed in its composer (a reply's
+    /// question option), leaving the composer as it is.
+    pub fn send_text(&mut self, thread: &str, text: String, tx: &mut Tx) {
+        tx.scroll_to_bottom(ui::scroll_key(thread));
+        let shown = self
+            .model
+            .thread(thread)
+            .is_some_and(|t| !t.state.is_busy() && t.queued.is_empty());
+        let req = self.send(ClientMsg::SendMessage {
+            thread: thread.to_string(),
+            text: text.clone(),
+            attachments: Vec::new(),
+        });
+        if shown {
+            self.sending.push(Sending {
+                req,
+                prompts: prompt_count(&self.model, thread),
+                thread: thread.to_string(),
+                text,
+                attachments: Vec::new(),
+                acked: false,
+            });
+        }
+    }
+
     /// Stop: interrupts the thread's turn. The daemon drops the messages
     /// queued behind it, so they come back into the composer, as in Claude
     /// Code, to be sent again or not.

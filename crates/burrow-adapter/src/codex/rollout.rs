@@ -549,6 +549,7 @@ impl RolloutLines {
             off_path: false,
             line,
             images: Vec::new(),
+            questions: Vec::new(),
         };
         let ptype = str_of(p, "type").unwrap_or("");
         match (str_of(v, "type").unwrap_or(""), ptype) {
@@ -692,6 +693,7 @@ impl RolloutLines {
                 let mut r = rec(id.clone(), "assistant", RecKind::AssistantText, text);
                 r.api_id = Some(id);
                 r.block_index = Some(ITEM_BLOCK);
+                r.questions = reply_questions(item);
                 self.push(r);
             }
             "Plan" => {
@@ -868,6 +870,31 @@ impl LineFeed for RolloutLines {
     fn finish(&self) -> ParsedSession {
         RolloutLines::finish(self)
     }
+}
+
+/// The questions an `AgentMessage` asks without waiting (`delivery:
+/// "async"`, from `request_user_input_async`): `questions: [{title,
+/// options}]`; its text lists them too.
+fn reply_questions(item: &Value) -> Vec<burrow_protocol::ReplyQuestion> {
+    item.get("questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|q| {
+            let title = str_of(q, "title")?.trim();
+            (!title.is_empty()).then(|| burrow_protocol::ReplyQuestion {
+                title: title.to_string(),
+                options: q
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// Parses a whole rollout text.
@@ -1120,6 +1147,45 @@ pub(crate) mod tests {
         );
         assert_eq!(p.fork_point("u1", false), Ok(ForkPoint::At("msg_1".into())));
         assert_eq!(p.prompt_count(), 2);
+    }
+
+    #[test]
+    fn async_questions_stay_on_their_reply() {
+        // As 0.179 writes a `request_user_input_async` call (trimmed from a
+        // real rollout): the model's call, then the message that shows it.
+        let raw = [
+            line(0, "session_meta", json!({"id": THREAD, "cwd": "/w", "history_mode": "paginated"})),
+            line(1, "event_msg", json!({"type": "task_started", "turn_id": "turn-1"})),
+            item(2, "turn-1", json!({"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "Design a fume box"}]})),
+            line(3, "response_item", json!({"type": "function_call", "status": "completed", "name": "request_user_input_async",
+                "arguments": "{\"questions\":[{\"title\":\"Which design first?\",\"options\":[\"Front pad\",\"Both sides\"]}]}",
+                "call_id": "call_dd55"})),
+            item(4, "turn-1", json!({"type": "AgentMessage", "id": "call_dd55",
+                "content": [{"type": "Text", "text": "Which design first?\n- Front pad\n- Both sides\n\nWhat is your bed size?"}],
+                "phase": "final_answer", "delivery": "async",
+                "questions": [{"title": "Which design first?", "options": ["Front pad", "Both sides"]},
+                              {"title": "What is your bed size?", "options": null}]})),
+            line(5, "response_item", json!({"type": "function_call_output", "call_id": "call_dd55", "output": "{\"accepted\":true}"})),
+            line(6, "event_msg", json!({"type": "task_complete", "turn_id": "turn-1"})),
+        ]
+        .join("\n");
+        let (p, _) = parse_str(&raw);
+        let msgs = p.messages_after(None).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[1].questions,
+            [
+                burrow_protocol::ReplyQuestion {
+                    title: "Which design first?".into(),
+                    options: vec!["Front pad".into(), "Both sides".into()],
+                },
+                burrow_protocol::ReplyQuestion {
+                    title: "What is your bed size?".into(),
+                    options: Vec::new(),
+                },
+            ]
+        );
+        assert!(msgs[0].questions.is_empty());
     }
 
     #[test]

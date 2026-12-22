@@ -21,8 +21,10 @@ import {
   highlights,
   hlKind,
   items,
+  isBusy,
   label,
   liveOf,
+  replyChoice,
   replyForkPoints,
   runningStep,
 } from "./model.js";
@@ -198,6 +200,8 @@ export function render(id) {
   // (view::edit_target, without its rescans).
   let prev = false;
   const list = items(tr.messages);
+  // Questions asked with a reply are answered from the last turn only.
+  const lastTurn = tr.messages.at(-1)?.turn;
   // Only the last activity can be the running one.
   const lastAct = running ? list.findLastIndex((x) => x.steps) : -1;
   list.forEach((it, i) => {
@@ -222,6 +226,8 @@ export function render(id) {
       want.push(["m" + m.uuid, m, `${editable}/${ed}`, () => (ed ? editor(id, m) : message(id, m, editable))]);
       if (m.unanchorable == null) prev = true;
     }
+    if (m.questions?.length && m.turn === lastTurn)
+      want.push(["q" + m.uuid, JSON.stringify(m.questions), "", () => replyQuestions(id, m)]);
     if (forks.has(m.uuid)) want.push(["f" + m.uuid, "fork", "", () => forkRow(m.uuid)]);
     const c = cps.get(m.uuid);
     if (c) want.push(["c" + m.uuid, cpSig(c), "", () => cpRow(c)]);
@@ -510,6 +516,42 @@ function cpRow(list) {
   return h("div.cps", null, icon("branch"), h("div.chips", null, chips));
 }
 
+/** The options of the questions a reply asks without waiting (Codex's
+ * `request_user_input_async`): each sends itself as the next message. */
+function replyQuestions(thread, m) {
+  const box = h("div.reply-qs");
+  const several = m.questions.filter((q) => q.options?.length).length > 1;
+  m.questions.forEach((q, qi) => {
+    if (!q.options?.length) return;
+    if (several) box.append(h("small", { text: q.title }));
+    const opts = h("div.opts", { role: "group", "aria-label": q.title });
+    for (const o of q.options) {
+      const b = h("button.opt", { type: "button" }, h("span", { text: o }));
+      b.onclick = () => sendChoice(thread, replyChoice(m.questions, qi, o), box);
+      opts.append(b);
+    }
+    box.append(opts);
+  });
+  return box;
+}
+
+/** Sends a reply question's option, shown at the end until its record
+ * arrives (in the queue when the thread is busy). */
+function sendChoice(thread, text, box) {
+  const buttons = [...box.querySelectorAll("button")];
+  for (const b of buttons) b.disabled = true;
+  const tr = S.transcripts.get(thread);
+  if (tr && !isBusy(S.threads.get(thread))) tr.sent = text;
+  A.toLatest();
+  request({ type: "send_message", thread, text }).catch((e) => {
+    for (const b of buttons) b.disabled = false;
+    if (tr?.sent === text) tr.sent = null;
+    A.showError(e.message);
+    A.invalidate("live");
+  });
+  A.invalidate("live");
+}
+
 /** Under the reply that ends a turn: branch from there. */
 function forkRow(uuid) {
   return h(
@@ -649,6 +691,8 @@ function question(id, p) {
     submit.disabled = !qs.every((_, i) => picks[i].size || others[i].value.trim());
   };
   const card = h("div.card.ask");
+  // What the agent says about its questions (Copilot's `ask_user` message).
+  if (p.intention) card.append(h("p.ask-why", { text: p.intention }));
   qs.forEach((q, i) => {
     const opts = h("div.opts", { role: q.multiSelect ? "group" : "radiogroup", "aria-label": q.question });
     for (const o of q.options || []) {

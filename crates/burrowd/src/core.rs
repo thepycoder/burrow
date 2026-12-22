@@ -5584,6 +5584,7 @@ mod tests {
 
     fn msg(uuid: &str, text: &str) -> Message {
         Message {
+            questions: Vec::new(),
             images: Vec::new(),
             uuid: uuid.into(),
             role: Role::Assistant,

@@ -179,6 +179,8 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
     let sending_here = s.sending.iter().any(|m| m.thread == thread);
     if let Some(tr) = tr {
         let revs = tr.message_revs();
+        // Questions asked with a reply are answered from the last turn only.
+        let last_turn = tr.messages().last().map(|m| m.turn);
         for item in s.items(tr).iter() {
             match item {
                 view::Item::Activity(a) => {
@@ -260,6 +262,9 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                             rune_kit::math::collect(&key, || message(s, thread, m, spans, md, &t))
                         })
                     });
+                    if !m.questions.is_empty() && Some(m.turn) == last_turn {
+                        conv = conv.child(reply_questions(thread, m, &t));
+                    }
                     if fork_points.contains(&m.uuid) {
                         conv = conv.child(reply_actions(thread, &m.uuid, &t));
                     }
@@ -1322,6 +1327,45 @@ fn reply_actions(thread: &str, reply: &str, t: &th::Theme) -> El {
         .child(fork)
 }
 
+/// The options of the questions a reply asks without waiting (Codex's
+/// `request_user_input_async`), as buttons that send the option.
+fn reply_questions(thread: &str, m: &Message, t: &th::Theme) -> El {
+    let several = m.questions.iter().filter(|q| !q.options.is_empty()).count() > 1;
+    let mut c = col().key(format!("reply-questions-{}", m.uuid)).gap(8.0);
+    for (qi, q) in m.questions.iter().enumerate() {
+        if q.options.is_empty() {
+            continue;
+        }
+        let mut opts = row().gap(6.0).flex_wrap();
+        for (oi, o) in q.options.iter().enumerate() {
+            let (thr, msg) = (thread.to_string(), view::reply_choice(&m.questions, qi, o));
+            opts = opts.child(
+                text(o.clone())
+                    .font(ty::UI)
+                    .wrap()
+                    .padding(6.0)
+                    .px(11.0)
+                    .radius(8.0)
+                    .color(t.text_secondary)
+                    .border(1.0, t.card_border)
+                    .hover_fill(t.hover)
+                    .cursor(Cursor::Pointer)
+                    .role("button")
+                    .label(o.clone())
+                    .key(format!("reply-q{qi}-{oi}"))
+                    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.send_text(&thr, msg.clone(), tx)
+                    }),
+            );
+        }
+        if several {
+            c = c.child(text(q.title.clone()).font(ty::SMALL).color(t.text3).wrap());
+        }
+        c = c.child(opts);
+    }
+    c
+}
+
 /// Something waits further down a branch (SPEC §6.7): a grey ring if a
 /// descendant needs input, else a grey dot for done & unread ones.
 pub(crate) fn below_mark(b: view::Below, t: &th::Theme) -> El {
@@ -1619,6 +1663,15 @@ fn question_card(s: &State, thread: &str, p: &PermissionRequest, dark: bool) -> 
         .radius(14.0)
         .fill(t.card)
         .border(1.0, t.accent.alpha(0.5));
+    // What the agent says about its questions (Copilot's `ask_user` message).
+    if let Some(why) = &p.context.intention {
+        card = card.child(
+            Markdown::new(why.clone())
+                .selectable(true)
+                .render(&th::markdown(&t, false))
+                .w_full(),
+        );
+    }
     let qs = questions(&p.input);
     let mut picks_map: HashMap<usize, Vec<String>> = HashMap::new();
     for (i, q) in qs.iter().enumerate() {

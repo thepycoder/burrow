@@ -739,6 +739,7 @@ impl Model {
         t.splice(
             0,
             &[Message {
+                questions: Vec::new(),
                 uuid: format!("{SEED}{thread}"),
                 role: burrow_protocol::Role::User,
                 kind: burrow_protocol::MessageKind::Text,
@@ -857,6 +858,7 @@ pub(crate) mod fixtures {
 
     pub fn text(uuid: &str, role: Role, md: &str) -> Message {
         Message {
+            questions: Vec::new(),
             images: Vec::new(),
             uuid: uuid.into(),
             role,

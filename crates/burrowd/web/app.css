@@ -467,6 +467,8 @@ mark.hl.unread.end::after {
 }
 .opt:hover { background: var(--hover); }
 .opt[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.reply-qs { display: flex; flex-direction: column; gap: 6px; margin-top: -6px; }
+.reply-qs > small { color: var(--text3); }
 .turn-err {
   display: flex; gap: 10px; padding: 12px; border-radius: 12px; overflow-wrap: anywhere;
   background: color-mix(in srgb, var(--danger) 10%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
