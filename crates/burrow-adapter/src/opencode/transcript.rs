@@ -11,6 +11,10 @@
 //! versions write them, rows of `session_part` with the message's `content`
 //! left empty: both are read.
 //!
+//! An assistant message's `tokens` (`input`, `output`, `reasoning`,
+//! `cache.read`, `cache.write`; OpenCode 2.6.7) say how full the context
+//! was after it: their sum, as its `usage_update` counts it live.
+//!
 //! Records are keyed by message: a prompt is `<message id>`, an assistant
 //! part `<message id>:<n>`, a tool call's result `<message id>:<n>:out`.
 //! The database is only ever opened read-only.
@@ -189,6 +193,13 @@ fn error_message(e: &Value) -> String {
         .to_string()
 }
 
+/// The sum of an assistant message's `tokens`; None when empty.
+fn tokens_used(t: &Value) -> Option<u64> {
+    let n = |p: &str| t.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+    let used = n("/input") + n("/output") + n("/reasoning") + n("/cache/read") + n("/cache/write");
+    (used > 0).then_some(used)
+}
+
 /// Parses a session's messages (see [`messages`]).
 pub fn parse(msgs: &[MessageRow], parts: &Parts) -> ParsedSession {
     let mut out = ParsedSession::default();
@@ -237,6 +248,9 @@ pub fn parse(msgs: &[MessageRow], parts: &Parts) -> ParsedSession {
                 push(&mut out, m.id.clone(), "user", RecKind::UserPrompt, text);
             }
             "assistant" => {
+                if let Some(used) = m.data.get("tokens").and_then(tokens_used) {
+                    out.context = Some(burrow_protocol::ContextUsage { used, window: None });
+                }
                 let inline = m.data.get("content").and_then(Value::as_array);
                 let content: Vec<Value> = match inline {
                     Some(c) if !c.is_empty() => c.clone(),
@@ -592,5 +606,40 @@ pub(crate) mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(changed.len(), 3);
+    }
+
+    #[test]
+    fn assistant_tokens_say_how_full_the_context_is() {
+        // Two turns on OpenCode 2.6.7 (fields cut).
+        let row = |id: &str, mtype: &str, data: Value| MessageRow {
+            id: id.into(),
+            mtype: mtype.into(),
+            time_created: 1,
+            data,
+        };
+        let msgs = [
+            row("m1", "user", json!({"text": "Say hi"})),
+            row(
+                "m2",
+                "assistant",
+                json!({"content": [], "tokens": {"input": 14657, "output": 4, "reasoning": 0, "cache": {"read": 0, "write": 0}}}),
+            ),
+            row("m3", "user", json!({"text": "Say bye"})),
+            row(
+                "m4",
+                "assistant",
+                json!({"content": [], "tokens": {"input": 14415, "output": 5, "reasoning": 0, "cache": {"read": 256, "write": 0}}}),
+            ),
+            row("m5", "idle", json!({"outcome": "succeeded"})),
+        ];
+        let p = parse(&msgs, &Parts::new());
+        assert_eq!(
+            p.context,
+            Some(burrow_protocol::ContextUsage {
+                used: 14676,
+                window: None
+            })
+        );
+        assert_eq!(parse(&msgs[..1], &Parts::new()).context, None);
     }
 }

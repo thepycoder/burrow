@@ -113,6 +113,10 @@ pub struct ParsedSession {
     pub updated_at: i64,
     /// The active conversation, in file order.
     pub chain: Vec<ChainRecord>,
+    /// How full the context window was after the last model call (or
+    /// compaction) of the active conversation, where the session file
+    /// keeps it.
+    pub context: Option<burrow_protocol::ContextUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,6 +469,9 @@ pub struct LineState {
     last_compact_line: Option<usize>,
     /// Lines seen so far (the next line's number).
     lines: usize,
+    /// Records (index in `all`) that say how full the context was: an
+    /// assistant record's usage with its model, a compaction's result.
+    usage: Vec<(usize, u64, Option<Box<str>>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -569,6 +576,18 @@ impl LineState {
             };
             if kind == RecKind::CompactBoundary {
                 self.last_compact_line = Some(line_no);
+            }
+            let used = match rtype {
+                "assistant" => v
+                    .pointer("/message/usage")
+                    .and_then(crate::context::claude_used),
+                "system" => crate::context::claude_compacted(&v),
+                _ => None,
+            };
+            if let Some(used) = used {
+                let model = v.pointer("/message/model").and_then(Value::as_str);
+                self.usage
+                    .push((self.all.len(), used, model.map(Into::into)));
             }
             let api_id = match rtype {
                 "assistant" => v.pointer("/message/id").and_then(Value::as_str),
@@ -700,6 +719,22 @@ impl LineState {
                 }
             })
             .collect();
+        // The context as of the active conversation's last model call.
+        // (A compaction names no model: the call before it does.)
+        let mut on_path = self
+            .usage
+            .iter()
+            .rev()
+            .filter(|(i, ..)| place[*i] == Some(false));
+        out.context = on_path.next().map(|(_, used, model)| {
+            let model = model
+                .as_deref()
+                .or_else(|| on_path.find_map(|(_, _, m)| m.as_deref()));
+            burrow_protocol::ContextUsage {
+                used: *used,
+                window: model.and_then(crate::context::claude_window),
+            }
+        });
         let mut chain = Vec::with_capacity(place.iter().flatten().count());
         for (r, place) in self.all.iter().zip(place) {
             if let Some(off_path) = place {
@@ -945,6 +980,58 @@ mod tests {
 
     fn uuids(p: &ParsedSession) -> Vec<&str> {
         p.chain.iter().map(|r| r.uuid.as_str()).collect()
+    }
+
+    #[test]
+    fn context_is_the_active_conversations_last_call() {
+        let rec = |uuid: &str, parent: Option<&str>, rest: &str| {
+            let parent = parent.map_or("null".to_string(), |p| format!("\"{p}\""));
+            format!(
+                r#"{{"parentUuid":{parent},"isSidechain":false,"sessionId":"s","cwd":"/w","uuid":"{uuid}","timestamp":"2026-12-22T09:00:00.000Z",{rest}}}"#
+            )
+        };
+        let reply = |id: &str, usage: &str| {
+            format!(
+                r#""type":"assistant","message":{{"id":"{id}","model":"claude-opus-5-5[1m]","role":"assistant","content":[{{"type":"text","text":"ok"}}]{usage}}}"#
+            )
+        };
+        let prompt = r#""type":"user","message":{"role":"user","content":"go"}"#;
+        let usage = |n: u64| {
+            format!(
+                r#","usage":{{"input_tokens":2,"cache_read_input_tokens":{n},"cache_creation_input_tokens":100,"output_tokens":8}}"#
+            )
+        };
+        let raw = [
+            rec("u1", None, prompt),
+            rec("a1", Some("u1"), &reply("m1", &usage(1000))),
+            // An edited prompt's abandoned turn, bigger.
+            rec("u2-old", Some("a1"), prompt),
+            rec("a2-old", Some("u2-old"), &reply("m2", &usage(90000))),
+            rec("u2", Some("a1"), prompt),
+            // A reply without usage (an old CLI) leaves the last call's.
+            rec("a2", Some("u2"), &reply("m3", "")),
+        ]
+        .join("\n");
+        assert_eq!(
+            ParsedSession::parse_str(&raw).context,
+            Some(burrow_protocol::ContextUsage {
+                used: 1110,
+                window: Some(1_000_000)
+            })
+        );
+        let compacted = [
+            raw,
+            r#"{"parentUuid":null,"logicalParentUuid":"a2","isSidechain":false,"type":"system","subtype":"compact_boundary","content":"Conversation compacted","compactMetadata":{"trigger":"manual","preTokens":1110,"postTokens":400},"uuid":"cb","timestamp":"2026-12-22T09:01:00.000Z","sessionId":"s"}"#.to_string(),
+        ]
+        .join("\n");
+        assert_eq!(
+            ParsedSession::parse_str(&compacted).context,
+            Some(burrow_protocol::ContextUsage {
+                used: 400,
+                window: Some(1_000_000)
+            })
+        );
+        assert_eq!(fixture("simple.jsonl").context.map(|c| c.used), Some(15));
     }
 
     #[test]

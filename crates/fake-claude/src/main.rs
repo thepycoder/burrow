@@ -80,6 +80,8 @@ const VERSION: &str = "2.1.999 (Claude Code fake)";
 /// user's settings, and after `set_model` to null (which, like the real
 /// CLI's, ignores those settings).
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
+/// The context window a result names for any model (`modelUsage`).
+const FAKE_CONTEXT_WINDOW: u64 = 200_000;
 
 const VALUE_FLAGS: &[&str] = &[
     "--input-format",
@@ -1031,10 +1033,16 @@ impl Session {
             false => self.interrupted(),
             true => {
                 self.write_attachment("stop_hook_summary");
+                let mut model_usage = serde_json::Map::new();
+                model_usage.insert(
+                    self.model.clone(),
+                    json!({"inputTokens": 100, "outputTokens": 20, "contextWindow": FAKE_CONTEXT_WINDOW}),
+                );
                 self.out(json!({
                     "type": "result", "subtype": "success", "is_error": false, "duration_ms": 5, "num_turns": 1,
                     "result": text, "stop_reason": "end_turn", "total_cost_usd": 0.0001,
-                    "usage": {"input_tokens": 100, "output_tokens": 20}, "terminal_reason": "completed", "uuid": new_uuid()
+                    "usage": {"input_tokens": 100, "output_tokens": 20}, "modelUsage": model_usage,
+                    "terminal_reason": "completed", "uuid": new_uuid()
                 }));
             }
         }

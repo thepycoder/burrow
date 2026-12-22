@@ -2083,6 +2083,34 @@ async fn persistence_across_restart_and_idle_resume() {
     );
 }
 
+/// Context use: reported live (the window from the turn's result), and
+/// read back from the transcript after a restart.
+#[tokio::test]
+async fn context_use_is_reported_and_read_back() {
+    let mut h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "hello", "auto").await;
+    c.wait_turn(&root).await;
+    // fake-claude's messages took in 100 tokens and wrote 20.
+    let want = burrow_protocol::ContextUsage {
+        used: 120,
+        window: Some(200_000),
+    };
+    for _ in 0..50 {
+        if h.daemon.thread(&root).unwrap().context == Some(want) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(h.daemon.thread(&root).unwrap().context, Some(want));
+    h.restart().await;
+    let mut c = h.client().await;
+    c.open(&root).await;
+    // Not stored: read from the transcript again (in this test process
+    // the window is still known from the result).
+    assert_eq!(h.daemon.thread(&root).unwrap().context, Some(want));
+}
+
 #[tokio::test]
 async fn mcp_tree_tools() {
     let h = Harness::new().await;

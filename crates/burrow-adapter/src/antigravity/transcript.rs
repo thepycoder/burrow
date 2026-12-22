@@ -12,6 +12,11 @@
 //! {"step_index": 2, "source": "MODEL", "type": "GENERIC", "content": "Created At: …\n…"}
 //! ```
 //!
+//! A planner step also says what its model call took in and wrote
+//! (`input_tokens`, `cache_read_tokens`, `output_tokens`; Antigravity CLI
+//! 1.6.1), which is how full the context is after it. The window isn't
+//! logged (`session/update` `usage_update` has it live).
+//!
 //! A planner step's tool calls carry no ids: their results are the
 //! tool steps (`GENERIC`, `ASK_QUESTION`, `INVOKE_SUBAGENT`, ...) that follow,
 //! in order. Records are keyed by step:
@@ -181,6 +186,11 @@ pub fn parse(raw: &str) -> ParsedSession {
             "PLANNER_RESPONSE" => {
                 // Any earlier call without a result step was cut off.
                 waiting.clear();
+                let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+                let used = n("input_tokens") + n("cache_read_tokens") + n("output_tokens");
+                if used > 0 {
+                    out.context = Some(burrow_protocol::ContextUsage { used, window: None });
+                }
                 if let Some(t) = str_of(&v, "thinking").filter(|t| !t.trim().is_empty()) {
                     out.chain.push(rec(
                         format!("{step}{PART_SEP}think"),
@@ -361,6 +371,23 @@ mod tests {
                 },
                 "ok",
             )
+        );
+    }
+
+    #[test]
+    fn planner_steps_say_how_full_the_context_is() {
+        assert_eq!(parse(LOG).context, None);
+        // Two turns on Antigravity CLI 1.6.1 (fields cut).
+        let log = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-22T09:05:08Z","content":"<USER_REQUEST>\nSay hi\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T09:05:08Z","model":"gemini-4-neon-high","input_tokens":15253,"cache_read_tokens":0,"output_tokens":30,"content":"Hi there!"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T09:05:11Z","model":"gemini-4-neon-high","input_tokens":2303,"cache_read_tokens":13058,"output_tokens":28,"content":"Bye now!"}
+"#;
+        assert_eq!(
+            parse(log).context,
+            Some(burrow_protocol::ContextUsage {
+                used: 15389,
+                window: None
+            })
         );
     }
 }

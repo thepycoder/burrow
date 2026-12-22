@@ -21,6 +21,9 @@
 //!   is hidden.
 //! * Events with a top-level `agentId` (or `data.parentToolCallId`) are a
 //!   subagent's: hidden, like Claude's sidechains.
+//! * `session.usage_record` (one per model call: `usage.inputTokens`, cached
+//!   parts included, `outputTokens`, `maxPromptTokens`) and a compaction's
+//!   `postCompactionTokens` / `tokenLimit` say how full the context is.
 //! * Compaction doesn't remove events: a fork copies the events it keeps
 //!   (see [`super::fork`]), so a passage before a compaction can still be
 //!   branched from. Nothing is marked pre-compact.
@@ -107,6 +110,7 @@ fn interesting(t: &str) -> bool {
             | "abort"
             | "session.compaction_complete"
             | "session.error"
+            | "session.usage_record"
     )
 }
 
@@ -126,6 +130,8 @@ pub struct EventLines {
     lines: usize,
     /// `task_complete` calls shown as replies: their results are hidden.
     task_completes: HashSet<String>,
+    /// As of the last model call or compaction of the main agent.
+    context: Option<burrow_protocol::ContextUsage>,
 }
 
 impl EventLines {
@@ -330,7 +336,25 @@ impl EventLines {
                 RecKind::Interrupted,
                 "Interrupted".into(),
             )),
+            "session.usage_record" => {
+                let u = data.get("usage").unwrap_or(&null);
+                let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                let used = n("inputTokens") + n("outputTokens");
+                if used > 0 {
+                    self.context = Some(burrow_protocol::ContextUsage {
+                        used,
+                        window: Some(n("maxPromptTokens")).filter(|w| *w > 0),
+                    });
+                }
+            }
             "session.compaction_complete" => {
+                let n = |k: &str| data.get(k).and_then(Value::as_u64).filter(|n| *n > 0);
+                if let Some(used) = n("postCompactionTokens") {
+                    self.context = Some(burrow_protocol::ContextUsage {
+                        used,
+                        window: n("tokenLimit").or(self.context.and_then(|c| c.window)),
+                    });
+                }
                 if data.get("success").and_then(Value::as_bool) != Some(false) {
                     self.chain.push(rec(
                         id.to_string(),
@@ -366,6 +390,7 @@ impl EventLines {
                 .map(|r| prompt_title(&r.text)),
             updated_at: self.updated_at,
             chain: self.chain.clone(),
+            context: self.context,
         }
     }
 
@@ -731,5 +756,40 @@ pub(crate) mod tests {
             let w = parse_workspace(&format!("name: {}\n", yaml_value(v)));
             assert_eq!(w.name.as_deref().unwrap_or(""), v, "{v:?}");
         }
+    }
+
+    #[test]
+    fn context_from_usage_records_and_compactions() {
+        // Shapes from Copilot 1.0.118 sessions (most fields left out).
+        let usage = |id: &str, input: u64, max: u64, sub: bool| {
+            let mut v = json!({"type": "session.usage_record", "id": id, "timestamp": "2026-12-02T06:46:16.135Z", "data": {"apiCallIdFromUsageId": true, "usage": {"model": "claude-opus-5.5", "initiator": "agent", "inputTokens": input, "outputTokens": 635, "cacheReadTokens": 36443, "cacheWriteTokens": 1866, "maxPromptTokens": max}}});
+            if sub {
+                v["agentId"] = json!("ag1");
+            }
+            v.to_string()
+        };
+        let mut raw = vec![
+            sample(),
+            usage("ur1", 38311, 200000, false),
+            // A subagent's call isn't the session's context.
+            usage("ur2", 9000, 272000, true),
+        ];
+        let p = parse_str(&raw.join("\n"));
+        assert_eq!(
+            p.context,
+            Some(burrow_protocol::ContextUsage {
+                used: 38946,
+                window: Some(200000)
+            })
+        );
+        raw.push(ev(
+            "session.compaction_complete",
+            "cc",
+            Some("ur1"),
+            json!({"success": true, "tokenLimit": 200000, "preCompactionTokens": 190423, "postCompactionTokens": 40432}),
+        ));
+        let p = parse_str(&raw.join("\n"));
+        assert_eq!(p.context.map(|c| c.used), Some(40432));
+        assert_eq!(parse_str(&sample()).context, None);
     }
 }

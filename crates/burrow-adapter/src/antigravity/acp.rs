@@ -541,7 +541,12 @@ impl Shared {
                     });
                 }
             }
-            // Our own prompt, plans, usage, commands, titles.
+            "usage_update" => {
+                if let Some(c) = crate::context::acp_usage(u) {
+                    self.emit(AgentEvent::ContextUsage(c));
+                }
+            }
+            // Our own prompt, plans, commands, titles.
             _ => {}
         }
     }
@@ -1472,5 +1477,19 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["new"]);
+    }
+
+    #[test]
+    fn usage_updates_report_the_context() {
+        let (s, mut ev, _input) = shared();
+        // As Antigravity CLI 1.6.1 sends it.
+        s.on_line(&update(json!({"sessionUpdate": "usage_update", "used": 15389, "size": 1048576, "_meta": {"antigravity": {"turnUsage": {"inputTokens": 2303, "outputTokens": 28, "cachedReadTokens": 13058, "totalTokens": 15389}}}})));
+        assert_eq!(
+            drain(&mut ev),
+            vec![AgentEvent::ContextUsage(burrow_protocol::ContextUsage {
+                used: 15389,
+                window: Some(1048576)
+            })]
+        );
     }
 }

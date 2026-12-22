@@ -554,7 +554,12 @@ impl Shared {
                     });
                 }
             }
-            // Our own prompt, plans, usage, commands, titles.
+            "usage_update" => {
+                if let Some(c) = crate::context::acp_usage(u) {
+                    self.emit(AgentEvent::ContextUsage(c));
+                }
+            }
+            // Our own prompt, plans, commands, titles.
             _ => {}
         }
     }
@@ -1570,6 +1575,20 @@ mod tests {
         assert_eq!(
             sent[1],
             json!({"jsonrpc": "2.0", "id": 1, "result": {"action": "cancel"}})
+        );
+    }
+
+    #[test]
+    fn usage_updates_report_the_context() {
+        let (s, mut ev, _input) = shared();
+        // As OpenCode 2.6.7 sends it.
+        s.on_line(&update(json!({"sessionUpdate": "usage_update", "used": 14676, "size": 1048576, "cost": {"amount": 0.0097, "currency": "USD"}})));
+        assert_eq!(
+            drain(&mut ev),
+            vec![AgentEvent::ContextUsage(burrow_protocol::ContextUsage {
+                used: 14676,
+                window: Some(1048576)
+            })]
         );
     }
 }

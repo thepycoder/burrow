@@ -52,7 +52,6 @@ const OPT_OUT: &[&str] = &[
     "process/outputDelta",
     "turn/diff/updated",
     "turn/plan/updated",
-    "thread/tokenUsage/updated",
     "account/rateLimits/updated",
     "account/updated",
     "mcpServer/startupStatus/updated",
@@ -510,6 +509,25 @@ impl Shared {
             "error" => {
                 if params.get("willRetry").and_then(Value::as_bool) == Some(true) {
                     tracing::debug!("codex will retry: {params}");
+                }
+            }
+            // After each model call: the last call's tokens (cached input
+            // included) and the model's window (0.179).
+            "thread/tokenUsage/updated" => {
+                let u = params.get("tokenUsage").unwrap_or(&Value::Null);
+                if let Some(used) = u
+                    .pointer("/last/totalTokens")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                {
+                    let window = u
+                        .get("modelContextWindow")
+                        .and_then(Value::as_u64)
+                        .filter(|n| *n > 0);
+                    self.emit(AgentEvent::ContextUsage(burrow_protocol::ContextUsage {
+                        used,
+                        window,
+                    }));
                 }
             }
             "thread/compacted" => self.emit(AgentEvent::MessageComplete {
@@ -1614,5 +1632,21 @@ mod tests {
         // A legacy record's id names its turn.
         assert_eq!(turn_holding(&turns, "t2:0").as_deref(), Some("t2"));
         assert_eq!(turn_holding(&turns, "t9:0"), None);
+    }
+
+    #[test]
+    fn token_usage_reports_the_context() {
+        let (s, mut ev, _out) = shared();
+        // As Codex 0.179 sends it.
+        s.on_line(&json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "T", "turnId": "turn-1", "tokenUsage": {"total": {"totalTokens": 31428, "inputTokens": 31414, "cachedInputTokens": 6400, "cacheWriteInputTokens": 0, "outputTokens": 14, "reasoningOutputTokens": 0}, "last": {"totalTokens": 15714, "inputTokens": 15707, "cachedInputTokens": 6400, "cacheWriteInputTokens": 0, "outputTokens": 7, "reasoningOutputTokens": 0}, "modelContextWindow": 258400}}}).to_string());
+        // Another thread's (a fork's parent) isn't this one's.
+        s.on_line(&json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "OTHER", "turnId": "t", "tokenUsage": {"total": {"totalTokens": 9}, "last": {"totalTokens": 9}}}}).to_string());
+        assert_eq!(
+            drain(&mut ev),
+            vec![AgentEvent::ContextUsage(burrow_protocol::ContextUsage {
+                used: 15714,
+                window: Some(258400)
+            })]
+        );
     }
 }

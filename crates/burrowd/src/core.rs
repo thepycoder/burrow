@@ -4492,8 +4492,38 @@ impl Daemon {
         }
         let parsed = self.read_parsed(t).await?;
         let view = self.view_from(t, &parsed);
+        self.context_from_transcript(t, parsed.context);
         self.locate_workspace(t, parsed);
         Ok(view)
+    }
+
+    /// How full the context is, as `t`'s session file last recorded it:
+    /// for a thread no process reports on (after a daemon restart, a
+    /// mirrored session). A running process's own report is newer and
+    /// stays. Without a window in the file, the one known before stays (or
+    /// a Claude `[1m]` model's).
+    fn context_from_transcript(&self, t: &Thread, c: Option<proto::ContextUsage>) {
+        let Some(mut c) = c else {
+            return;
+        };
+        {
+            let st = self.0.st.lock().unwrap();
+            if st.live.contains_key(&t.id)
+                && st.threads.get(&t.id).is_some_and(|t| t.context.is_some())
+            {
+                return;
+            }
+        }
+        if c.window.is_none() && t.backend == backends::CLAUDE {
+            c.window = t
+                .model
+                .as_deref()
+                .and_then(burrow_adapter::context::claude_window);
+        }
+        self.volatile(&t.id, |th| {
+            c.window = c.window.or(th.context.and_then(|k| k.window));
+            th.context = Some(c);
+        });
     }
 
     /// Works out where `t`'s agent works from `parsed`, in the background:

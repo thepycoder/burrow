@@ -168,6 +168,7 @@ fn interesting(line: &str) -> bool {
                     | "user_message"
                     | "agent_message"
                     | "agent_reasoning"
+                    | "token_count"
             ) | None
         ),
         Some("response_item") => matches!(
@@ -456,6 +457,8 @@ pub struct RolloutLines {
     turns: HashMap<String, String>,
     /// Legacy tool calls by call id, for their outputs.
     legacy_calls: HashSet<String>,
+    /// The last `token_count`'s context use.
+    context: Option<burrow_protocol::ContextUsage>,
 }
 
 impl RolloutLines {
@@ -564,6 +567,11 @@ impl RolloutLines {
                 self.start_turn(str_of(p, "turn_id"));
             }
             ("event_msg", "task_complete") => {}
+            ("event_msg", "token_count") => {
+                if let Some(c) = p.get("info").and_then(token_count_context) {
+                    self.context = Some(c);
+                }
+            }
             ("event_msg", "turn_aborted") => {
                 self.start_turn(str_of(p, "turn_id"));
                 let reason = str_of(p, "reason").unwrap_or("interrupted");
@@ -859,8 +867,25 @@ impl RolloutLines {
                 .map(|r| prompt_title(&r.text)),
             updated_at: self.updated_at,
             chain: self.chain.clone(),
+            context: self.context,
         }
     }
+}
+
+/// A `token_count` event's `info`: the last call's tokens (cached input
+/// included, as Codex counts input) and the model's window.
+fn token_count_context(info: &Value) -> Option<burrow_protocol::ContextUsage> {
+    let used = info
+        .pointer("/last_token_usage/total_tokens")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)?;
+    Some(burrow_protocol::ContextUsage {
+        used,
+        window: info
+            .get("model_context_window")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0),
+    })
 }
 
 impl LineFeed for RolloutLines {
@@ -924,6 +949,7 @@ pub fn join(base: &ParsedSession, own: ParsedSession) -> ParsedSession {
         title: base.title.clone().or(own.title),
         updated_at: base.updated_at.max(own.updated_at),
         chain,
+        context: own.context.or(base.context),
     }
 }
 
@@ -1315,5 +1341,42 @@ pub(crate) mod tests {
         );
         assert_eq!(unwrap_shell("/bin/bash -lc 'echo '\\''x'\\'''"), "echo 'x'");
         assert_eq!(unwrap_shell("ls -la"), "ls -la");
+    }
+
+    #[test]
+    fn the_last_token_count_is_the_context() {
+        // Codex 0.179: `info` is null before the first call.
+        let raw = [
+            line(
+                0,
+                "session_meta",
+                json!({"id": THREAD, "cwd": "/w/p", "source": "vscode"}),
+            ),
+            line(
+                1,
+                "event_msg",
+                json!({"type": "token_count", "info": null, "rate_limits": {}}),
+            ),
+            line(
+                2,
+                "event_msg",
+                json!({"type": "token_count", "info": {"total_token_usage": {"input_tokens": 31414, "cached_input_tokens": 6400, "output_tokens": 14, "total_tokens": 31428}, "last_token_usage": {"input_tokens": 15707, "cached_input_tokens": 6400, "cache_write_input_tokens": 0, "output_tokens": 7, "reasoning_output_tokens": 0, "total_tokens": 15714}, "last_usage_includes_reasoning": true, "model_context_window": 258400}}),
+            ),
+            line(
+                3,
+                "event_msg",
+                json!({"type": "token_count", "info": null}),
+            ),
+        ]
+        .join("\n");
+        let (p, _) = parse_str(&raw);
+        assert_eq!(
+            p.context,
+            Some(burrow_protocol::ContextUsage {
+                used: 15714,
+                window: Some(258400)
+            })
+        );
+        assert_eq!(parse_str(&sample()).0.context, None);
     }
 }

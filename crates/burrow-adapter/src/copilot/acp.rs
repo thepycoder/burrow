@@ -478,8 +478,15 @@ impl Shared {
                     });
                 }
             }
-            // user_message_chunk (our own prompt), plan, usage, modes,
-            // commands, config options, title: nothing to show live.
+            // Copilot 1.0.118 sends one before each model call (its
+            // `session.usage_info`: what the call will take in).
+            "usage_update" => {
+                if let Some(c) = crate::context::acp_usage(u) {
+                    self.emit(AgentEvent::ContextUsage(c));
+                }
+            }
+            // user_message_chunk (our own prompt), plan, modes, commands,
+            // config options, title: nothing to show live.
             _ => {}
         }
     }
@@ -1692,6 +1699,22 @@ mod tests {
         assert_eq!(
             sent[1],
             json!({"jsonrpc": "2.0", "id": 92, "result": {"action": "cancel"}})
+        );
+    }
+
+    #[test]
+    fn usage_updates_report_the_context() {
+        let (s, mut ev, _input) = shared();
+        // As Copilot 1.0.118 sends it.
+        s.on_line(&update(
+            json!({"sessionUpdate": "usage_update", "used": 30216, "size": 872000}),
+        ));
+        assert_eq!(
+            drain(&mut ev),
+            vec![AgentEvent::ContextUsage(burrow_protocol::ContextUsage {
+                used: 30216,
+                window: Some(872000)
+            })]
         );
     }
 }

@@ -10,6 +10,12 @@ use crate::{AgentEvent, BlockKind, PermissionAnswer};
 pub struct StreamParser {
     current_api_id: Option<String>,
     saw_init: bool,
+    /// The last top-level API message whose usage was reported (one
+    /// message comes as a record per content block, all with its usage),
+    /// its model, and the tokens in context after it.
+    usage_of: Option<String>,
+    model: Option<String>,
+    used: Option<u64>,
 }
 
 /// What the reader should do with one stdout line.
@@ -53,6 +59,9 @@ impl StreamParser {
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "system" => match s(&v, "subtype").as_deref() {
                 Some("init") => {
+                    if let Some(m) = s(&v, "model") {
+                        self.model = Some(m);
+                    }
                     if !self.saw_init {
                         self.saw_init = true;
                         if let Some(id) = s(&v, "session_id") {
@@ -80,12 +89,19 @@ impl StreamParser {
                     | "task_notification"
                     | "background_tasks_changed",
                 ) => out.events.push(AgentEvent::Task(v)),
+                Some("compact_boundary") if !sub => {
+                    if let Some(used) = crate::context::claude_compacted(&v) {
+                        self.used = Some(used);
+                        out.events.push(self.context_usage(used));
+                    }
+                }
                 _ => {}
             },
             "stream_event" if !sub => {
                 self.stream_event(v.get("event").unwrap_or(&Value::Null), &mut out)
             }
             "assistant" if !sub => {
+                self.message_usage(&v, &mut out);
                 let blocks = v
                     .pointer("/message/content")
                     .and_then(Value::as_array)
@@ -125,6 +141,13 @@ impl StreamParser {
                 });
             }
             "result" => {
+                // The window of the model the turn ran on.
+                if let Some(mu) = v.get("modelUsage")
+                    && crate::context::claude_result_window(mu, self.model.as_deref()).is_some()
+                    && let Some(used) = self.used
+                {
+                    out.events.push(self.context_usage(used));
+                }
                 out.events.push(AgentEvent::TurnComplete {
                     is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                     subtype: s(&v, "subtype").unwrap_or_default(),
@@ -169,6 +192,41 @@ impl StreamParser {
             _ => {} // keep_alive, rate_limit_event, ...
         }
         out
+    }
+
+    /// A top-level assistant record: how full the context is after its
+    /// API message, once per message.
+    fn message_usage(&mut self, v: &Value, out: &mut Parsed) {
+        let id = v.pointer("/message/id").and_then(Value::as_str);
+        if id.is_some() && id == self.usage_of.as_deref() {
+            return;
+        }
+        let Some(used) = v
+            .pointer("/message/usage")
+            .and_then(crate::context::claude_used)
+        else {
+            return;
+        };
+        self.usage_of = id.map(str::to_string);
+        // The init's `claude-opus-5-5[1m]` says more than the message's
+        // `claude-opus-5-5`.
+        if let Some(m) = v.pointer("/message/model").and_then(Value::as_str)
+            && !self.model.as_deref().is_some_and(|cur| cur.starts_with(m))
+        {
+            self.model = Some(m.to_string());
+        }
+        self.used = Some(used);
+        out.events.push(self.context_usage(used));
+    }
+
+    fn context_usage(&self, used: u64) -> AgentEvent {
+        AgentEvent::ContextUsage(burrow_protocol::ContextUsage {
+            used,
+            window: self
+                .model
+                .as_deref()
+                .and_then(crate::context::claude_window),
+        })
     }
 
     fn stream_event(&mut self, ev: &Value, out: &mut Parsed) {
@@ -577,6 +635,61 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn reports_context_use_once_per_message_and_the_window_at_the_end() {
+        // Shapes from a 2.1.353 haiku turn: one API message comes as a
+        // record per content block, each with the message's usage.
+        let usage = r#""usage":{"input_tokens":2,"cache_creation_input_tokens":25147,"cache_read_input_tokens":11901,"output_tokens":4}"#;
+        let ev = parse_all(&[
+            r#"{"type":"system","subtype":"init","session_id":"S1","model":"claude-ctx-test","tools":[]}"#,
+            &format!(
+                r#"{{"type":"assistant","message":{{"id":"msg_1","model":"claude-ctx-test","content":[{{"type":"thinking","thinking":""}}],{usage}}},"parent_tool_use_id":null}}"#
+            ),
+            &format!(
+                r#"{{"type":"assistant","message":{{"id":"msg_1","model":"claude-ctx-test","content":[{{"type":"text","text":"Hi"}}],{usage}}},"parent_tool_use_id":null}}"#
+            ),
+            // A subagent's message isn't the thread's context.
+            r#"{"type":"assistant","message":{"id":"msg_9","model":"claude-ctx-test","content":[],"usage":{"input_tokens":900000}},"parent_tool_use_id":"toolu_1"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Hi","modelUsage":{"claude-ctx-test":{"inputTokens":2,"outputTokens":7,"contextWindow":1000000,"maxOutputTokens":128000}}}"#,
+        ]);
+        let ctx: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ContextUsage(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        use burrow_protocol::ContextUsage;
+        assert_eq!(
+            ctx,
+            vec![
+                ContextUsage {
+                    used: 37054,
+                    window: None
+                },
+                ContextUsage {
+                    used: 37054,
+                    window: Some(1_000_000)
+                },
+            ]
+        );
+        // Before the turn's end.
+        let at = ev
+            .iter()
+            .position(|e| matches!(e, AgentEvent::TurnComplete { .. }))
+            .unwrap();
+        assert!(matches!(ev[at - 1], AgentEvent::ContextUsage(_)));
+        // A compaction leaves less.
+        let ev = parse_all(&[
+            r#"{"type":"system","subtype":"init","session_id":"S1","model":"claude-opus-5-5[1m]","tools":[]}"#,
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":371174,"post_tokens":27455}}"#,
+        ]);
+        assert!(ev.contains(&AgentEvent::ContextUsage(ContextUsage {
+            used: 27455,
+            window: Some(1_000_000)
+        })));
     }
 
     #[test]
