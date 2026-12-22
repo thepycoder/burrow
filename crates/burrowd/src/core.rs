@@ -1820,9 +1820,10 @@ impl Daemon {
             ClientMsg::RemoveQueued { thread, id } => {
                 self.remove_queued(&thread, &id).map(|_| vec![ack(None)])
             }
-            ClientMsg::SendQueuedNow { thread, id } => {
-                self.send_queued_now(&thread, &id).map(|_| vec![ack(None)])
-            }
+            ClientMsg::SendQueuedNow { thread, id } => self
+                .send_queued_now(&thread, &id)
+                .await
+                .map(|_| vec![ack(None)]),
             ClientMsg::Fork {
                 parent,
                 message_uuid,
@@ -2208,6 +2209,7 @@ impl Daemon {
             topic_set: topic.is_some(),
             topic,
             queued: Vec::new(),
+            steerable: false,
             tasks: Vec::new(),
             workspace: None,
             plan: Vec::new(),
@@ -2606,6 +2608,7 @@ impl Daemon {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            steerable: false,
             tasks: Vec::new(),
         };
         let child_session = child.session_id.clone();
@@ -2737,6 +2740,7 @@ impl Daemon {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            steerable: false,
             tasks: Vec::new(),
         };
         let child_session = child.session_id.clone();
@@ -2941,13 +2945,72 @@ impl Daemon {
         Ok(())
     }
 
-    /// Sends queued message `queued_id` next, cutting the running turn
-    /// short: it moves to the front of the queue and the turn is stopped
-    /// (an interrupt that keeps the queue), so [`Self::deliver_held`] sends
-    /// it as the turn ends. With no turn running (the thread is held by
-    /// something else), it just goes out first once that clears.
-    pub fn send_queued_now(&self, id: &str, queued_id: &str) -> ApiResult<()> {
-        let control = {
+    /// Sends queued message `queued_id` now. When the running agent can
+    /// take it into its turn ([`Thread::steerable`]), it leaves the queue
+    /// and is steered in: the turn goes on, and the transcript shows it
+    /// once the agent records it. Otherwise (or when the agent refuses it)
+    /// the turn is cut short: it moves to the front of the queue and the
+    /// turn is stopped (an interrupt that keeps the queue), so
+    /// [`Self::deliver_held`] sends it as the turn ends. With no turn
+    /// running (the thread is held by something else), it just goes out
+    /// first once that clears.
+    pub async fn send_queued_now(&self, id: &str, queued_id: &str) -> ApiResult<()> {
+        let steer = {
+            let mut st = self.0.st.lock().unwrap();
+            // Not while option answers are out: one may restart the process.
+            let control = st
+                .live
+                .get(id)
+                .filter(|l| {
+                    l.turn_running
+                        && l.unanswered.is_empty()
+                        && l.rewinding.is_none()
+                        && l.control.can_steer()
+                })
+                .map(|l| l.control.clone());
+            let Some(t) = st.threads.get_mut(id) else {
+                return Err(ApiError::not_found("thread"));
+            };
+            let Some(pos) = t.queued.iter().position(|q| q.id == queued_id) else {
+                return Err(ApiError::not_found("queued message (already sent?)"));
+            };
+            control.map(|c| {
+                let entry = t.queued.remove(pos);
+                // Under the lock, so queue changes go out in the order they're made.
+                self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+                (c, entry)
+            })
+        };
+        if let Some((control, entry)) = steer {
+            let steered = match build_prompt(&entry.text, &entry.attachments).await {
+                Ok(prompt) => control.steer(&prompt).await.map_err(|e| format!("{e:#}")),
+                Err(e) => Err(e.message),
+            };
+            match steered {
+                Ok(()) => {
+                    if let Some(l) = self.0.st.lock().unwrap().live.get_mut(id) {
+                        l.last_activity = Instant::now();
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::info!(thread = %id, "steering refused ({e}): stopping the turn instead");
+                    let mut st = self.0.st.lock().unwrap();
+                    if let Some(t) = st.threads.get_mut(id) {
+                        t.queued.insert(0, entry);
+                        self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+                    }
+                }
+            }
+        }
+        self.cut_turn_for(id, queued_id).await
+    }
+
+    /// Moves queued message `queued_id` to the front of the queue and stops
+    /// the running turn, so it goes out next; sends it at once when the
+    /// turn has already ended (and nothing else holds the thread).
+    async fn cut_turn_for(&self, id: &str, queued_id: &str) -> ApiResult<()> {
+        let (control, idle) = {
             let mut st = self.0.st.lock().unwrap();
             let Some(t) = st.threads.get_mut(id) else {
                 return Err(ApiError::not_found("thread"));
@@ -2959,19 +3022,20 @@ impl Daemon {
             t.queued.insert(0, entry);
             // Under the lock, so queue changes go out in the order they're made.
             self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
-            let control = st
-                .live
-                .get(id)
-                .filter(|l| l.turn_running)
-                .map(|l| l.control.clone());
+            let live = st.live.get(id);
+            let control = live.filter(|l| l.turn_running).map(|l| l.control.clone());
+            let idle = live.is_some_and(|l| !l.turn_running);
             if control.is_some() {
                 st.interrupting.insert(id.to_string());
             }
-            control
+            (control, idle)
         };
         if let Some(c) = control {
             c.interrupt()
                 .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
+        } else if idle {
+            // The turn ended while the agent was asked to steer.
+            self.deliver_held(id).await;
         }
         Ok(())
     }
@@ -3188,6 +3252,7 @@ impl Daemon {
                 .entry(id.to_string())
                 .or_default()
                 .started(generation);
+            self.set_steerable(&mut st, id, live.control.can_steer());
             generation
         };
         let d = self.clone();
@@ -3773,6 +3838,7 @@ impl Daemon {
                     let mut st = self.0.st.lock().unwrap();
                     if st.live.get(id).is_some_and(|l| l.generation == generation) {
                         st.live.remove(id);
+                        self.set_steerable(&mut st, id, false);
                         true
                     } else {
                         false
@@ -3882,6 +3948,18 @@ impl Daemon {
             if (&t.plan, &t.context) != (&before.0, &before.1) {
                 self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
             }
+        }
+    }
+
+    /// Marks whether the thread's live agent takes messages into a running
+    /// turn ([`Thread::steerable`]), telling clients of a change (under the
+    /// lock, as the queue's changes).
+    fn set_steerable(&self, st: &mut State, id: &str, on: bool) {
+        if let Some(t) = st.threads.get_mut(id)
+            && t.steerable != on
+        {
+            t.steerable = on;
+            self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
         }
     }
 
@@ -5139,6 +5217,7 @@ impl Daemon {
                             topic: None,
                             topic_set: false,
                             queued: Vec::new(),
+                            steerable: false,
                             tasks: Vec::new(),
                             workspace: None,
                             plan: Vec::new(),
@@ -5384,6 +5463,7 @@ impl Daemon {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            steerable: false,
             tasks: Vec::new(),
             workspace: None,
             plan: Vec::new(),
@@ -5722,6 +5802,7 @@ mod tests {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            steerable: false,
             tasks: Vec::new(),
             workspace: None,
             plan: Vec::new(),

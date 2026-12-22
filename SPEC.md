@@ -172,7 +172,7 @@ claude -p \
 - Anchor the fork on the **last record of the turn** that contains the passage (after any tool results that belong to it), not the first.
 - Fix the cut point at the moment the user presses Branch. If the parent is still streaming, the fork must not include later turns.
 - You cannot fork from before the last `/compact` boundary; disable Branch on text above it (show a tooltip).
-- Mid-turn queued messages are lost on resume; don't queue into a parent being forked.
+- A message steered into a turn (a `queued_command` attachment) can't be a fork point; on 2.1.353 it survives a plain resume. Don't queue into a parent being forked.
 - The fork gets a new session id; record it from the first `system`/`init` event.
 
 ### 5.4 The fork's first message
@@ -351,10 +351,25 @@ Claude Code runs subagents, background commands and workflow runs after its turn
 When an agent asks the user multiple-choice questions and waits, both clients show a questions card under the conversation: per question its header, the question, its options (one or several picks) and an "Other" field; then Answer and Skip. Claude Code's `AskUserQuestion` comes as a permission request answered with `updated_input = {...input, answers: {question: answer}}`. The other agents' questions are turned into that same request by their adapters: ACP forms (`elicitation/create` with a `requestedSchema`: Antigravity's `ask_question`, Copilot's `ask_user`, OpenCode's `question`) by the shared `burrow-adapter/src/acp_form.rs`, whose answers go back as the form's `accept` content (Skip is `decline`, an interrupt `cancel`), and Codex's `request_user_input` by its app-server client. What the agent says with its questions (Copilot's `message`) shows above them, as the card's intention.
 
 Codex can also ask without waiting (`request_user_input_async`): its reply lists the questions, and `Message::questions` keeps them (`[{title, options}]`). Under the last turn's reply, each question's options show as buttons; one sends the option as the next message, with the question quoted above it when the reply asks several with options. Free-text questions are answered from the composer.
+
 ### 6.8e Context meter
 - The composer's footer shows, beside the model picker, a small ring that fills as the thread's context window fills: quiet below 70 %, amber from 70 %, red from 90 %. Hovering it (desktop) or tapping it (phone) says "84k of 200k tokens", or "84k tokens" when the window isn't known (the ring then stays empty). It is hidden until the agent has said, and for a new session.
 - `Thread::context` (`used`, `window`) isn't stored: adapters report it as `AgentEvent::ContextUsage` after a model call, and the daemon tells clients when it changed. After a daemon restart, or for a mirrored session, it comes from the session file when the thread is read (`ParsedSession::context`), where the file keeps it; a running process's own report is newer and stays. A file without the window keeps the one known before.
 - Claude Code: each top-level assistant message's `usage` (input, cache reads and writes, output), once per API message (one message comes as a record per content block); the window from the turn's `result` (`modelUsage.<model>.contextWindow`, remembered per model while the daemon runs), or 1M for a `[1m]` model; a compaction's `post_tokens`. The transcript has the usage (the active conversation's last call, or a later `compact_boundary`'s `postTokens`), not the window. Codex, Copilot, Antigravity and OpenCode: see their docs.
+
+### 6.8f Queued replies and steering
+
+A reply sent while a turn runs waits on the thread (`Thread::queued`; not stored), shown in both clients as a "Queued" card above the input with Edit, × (don't send) and a send button. Queued replies go out one turn each, in order, when the turn ends. Stop drops the queue; the client that pressed it puts the texts back into its composer.
+
+The send button steers when the thread's agent can (`Thread::steerable`, set by the daemon from the live process): "Send now" takes the reply out of the queue and adds it to the running turn, which goes on; the agent reads it at its next step, and the transcript shows it once the agent records it. Where the agent can't, or refuses (the turn has just ended), it reads "Stop and send": the reply moves to the front of the queue and the turn is stopped, so it goes out next.
+
+| Agent | How it steers |
+|---|---|
+| Claude Code | A stream-json user message written during the turn joins it after the next tool result, recorded as a `queued_command` attachment (shown as a mid-turn message; it survives a resume). Sent during the final reply, it gets a turn of its own right after; the adapter folds that turn into the running one, so Burrow sees one turn. Verified on 2.1.353. |
+| Codex | `turn/steer {threadId, expectedTurnId, input}`; the input becomes a `userMessage` item of the turn. Verified on 0.179. |
+| GitHub Copilot | `_session/steering {sessionId, prompt}` when `initialize` answers `_meta.steering.supported` (1.0.125+); 1.0.118 doesn't, so it stops and sends. |
+| OpenCode | `_session/steering`, as Copilot; answers `{"outcome": "injected"}`, or `promptRequired` with no turn running. Verified on 2.6.7. |
+| Antigravity | A second `session/prompt` during the turn: agy answers the first at once and the second when the turn ends; only the second ends Burrow's turn. Verified on 1.6.1. |
 
 ### 6.9 Agent tree tools (MCP)
 

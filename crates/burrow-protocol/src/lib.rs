@@ -245,6 +245,12 @@ pub struct Thread {
     /// drops them. See [`ClientMsg::RemoveQueued`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedMessage>,
+    /// The running agent can take a message into its turn (steering): a
+    /// queued message's "Send now" ([`ClientMsg::SendQueuedNow`]) adds it to
+    /// the turn. Without it, "Stop and send" stops the turn first. Set by
+    /// the daemon from the live process; not stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steerable: bool,
     /// Its background tasks (subagents, background commands, workflow
     /// runs; see [`tasks`]), running and lately finished, oldest first.
     /// Not stored: a daemon restart drops them.
@@ -1245,10 +1251,12 @@ pub enum ClientMsg {
         thread: ThreadId,
         id: String,
     },
-    /// Sends queued message `id` now: it moves to the front of
-    /// [`Thread::queued`] and the running turn is stopped, so it goes out
-    /// next (the rest stay queued behind it). `NotFound` once it has gone
-    /// out.
+    /// Sends queued message `id` now. When the thread is
+    /// [`Thread::steerable`], it leaves [`Thread::queued`] and goes into the
+    /// running turn, which goes on (the agent takes it in at its next step).
+    /// Otherwise, or when the agent refuses it, it moves to the front of the
+    /// queue and the running turn is stopped, so it goes out next (the rest
+    /// stay queued behind it). `NotFound` once it has gone out.
     SendQueuedNow {
         thread: ThreadId,
         id: String,
@@ -1927,6 +1935,7 @@ mod tests {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            steerable: false,
             tasks: Vec::new(),
             workspace: None,
             plan: Vec::new(),

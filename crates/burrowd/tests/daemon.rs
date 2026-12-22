@@ -1665,8 +1665,10 @@ async fn interrupt_is_not_an_error() {
     assert!(!c.wait_turn(&root).await);
 }
 
-/// Send now on a queued message stops the running turn (not an error) and
-/// sends that message next; the rest stay queued behind it, in order.
+/// Send now on a queued message steers it into the running turn. Sent
+/// during the final reply, `claude` gives it a turn of its own right
+/// after, which Burrow folds into the running turn; the rest stay queued
+/// behind it, in order.
 #[tokio::test]
 async fn a_queued_message_can_be_sent_now() {
     let h = Harness::new().await;
@@ -1683,6 +1685,7 @@ async fn a_queued_message_can_be_sent_now() {
         .await;
     }
     let t = c.wait_thread(&root, |t| t.queued.len() == 3).await;
+    assert!(t.steerable, "Claude Code takes messages into its turn");
     let three = t.queued[2].id.clone();
     match c
         .request(ClientMsg::SendQueuedNow {
@@ -1694,9 +1697,12 @@ async fn a_queued_message_can_be_sent_now() {
         ServerEvent::Ack { .. } => {}
         other => panic!("expected Ack, got {other:?}"),
     }
-    // The interrupted turn, then one turn per queued message.
-    for _ in 0..4 {
-        assert!(!c.wait_turn(&root).await, "an interrupt is not an error");
+    // Out of the queue at once, and not sent again.
+    let t = c.wait_thread(&root, |t| t.queued.len() == 2).await;
+    assert!(t.queued.iter().all(|q| q.id != three));
+    // The running turn (with "three" folded in), then one per queued message.
+    for _ in 0..3 {
+        assert!(!c.wait_turn(&root).await);
     }
     let t = c.wait_thread(&root, |t| t.state == ThreadState::Idle).await;
     assert!(t.queued.is_empty() && t.error.is_none());
@@ -1707,6 +1713,13 @@ async fn a_queued_message_can_be_sent_now() {
         .map(|m| m.markdown.as_str())
         .collect();
     assert_eq!(prompts, ["go [[slow]]", "three", "one", "two"]);
+    assert_eq!(c.turns[&root].len(), 3, "three turns, not four");
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| m.markdown.starts_with("[Request interrupted")),
+        "the turn was not stopped"
+    );
     // Gone already: refused.
     match c
         .request(ClientMsg::SendQueuedNow {
@@ -1718,6 +1731,72 @@ async fn a_queued_message_can_be_sent_now() {
         ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::NotFound),
         other => panic!("expected NotFound, got {other:?}"),
     }
+}
+
+/// A message steered in while a tool runs joins the turn at its next step:
+/// the reply after the tool sees it, the transcript shows it in that turn
+/// (written as Claude Code writes a mid-turn message), and the turn isn't
+/// stopped.
+#[tokio::test]
+async fn a_steered_message_joins_the_running_turn() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[tool:echo hi]]", "default").await;
+    let t = c.wait_thread(&root, |t| t.pending.is_some()).await;
+    let req = t.pending.unwrap();
+    for text in ["later", "steer me"] {
+        c.request(ClientMsg::SendMessage {
+            attachments: Vec::new(),
+            thread: root.clone(),
+            text: text.into(),
+        })
+        .await;
+    }
+    let t = c.wait_thread(&root, |t| t.queued.len() == 2).await;
+    c.request(ClientMsg::SendQueuedNow {
+        thread: root.clone(),
+        id: t.queued[1].id.clone(),
+    })
+    .await;
+    let t = c.wait_thread(&root, |t| t.queued.len() == 1).await;
+    assert_eq!(t.queued[0].text, "later");
+    c.request(ClientMsg::AnswerPermission {
+        thread: root.clone(),
+        req_id: req.id,
+        allow: true,
+        updated_input: None,
+        message: None,
+    })
+    .await;
+    assert!(!c.wait_turn(&root).await);
+    assert!(!c.wait_turn(&root).await, "then the one still queued");
+    c.wait_thread(&root, |t| {
+        t.state == ThreadState::Idle && t.queued.is_empty()
+    })
+    .await;
+    let msgs = c.open(&root).await;
+    let prompts: Vec<(&str, bool)> = msgs
+        .iter()
+        .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .map(|m| (m.markdown.as_str(), m.unanchorable.is_some()))
+        .collect();
+    assert_eq!(
+        prompts,
+        [
+            ("first [[tool:echo hi]]", false),
+            ("steer me", true),
+            ("later", false)
+        ]
+    );
+    let first_reply = msgs
+        .iter()
+        .find(|m| m.role == Role::Assistant && m.markdown.starts_with("Fake reply"))
+        .unwrap();
+    assert!(
+        first_reply.markdown.contains("| steer me]"),
+        "the turn's reply saw it: {}",
+        first_reply.markdown
+    );
 }
 
 /// Messages sent mid-turn wait on the thread, where clients see them and

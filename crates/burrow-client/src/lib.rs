@@ -827,6 +827,7 @@ pub(crate) mod fixtures {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            steerable: false,
             tasks: Vec::new(),
             workspace: None,
             plan: Vec::new(),
