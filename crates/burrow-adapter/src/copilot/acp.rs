@@ -6,7 +6,8 @@
 //!   [`super::fork`]) and applies the thread's options, before it returns.
 //! * The reader task turns `session/update` notifications into
 //!   [`AgentEvent`]s, answers or forwards the agent's requests
-//!   (`session/request_permission`), and routes responses.
+//!   (`session/request_permission`, and `elicitation/create` for the
+//!   `ask_user` tool's forms, [`crate::acp_form`]), and routes responses.
 //! * [`AcpControl`] is the [`SessionControl`]: a prompt is a
 //!   `session/prompt` request whose response ends the turn.
 //!
@@ -27,6 +28,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::events::{TEXT_BLOCK, THINKING_BLOCK, task_complete_summary};
+use crate::acp_form;
 use crate::{AgentEvent, BlockKind, LiveSession, PermissionAnswer, Prompt, SessionControl};
 use burrow_protocol::{PermissionContext, PermissionReview};
 
@@ -106,10 +108,10 @@ enum Pending {
     Option(String),
 }
 
-/// A permission request the agent waits on.
-struct Permission {
-    rpc_id: Value,
-    options: Vec<Value>,
+/// A permission request or question form the agent waits on.
+enum Permission {
+    Tool { rpc_id: Value, options: Vec<Value> },
+    Form(acp_form::Form),
 }
 
 /// The stream's open block, to close it when the next one starts.
@@ -321,6 +323,9 @@ impl Shared {
         };
         let method = v.get("method").and_then(Value::as_str);
         match (method, v.get("id")) {
+            (Some("elicitation/create"), Some(id)) => {
+                self.on_elicitation(id.clone(), v.get("params").unwrap_or(&Value::Null), line)
+            }
             (Some(m), Some(id)) => self.on_request(m, id.clone(), v.get("params")),
             (Some(m), None) => self.on_notification(m, v.get("params").unwrap_or(&Value::Null)),
             (None, Some(id)) => self.on_response(id, &v),
@@ -479,6 +484,22 @@ impl Shared {
         }
     }
 
+    /// An `ask_user` form: Burrow's questions card.
+    fn on_elicitation(&self, id: Value, params: &Value, line: &str) {
+        let Some(form) = acp_form::Form::parse(id.clone(), params, line) else {
+            let _ = self.write(acp_form::decline(&id));
+            return;
+        };
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("copilot-perm-{n}");
+        let ev = form.request(request_id.clone());
+        self.permissions
+            .lock()
+            .unwrap()
+            .insert(request_id, Permission::Form(form));
+        self.emit(ev);
+    }
+
     fn on_request(&self, method: &str, id: Value, params: Option<&Value>) {
         let null = Value::Null;
         let params = params.unwrap_or(&null);
@@ -505,7 +526,7 @@ impl Shared {
         let request_id = format!("copilot-perm-{n}");
         self.permissions.lock().unwrap().insert(
             request_id.clone(),
-            Permission {
+            Permission::Tool {
                 rpc_id: id,
                 options,
             },
@@ -559,15 +580,16 @@ impl Shared {
         });
     }
 
-    /// Answers every waiting permission request with "cancelled" (ACP
-    /// requires it after `session/cancel`), withdrawing them from the UI.
+    /// Answers every waiting permission request and form with "cancelled"
+    /// (ACP requires it after `session/cancel`), withdrawing them from the
+    /// UI.
     fn cancel_permissions(&self) {
         let waiting: Vec<(String, Permission)> = self.permissions.lock().unwrap().drain().collect();
         for (request_id, p) in waiting {
-            let _ = self.write(json!({
-                "jsonrpc": "2.0", "id": p.rpc_id,
-                "result": {"outcome": {"outcome": "cancelled"}},
-            }));
+            let _ = self.write(match p {
+                Permission::Tool { rpc_id, .. } => permission_reply(&rpc_id, None),
+                Permission::Form(f) => f.cancel(),
+            });
             self.emit(AgentEvent::PermissionCancelled { request_id });
         }
     }
@@ -815,11 +837,15 @@ impl SessionControl for AcpControl {
             .unwrap()
             .remove(request_id)
             .ok_or_else(|| anyhow::anyhow!("no permission request {request_id}"))?;
-        // ACP answers with an option only: a deny message or edited input
-        // can't be passed on.
-        let allow = matches!(answer, PermissionAnswer::Allow { .. });
-        self.shared
-            .write(permission_reply(&p.rpc_id, pick_option(&p.options, allow)))
+        self.shared.write(match p {
+            // ACP answers with an option only: a deny message or edited
+            // input can't be passed on.
+            Permission::Tool { rpc_id, options } => {
+                let allow = matches!(answer, PermissionAnswer::Allow { .. });
+                permission_reply(&rpc_id, pick_option(&options, allow))
+            }
+            Permission::Form(f) => f.answer(&answer),
+        })
     }
 
     fn set_model(&self, model: &str) -> anyhow::Result<String> {
@@ -1010,6 +1036,8 @@ async fn handshake(
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
                     "terminal": false,
+                    // Copilot offers `ask_user` only to clients with forms.
+                    "elicitation": acp_form::capability(),
                     "_meta": {"github.com/copilot": {"events": COPILOT_EVENTS}},
                 },
                 "clientInfo": {"name": "burrow", "version": env!("CARGO_PKG_VERSION")},
@@ -1587,5 +1615,83 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["new"]);
+    }
+
+    #[test]
+    fn ask_user_forms_are_question_cards() {
+        let (s, mut ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        // The shape `copilot help acp` documents, with a schema from a real
+        // `ask_user` call (the model writes it; its keys keep their order).
+        let ask = |id: u32| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"elicitation/create","params":{{"sessionId":"S","toolCallId":"toolu_1","mode":"form","message":"Two design questions before I start.","requestedSchema":{{"properties":{{"hmi":{{"type":"string","title":"HMI technology","oneOf":[{{"const":"web","title":"Browser-based HMI - recommended"}},{{"const":"qt","title":"Qt desktop window"}}],"default":"web"}},"cteso":{{"type":"string","title":"Cteso simulation","description":"Anything you know about how Cteso behaves."}}}},"required":["hmi"]}}}}}}"#
+            )
+        };
+        s.on_line(&ask(90));
+        let evs = drain(&mut ev);
+        let AgentEvent::PermissionRequest {
+            request_id,
+            tool,
+            input: q,
+            tool_use_id,
+            context,
+        } = &evs[0]
+        else {
+            panic!("{evs:?}")
+        };
+        assert_eq!(tool, "AskUserQuestion");
+        assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
+        assert_eq!(
+            context.intention.as_deref(),
+            Some("Two design questions before I start.")
+        );
+        assert_eq!(q["questions"][0]["question"], "HMI technology");
+        assert_eq!(
+            q["questions"][1]["question"],
+            "Anything you know about how Cteso behaves."
+        );
+        let mut answered = q.clone();
+        answered["answers"] = json!({
+            "HMI technology": "Qt desktop window",
+            "Anything you know about how Cteso behaves.": "Nothing",
+        });
+        c.answer_permission(
+            request_id,
+            PermissionAnswer::Allow {
+                updated_input: answered,
+            },
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(
+            reply,
+            json!({"jsonrpc": "2.0", "id": 90, "result": {"action": "accept", "content": {"hmi": "qt", "cteso": "Nothing"}}})
+        );
+        // Skip declines; an interrupt cancels.
+        s.on_line(&ask(91));
+        let AgentEvent::PermissionRequest { request_id, .. } = &drain(&mut ev)[0] else {
+            panic!()
+        };
+        c.answer_permission(
+            request_id,
+            PermissionAnswer::Deny {
+                message: "The user chose not to answer.".into(),
+            },
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(reply["result"], json!({"action": "decline"}));
+        s.on_line(&ask(92));
+        drain(&mut ev);
+        c.interrupt().unwrap();
+        let sent: Vec<Value> = drain(&mut input)
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            sent[1],
+            json!({"jsonrpc": "2.0", "id": 92, "result": {"action": "cancel"}})
+        );
     }
 }

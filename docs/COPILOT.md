@@ -36,7 +36,7 @@ The pill and settings only appear when the daemon has the Copilot backend (`Snap
 
 ## How it works
 
-`burrow-adapter/src/copilot/` drives `copilot --acp --no-auto-update --no-ask-user` over the [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC 2.0 on stdio), one process per active thread, like the Claude adapter's `claude -p`.
+`burrow-adapter/src/copilot/` drives `copilot --acp --no-auto-update` over the [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC 2.0 on stdio), one process per active thread, like the Claude adapter's `claude -p`.
 
 | Burrow | Copilot |
 |---|---|
@@ -45,10 +45,11 @@ The pill and settings only appear when the daemon has the Copilot backend (`Snap
 | Fork at a record (passage branch, checkpoint, bring-back) | ACP has no fork call. `copilot/fork.rs` writes the fork's folder itself, as Copilot's own `/fork` does: the parent's `events.jsonl` up to the cut event (same event ids), the new id in `session.start`, a `session.info` fork note; then `session/load`. The parent is never touched. |
 | Send / turn end | `session/prompt`; its response (`stopReason`) ends the turn. |
 | Streaming | `agent_message_chunk` / `agent_thought_chunk` carry the `messageId` of the `assistant.message` event the CLI writes, so a live block is `messageId#1` (text) or `#0` (thinking), matching the records the parser makes. |
-| Interrupt | `session/cancel`; waiting permission requests are answered "cancelled". |
+| Interrupt | `session/cancel`; waiting permission requests and question forms are answered "cancelled". |
 | Permission prompts | `session/request_permission` → Burrow's permission card. Allow picks `allow_once`, Deny `reject_once`. The request itself names only what it asks about (a shell command's path arrives as a `read` of that path), so the card shows the call it belongs to (the `tool_call` with the same `toolCallId`), the whole command behind a fold arrow, and what Burrow subscribes to as the `permission.requested` runtime event, sent just before: the call's intention, what exactly needs approval ("Path permission needed: …") and, under Assisted, the review's verdict and rationale (`assistedApprovalAssessment`) with the model that made it. |
 | Model, effort | `session/set_config_option` (`model`, `reasoning_effort`) at launch and live. |
 | Agent mode | The `mode` config option (setting `copilot_agent_mode`, `backends::COPILOT_AGENT_MODES`): **Interactive** (ACP's `agent`), **Plan** or **Autopilot**. Set before `allow_all`: switching to Autopilot turns `allow_all` on and back to Agent turns it off. |
+| Questions | `initialize` advertises `elicitation.form`, so Copilot offers its `ask_user` tool, which arrives as `elicitation/create` (1.0.115+). The model writes the form's schema itself: any keys, `oneOf` choices, plain strings for text. The shared `acp_form.rs` turns it into Burrow's questions card, keeping the keys' order and showing the request's `message` above the questions, and the answers into `accept` with the chosen `const` values (a typed answer to a choice goes in the choice itself, as in Copilot's own UI); Skip is `decline`. Not yet checked against a live turn (the account's monthly quota was used up). |
 | Permissions | The `allow_all` config option (setting `copilot_permission_mode`, `backends::permission_modes("copilot")`): **Copilot's default** sets nothing, so Copilot's settings (`defaultPermissionMode`) or a loaded session's own state decide (under Autopilot: Allow all); **Ask** is `off`; **Assisted** is `auto` (Copilot 1.0.118+: an LLM review approves what it judges safe and asks about the rest); **Allow all** is `on`. A thread stores both in `permission_mode` as `<agent mode>+<permissions>` (the permissions alone for Interactive), and branches inherit it. Older values still work: `plan` is Plan + Ask, `autopilot` Autopilot + Allow all, and `accept-edits` asks but Burrow approves `edit` requests itself. Both change live from the composer's model picker (`mode`, then `allow_all`); back to Copilot's default restarts the process, and the loaded session keeps the values it had. |
 | `task_complete` | Autopilot ends a turn with a `task_complete` call whose `summary` is the answer. Burrow shows the summary as the turn's reply (a text record with the call's uuid and block), hides the call's result, and shows no running tool for it live. |
 | Tree MCP tools | `--additional-mcp-config @<data>/mcp/<thread>.json` (Copilot reads Claude Code's `mcpServers` format). |
@@ -61,7 +62,6 @@ The pill and settings only appear when the daemon has the Copilot backend (`Snap
 - **Assisted needs Copilot 1.0.118.** Older versions have no `allow_all: auto` over ACP; picking Assisted there reports that the option couldn't be set, and the session runs as Copilot's settings have it. Copilot itself lets read-only shell commands through without asking.
 - **Deny messages and edited input** don't reach Copilot: ACP answers a permission request with an option only.
 - **Ultracode** is Claude Code's. The pill is hidden for Copilot threads and the daemon refuses `SetUltracode` on them.
-- **No questions form.** `--no-ask-user` turns off Copilot's `ask_user` tool (Burrow has no ACP form for it); the agent asks in its replies instead.
 - **Going back to "Copilot's default" model** live sets nothing new: a loaded session keeps the model it last used.
 - **Background shells** (`mode: "async"`) keep a turn running until they finish, because the `session/prompt` response waits for them.
 - **ACP `mcpServers` are ignored by Copilot 1.0.109** (checked: it never starts them), hence `--additional-mcp-config`.

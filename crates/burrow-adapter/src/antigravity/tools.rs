@@ -30,6 +30,66 @@ pub fn args_object(input: &Value) -> Value {
     }
 }
 
+/// A question list (`ask_question`) in the shape Burrow's `AskUserQuestion`
+/// card and summaries read: `{question, header?, options: [{label,
+/// description}], multiSelect}`.
+fn normalize_questions(raw: &Value) -> Option<Value> {
+    let parsed;
+    let list = match raw {
+        Value::Array(a) => a,
+        Value::String(s) => {
+            parsed = serde_json::from_str::<Value>(s).ok()?;
+            parsed.as_array()?
+        }
+        _ => return None,
+    };
+    let qs: Vec<Value> = list
+        .iter()
+        .filter_map(|q| {
+            let q = q.as_object()?;
+            let question = q.get("question").and_then(Value::as_str)?;
+            let multi = q
+                .get("multiSelect")
+                .or_else(|| q.get("is_multi_select"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let options: Vec<Value> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|o| match o {
+                    Value::String(s) => Some(serde_json::json!({ "label": s, "description": "" })),
+                    Value::Object(m) => {
+                        let label = m
+                            .get("label")
+                            .or_else(|| m.get("text"))
+                            .or_else(|| m.get("title"))
+                            .and_then(Value::as_str)?;
+                        let desc = m.get("description").and_then(Value::as_str).unwrap_or("");
+                        Some(serde_json::json!({ "label": label, "description": desc }))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut item = serde_json::json!({
+                "question": question,
+                "options": options,
+                "multiSelect": multi,
+            });
+            if let Some(h) = q
+                .get("header")
+                .and_then(Value::as_str)
+                .filter(|h| !h.is_empty())
+            {
+                item["header"] = Value::String(h.to_string());
+            }
+            Some(item)
+        })
+        .collect();
+    Some(Value::Array(qs))
+}
+
 /// Burrow's name and input for Antigravity tool `name` called with `args`.
 pub fn normalize(name: &str, args: &Value) -> (String, Value) {
     let args = args_object(args);
@@ -115,6 +175,12 @@ pub fn normalize(name: &str, args: &Value) -> (String, Value) {
             );
             "task"
         }
+        "ask_question" => {
+            if let Some(qs) = args.get("questions").and_then(normalize_questions) {
+                out.insert("questions".to_string(), qs);
+            }
+            "AskUserQuestion"
+        }
         other => other,
     };
     (burrow_name.to_string(), Value::Object(out))
@@ -149,5 +215,19 @@ mod tests {
             (n.as_str(), i["description"].as_str()),
             ("task", Some("Reviewer"))
         );
+        let (n, i) = normalize(
+            "ask_question",
+            &json!({
+                "questions": [{
+                    "question": "Which colour?",
+                    "options": ["Blue", "Green"],
+                    "is_multi_select": true,
+                }]
+            }),
+        );
+        assert_eq!(n, "AskUserQuestion");
+        assert_eq!(i["questions"][0]["question"], "Which colour?");
+        assert_eq!(i["questions"][0]["multiSelect"], true);
+        assert_eq!(i["questions"][0]["options"][0]["label"], "Blue");
     }
 }

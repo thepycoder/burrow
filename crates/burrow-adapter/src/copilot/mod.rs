@@ -195,7 +195,9 @@ impl CopilotAdapter {
     /// `{"mcpServers": …}` files as they are, while 1.0.109 ignores the
     /// servers ACP's `session/new` passes (checked: it never starts them).
     pub fn args(&self, opts: &RunOpts) -> Vec<String> {
-        let mut a: Vec<String> = ["--acp", "--no-auto-update", "--no-ask-user"]
+        // No `--no-ask-user`: `ask_user` questions come as forms
+        // (`elicitation/create`, [`crate::acp_form`]).
+        let mut a: Vec<String> = ["--acp", "--no-auto-update"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -684,7 +686,7 @@ mod tests {
         });
         assert_eq!(
             args.join(" "),
-            "--acp --no-auto-update --no-ask-user --add-dir /data/uploads --additional-mcp-config @/data/mcp/T.json"
+            "--acp --no-auto-update --add-dir /data/uploads --additional-mcp-config @/data/mcp/T.json"
         );
     }
 

@@ -2,7 +2,7 @@
 
 Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Claude Code. Each thread is a real Antigravity conversation, so it can also be continued with `agy --resume <id>`, and conversations you started in `agy` show up in Burrow.
 
-**Status: experimental, tested against Antigravity CLI 1.5.25** (new sessions, permission cards, transcript, live model and effort changes, resume, Burrow's MCP tools, branches, checkpoints, bring-back, mirroring, naming). Branching needs 1.5.23 or later, which adds ACP `session/fork`; on older versions it is refused with a message saying so.
+**Status: experimental, tested against Antigravity CLI 1.5.25** (new sessions, permission and question cards, transcript, live model and effort changes, resume, Burrow's MCP tools, branches, checkpoints, bring-back, mirroring, naming). Branching needs 1.5.23 or later, which adds ACP `session/fork`; on older versions it is refused with a message saying so.
 
 ## Setup
 
@@ -42,14 +42,15 @@ Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Cla
 | Branch, checkpoint, bring-back | `session/fork` (CLI 1.5.23+; 1.5.21 has none), which copies the whole conversation. A branch can therefore only start in the conversation's **last turn**; an earlier passage is refused with a message saying so. The fork's log holds only its own steps, numbered on from the parent's, so a branch shows its own turns (the fork point isn't in its log; Burrow falls back to the turns since the branch was made). Bring-back's throwaway fork is deleted when its process exits. |
 | Send / turn end | `session/prompt`; its response (`stopReason`) ends the turn. A turn agy fails itself (a used-up quota, HTTP 429) still ends with `end_turn`, after a reply chunk `\n⚠ <message>\n` the log doesn't keep: a turn ending on that notice is shown as an error with its message. Images go as ACP image blocks when the CLI says it takes them, else as paths. |
 | Streaming | `agent_message_chunk` and `agent_thought_chunk` where the CLI sends them; thinking shows from the log either way. They carry no ids the log keeps, so live blocks are `agy-live-N` and are cleared once the turn's records arrive. |
-| Interrupt | `session/cancel`; waiting permission requests are answered "cancelled". |
-| Permission prompts | `session/request_permission` → Burrow's permission card (allow once / reject once). The card shows the call it belongs to, its arguments mapped to Burrow's names (`tools.rs`: `run_command`'s `CommandLine` → `command`, `TargetFile` → `path`, ...). Fixed-choice questions (`interaction_` call ids) are declined, so the agent asks in its reply. |
+| Interrupt | `session/cancel`; waiting permission requests and question forms are answered "cancelled". |
+| Permission prompts | `session/request_permission` → Burrow's permission card (allow once / reject once). The card shows the call it belongs to, its arguments mapped to Burrow's names (`tools.rs`: `run_command`'s `CommandLine` → `command`, `TargetFile` → `path`, ...). Before 1.6, fixed-choice questions came as permission requests (`interaction_` call ids); those are declined. |
+| Questions | `initialize` advertises `elicitation.form`, so `ask_question` arrives as `elicitation/create` (`q1` / `q1_other`, ...; one choice is `oneOf`, several `items.anyOf`, a write-in is `qN_other`). The shared `acp_form.rs` turns it into Burrow's questions card and the answers into `accept` with the chosen option ids (a typed answer goes in `qN_other`); Skip is `decline`. Other elicitations (URL mode) are declined. The request shape was checked live on 1.6.1. |
 | Permission mode | The session mode (`session/set_mode`), setting `antigravity_permission_mode`: **Antigravity's default** sets nothing; **Ask** (`default`), **Accept edits** (`accept-edits`), **Auto** (`auto`), **Plan** (`plan`). A mode the CLI doesn't advertise is reported and skipped. It changes live from the composer's model picker (verified on 1.5.25: the next turn asks, or doesn't, as the new mode has it); the CLI's `current_mode_update` becomes the thread's mode; back to Antigravity's default restarts the process. |
 | Model | The `model` config option when the conversation has one, else `session/set_model`. |
 | Effort | The `thought_level` config option (Low, Medium, High, Extra high). |
 | Tree MCP tools | Passed as ACP `mcpServers` (stdio) in `session/new`, `load` and `fork`. The CLI asks permission for MCP tools even in Auto. |
 | Uploads | ACP `additionalDirectories`. |
-| Transcript | `transcript.rs` parses `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`: `USER_INPUT` steps (the text inside `<USER_REQUEST>`), `PLANNER_RESPONSE` steps (thinking, reply, tool calls) and `GENERIC` steps (the calls' results, in order). Records are keyed by step: `s<n>`, `s<n>:think`, `s<n>:t<k>`. |
+| Transcript | `transcript.rs` parses `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`: `USER_INPUT` steps (the text inside `<USER_REQUEST>`), `PLANNER_RESPONSE` steps (thinking, reply, tool calls) and tool result steps (`GENERIC`, `ASK_QUESTION`, `INVOKE_SUBAGENT`, ..., in order). Records are keyed by step: `s<n>`, `s<n>:think`, `s<n>:t<k>`. |
 | Thread naming | `agy -p <prompt> --output-format json --model gemini-4-neon --effort low` in a temp folder; the conversation this makes is deleted right after. |
 | Deleting | `agy conversations clean --yes <id>` removes `conversations/<id>.db` but leaves `brain/<id>`, so Burrow removes that too. |
 | Mirroring | Conversations with a log under `brain/` and a `conversations/<id>.db` are listed; their folders come from the CLI's `session/list` (one short `agy acp` run, repeated at most once a minute while one is unknown). The log folder is watched like `~/.claude/projects`. |
@@ -58,7 +59,6 @@ Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Cla
 
 - **Branches from earlier turns** aren't possible (see above). Editing a sent prompt makes a branch, which hits the same limit except on the last prompt.
 - **Deny messages and edited input** don't reach the agent: ACP answers a permission request with an option only.
-- **No questions form** (as for Copilot).
 - **Ultracode** is Claude Code's; refused on Antigravity threads.
 - **Model list.** The pickers offer the base ids the `model` config option lists (1.5.21 to 1.5.25) (Gemini 4 Neon/Carbon/Hydrogen, the Gemini Pro orchestrators, Claude Opus/Sonnet 5.5; `view::ANTIGRAVITY_MODELS`, mirrored in `web/model.js`); "Antigravity's default" follows the account.
 - **No images from tool results** in the transcript yet (the log's `media` entries are ignored).

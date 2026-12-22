@@ -44,6 +44,7 @@ OpenCode talks to many providers (OpenRouter, OpenAI, GitHub Copilot, its own Op
 | Streaming | `agent_message_chunk` and `agent_thought_chunk`. Live blocks are `oc-live-N` and are replaced when the session's records arrive. |
 | Tool calls | `tool_call` only names the tool; its input comes in the first `tool_call_update`, so the call is shown once it has its input. Names are mapped to Burrow's in `tools.rs` (`shell` → `bash`, `read` → `view`, `apply_patch` with its files, ...). |
 | Permission prompts | `session/request_permission` → Burrow's permission card (allow once / reject once). |
+| Questions | `initialize` advertises `elicitation.form`, so the `question` tool arrives as `elicitation/create`: `q0`, `q1`, ... with the header as `title`, the question as `description`, `oneOf` (one choice) or `items.anyOf` (several), and a write-in `qN_custom`. The shared `acp_form.rs` turns it into Burrow's questions card and the answers into `accept` (a typed answer goes in `qN_custom`); Skip is `decline`. In the transcript the tool shows as `AskUserQuestion`. The request shape was checked live on 2.6.7. |
 | Permission mode | OpenCode's primary agent, the `mode` config option, setting `opencode_permission_mode`: **OpenCode's default**, **Build**, **Plan**. |
 | Model | The `model` config option. |
 | Effort | None: OpenCode has no effort option over ACP, so the picker hides it. |
@@ -57,7 +58,7 @@ OpenCode talks to many providers (OpenRouter, OpenAI, GitHub Copilot, its own Op
 
 - **Branches from earlier turns** aren't possible (see above). Editing a sent prompt makes a branch, so it works on the last prompt only.
 - **Deny messages and edited input** don't reach the agent: ACP answers a permission request with an option only.
-- **No effort levels, no questions form, no ultracode.**
+- **No effort levels, no ultracode.**
 
 `RUST_LOG=burrow_adapter=debug burrowd serve` logs the CLI's stderr.
 

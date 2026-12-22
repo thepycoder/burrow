@@ -13,7 +13,8 @@
 //! ```
 //!
 //! A planner step's tool calls carry no ids: their results are the
-//! `GENERIC` steps that follow, in order. Records are keyed by step:
+//! tool steps (`GENERIC`, `ASK_QUESTION`, `INVOKE_SUBAGENT`, ...) that follow,
+//! in order. Records are keyed by step:
 //! `s<index>` (the step's text), `s<index>:think`, `s<index>:t<n>` (its
 //! n-th call, also the call's id). Measured on the Antigravity 2.0 app's
 //! logs (2.37, the CLI's engine); `transcript.jsonl` is the same with long
@@ -93,6 +94,40 @@ fn failed(status: &str) -> bool {
     s.contains("ERROR") || s.contains("FAIL")
 }
 
+/// Whether a step `status` is still running or awaiting user input.
+fn in_flight(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "PENDING" | "QUEUED" | "GENERATING" | "RUNNING" | "WAITING"
+    )
+}
+
+/// Whether a step is the execution/result step of a planner tool call.
+fn is_tool_step(step_type: &str, source: &str) -> bool {
+    matches!(
+        step_type,
+        "GENERIC"
+            | "ASK_QUESTION"
+            | "INVOKE_SUBAGENT"
+            | "SEARCH_WEB"
+            | "LIST_RESOURCES"
+            | "READ_RESOURCE"
+            | "MCP_TOOL"
+    ) || (source == "MODEL"
+        && !matches!(
+            step_type,
+            "" | "USER_INPUT"
+                | "PLANNER_RESPONSE"
+                | "SYSTEM_MESSAGE"
+                | "EPHEMERAL_MESSAGE"
+                | "CHECKPOINT"
+                | "DIRECTORY_RULES"
+                | "CONVERSATION_HISTORY"
+                | "BRAIN_UPDATE"
+                | "KNOWLEDGE_ARTIFACTS"
+        ))
+}
+
 /// Parses a conversation log.
 pub fn parse(raw: &str) -> ParsedSession {
     let mut out = ParsedSession::default();
@@ -143,6 +178,8 @@ pub fn parse(raw: &str) -> ParsedSession {
                 out.chain.push(rec(step, "user", RecKind::UserPrompt, text));
             }
             "PLANNER_RESPONSE" => {
+                // Any earlier call without a result step was cut off.
+                waiting.clear();
                 if let Some(t) = str_of(&v, "thinking").filter(|t| !t.trim().is_empty()) {
                     out.chain.push(rec(
                         format!("{step}{PART_SEP}think"),
@@ -179,7 +216,21 @@ pub fn parse(raw: &str) -> ParsedSession {
                     out.chain.push(r);
                 }
             }
-            "GENERIC" => {
+            t if t.contains("ERROR") => {
+                let text = if content.trim().is_empty() {
+                    "Error".to_string()
+                } else {
+                    content.trim().to_string()
+                };
+                out.chain.push(rec(step, "system", RecKind::ApiError, text));
+            }
+            t if is_tool_step(t, str_of(&v, "source").unwrap_or("")) => {
+                // A step still waiting (an open question) has no result
+                // yet: its call stays open for the step's final line.
+                let text = result_text(content);
+                if in_flight(status) && text.is_empty() {
+                    continue;
+                }
                 let Some(call) = waiting.pop_front() else {
                     continue;
                 };
@@ -190,16 +241,8 @@ pub fn parse(raw: &str) -> ParsedSession {
                         tool_use_id: call,
                         is_error: failed(status),
                     },
-                    truncate_chars(&result_text(content), RESULT_CHARS),
+                    truncate_chars(&text, RESULT_CHARS),
                 ));
-            }
-            t if t.contains("ERROR") => {
-                let text = if content.trim().is_empty() {
-                    "Error".to_string()
-                } else {
-                    content.trim().to_string()
-                };
-                out.chain.push(rec(step, "system", RecKind::ApiError, text));
             }
             // SYSTEM_MESSAGE and the harness's other bookkeeping steps.
             _ => {}
@@ -271,5 +314,52 @@ mod tests {
             "hi there"
         );
         assert_eq!(user_text("a <b>tag</b> stays"), "a <b>tag</b> stays");
+    }
+
+    #[test]
+    fn ask_question_steps_pair_with_tool_calls() {
+        let waiting_log = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-10T08:00:00Z","content":"<USER_REQUEST>\nHelp me choose\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-10T08:00:01Z","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Which option?","options":["A","B"],"is_multi_select":false}]}}]}
+{"step_index":2,"source":"MODEL","type":"ASK_QUESTION","status":"WAITING","created_at":"2026-12-10T08:00:01Z","content":"Created At: 2026-12-10T09:00:01+01:00"}
+"#;
+        let p = parse(waiting_log);
+        assert_eq!(p.chain.len(), 2);
+        assert_eq!(
+            (&p.chain[1].kind, p.chain[1].text.as_str()),
+            (
+                &RecKind::ToolUse {
+                    tool_use_id: "s1:t0".into(),
+                    name: "AskUserQuestion".into(),
+                },
+                "AskUserQuestion: Which option?",
+            )
+        );
+
+        let answered_log = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-10T08:00:00Z","content":"<USER_REQUEST>\nHelp me choose\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-10T08:00:01Z","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Which option?","options":["A","B"],"is_multi_select":false}]}},{"name":"read_file","args":{"Path":"/p/a.txt"}}]}
+{"step_index":2,"source":"MODEL","type":"ASK_QUESTION","status":"DONE","created_at":"2026-12-10T08:00:05Z","content":"Created At: 2026-12-10T09:00:01+01:00\nCompleted At: 2026-12-10T09:00:05+01:00\nA1: B"}
+{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-10T08:00:06Z","content":"Created At: x\nok"}
+"#;
+        let p = parse(answered_log);
+        assert_eq!(
+            (&p.chain[3].kind, p.chain[3].text.as_str()),
+            (
+                &RecKind::ToolResult {
+                    tool_use_id: "s1:t0".into(),
+                    is_error: false,
+                },
+                "A1: B",
+            )
+        );
+        assert_eq!(
+            (&p.chain[4].kind, p.chain[4].text.as_str()),
+            (
+                &RecKind::ToolResult {
+                    tool_use_id: "s1:t1".into(),
+                    is_error: false,
+                },
+                "ok",
+            )
+        );
     }
 }

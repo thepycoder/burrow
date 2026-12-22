@@ -8,6 +8,7 @@
 //! how to run a live session (start, resume, fork) as a child process.
 //! Transcript content is never copied into Burrow's DB (D6).
 
+pub mod acp_form;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;

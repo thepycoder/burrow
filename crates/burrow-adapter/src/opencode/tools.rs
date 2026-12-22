@@ -91,6 +91,9 @@ pub fn normalize(name: &str, args: &Value) -> (String, Value) {
             add("path", path);
             "view"
         }
+        // Already AskUserQuestion's shape: `{questions: [{header, question,
+        // options: [{label, description}], multiple?}]}`.
+        "question" => "AskUserQuestion",
         "webfetch" => "web_fetch",
         "websearch" => "web_search",
         "task" | "subagent" => {
@@ -134,6 +137,20 @@ mod tests {
         assert_eq!(
             (n.as_str(), i["description"].as_str()),
             ("task", Some("Find it"))
+        );
+        let (n, i) = normalize(
+            "question",
+            &json!({"questions": [{"header": "Colour", "question": "Which colour?", "options": [{"label": "Red", "description": "Warm"}]}]}),
+        );
+        assert_eq!(
+            (
+                n.as_str(),
+                crate::tool_summary::summarize_tool_input(&n, &i)
+            ),
+            (
+                "AskUserQuestion",
+                "AskUserQuestion: Which colour?".to_string()
+            )
         );
         let (n, _) = normalize("kagi_kagi_search", &json!({"query": "q"}));
         assert_eq!(n, "kagi_kagi_search");

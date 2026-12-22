@@ -5,8 +5,9 @@
 //!   (`session/new`, `session/load` for a resume, `session/fork` for a
 //!   branch) and applies the thread's options, before it returns.
 //! * The reader task turns `session/update` notifications into
-//!   [`AgentEvent`]s, forwards `session/request_permission`, and routes
-//!   responses.
+//!   [`AgentEvent`]s, forwards `session/request_permission` and
+//!   `elicitation/create` (`ask_question` forms, [`crate::acp_form`]), and
+//!   routes responses.
 //! * [`AcpControl`] is the [`SessionControl`]: a prompt is a
 //!   `session/prompt` request whose response ends the turn.
 //!
@@ -28,6 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::tools::normalize;
+use crate::acp_form;
 use crate::{AgentEvent, BlockKind, LiveSession, PermissionAnswer, Prompt, SessionControl};
 use burrow_protocol::PermissionContext;
 
@@ -97,9 +99,9 @@ enum Pending {
     Option(String),
 }
 
-struct Permission {
-    rpc_id: Value,
-    options: Vec<Value>,
+enum Permission {
+    Tool { rpc_id: Value, options: Vec<Value> },
+    Form(acp_form::Form),
 }
 
 /// The stream's open block.
@@ -411,6 +413,9 @@ impl Shared {
         };
         let method = v.get("method").and_then(Value::as_str);
         match (method, v.get("id")) {
+            (Some("elicitation/create"), Some(id)) => {
+                self.on_elicitation(id.clone(), v.get("params").unwrap_or(&Value::Null), line)
+            }
             (Some(m), Some(id)) => self.on_request(m, id.clone(), v.get("params")),
             (Some(m), None) => self.on_notification(m, v.get("params").unwrap_or(&Value::Null)),
             (None, Some(id)) => self.on_response(id, &v),
@@ -541,6 +546,22 @@ impl Shared {
         }
     }
 
+    /// An `ask_question` form: Burrow's questions card.
+    fn on_elicitation(&self, id: Value, params: &Value, line: &str) {
+        let Some(form) = acp_form::Form::parse(id.clone(), params, line) else {
+            let _ = self.write(acp_form::decline(&id));
+            return;
+        };
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("agy-perm-{n}");
+        let ev = form.request(request_id.clone());
+        self.permissions
+            .lock()
+            .unwrap()
+            .insert(request_id, Permission::Form(form));
+        self.emit(ev);
+    }
+
     fn on_request(&self, method: &str, id: Value, params: Option<&Value>) {
         let null = Value::Null;
         let params = params.unwrap_or(&null);
@@ -562,9 +583,9 @@ impl Shared {
             .get("toolCallId")
             .and_then(Value::as_str)
             .map(str::to_string);
-        // A question with fixed answers comes as a permission request whose
-        // options are the answers: Burrow has no form for it, so it is
-        // declined and the agent asks in its reply instead.
+        // Before 1.6, a question with fixed answers came as a permission
+        // request whose options are the answers: declined, so the agent
+        // asks in its reply instead. Now questions come as forms.
         if tool_use_id
             .as_deref()
             .is_some_and(|c| c.starts_with("interaction_"))
@@ -576,7 +597,7 @@ impl Shared {
         let request_id = format!("agy-perm-{n}");
         self.permissions.lock().unwrap().insert(
             request_id.clone(),
-            Permission {
+            Permission::Tool {
                 rpc_id: id,
                 options,
             },
@@ -607,12 +628,16 @@ impl Shared {
         });
     }
 
-    /// Answers every waiting permission request with "cancelled" (ACP
-    /// requires it after `session/cancel`), withdrawing them from the UI.
+    /// Answers every waiting permission request and form with "cancelled"
+    /// (ACP requires it after `session/cancel`), withdrawing them from the
+    /// UI.
     fn cancel_permissions(&self) {
         let waiting: Vec<(String, Permission)> = self.permissions.lock().unwrap().drain().collect();
         for (request_id, p) in waiting {
-            let _ = self.write(permission_reply(&p.rpc_id, None));
+            let _ = self.write(match p {
+                Permission::Tool { rpc_id, .. } => permission_reply(&rpc_id, None),
+                Permission::Form(f) => f.cancel(),
+            });
             self.emit(AgentEvent::PermissionCancelled { request_id });
         }
     }
@@ -740,11 +765,15 @@ impl SessionControl for AcpControl {
             .unwrap()
             .remove(request_id)
             .ok_or_else(|| anyhow::anyhow!("no permission request {request_id}"))?;
-        // ACP answers with an option only: a deny message or edited input
-        // can't be passed on.
-        let allow = matches!(answer, PermissionAnswer::Allow { .. });
-        self.shared
-            .write(permission_reply(&p.rpc_id, pick_option(&p.options, allow)))
+        self.shared.write(match p {
+            // ACP answers with an option only: a deny message or edited
+            // input can't be passed on.
+            Permission::Tool { rpc_id, options } => {
+                let allow = matches!(answer, PermissionAnswer::Allow { .. });
+                permission_reply(&rpc_id, pick_option(&options, allow))
+            }
+            Permission::Form(f) => f.answer(&answer),
+        })
     }
 
     fn set_model(&self, model: &str) -> anyhow::Result<String> {
@@ -952,6 +981,7 @@ async fn handshake(
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
                     "terminal": false,
+                    "elicitation": acp_form::capability(),
                 },
                 "clientInfo": {"name": "burrow", "version": env!("CARGO_PKG_VERSION")},
             }),
@@ -1294,7 +1324,7 @@ mod tests {
         let reply: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
         assert_eq!(reply["id"], 70);
         assert_eq!(reply["result"]["outcome"]["optionId"], "yes");
-        // A question: declined without a card.
+        // A pre-1.6 question: declined without a card.
         s.on_line(
             &json!({"jsonrpc": "2.0", "id": 71, "method": "session/request_permission", "params": {
             "sessionId": "S", "options": [{"optionId": "a", "name": "Blue", "kind": "allow_once"}],
@@ -1304,6 +1334,73 @@ mod tests {
         assert!(drain(&mut ev).is_empty());
         let reply: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
         assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn ask_question_forms_are_question_cards() {
+        let (s, mut ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        // As 1.6.1 sends it (captured).
+        let ask = |id: u32| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"elicitation/create","params":{{"sessionId":"S","toolCallId":"call_1","mode":"form","message":"The agent has 1 question.","requestedSchema":{{"type":"object","properties":{{"q1":{{"type":"string","title":"Do you want tea?","oneOf":[{{"const":"1","title":"Yes"}},{{"const":"2","title":"No"}}]}},"q1_other":{{"type":"string","title":"Other","description":"Optional free-form answer to: Do you want tea?"}}}}}}}}}}"#
+            )
+        };
+        s.on_line(&ask(80));
+        let evs = drain(&mut ev);
+        let AgentEvent::PermissionRequest {
+            request_id,
+            tool,
+            input: q,
+            tool_use_id,
+            ..
+        } = &evs[0]
+        else {
+            panic!("{evs:?}")
+        };
+        assert_eq!(tool, "AskUserQuestion");
+        assert_eq!(tool_use_id.as_deref(), Some("call_1"));
+        assert_eq!(q["questions"][0]["question"], "Do you want tea?");
+        let mut answered = q.clone();
+        answered["answers"] = json!({"Do you want tea?": "No"});
+        c.answer_permission(
+            request_id,
+            PermissionAnswer::Allow {
+                updated_input: answered,
+            },
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(
+            reply,
+            json!({"jsonrpc": "2.0", "id": 80, "result": {"action": "accept", "content": {"q1": "2"}}})
+        );
+        // An interrupt cancels a waiting form.
+        s.on_line(&ask(81));
+        let AgentEvent::PermissionRequest { request_id, .. } = &drain(&mut ev)[0] else {
+            panic!()
+        };
+        c.interrupt().unwrap();
+        let sent: Vec<Value> = drain(&mut input)
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(sent[0]["method"], "session/cancel");
+        assert_eq!(
+            sent[1],
+            json!({"jsonrpc": "2.0", "id": 81, "result": {"action": "cancel"}})
+        );
+        assert_eq!(
+            drain(&mut ev),
+            vec![AgentEvent::PermissionCancelled {
+                request_id: request_id.clone()
+            }]
+        );
+        // Anything else is declined without a card.
+        s.on_line(r#"{"jsonrpc":"2.0","id":82,"method":"elicitation/create","params":{"sessionId":"S","mode":"url","url":"https://example.com"}}"#);
+        assert!(drain(&mut ev).is_empty());
+        let reply: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(reply["result"], json!({"action": "decline"}));
     }
 
     #[test]
