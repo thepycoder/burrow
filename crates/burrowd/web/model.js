@@ -561,6 +561,13 @@ export function editTarget(thread, uuid) {
   return t.anchor ? null : { cwd: t.cwd };
 }
 
+/** A queued reply's send button: "Send now" adds it to the running turn
+ * when the thread's agent takes messages during a turn (`steerable`, set by
+ * the daemon), else "Stop and send" stops the turn first. */
+export function sendNowButton(thread) {
+  return thread?.steerable ? { label: "Send now", icon: "send" } : { label: "Stop and send", icon: "stop" };
+}
+
 /** Whether a branch of `thread` starts at message `uuid` or after it
  * (view::edit_would_cut_branches). */
 export function editCutsBranches(thread, uuid) {

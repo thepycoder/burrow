@@ -3786,6 +3786,16 @@ fn queued_replies_show_above_the_composer_and_can_be_taken_back() {
     queue(&mut rt, &[("q1", "First queued"), ("q2", "Second queued")]);
     assert!(rt.find("queued-q1").is_some() && rt.find("queued-q2").is_some());
     let _ = text_rect(&rt, "Second queued");
+    // The agent can't take it into the turn: the button says it stops it.
+    let _ = text_rect(&rt, "Stop and send");
+    rt.update(|s, _| edit_thread(s, "root", |t| t.steerable = true));
+    rt.frame(1.0 / 60.0);
+    let has = |rt: &Runtime<State>, needle: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+    };
+    assert!(has(&rt, "Send now") && !has(&rt, "Stop and send"));
 
     click(&mut rt, "queued-now-q2");
     assert_eq!(

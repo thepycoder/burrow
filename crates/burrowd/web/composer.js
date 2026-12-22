@@ -31,6 +31,7 @@ import {
   agentModelGroups,
   fullModelName,
   searchModels,
+  sendNowButton,
   defaultBackend,
   offeredBackends,
   permissionLabel,
@@ -233,9 +234,11 @@ function cancelBranch() {
 /** Replies sent during the turn, waiting for it to end: each goes out as a
  * turn of its own, in order. Edit takes one back into the composer; × drops
  * it, both only once the daemon confirms it hasn't gone out yet. Send now
- * stops the turn so that one goes out next. */
+ * adds it to the running turn where the agent takes that, else ("Stop and
+ * send") stops the turn so that one goes out next. */
 function renderQueue(t) {
   const list = (!S.newRoot && t?.queued) || [];
+  const now = sendNowButton(t);
   $("cqueue").replaceChildren(
     ...list.map((q) =>
       h(
@@ -245,7 +248,7 @@ function renderQueue(t) {
         h("span", { text: words(q.text, 40) || filesNote(q.attachments), title: q.text }),
         q.text && q.attachments?.length && h("small", { text: filesNote(q.attachments) }),
         h("button.ib.sm", { type: "button", "aria-label": "Edit", onclick: () => takeBack(t.id, q, true) }, icon("pencil")),
-        h("button.ib.sm", { type: "button", "aria-label": "Send now", title: "Send now", onclick: () => sendNow(t.id, q) }, icon("send")),
+        h("button.ib.sm", { type: "button", "aria-label": now.label, title: now.label, onclick: () => sendNow(t.id, q) }, icon(now.icon)),
         h("button.ib.sm", { type: "button", "aria-label": "Don't send", onclick: () => takeBack(t.id, q, false) }, icon("close")),
       ),
     ),

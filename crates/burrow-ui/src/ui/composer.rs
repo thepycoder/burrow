@@ -14,8 +14,11 @@ use super::{effort_row, icons, model_rows, permission_rows, swatch_rgb};
 use crate::{PendingBranch, State};
 
 /// A queued reply above the input: "Queued", its text, Edit, Send now
-/// (stops the turn so it goes out next) and cancel.
-fn queued_card(thread: &str, q: &QueuedMessage, narrow: bool, t: &th::Theme) -> El {
+/// and cancel. Send now adds it to the running turn when the agent takes
+/// messages during a turn (`steer`, [`burrow_protocol::Thread::steerable`]);
+/// otherwise it reads "Stop and send": it stops the turn so the reply goes
+/// out next.
+fn queued_card(thread: &str, q: &QueuedMessage, steer: bool, narrow: bool, t: &th::Theme) -> El {
     let (edit_thread, edit_q) = (thread.to_string(), q.clone());
     let (now_thread, now_id) = (thread.to_string(), q.id.clone());
     let (cancel_thread, cancel_id) = (thread.to_string(), q.id.clone());
@@ -26,10 +29,15 @@ fn queued_card(thread: &str, q: &QueuedMessage, narrow: bool, t: &th::Theme) -> 
         th::ghost("Edit", Some(&icons::PENCIL), edit_key, t)
     };
     let now_key = format!("queued-now-{}", q.id);
-    let now = if narrow {
-        th::icon_button(&icons::SEND, "Send now", now_key, t)
+    let (now_label, now_icon) = if steer {
+        ("Send now", &icons::SEND)
     } else {
-        th::ghost("Send now", Some(&icons::SEND), now_key, t)
+        ("Stop and send", &icons::STOP)
+    };
+    let now = if narrow {
+        th::icon_button(now_icon, now_label, now_key, t)
+    } else {
+        th::ghost(now_label, Some(now_icon), now_key, t)
     };
     row()
         .key(format!("queued-{}", q.id))
@@ -265,7 +273,7 @@ pub fn composer(
         && s.new_root.is_none()
     {
         for q in &thread.queued {
-            card = card.child(queued_card(f, q, narrow, &t));
+            card = card.child(queued_card(f, q, thread.steerable, narrow, &t));
         }
     }
 

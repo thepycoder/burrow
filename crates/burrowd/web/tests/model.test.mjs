@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, canContinue, editCutsBranches, editTarget, items, replyChoice, replyForkPoints, transcript, withQuote } from "../model.js";
+import { S, apply, canContinue, editCutsBranches, editTarget, items, replyChoice, replyForkPoints, sendNowButton, transcript, withQuote } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -328,6 +328,12 @@ test("a prompt the daemon queued leaves the end of the transcript for the queue"
   assert.equal(tr.sent, "later");
   apply({ type: "thread_updated", thread: { ...thread, queued: [{ id: "q1", text: "later" }] } });
   assert.equal(tr.sent, null);
+});
+
+test("a queued reply's button says whether it steers or stops the turn", () => {
+  assert.deepEqual(sendNowButton({ id: "t", steerable: true }), { label: "Send now", icon: "send" });
+  assert.deepEqual(sendNowButton({ id: "t" }), { label: "Stop and send", icon: "stop" });
+  assert.deepEqual(sendNowButton(undefined), { label: "Stop and send", icon: "stop" });
 });
 
 // Bring back (SPEC §6.8): one card per branch, and a summary asked for
