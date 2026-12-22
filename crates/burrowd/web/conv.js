@@ -26,7 +26,7 @@ import {
   replyForkPoints,
   runningStep,
 } from "./model.js";
-import { h, icon, oneLine, words } from "./util.js";
+import { h, icon, oneLine, sentAt, words } from "./util.js";
 
 export const el = document.getElementById("conv");
 const panes = new Map();
@@ -378,8 +378,13 @@ function message(thread, m, editable) {
           "div.msg.user",
           null,
           h("div.bubble", null, imageStrip(thread, m), m.markdown && md),
-          editable &&
-            h("button.edit", { type: "button", dataset: { edit: m.uuid }, "aria-label": "Edit this message" }, icon("pencil"), "Edit"),
+          h(
+            "div.foot",
+            null,
+            m.timestamp != null && h("time.sent", { text: sentAt(m.timestamp), title: new Date(m.timestamp).toLocaleString() }),
+            editable &&
+              h("button.edit", { type: "button", dataset: { edit: m.uuid }, "aria-label": "Edit this message" }, icon("pencil"), "Edit"),
+          ),
         )
       : h("div.msg.asst", null, md);
   n._md = md;

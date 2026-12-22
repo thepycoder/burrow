@@ -137,6 +137,23 @@ export function ago(ms) {
   return `${Math.floor(m / 1440)} d ago`;
 }
 
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** When a prompt was sent (Unix ms), as the desktop shows it: "14:32"
+ * today, "Mon 14:32" in the last week, "21 Dec 14:32" this year,
+ * "21 Dec 2025 14:32" before. */
+export function sentAt(ms, now = new Date()) {
+  const d = new Date(ms);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const day = (x) => Date.UTC(x.getFullYear(), x.getMonth(), x.getDate());
+  const days = Math.round((day(now) - day(d)) / 864e5);
+  if (days === 0) return hm;
+  if (days > 0 && days < 7) return `${DAYS[d.getDay()]} ${hm}`;
+  const dm = `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  return d.getFullYear() === now.getFullYear() ? `${dm} ${hm}` : `${dm} ${d.getFullYear()} ${hm}`;
+}
+
 /** An update function that runs `build` only when `sig()` changed: a sheet
  * rebuilt under a finger would swallow the tap. */
 export function memo(sig, build) {

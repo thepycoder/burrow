@@ -260,6 +260,8 @@ small { font-size: 12px; color: var(--text3); }
   max-width: min(620px, 90%); min-width: 0; overflow-wrap: anywhere;
 }
 .bubble .md { font-family: var(--sans); font-size: 15px; }
+.msg.user .foot { display: flex; align-items: center; gap: 2px; }
+.sent { color: var(--text3); opacity: 0.8; font-size: 11px; padding: 0 4px; user-select: none; }
 .edit {
   display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 8px;
   color: var(--text3); font-size: 12.5px;

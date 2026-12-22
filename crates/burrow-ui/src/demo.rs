@@ -231,14 +231,14 @@ pub fn messages() -> Vec<Message> {
         html: None,
         images: Vec::new(),
     };
-    vec![
-        msg(
-            "m-prompt",
-            Role::User,
-            "Review this PR, give me the main aspects",
-        ),
-        msg("m-reply", Role::Assistant, REPLY),
-    ]
+    let mut prompt = msg(
+        "m-prompt",
+        Role::User,
+        "Review this PR, give me the main aspects",
+    );
+    // 2026-12-01 09:41 UTC, for the time under the prompt.
+    prompt.timestamp = Some(1_796_118_060_000);
+    vec![prompt, msg("m-reply", Role::Assistant, REPLY)]
 }
 
 /// The orange branch's conversation (see `demo-split`).

@@ -715,12 +715,24 @@ fn message(
             };
             let bubble = if m.role == Role::User {
                 let images = prompt_images(s, thread, m, t);
-                let mut c = col().w_full().gap(4.0).items_end().child(prompt_bubble(
+                let c = col().w_full().gap(4.0).items_end().child(prompt_bubble(
                     images,
                     &m.markdown,
                     render,
                     t,
                 ));
+                // Under the bubble: when it was sent, faint, and Edit.
+                let mut foot = row().gap(2.0).center_y();
+                if let Some(at) = m.timestamp.and_then(sent_at) {
+                    foot = foot.child(
+                        text(at)
+                            .font(SENT_AT)
+                            .color(t.text3)
+                            .opacity(0.8)
+                            .selectable(false)
+                            .px(4.0),
+                    );
+                }
                 // Edit shows under the pointer; the row keeps its height so
                 // nothing jumps.
                 if view::edit_target(&s.model, thread, &m.uuid).is_some() {
@@ -735,9 +747,9 @@ fn message(
                     } else {
                         edit.opacity(0.0)
                     };
-                    c = c.child(edit);
+                    foot = foot.child(edit);
                 }
-                c
+                c.child(foot)
             } else {
                 render(message_markdown(&m.markdown))
             };
@@ -786,6 +798,34 @@ fn message(
             )
             .child(el().h(1.0).grow(1.0).fill(t.separator)),
     }
+}
+
+/// The time under a prompt: small, so it doesn't compete with the text.
+const SENT_AT: TextStyle = TextStyle::new(11.0, 420.0);
+
+/// When a prompt was sent (Unix ms), in local time.
+fn sent_at(ms: i64) -> Option<String> {
+    use chrono::{Local, TimeZone};
+    let at = Local.timestamp_millis_opt(ms).single()?;
+    let now = Local.timestamp_millis_opt(super::overlays::now_ms()).single()?;
+    Some(sent_label(at.naive_local(), now.naive_local()))
+}
+
+/// "14:32" today, "Mon 14:32" in the last week, "21 Dec 14:32" this
+/// year, "21 Dec 2025 14:32" before.
+fn sent_label(at: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+    use chrono::Datelike;
+    let days = (now.date() - at.date()).num_days();
+    let fmt = if days == 0 {
+        "%H:%M"
+    } else if (1..7).contains(&days) {
+        "%a %H:%M"
+    } else if at.year() == now.year() {
+        "%-d %b %H:%M"
+    } else {
+        "%-d %b %Y %H:%M"
+    };
+    at.format(fmt).to_string()
 }
 
 /// Links in `thread`'s messages: web links open in the browser, file
@@ -1687,4 +1727,24 @@ fn question_card(s: &State, thread: &str, p: &PermissionRequest, dark: bool) -> 
                 });
             })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sent_label;
+    use chrono::NaiveDateTime;
+
+    fn t(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn sent_times_get_shorter_the_closer_they_are() {
+        let now = t("2026-12-22 10:00");
+        assert_eq!(sent_label(t("2026-12-22 08:05"), now), "08:05");
+        assert_eq!(sent_label(t("2026-12-21 23:59"), now), "Mon 23:59");
+        assert_eq!(sent_label(t("2026-12-16 09:00"), now), "Wed 09:00");
+        assert_eq!(sent_label(t("2026-12-15 09:00"), now), "15 Dec 09:00");
+        assert_eq!(sent_label(t("2025-12-30 17:45"), now), "30 Dec 2025 17:45");
+    }
 }
