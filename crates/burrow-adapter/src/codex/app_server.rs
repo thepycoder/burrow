@@ -125,7 +125,7 @@ enum Pending {
 }
 
 /// What kind of approval a request is: each takes its own answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ApprovalKind {
     /// `item/commandExecution/requestApproval`,
     /// `item/fileChange/requestApproval`: `{decision}`.
@@ -135,6 +135,9 @@ enum ApprovalKind {
     /// The v1 `execCommandApproval` / `applyPatchApproval`:
     /// `{decision: ReviewDecision}`.
     Legacy,
+    /// `item/tool/requestUserInput` (`request_user_input`, Plan mode):
+    /// `{answers: {<id>: {answers: [..]}}}`. Its questions' ids and texts.
+    Questions(Vec<(String, String)>),
 }
 
 /// An approval request the agent waits on.
@@ -559,6 +562,10 @@ impl Shared {
             }
             "item/permissions/requestApproval" => ApprovalKind::Permissions,
             "execCommandApproval" | "applyPatchApproval" => ApprovalKind::Legacy,
+            "item/tool/requestUserInput" => {
+                self.on_questions(id, params);
+                return;
+            }
             "mcpServer/elicitation/request" => {
                 // No form to show: decline, and the agent goes on.
                 let _ = self.write(json!({
@@ -568,7 +575,7 @@ impl Shared {
                 return;
             }
             _ => {
-                // Questions, dynamic tools, token refreshes: not offered.
+                // Dynamic tools, token refreshes: not offered.
                 let _ = self.write(json!({
                     "id": id,
                     "error": {"code": -32601, "message": format!("burrow does not handle {method}")},
@@ -634,6 +641,63 @@ impl Shared {
         });
     }
 
+    /// `request_user_input`'s questions → Burrow's questions card (as
+    /// `AskUserQuestion`, one choice each, "Other" always offered).
+    fn on_questions(&self, id: Value, params: &Value) {
+        let asked: Vec<&Value> = params
+            .get("questions")
+            .and_then(Value::as_array)
+            .map(|q| q.iter().collect())
+            .unwrap_or_default();
+        let mut ids = Vec::new();
+        let mut questions = Vec::new();
+        for q in asked {
+            let (Some(qid), Some(text)) = (str_of(q, "id"), str_of(q, "question")) else {
+                continue;
+            };
+            let options: Vec<Value> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|o| {
+                    json!({
+                        "label": str_of(o, "label").unwrap_or(""),
+                        "description": str_of(o, "description").unwrap_or(""),
+                    })
+                })
+                .collect();
+            let mut card = json!({"question": text, "options": options, "multiSelect": false});
+            if let Some(h) = str_of(q, "header").filter(|h| !h.is_empty()) {
+                card["header"] = json!(h);
+            }
+            ids.push((qid.to_string(), text.to_string()));
+            questions.push(card);
+        }
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("codex-perm-{n}");
+        let approval = Approval {
+            rpc_id: id,
+            kind: ApprovalKind::Questions(ids),
+            asked: Value::Null,
+        };
+        if questions.is_empty() {
+            let _ = self.answer(&approval, Answer::Deny);
+            return;
+        }
+        self.approvals
+            .lock()
+            .unwrap()
+            .insert(request_id.clone(), approval);
+        self.emit(AgentEvent::PermissionRequest {
+            request_id,
+            tool: "AskUserQuestion".into(),
+            input: json!({ "questions": questions }),
+            tool_use_id: str_of(params, "itemId").map(str::to_string),
+            context: Default::default(),
+        });
+    }
+
     /// Answers approval request `a`: allow, deny, or cancel (deny and stop
     /// the turn).
     fn answer(&self, a: &Approval, answer: Answer) -> anyhow::Result<()> {
@@ -652,6 +716,8 @@ impl Shared {
                 Answer::Deny => "denied",
                 Answer::Cancel => "abort",
             }}),
+            // Skipped or cancelled: no answers.
+            ApprovalKind::Questions(_) => json!({"answers": {}}),
         };
         self.write(json!({"id": a.rpc_id, "result": result}))
     }
@@ -842,6 +908,21 @@ impl SessionControl for AppServerControl {
             .unwrap()
             .remove(request_id)
             .ok_or_else(|| anyhow::anyhow!("no permission request {request_id}"))?;
+        if let (ApprovalKind::Questions(ids), PermissionAnswer::Allow { updated_input }) =
+            (&a.kind, &answer)
+        {
+            let given = updated_input.get("answers").and_then(Value::as_object);
+            let answers: serde_json::Map<String, Value> = ids
+                .iter()
+                .filter_map(|(id, question)| {
+                    let a = given?.get(question)?.as_str()?.trim();
+                    (!a.is_empty()).then(|| (id.clone(), json!({"answers": [a]})))
+                })
+                .collect();
+            return self
+                .shared
+                .write(json!({"id": a.rpc_id, "result": {"answers": answers}}));
+        }
         // A decision only: a deny message or edited input can't be passed on.
         let answer = match answer {
             PermissionAnswer::Allow { .. } => Answer::Allow,
@@ -1349,6 +1430,92 @@ mod tests {
             result: None,
             cost_usd: None,
         }));
+    }
+
+    #[tokio::test]
+    async fn request_user_input_is_a_questions_card() {
+        let (s, mut ev, mut out) = shared();
+        let control = AppServerControl { shared: s.clone() };
+        // `ToolRequestUserInputParams` (0.179's schema).
+        let ask = |id: u32| {
+            json!({"method": "item/tool/requestUserInput", "id": id, "params": {
+                "threadId": "T", "turnId": "turn-1", "itemId": "call_1", "isBlocking": true,
+                "questions": [
+                    {"id": "scope", "header": "Scope", "question": "How far should it go?", "isOther": true,
+                        "options": [{"label": "Just the parser (Recommended)", "description": "Smallest change"},
+                                    {"label": "Parser and UI", "description": "Both clients"}]},
+                    {"id": "name", "header": "Name", "question": "What should it be called?", "options": null}]}})
+            .to_string()
+        };
+        s.on_line(&ask(5));
+        let (request_id, tool, input, tool_use_id) = drain(&mut ev)
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::PermissionRequest {
+                    request_id,
+                    tool,
+                    input,
+                    tool_use_id,
+                    ..
+                } => Some((request_id, tool, input, tool_use_id)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(tool, "AskUserQuestion");
+        assert_eq!(tool_use_id.as_deref(), Some("call_1"));
+        assert_eq!(
+            input["questions"][0],
+            json!({"question": "How far should it go?", "header": "Scope", "multiSelect": false, "options": [
+                {"label": "Just the parser (Recommended)", "description": "Smallest change"},
+                {"label": "Parser and UI", "description": "Both clients"}]})
+        );
+        assert_eq!(input["questions"][1]["options"], json!([]));
+        let mut answered = input.clone();
+        answered["answers"] = json!({"How far should it go?": "Parser and UI", "What should it be called?": "questions"});
+        control
+            .answer_permission(
+                &request_id,
+                PermissionAnswer::Allow {
+                    updated_input: answered,
+                },
+            )
+            .unwrap();
+        let reply: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert_eq!(
+            reply,
+            json!({"id": 5, "result": {"answers": {
+                "scope": {"answers": ["Parser and UI"]}, "name": {"answers": ["questions"]}}}})
+        );
+        // Skip, and an interrupt, answer nothing.
+        s.on_line(&ask(6));
+        let request_id = drain(&mut ev)
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::PermissionRequest { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .unwrap();
+        control
+            .answer_permission(
+                &request_id,
+                PermissionAnswer::Deny {
+                    message: "skip".into(),
+                },
+            )
+            .unwrap();
+        s.on_line(&ask(7));
+        control.interrupt().unwrap();
+        let sent: Vec<Value> = drain(&mut out)
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({"id": 6, "result": {"answers": {}}}),
+                json!({"id": 7, "result": {"answers": {}}})
+            ]
+        );
     }
 
     #[tokio::test]
