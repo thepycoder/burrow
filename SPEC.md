@@ -371,6 +371,19 @@ The send button steers when the thread's agent can (`Thread::steerable`, set by 
 | OpenCode | `_session/steering`, as Copilot; answers `{"outcome": "injected"}`, or `promptRequired` with no turn running. Verified on 2.6.7. |
 | Antigravity | A second `session/prompt` during the turn: agy answers the first at once and the second when the turn ends; only the second ends Burrow's turn. Verified on 1.6.1. |
 
+### 6.8g The plan
+
+When the agent keeps a to-do list for its work, both clients show it in a panel above the composer, above the background tasks and styled like them: a header "Plan done/total" that folds it, and below it the step the agent is at (the first in progress, else the first pending; while it runs, its running form, Claude Code's `activeForm`). Unfolded, it lists every step: a check when done, a pulsing ring while it runs, an empty circle when still to come. It starts folded and stays as the user left it, except that once every step is done and no turn runs it shows folded. No plan: no panel.
+
+The plan is `Thread::plan` (`PlanStep`: text, status, running form), not stored. Adapters send the whole list as `AgentEvent::Plan` each time it changes, and the transcript parsers put the last one in `ParsedSession::plan`; the daemon sets it from the transcript whenever it reads one (after a restart, for mirrored sessions, and for agents whose plan only their session files keep), unless the thread's running process has sent one itself. Per agent (`burrow-adapter/src/plan.rs`):
+
+- Claude Code: `TodoWrite` (the whole list; live from stream-json) and the task tools `TaskCreate` / `TaskUpdate` (one task a call, replayed along the transcript's chain, so a rewound branch drops its updates). 2.1.353 offers no to-do tool unless `CLAUDE_CODE_ENABLE_TODO_TOOLS` is set; Burrow sets it.
+- Codex: `turn/plan/updated` live; from the rollout, the last `update_plan` call (in code mode, inside an `exec` call's JavaScript). 0.179 offers `update_plan` only with `tools.update_plan.enabled`, which Burrow passes.
+- Copilot: the `todos` table of the session's `session.db`, read with `events.jsonl` (re-read after every message).
+- Antigravity: `update_steps` calls, live and from the log.
+- OpenCode: completed `todowrite` calls, live and from the database (2.6.7 offers the tool only with `experimental.todo`).
+- ACP's `plan` session update, from any ACP agent that sends one (none of these three did when checked).
+
 ### 6.9 Agent tree tools (MCP)
 
 `burrowd` exposes a small read-only MCP server (stdio or HTTP) that every Burrow-launched `claude` gets via `--mcp-config` *in addition to* the user's own servers:

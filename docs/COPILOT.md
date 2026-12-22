@@ -57,6 +57,7 @@ The pill and settings only appear when the daemon has the Copilot backend (`Snap
 | Tree MCP tools | `--additional-mcp-config @<data>/mcp/<thread>.json` (Copilot reads Claude Code's `mcpServers` format). |
 | Uploads | `--add-dir <data>/uploads`. |
 | Transcript | `copilot/events.rs` parses `events.jsonl` (incrementally) into the same `ParsedSession` as Claude's JSONL; titles come from `workspace.yaml`. |
+| Plan (SPEC §6.8g) | Copilot keeps its to-do list in the `todos` table of the session's `session.db` (its `sql` tool; `pending`, `in_progress`, `done`, `blocked`). Burrow reads it with `events.jsonl`, so it follows each re-read after a message; a fork's folder has none. An ACP `plan` update would count too. Not verified live (the account's quota was used up): read from the sessions of 1.0.118 on disk. |
 | Mirroring | Sessions under `~/.copilot/session-state` are mirrored and watched like `~/.claude/projects`, under the same "Show all sessions" setting. |
 
 ## Limits and differences

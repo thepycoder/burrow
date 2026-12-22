@@ -55,6 +55,7 @@ Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Cla
 | Transcript | `transcript.rs` parses `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`: `USER_INPUT` steps (the text inside `<USER_REQUEST>`), `PLANNER_RESPONSE` steps (thinking, reply, tool calls) and tool result steps (`GENERIC`, `ASK_QUESTION`, `INVOKE_SUBAGENT`, ..., in order). Records are keyed by step: `s<n>`, `s<n>:think`, `s<n>:t<k>`. |
 | Thread naming | `agy -p <prompt> --output-format json --model gemini-4-neon --effort low` in a temp folder; the conversation this makes is deleted right after. |
 | Deleting | `agy conversations clean --yes <id>` removes `conversations/<id>.db` but leaves `brain/<id>`, so Burrow removes that too. |
+| Plan (SPEC §6.8g) | agy's `update_steps` tool (`steps: [{title, status}]`, status `pending`, `in_progress`, `done`): from the `tool_call` as it is announced, and from the log's last call. agy 1.6.1 sends no ACP `plan` update (handled if it does). Verified live on 1.6.1. |
 | Mirroring | Conversations with a log under `brain/` and a `conversations/<id>.db` are listed; their folders come from the CLI's `session/list` (one short `agy acp` run, repeated at most once a minute while one is unknown). The log folder is watched like `~/.claude/projects`. |
 
 ## Limits

@@ -1,4 +1,4 @@
-//! The plan panel (SPEC §6.8d): the agent's to-do list for its current
+//! The plan panel (SPEC §6.8g): the agent's to-do list for its current
 //! work, above the composer with the background tasks. Folded, it shows
 //! "Plan done/total" and the step the agent is at; unfolded, every step:
 //! a check when done, a pulsing ring while it runs, an empty circle when

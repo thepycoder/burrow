@@ -495,7 +495,7 @@ mark.hl.unread.end::after {
 #ctasks .toggle .i { width: 13px; height: 13px; color: var(--text3); }
 #ctasks .toggle span { color: var(--text2); font-size: 12.5px; }
 #ctasks .toggle small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* The plan (SPEC §6.8d): its header folds the steps, as the tasks'. */
+/* The plan (SPEC §6.8g): its header folds the steps, as the tasks'. */
 #cplan { display: flex; flex-direction: column; gap: 4px; }
 #cplan .toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 2px; border-radius: 6px; text-align: left; }
 #cplan .toggle .i { width: 13px; height: 13px; color: var(--text3); }

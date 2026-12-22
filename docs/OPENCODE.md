@@ -52,6 +52,7 @@ OpenCode talks to many providers (OpenRouter, OpenAI, GitHub Copilot, its own Op
 | Effort | None: OpenCode has no effort option over ACP, so the picker hides it. |
 | Tree MCP tools | ACP `mcpServers` (stdio). |
 | Transcript | `transcript.rs` reads OpenCode's SQLite store `~/.local/share/opencode/opencode.db` read-only: `session_v2`, `session_message` and `session_part`. |
+| Plan (SPEC §6.8g) | Completed `todowrite` calls (`todos: [{content, status, priority}]`; `cancelled` steps are left out), live and from `session_part`, as OpenCode's own sidebar shows it. OpenCode 2.6.7 offers `todowrite` only with `"experimental": {"todo": true}` in `opencode.jsonc` (or `OPENCODE_FLAGS=todo`); Burrow leaves that to you. It sends no ACP `plan` update (handled if it does). |
 | Mirroring | Top-level, unarchived sessions with at least one prompt are listed. The data folder is watched; a change re-reads only the sessions updated since. |
 | Thread naming | `opencode run --standalone --archived --format json --model <a small model>`. |
 | Deleting | `opencode session delete --standalone <id>` (ACP's `session/delete` left the session in place on 2.5.1). |

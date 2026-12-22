@@ -1,4 +1,4 @@
-// The plan panel (SPEC §6.8d), above the composer with the background
+// The plan panel (SPEC §6.8g), above the composer with the background
 // tasks: the agent's to-do list (`thread.plan`). Folded, "Plan done/total"
 // and the step it is at; unfolded by its header, every step: a check when
 // done, a pulsing ring while it runs, an empty circle still to come. Hidden
