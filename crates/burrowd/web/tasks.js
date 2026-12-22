@@ -1,8 +1,12 @@
 // The background tasks panel (SPEC §6.8b), above the composer: a thread's
 // subagents, background commands and workflow runs (`thread.tasks`). A
 // header counts them and folds the list; it is open while something runs,
-// unless folded. Running tasks count their seconds.
+// unless folded. Running tasks count their seconds. A subagent (or a
+// workflow's running agent) opens its trace; a running task may be stopped
+// alone where the agent can.
 
+import { send } from "./conn.js";
+import { A, canStopTask, hasFeature, workflowAgentId } from "./model.js";
 import { h, icon, words } from "./util.js";
 
 /** Panels opened or folded by hand, by thread. */
@@ -51,7 +55,16 @@ function status(t) {
 
 const GLYPH = { bash: "terminal", workflow: "agents", agent: "spark", other: "tool" };
 
-function card(t) {
+/** What a card offers besides showing its task: {thread, traces, stop}. */
+export function cardOpts(thread) {
+  return {
+    thread: thread.id,
+    traces: hasFeature("task_trace"),
+    stop: hasFeature("stop_task") && canStopTask(thread.backend),
+  };
+}
+
+function card(t, o) {
   const about = [];
   if (t.workflow || t.agent_type) about.push(t.workflow || t.agent_type);
   if (t.summary) about.push(words(t.summary, 30));
@@ -60,10 +73,26 @@ function card(t) {
   const st = h(`small.tstatus.${t.status}`, { text: status(t) });
   st._task = t;
   const next = upNext(t);
+  const stop =
+    o.stop &&
+    running(t) &&
+    h(
+      "button.tstop",
+      {
+        type: "button",
+        "aria-label": "Stop this task",
+        onclick: (e) => {
+          e.stopPropagation();
+          send({ type: "stop_task", thread: o.thread, task: t.id });
+        },
+      },
+      icon("stop"),
+    );
+  const opens = o.traces && t.kind === "agent";
   return h(
-    `div.task.${t.status}`,
-    null,
-    h("div.thead", null, icon(GLYPH[t.kind] || "tool"), h("span", { text: t.name }), st),
+    `div.task.${t.status}${opens ? ".opens" : ""}`,
+    opens ? { role: "button", tabindex: "0", onclick: () => A.openTrace(o.thread, t.id) } : null,
+    h("div.thead", null, icon(GLYPH[t.kind] || "tool"), h("span", { text: t.name }), st, stop),
     about.length > 0 && h("small.tabout", { text: about.join(" · ") }),
     t.phases?.length > 0 &&
       h(
@@ -81,7 +110,13 @@ function card(t) {
     (t.agents || [])
       .filter((a) => a.state === "running")
       .slice(0, 4)
-      .map((a) => h("small.tagent", { text: a.activity ? `${a.label} — ${a.activity}` : a.label })),
+      .map((a) => {
+        const text = a.activity ? `${a.label} — ${a.activity}` : a.label;
+        if (!o.traces) return h("small.tagent", { text });
+        // A workflow agent opens its own trace.
+        const open = () => A.openTrace(o.thread, workflowAgentId(t.id, a.label));
+        return h("small.tagent.opens", { text, role: "button", tabindex: "0", onclick: open });
+      }),
     next && h("small.tabout", { text: `Up next: ${next}` }),
   );
 }
@@ -112,7 +147,8 @@ export function renderTasks(box, t, redraw) {
   );
   // Running first (newest first), then the finished (newest first).
   const list = tasks.slice().reverse().sort((a, b) => running(b) - running(a));
-  box.replaceChildren(head, ...(open ? [h("div.tlist", null, list.map(card))] : []));
+  const o = cardOpts(t);
+  box.replaceChildren(head, ...(open ? [h("div.tlist", null, list.map((x) => card(x, o)))] : []));
   tick(open && live, box);
 }
 

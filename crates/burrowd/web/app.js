@@ -9,6 +9,7 @@ import * as conv from "./conv.js";
 import * as drawer from "./drawer.js";
 import { pendingPrompt } from "./images.js";
 import { rangeToPassage } from "./marks.js";
+import { closeTrace, followTrace, openTrace } from "./trace.js";
 import {
   A,
   S,
@@ -120,6 +121,7 @@ A.toLatest = () => {
 function onEvent(m, settled, first) {
   const was = m.type === "thread_updated" ? S.threads.get(m.thread.id) : null;
   const cues = apply(m);
+  followTrace(m, cues);
   const focused = m.thread === S.focus;
   switch (m.type) {
     case "snapshot":
@@ -163,6 +165,9 @@ function onEvent(m, settled, first) {
       break;
     case "bring_back_ready":
       invalidate("composer");
+      break;
+    case "trace":
+      invalidate("sheet");
       break;
     case "settings":
       applySettings();
@@ -298,6 +303,7 @@ function show(id, { hl = null, mode = "push", visit = true } = {}) {
 }
 
 A.open = (id, opts) => show(id, opts);
+A.openTrace = openTrace;
 
 /** A highlight or checkpoint chip: the child, with back returning to this
  * passage (SPEC §6.10). */
@@ -750,6 +756,7 @@ function openDrawer() {
 /** A bottom sheet; `build(body)` fills it and may return an update
  * function, run on every frame with changes while it is open. */
 A.sheet = (title, build) => {
+  closeTrace();
   const st = { ...history.state, ov: "sheet" };
   if (history.state?.ov) history.replaceState(st, "");
   else history.pushState(st, "");
@@ -768,6 +775,7 @@ function closeOverlays() {
   $("sheet").hidden = true;
   $("scrim").hidden = true;
   sheetUpdate = null;
+  closeTrace();
 }
 
 /** Closing an overlay from the page walks back over its history entry. */

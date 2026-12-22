@@ -255,6 +255,17 @@ export function render(id) {
   tail(p, id, t, tr, cps.get(""));
 }
 
+/** A subagent's trace (`messages`): its prompt, replies and folded
+ * activity, read-only; the last activity runs while the task does. */
+export function traceNodes(thread, messages, running) {
+  const list = items(messages);
+  const lastAct = running ? list.findLastIndex((x) => x.steps) : -1;
+  return list.map((it, i) => {
+    if (it.steps) return activity(it, i === lastAct);
+    return it.m.kind === "notice" ? notice(it.m) : message(thread, it.m, false);
+  });
+}
+
 /** Makes `parent`'s children match `want` ([key, what, how, make]): a node
  * is kept while it shows the same `what` (a message, or a signature
  * string) the same `how`, so unchanged messages are never rebuilt. */

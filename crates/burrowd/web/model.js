@@ -207,6 +207,9 @@ export const S = {
    * conversation keeps a few). `sent` is a prompt sent from here whose
    * record hasn't arrived yet (one the daemon queued shows in the queue). */
   transcripts: new Map(),
+  /** "thread/task" → {messages, loaded, ver}: the subagent trace open
+   * (SPEC §6.8b), read with ReadTrace. */
+  traces: new Map(),
   /** thread → streaming blocks [{id, kind, text, done}], for every thread
    * (one opened mid-reply shows the whole block), until their records
    * arrive or the turn ends. */
@@ -248,6 +251,29 @@ export const S = {
   archivedOpen: false,
   filter: "",
 };
+
+/** The key of subagent `task`'s trace in `thread` (`burrow_client::trace_key`). */
+export const traceKey = (thread, task) => `${thread}/${task}`;
+
+/** A workflow agent's trace id: its workflow task and label
+ * (`tasks::workflow_agent_id`). */
+export const workflowAgentId = (workflow, label) => `${workflow}/${label}`;
+
+/** The task of a trace; for a workflow agent, its workflow and the agent. */
+export function taskOf(thread, task) {
+  const tasks = S.threads.get(thread)?.tasks || [];
+  const t = tasks.find((x) => x.id === task);
+  if (t) return { task: t };
+  const i = task.indexOf("/");
+  if (i < 0) return null;
+  const flow = tasks.find((x) => x.id === task.slice(0, i));
+  if (!flow) return null;
+  const label = task.slice(i + 1);
+  return { task: flow, agent: (flow.agents || []).find((a) => a.label === label) || { label, state: "finished" } };
+}
+
+/** Whether the agent stops one background task alone (`backends::can_stop_task`). */
+export const canStopTask = (backend) => backend === "claude" || backend === "codex";
 
 /** Actions app.js registers, so modules can navigate without import cycles. */
 export const A = {};
@@ -330,6 +356,21 @@ export function apply(ev) {
       // A new thread's prompt shows until Claude has written it.
       if (t.seeded && t.messages.some((m) => m.role === "user" && m.kind === "text")) t.sent = t.seeded = null;
       dropArrived(ev.thread, ev.messages);
+      break;
+    }
+    case "trace": {
+      const t = S.traces.get(traceKey(ev.thread, ev.task));
+      if (!t) break;
+      // Out of step (the trace was read again from its start meanwhile):
+      // read it whole.
+      if (ev.from > t.messages.length) {
+        cues.push(["retrace", ev.thread, ev.task]);
+        break;
+      }
+      t.messages.length = ev.from;
+      t.messages.push(...ev.messages);
+      t.loaded = true;
+      t.ver++;
       break;
     }
     case "messages_appended":
