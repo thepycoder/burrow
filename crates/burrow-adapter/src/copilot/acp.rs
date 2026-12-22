@@ -37,6 +37,8 @@ const STDERR_TAIL_LINES: usize = 30;
 pub const OPTION_REQUEST_PREFIX: &str = "burrow-opt-";
 /// How long the handshake (initialize, open, options) may take per call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long `_session/steering` may take to answer (it answers at once).
+const STEER_TIMEOUT: Duration = Duration::from_secs(10);
 /// ACP's session mode URLs, as Copilot names them.
 pub const MODE_AGENT: &str = "https://agentclientprotocol.com/protocol/session-modes#agent";
 pub const MODE_PLAN: &str = "https://agentclientprotocol.com/protocol/session-modes#plan";
@@ -151,6 +153,9 @@ struct Shared {
     /// The agent takes image content blocks in a prompt
     /// (`agentCapabilities.promptCapabilities.image`).
     images: AtomicBool,
+    /// The agent takes `_session/steering` (`_meta.steering.supported`
+    /// in its `initialize` answer).
+    steering: AtomicBool,
 }
 
 /// The map key of a JSON-RPC id.
@@ -808,6 +813,38 @@ impl AcpControl {
     }
 }
 
+/// A prompt's ACP content blocks: images as image blocks when the agent
+/// takes them (`images`), else their paths after the text.
+fn prompt_blocks(prompt: &Prompt, images: bool) -> Vec<Value> {
+    if prompt.images.is_empty() || !images {
+        return vec![json!({"type": "text", "text": prompt.text_with_image_paths()})];
+    }
+    let mut blocks: Vec<Value> = prompt
+        .images
+        .iter()
+        .map(|i| json!({"type": "image", "mimeType": i.media_type, "data": i.data}))
+        .collect();
+    blocks.push(json!({"type": "text", "text": prompt.text}));
+    blocks
+}
+
+/// Whether an `initialize` answer offers `_session/steering`.
+fn steering_supported(init: &Value) -> bool {
+    init.pointer("/_meta/steering/supported")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// `_session/steering`'s answer: `{"outcome": "injected"}` when the
+/// message went into the turn.
+fn steering_outcome(r: &Value) -> anyhow::Result<()> {
+    match r.get("outcome").and_then(Value::as_str) {
+        Some("injected") => Ok(()),
+        Some(o) => anyhow::bail!("not taken into the turn ({o})"),
+        None => anyhow::bail!("not taken into the turn"),
+    }
+}
+
 impl SessionControl for AcpControl {
     fn send_user(&self, text: &str) -> anyhow::Result<()> {
         self.prompt(vec![json!({"type": "text", "text": text})])
@@ -815,16 +852,35 @@ impl SessionControl for AcpControl {
 
     /// ACP image blocks when the agent said it takes them, else the paths.
     fn send_prompt(&self, prompt: &Prompt) -> anyhow::Result<()> {
-        if prompt.images.is_empty() || !self.shared.images.load(Ordering::Relaxed) {
-            return self.send_user(&prompt.text_with_image_paths());
-        }
-        let mut blocks: Vec<Value> = prompt
-            .images
-            .iter()
-            .map(|i| json!({"type": "image", "mimeType": i.media_type, "data": i.data}))
-            .collect();
-        blocks.push(json!({"type": "text", "text": prompt.text}));
-        self.prompt(blocks)
+        self.prompt(prompt_blocks(
+            prompt,
+            self.shared.images.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn can_steer(&self) -> bool {
+        self.shared.steering.load(Ordering::Relaxed)
+    }
+
+    /// `_session/steering` (verified on Copilot 1.0.125 (not on 1.0.118, which has no steering over ACP)): the message
+    /// joins the running turn at its next step, and the turn's
+    /// `session/prompt` answers as usual. `outcome` is `injected` then; a
+    /// session with no turn running answers otherwise and takes nothing.
+    fn steer<'a>(&'a self, prompt: &'a Prompt) -> crate::Steering<'a> {
+        Box::pin(async move {
+            if !self.can_steer() {
+                anyhow::bail!("this Copilot can't take a message during a turn");
+            }
+            let blocks = prompt_blocks(prompt, self.shared.images.load(Ordering::Relaxed));
+            let params = json!({"sessionId": self.shared.sid(), "prompt": blocks});
+            let r =
+                tokio::time::timeout(STEER_TIMEOUT, self.shared.call("_session/steering", params))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("Copilot did not answer _session/steering in time")
+                    })??;
+            steering_outcome(&r)
+        })
     }
 
     fn interrupt(&self) -> anyhow::Result<()> {
@@ -973,6 +1029,7 @@ pub async fn launch(plan: LaunchPlan) -> anyhow::Result<LiveSession> {
         stream: Mutex::new(Stream::default()),
         accept_edits: AtomicBool::new(options.accept_edits),
         images: AtomicBool::new(false),
+        steering: AtomicBool::new(false),
     });
 
     let reader_shared = shared.clone();
@@ -1057,6 +1114,9 @@ async fn handshake(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     shared.images.store(images, Ordering::Relaxed);
+    shared
+        .steering
+        .store(steering_supported(&init), Ordering::Relaxed);
     let can_load = init
         .pointer("/agentCapabilities/loadSession")
         .and_then(Value::as_bool)
@@ -1163,6 +1223,7 @@ mod tests {
             stream: Mutex::new(Stream::default()),
             accept_edits: AtomicBool::new(false),
             images: AtomicBool::new(false),
+            steering: AtomicBool::new(false),
         });
         (s, ev_rx, in_rx)
     }
@@ -1716,5 +1777,48 @@ mod tests {
                 window: Some(872000)
             })]
         );
+    }
+
+    /// `initialize`'s `_meta.steering` decides whether `_session/steering`
+    /// is offered; its `outcome` whether the message went in (shapes from
+    /// Copilot 1.0.118, which has none, and OpenCode 2.6.7, which has it as 1.0.125 does).
+    #[tokio::test]
+    async fn steering_goes_through_session_steering() {
+        let (s, _ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        let p = Prompt::text("also this");
+        // 1.0.118 answers without `_meta`.
+        assert!(!steering_supported(
+            &json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}, "agentInfo": {"name": "Copilot", "version": "1.0.118"}})
+        ));
+        assert!(!c.can_steer());
+        assert!(c.steer(&p).await.is_err());
+        assert!(drain(&mut input).is_empty());
+        let init = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}, "_meta": {"steering": {"supported": true}}});
+        s.steering
+            .store(steering_supported(&init), Ordering::Relaxed);
+        assert!(c.can_steer());
+        for (reply, ok) in [
+            (json!({"outcome": "injected"}), true),
+            (
+                json!({"outcome": "promptRequired", "reason": "noRunningTurn"}),
+                false,
+            ),
+        ] {
+            let answer = async {
+                let sent: Value = serde_json::from_str(&input.recv().await.unwrap()).unwrap();
+                s.on_line(
+                    &json!({"jsonrpc": "2.0", "id": sent["id"], "result": reply}).to_string(),
+                );
+                sent
+            };
+            let (r, sent) = tokio::join!(c.steer(&p), answer);
+            assert_eq!(sent["method"], "_session/steering");
+            assert_eq!(
+                sent["params"],
+                json!({"sessionId": "S", "prompt": [{"type": "text", "text": "also this"}]})
+            );
+            assert_eq!(r.is_ok(), ok, "{r:?}");
+        }
     }
 }

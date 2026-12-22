@@ -16,6 +16,10 @@
 //! * Interrupt: partial assistant record + `[Request interrupted by user]`
 //!   user record; `result` = error_during_execution; the process stays alive.
 //! * `--permission-prompt-tool stdio`: `control_request` `can_use_tool`.
+//! * A user message that arrives mid-turn joins the turn at its next step
+//!   (after a tool's result), as on 2.1.353: written as a `queued_command`
+//!   attachment, which the "model" then sees; nothing on stdout. One that
+//!   arrives during the final reply gets a turn of its own after it.
 //! * `--no-session-persistence`: nothing is written.
 //! * `--settings <json-or-path>` (honours `ultracode`), repeatable `--add-dir`.
 //! * `$CLAUDE_CONFIG_DIR/settings.json`: its `model` without `--model`, its
@@ -538,6 +542,16 @@ impl Session {
     fn user_texts(&self) -> Vec<String> {
         let mut out = Vec::new();
         for r in &self.chain {
+            if r.pointer("/attachment/type").and_then(Value::as_str) == Some("queued_command") {
+                if let Some(Value::Array(a)) = r.pointer("/attachment/prompt") {
+                    out.extend(
+                        a.iter()
+                            .filter_map(|b| b.get("text").and_then(Value::as_str))
+                            .map(str::to_string),
+                    );
+                }
+                continue;
+            }
             if r.get("type").and_then(Value::as_str) != Some("user") {
                 continue;
             }
@@ -747,6 +761,27 @@ impl Session {
         Some(answers.into_iter().map(Option::unwrap).collect())
     }
 
+    /// Takes the user messages that arrived mid-turn into the turn, at a
+    /// step boundary: a `queued_command` attachment each, as the real CLI
+    /// writes them. False if an interrupt came meanwhile.
+    fn take_in_queued(&mut self) -> bool {
+        if self.poll_control() {
+            return false;
+        }
+        while let Some(m) = self.queued.pop_front() {
+            let prompt = match m.pointer("/message/content") {
+                Some(Value::String(t)) => json!([{"type": "text", "text": t}]),
+                Some(c) => c.clone(),
+                None => json!([]),
+            };
+            let mut r = self.base_record("attachment");
+            r["attachment"] =
+                json!({"type": "queued_command", "prompt": prompt, "commandMode": "prompt"});
+            self.write(r);
+        }
+        true
+    }
+
     fn tool_result(&mut self, tool_use_id: &str, source_uuid: &str, content: &str, is_error: bool) {
         let mut r = self.base_record("user");
         r["parentUuid"] = json!(source_uuid);
@@ -945,6 +980,9 @@ impl Session {
                     self.tool_result(id, &source, &msg, true);
                 }
             }
+            if !self.take_in_queued() {
+                return self.interrupted();
+            }
         }
 
         // Tool call (Bash or AskUserQuestion) before the final answer.
@@ -1001,6 +1039,9 @@ impl Session {
                 Some((false, _, msg)) => self.tool_result(&tool_use_id, &source, &msg, true),
             }
             self.write_attachment("todo_reminder");
+            if !self.take_in_queued() {
+                return self.interrupted();
+            }
         }
 
         // An approved plan: the real CLI leaves plan mode by itself (to

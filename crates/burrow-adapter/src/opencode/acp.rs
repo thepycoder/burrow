@@ -39,6 +39,8 @@ const STDERR_TAIL_LINES: usize = 30;
 pub const OPTION_REQUEST_PREFIX: &str = "burrow-opt-";
 /// How long each handshake call (initialize, open, options) may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long `_session/steering` may take to answer (it answers at once).
+const STEER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Block indexes of the live stream: thinking, then text.
 pub const THINKING_BLOCK: u32 = 0;
 pub const TEXT_BLOCK: u32 = 1;
@@ -147,6 +149,9 @@ struct Shared {
     stream: Mutex<Stream>,
     /// The agent takes image blocks in a prompt.
     images: AtomicBool,
+    /// The agent takes `_session/steering` (`_meta.steering.supported`
+    /// in its `initialize` answer).
+    steering: AtomicBool,
     /// The session's config option ids (`model`, `mode`).
     config_ids: Mutex<Vec<String>>,
     /// The `mode` option's value as last reported.
@@ -863,22 +868,73 @@ fn model_request(sid: &str, config_ids: &[String], model: &str) -> (&'static str
     }
 }
 
+/// A prompt's ACP content blocks: images as image blocks when the agent
+/// takes them (`images`), else their paths after the text.
+fn prompt_blocks(prompt: &Prompt, images: bool) -> Vec<Value> {
+    if prompt.images.is_empty() || !images {
+        return vec![json!({"type": "text", "text": prompt.text_with_image_paths()})];
+    }
+    let mut blocks: Vec<Value> = prompt
+        .images
+        .iter()
+        .map(|i| json!({"type": "image", "mimeType": i.media_type, "data": i.data}))
+        .collect();
+    blocks.push(json!({"type": "text", "text": prompt.text}));
+    blocks
+}
+
+/// Whether an `initialize` answer offers `_session/steering`.
+fn steering_supported(init: &Value) -> bool {
+    init.pointer("/_meta/steering/supported")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// `_session/steering`'s answer: `{"outcome": "injected"}` when the
+/// message went into the turn.
+fn steering_outcome(r: &Value) -> anyhow::Result<()> {
+    match r.get("outcome").and_then(Value::as_str) {
+        Some("injected") => Ok(()),
+        Some(o) => anyhow::bail!("not taken into the turn ({o})"),
+        None => anyhow::bail!("not taken into the turn"),
+    }
+}
+
 impl SessionControl for AcpControl {
     fn send_user(&self, text: &str) -> anyhow::Result<()> {
         self.prompt(vec![json!({"type": "text", "text": text})])
     }
 
     fn send_prompt(&self, prompt: &Prompt) -> anyhow::Result<()> {
-        if prompt.images.is_empty() || !self.shared.images.load(Ordering::Relaxed) {
-            return self.send_user(&prompt.text_with_image_paths());
-        }
-        let mut blocks: Vec<Value> = prompt
-            .images
-            .iter()
-            .map(|i| json!({"type": "image", "mimeType": i.media_type, "data": i.data}))
-            .collect();
-        blocks.push(json!({"type": "text", "text": prompt.text}));
-        self.prompt(blocks)
+        self.prompt(prompt_blocks(
+            prompt,
+            self.shared.images.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn can_steer(&self) -> bool {
+        self.shared.steering.load(Ordering::Relaxed)
+    }
+
+    /// `_session/steering` (verified on OpenCode 2.6.7): the message
+    /// joins the running turn at its next step, and the turn's
+    /// `session/prompt` answers as usual. `outcome` is `injected` then; a
+    /// session with no turn running answers otherwise and takes nothing.
+    fn steer<'a>(&'a self, prompt: &'a Prompt) -> crate::Steering<'a> {
+        Box::pin(async move {
+            if !self.can_steer() {
+                anyhow::bail!("this OpenCode can't take a message during a turn");
+            }
+            let blocks = prompt_blocks(prompt, self.shared.images.load(Ordering::Relaxed));
+            let params = json!({"sessionId": self.shared.sid(), "prompt": blocks});
+            let r =
+                tokio::time::timeout(STEER_TIMEOUT, self.shared.call("_session/steering", params))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("OpenCode did not answer _session/steering in time")
+                    })??;
+            steering_outcome(&r)
+        })
     }
 
     fn interrupt(&self) -> anyhow::Result<()> {
@@ -1091,6 +1147,7 @@ impl Shared {
             replaying: Mutex::new(None),
             stream: Mutex::new(Stream::default()),
             images: AtomicBool::new(false),
+            steering: AtomicBool::new(false),
             config_ids: Mutex::new(Vec::new()),
             mode: Mutex::new(None),
             on_models,
@@ -1161,6 +1218,9 @@ async fn handshake(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     shared.images.store(images, Ordering::Relaxed);
+    shared
+        .steering
+        .store(steering_supported(&init), Ordering::Relaxed);
     let can_load = init
         .pointer("/agentCapabilities/loadSession")
         .and_then(Value::as_bool)
@@ -1590,5 +1650,48 @@ mod tests {
                 window: Some(1048576)
             })]
         );
+    }
+
+    /// `initialize`'s `_meta.steering` decides whether `_session/steering`
+    /// is offered; its `outcome` whether the message went in (shapes from
+    /// OpenCode 2.6.7).
+    #[tokio::test]
+    async fn steering_goes_through_session_steering() {
+        let (s, _ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        let p = Prompt::text("also this");
+        // Before 2.2.7 there was no `_meta.steering`.
+        assert!(!steering_supported(
+            &json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true, "_meta": {"opencode/child-session-updates": true}}})
+        ));
+        assert!(!c.can_steer());
+        assert!(c.steer(&p).await.is_err());
+        assert!(drain(&mut input).is_empty());
+        let init = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}, "_meta": {"steering": {"supported": true}}});
+        s.steering
+            .store(steering_supported(&init), Ordering::Relaxed);
+        assert!(c.can_steer());
+        for (reply, ok) in [
+            (json!({"outcome": "injected"}), true),
+            (
+                json!({"outcome": "promptRequired", "reason": "noRunningTurn"}),
+                false,
+            ),
+        ] {
+            let answer = async {
+                let sent: Value = serde_json::from_str(&input.recv().await.unwrap()).unwrap();
+                s.on_line(
+                    &json!({"jsonrpc": "2.0", "id": sent["id"], "result": reply}).to_string(),
+                );
+                sent
+            };
+            let (r, sent) = tokio::join!(c.steer(&p), answer);
+            assert_eq!(sent["method"], "_session/steering");
+            assert_eq!(
+                sent["params"],
+                json!({"sessionId": "S", "prompt": [{"type": "text", "text": "also this"}]})
+            );
+            assert_eq!(r.is_ok(), ok, "{r:?}");
+        }
     }
 }

@@ -7,6 +7,8 @@
 //! * `BURROW_REAL_CLAUDE=login` runs start/resume/fork against the real API
 //!   with your own login (costs a few cents; uses `BURROW_SMOKE_MODEL`,
 //!   default `haiku`). Run only on a machine with a logged-in `claude`.
+//!   `real_claude_steering` (login only) steers two turns, and deletes the
+//!   session it made.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -458,4 +460,114 @@ async fn fake_claude_reports_bad_fork_point() {
             None => panic!("no Exited event"),
         }
     }
+}
+
+/// Collects events until the turn ends; steers `text` in once `when` holds
+/// for an event (with the events so far).
+async fn steered_turn(
+    live: &mut LiveSession,
+    text: &str,
+    when: impl Fn(&AgentEvent) -> bool,
+) -> Vec<AgentEvent> {
+    let mut evs = Vec::new();
+    let mut steered = false;
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(120), live.events.recv())
+            .await
+            .expect("turn timed out")
+            .expect("event stream ended");
+        let now = !steered && when(&ev);
+        let done = matches!(ev, AgentEvent::TurnComplete { .. });
+        evs.push(ev);
+        if now {
+            steered = true;
+            live.control
+                .steer(&burrow_adapter::Prompt::text(text))
+                .await
+                .unwrap();
+        }
+        if done {
+            assert!(steered, "the turn ended first: {evs:#?}");
+            // A turn of the steered message's own would show up now.
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_secs(3), live.events.recv()).await
+            {
+                assert!(
+                    !matches!(
+                        ev,
+                        AgentEvent::TurnStarted | AgentEvent::TurnComplete { .. }
+                    ),
+                    "another turn: {ev:?}"
+                );
+            }
+            return evs;
+        }
+    }
+}
+
+fn deltas(evs: &[AgentEvent]) -> String {
+    evs.iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Steering on the real `claude`: a message written during a tool call
+/// joins the turn; one written during the final reply gets a turn of its
+/// own, which the adapter folds into the running one. Either way one turn,
+/// whose last reply follows it.
+#[tokio::test]
+async fn real_claude_steering() {
+    if std::env::var("BURROW_REAL_CLAUDE").ok().as_deref() != Some("login") {
+        eprintln!("skipped: set BURROW_REAL_CLAUDE=login");
+        return;
+    }
+    let r = real_rig().unwrap();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let mut live = r
+        .adapter
+        .start(&r.cwd, opts(&r, "bypassPermissions", Some(sid.clone())))
+        .await
+        .unwrap();
+    assert!(live.control.can_steer());
+    live.control
+        .send_user("Run the shell command `sleep 6` with your Bash tool (and nothing else), then reply with one short sentence saying it finished.")
+        .unwrap();
+    let evs = steered_turn(
+        &mut live,
+        "Also: end your reply with the word PINEAPPLE.",
+        |e| matches!(e, AgentEvent::ToolUse { .. }),
+    )
+    .await;
+    assert!(deltas(&evs).contains("PINEAPPLE"), "{evs:#?}");
+
+    live.control
+        .send_user("Write a 300-word story about a lighthouse. Use no tools.")
+        .unwrap();
+    let evs = steered_turn(&mut live, "Then add one line: the word MANGO.", |e| {
+        matches!(e, AgentEvent::TextDelta { .. })
+    })
+    .await;
+    assert!(deltas(&evs).contains("MANGO"), "{evs:#?}");
+    live.control.shutdown();
+
+    let path = r.adapter.session_path(&r.cwd, &sid);
+    let parsed = r.adapter.read_session(&sid, Some(&r.cwd)).await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(path.with_extension(""));
+    let _ = std::fs::remove_dir(path.parent().unwrap().join("memory"));
+    let _ = std::fs::remove_dir(path.parent().unwrap());
+    let msgs = parsed.unwrap().messages_after(None).unwrap();
+    let prompts: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m.role == burrow_protocol::Role::User && m.kind == MessageKind::Text)
+        .map(|m| m.markdown.as_str())
+        .collect();
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert!(
+        prompts[1].contains("PINEAPPLE") && prompts[3].contains("MANGO"),
+        "{prompts:?}"
+    );
 }

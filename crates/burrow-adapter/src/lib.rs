@@ -239,6 +239,10 @@ pub enum PermissionAnswer {
     Deny { message: String },
 }
 
+/// The answer to [`SessionControl::steer`].
+pub type Steering<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
+
 /// Commands to a running session. Implementations write them to the process.
 pub trait SessionControl: Send + Sync {
     fn send_user(&self, text: &str) -> anyhow::Result<()>;
@@ -248,13 +252,20 @@ pub trait SessionControl: Send + Sync {
         self.send_user(&prompt.text_with_image_paths())
     }
     fn interrupt(&self) -> anyhow::Result<()>;
+    /// Whether [`Self::steer`] is worth trying: the running agent says it
+    /// takes messages during a turn. Clients label a queued reply's button
+    /// by it ("Send now" or "Stop and send").
+    fn can_steer(&self) -> bool {
+        false
+    }
     /// Adds `prompt` to the turn that is running, for the agent to take in
-    /// at its next step, without stopping it (steering). Errs when the
-    /// agent can't (then the daemon stops the turn and sends the prompt
-    /// after it, as before). Only called while a turn runs.
-    fn steer(&self, prompt: &Prompt) -> anyhow::Result<()> {
+    /// at its next step, without stopping it (steering). Resolves once the
+    /// agent has taken it, or errs when it can't (then the daemon stops the
+    /// turn and sends the prompt after it, as before). Only called while a
+    /// turn runs.
+    fn steer<'a>(&'a self, prompt: &'a Prompt) -> Steering<'a> {
         let _ = prompt;
-        anyhow::bail!("this agent can't take a message during a turn")
+        Box::pin(async { anyhow::bail!("this agent can't take a message during a turn") })
     }
     fn answer_permission(&self, request_id: &str, answer: PermissionAnswer) -> anyhow::Result<()>;
     /// Switches the running process to `model` without restarting it.

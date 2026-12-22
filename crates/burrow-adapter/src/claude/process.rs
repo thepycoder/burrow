@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,12 +16,58 @@ use super::stream::{self, StreamParser};
 use crate::{AgentEvent, LiveSession, PermissionAnswer, Prompt, SessionControl};
 
 const STDERR_TAIL_LINES: usize = 30;
+/// How long after a steered turn's `result` a turn of the steered
+/// message's own may still start (`claude` starts it at once).
+const STEER_FOLLOW: Duration = Duration::from_millis(1000);
+
+/// Folds the turn `claude` gives a steered message of its own (when it
+/// came too late to join: during the final reply) into the turn it was
+/// steered into, so that Burrow sees one turn, as it does when the message
+/// joins. After a steered turn's `TurnComplete`, the events wait up to
+/// [`STEER_FOLLOW`] for a `TurnStarted`: if one comes, both are dropped.
+#[derive(Default)]
+struct TurnFold {
+    /// The held `TurnComplete` and the events after it, with the deadline.
+    held: Option<(Vec<AgentEvent>, tokio::time::Instant)>,
+}
+
+impl TurnFold {
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.held.as_ref().map(|(_, at)| *at)
+    }
+
+    /// The events to pass on now, for `ev`.
+    fn event(&mut self, ev: AgentEvent, steered: &AtomicBool) -> Vec<AgentEvent> {
+        if let Some((held, _)) = self.held.as_mut() {
+            if matches!(ev, AgentEvent::TurnStarted) {
+                // The steered message's own turn: the turn goes on.
+                let (mut held, _) = self.held.take().unwrap();
+                held.remove(0);
+                return held;
+            }
+            held.push(ev);
+            return Vec::new();
+        }
+        if matches!(ev, AgentEvent::TurnComplete { .. }) && steered.swap(false, Ordering::Relaxed) {
+            self.held = Some((vec![ev], tokio::time::Instant::now() + STEER_FOLLOW));
+            return Vec::new();
+        }
+        vec![ev]
+    }
+
+    /// No turn followed: what was held, in order.
+    fn expire(&mut self) -> Vec<AgentEvent> {
+        self.held.take().map(|(h, _)| h).unwrap_or_default()
+    }
+}
 
 pub struct ProcessControl {
     stdin_tx: Mutex<Option<mpsc::UnboundedSender<Value>>>,
     kill_tx: Mutex<Option<oneshot::Sender<()>>>,
     session_id: Mutex<String>,
     next_req: AtomicU64,
+    /// A message was steered into the running turn (see [`TurnFold`]).
+    steered: AtomicBool,
 }
 
 impl ProcessControl {
@@ -51,6 +97,23 @@ impl SessionControl for ProcessControl {
     fn send_prompt(&self, prompt: &Prompt) -> anyhow::Result<()> {
         let sid = self.session_id.lock().unwrap().clone();
         self.write(stream::prompt_message(prompt, &sid))
+    }
+
+    fn can_steer(&self) -> bool {
+        true
+    }
+
+    /// A user message written while a turn runs joins it at the next step
+    /// (after a tool result), as one typed in the terminal does: the
+    /// session records it as a `queued_command` attachment, and the model
+    /// sees it as "The user sent a new message while you were working".
+    /// Sent while the final reply streams, it gets a turn of its own right
+    /// after (verified on 2.1.353).
+    fn steer<'a>(&'a self, prompt: &'a Prompt) -> crate::Steering<'a> {
+        Box::pin(async move {
+            self.steered.store(true, Ordering::Relaxed);
+            self.send_prompt(prompt)
+        })
     }
 
     fn interrupt(&self) -> anyhow::Result<()> {
@@ -148,6 +211,7 @@ pub fn spawn(mut cmd: tokio::process::Command, session_id: String) -> anyhow::Re
         kill_tx: Mutex::new(Some(kill_tx)),
         session_id: Mutex::new(session_id.clone()),
         next_req: AtomicU64::new(1),
+        steered: AtomicBool::new(false),
     });
 
     // Reader.
@@ -156,7 +220,21 @@ pub fn spawn(mut cmd: tokio::process::Command, session_id: String) -> anyhow::Re
     let reader = tokio::spawn(async move {
         let mut parser = StreamParser::new();
         let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
+        let mut fold = TurnFold::default();
+        loop {
+            let line = match fold.deadline() {
+                Some(at) => match tokio::time::timeout_at(at, lines.next_line()).await {
+                    Ok(l) => l,
+                    Err(_) => {
+                        for ev in fold.expire() {
+                            let _ = ev_tx_r.send(ev);
+                        }
+                        continue;
+                    }
+                },
+                None => lines.next_line().await,
+            };
+            let Ok(Some(l)) = line else { break };
             let parsed = parser.parse_line(&l);
             if let Some(reply) = parsed.reply {
                 let _ = stdin_tx.send(reply);
@@ -165,8 +243,13 @@ pub fn spawn(mut cmd: tokio::process::Command, session_id: String) -> anyhow::Re
                 if let AgentEvent::SessionIdAssigned { session_id, .. } = &ev {
                     *control_r.session_id.lock().unwrap() = session_id.clone();
                 }
-                let _ = ev_tx_r.send(ev);
+                for ev in fold.event(ev, &control_r.steered) {
+                    let _ = ev_tx_r.send(ev);
+                }
             }
+        }
+        for ev in fold.expire() {
+            let _ = ev_tx_r.send(ev);
         }
     });
 
@@ -199,4 +282,49 @@ pub fn spawn(mut cmd: tokio::process::Command, session_id: String) -> anyhow::Re
         control,
         events: ev_rx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn complete() -> AgentEvent {
+        AgentEvent::TurnComplete {
+            is_error: false,
+            subtype: "success".into(),
+            result: None,
+            cost_usd: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_steered_messages_own_turn_folds_into_the_turn() {
+        let mut f = TurnFold::default();
+        let steered = AtomicBool::new(false);
+        // Not steered: passed on.
+        assert_eq!(f.event(complete(), &steered), [complete()]);
+        assert!(f.deadline().is_none());
+        // Steered: held, with what follows, until a turn starts...
+        steered.store(true, Ordering::Relaxed);
+        assert!(f.event(complete(), &steered).is_empty());
+        assert!(f.deadline().is_some());
+        let mode = AgentEvent::PermissionModeReported {
+            mode: "default".into(),
+        };
+        assert!(f.event(mode.clone(), &steered).is_empty());
+        // ...which drops both.
+        assert_eq!(
+            f.event(AgentEvent::TurnStarted, &steered),
+            vec![mode.clone()]
+        );
+        assert!(f.deadline().is_none());
+        // The folded turn's own end is passed on.
+        assert_eq!(f.event(complete(), &steered), [complete()]);
+        // No turn follows: what was held goes out in order.
+        steered.store(true, Ordering::Relaxed);
+        assert!(f.event(complete(), &steered).is_empty());
+        assert!(f.event(mode.clone(), &steered).is_empty());
+        assert_eq!(f.expire(), [complete(), mode]);
+        assert!(f.expire().is_empty());
+    }
 }

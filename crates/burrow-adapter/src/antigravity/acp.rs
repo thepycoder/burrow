@@ -449,6 +449,10 @@ impl Shared {
                 request_id,
                 error: result.err().map(|e| e.message),
             }),
+            // A prompt answered while another is out was steered into:
+            // Antigravity answers it at once, and the later prompt's
+            // answer ends the turn.
+            Pending::Prompt if self.prompt_out() => {}
             Pending::Prompt => {
                 self.calls.lock().unwrap().clear();
                 self.end_stream();
@@ -633,6 +637,15 @@ impl Shared {
         });
     }
 
+    /// Whether a `session/prompt` waits for its answer: a turn runs.
+    fn prompt_out(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .values()
+            .any(|p| matches!(p, Pending::Prompt))
+    }
+
     /// Answers every waiting permission request and form with "cancelled"
     /// (ACP requires it after `session/cancel`), withdrawing them from the
     /// UI.
@@ -735,22 +748,63 @@ fn model_request(sid: &str, config_ids: &[String], model: &str) -> (&'static str
     }
 }
 
+/// A prompt's ACP content blocks: images as image blocks when the agent
+/// takes them (`images`), else their paths after the text.
+fn prompt_blocks(prompt: &Prompt, images: bool) -> Vec<Value> {
+    if prompt.images.is_empty() || !images {
+        return vec![json!({"type": "text", "text": prompt.text_with_image_paths()})];
+    }
+    let mut blocks: Vec<Value> = prompt
+        .images
+        .iter()
+        .map(|i| json!({"type": "image", "mimeType": i.media_type, "data": i.data}))
+        .collect();
+    blocks.push(json!({"type": "text", "text": prompt.text}));
+    blocks
+}
+
 impl SessionControl for AcpControl {
     fn send_user(&self, text: &str) -> anyhow::Result<()> {
         self.prompt(vec![json!({"type": "text", "text": text})])
     }
 
     fn send_prompt(&self, prompt: &Prompt) -> anyhow::Result<()> {
-        if prompt.images.is_empty() || !self.shared.images.load(Ordering::Relaxed) {
-            return self.send_user(&prompt.text_with_image_paths());
-        }
-        let mut blocks: Vec<Value> = prompt
-            .images
-            .iter()
-            .map(|i| json!({"type": "image", "mimeType": i.media_type, "data": i.data}))
-            .collect();
-        blocks.push(json!({"type": "text", "text": prompt.text}));
-        self.prompt(blocks)
+        self.prompt(prompt_blocks(
+            prompt,
+            self.shared.images.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn can_steer(&self) -> bool {
+        true
+    }
+
+    /// A second `session/prompt` while one runs (verified on 1.6.1): the
+    /// running turn takes the message in at its next step, and Antigravity
+    /// answers the first prompt at once (`end_turn`), the second when the
+    /// turn ends. Refused when no prompt is out: the turn has just ended.
+    fn steer<'a>(&'a self, prompt: &'a Prompt) -> crate::Steering<'a> {
+        Box::pin(async move {
+            let id = self.shared.alloc_id();
+            {
+                // Checked and added at once: a turn ending meanwhile either
+                // sees this prompt (and lets it end the turn) or comes first.
+                let mut pending = self.shared.pending.lock().unwrap();
+                if !pending.values().any(|p| matches!(p, Pending::Prompt)) {
+                    anyhow::bail!("no Antigravity turn to steer");
+                }
+                pending.insert(key(&id), Pending::Prompt);
+            }
+            let blocks = prompt_blocks(prompt, self.shared.images.load(Ordering::Relaxed));
+            let params = json!({"sessionId": self.shared.sid(), "prompt": blocks});
+            let r = self.shared.write(
+                json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params}),
+            );
+            if r.is_err() {
+                self.shared.pending.lock().unwrap().remove(&key(&id));
+            }
+            r
+        })
     }
 
     fn interrupt(&self) -> anyhow::Result<()> {
@@ -1491,5 +1545,45 @@ mod tests {
                 window: Some(1048576)
             })]
         );
+    }
+
+    /// Antigravity 1.6.1 steers with a second `session/prompt`: it answers
+    /// the first at once, and the second when the turn ends. Only the
+    /// second ends the turn.
+    #[tokio::test]
+    async fn a_second_prompt_steers_the_running_turn() {
+        let (s, mut ev, mut input) = shared();
+        let c = AcpControl { shared: s.clone() };
+        let p = Prompt::text("also this");
+        assert!(c.can_steer());
+        // No turn running: refused.
+        assert!(c.steer(&p).await.is_err());
+        assert!(drain(&mut input).is_empty());
+        c.send_user("hi").unwrap();
+        let first: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        c.steer(&p).await.unwrap();
+        let second: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        assert_eq!(second["method"], "session/prompt");
+        assert_eq!(
+            second["params"]["prompt"],
+            json!([{"type": "text", "text": "also this"}])
+        );
+        s.on_line(
+            &json!({"jsonrpc": "2.0", "id": first["id"], "result": {"stopReason": "end_turn"}})
+                .to_string(),
+        );
+        let ended = |evs: &[AgentEvent]| {
+            evs.iter()
+                .any(|e| matches!(e, AgentEvent::TurnComplete { .. }))
+        };
+        assert!(!ended(&drain(&mut ev)), "the first answer ended the turn");
+        s.on_line(&update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done PINEAPPLE"}})));
+        s.on_line(
+            &json!({"jsonrpc": "2.0", "id": second["id"], "result": {"stopReason": "end_turn"}})
+                .to_string(),
+        );
+        assert!(ended(&drain(&mut ev)));
+        // The turn is over: nothing to steer.
+        assert!(c.steer(&p).await.is_err());
     }
 }

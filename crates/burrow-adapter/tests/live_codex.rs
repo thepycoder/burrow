@@ -1,7 +1,7 @@
 //! Live test of the Codex adapter against the real `codex` CLI: start
 //! (with an approved file change and a command) → read the store → fork at
 //! the first turn → edit in place (revert) → bring-back's ephemeral fork →
-//! interrupt.
+//! interrupt; and steering a running turn.
 //!
 //! Skipped unless `BURROW_REAL_CODEX=1`. It uses your own Codex sign-in and
 //! ~/.codex, runs about six short turns on `BURROW_CODEX_SMOKE_MODEL`
@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use burrow_adapter::codex::{CodexAdapter, CodexConfig};
-use burrow_adapter::{AgentAdapter, AgentEvent, ForkPoint, LiveSession, PermissionAnswer, RunOpts};
+use burrow_adapter::{
+    AgentAdapter, AgentEvent, ForkPoint, LiveSession, PermissionAnswer, Prompt, RunOpts,
+};
 use burrow_protocol::{MessageKind, Role};
 
 /// Collects events until the turn ends, answering permission requests with
@@ -298,6 +300,82 @@ async fn real_codex_start_fork_edit_interrupt() {
     .await;
     // Clean up whatever was made, pass or fail.
     // A thread still open in an exiting app-server isn't deleted: retry.
+    let ids = std::mem::take(&mut *made.lock().unwrap());
+    for _ in 0..15 {
+        delete_threads(&adapter.cfg.bin, &ids).await;
+        adapter.store().scan_sessions();
+        if ids.iter().all(|id| adapter.locate(id, None).is_none()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+/// Steering: a message sent into a running turn (`turn/steer`) joins it:
+/// one turn, whose reply follows it, and the rollout holds it as a
+/// mid-turn prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_codex_steering() {
+    if std::env::var("BURROW_REAL_CODEX").ok().as_deref() != Some("1") {
+        eprintln!("skipped: set BURROW_REAL_CODEX=1");
+        return;
+    }
+    let model = std::env::var("BURROW_CODEX_SMOKE_MODEL").unwrap_or_else(|_| "gpt-6-luna".into());
+    let adapter = Arc::new(CodexAdapter::new(CodexConfig::default()));
+    let tmp = tempfile::tempdir().unwrap();
+    let made: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (adapter2, made2, cwd) = (adapter.clone(), made.clone(), tmp.path().to_path_buf());
+    let outcome = tokio::spawn(async move {
+        let adapter = adapter2;
+        let opts = RunOpts {
+            model: Some(model.clone()),
+            effort: Some("low".into()),
+            permission_mode: Some("full-access".into()),
+            ..Default::default()
+        };
+        let mut live = adapter.start(&cwd, opts).await.unwrap();
+        let sid = live.session_id.clone();
+        made2.lock().unwrap().push(sid.clone());
+        assert!(live.control.can_steer());
+        live.control
+            .send_user("Run the shell command `sleep 6` (and nothing else), then reply with one short sentence saying it finished.")
+            .unwrap();
+        let mut evs = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(120), async {
+            while let Some(ev) = live.events.recv().await {
+                let started = matches!(ev, AgentEvent::ToolUse { .. });
+                evs.push(ev);
+                if started {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(r.is_ok(), "no command: {evs:#?}");
+        live.control
+            .steer(&Prompt::text("Also: end your reply with the word PINEAPPLE."))
+            .await
+            .unwrap();
+        evs.extend(turn(&mut live, Some(true)).await);
+        ok(&evs);
+        assert!(reply(&evs).contains("PINEAPPLE"), "{evs:#?}");
+        let parsed = read_until(&adapter, &sid, |p| p.chain.iter().any(|r| r.text.contains("PINEAPPLE"))).await;
+        let msgs = parsed.messages_after(None).unwrap();
+        let prompts: Vec<(&str, bool)> = msgs
+            .iter()
+            .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+            .map(|m| (m.markdown.as_str(), m.unanchorable.is_some()))
+            .collect();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert_eq!(prompts[1], ("Also: end your reply with the word PINEAPPLE.", true));
+        // The turn is over: nothing to steer.
+        assert!(live.control.steer(&Prompt::text("late")).await.is_err());
+        live.control.shutdown();
+    })
+    .await;
     let ids = std::mem::take(&mut *made.lock().unwrap());
     for _ in 0..15 {
         delete_threads(&adapter.cfg.bin, &ids).await;

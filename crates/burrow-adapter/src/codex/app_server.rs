@@ -11,11 +11,11 @@
 //! * [`AppServerControl`] is the [`SessionControl`]: a prompt is a
 //!   `turn/start`; `turn/completed` ends the turn. Model and effort are
 //!   `turn/start` overrides, so a live change only applies them to the next
-//!   turn. An edit in place is `thread/revert`.
+//!   turn. An edit in place is `thread/revert`; steering is `turn/steer`.
 //!
-//! Verified against Codex CLI 0.172. Agent messages and reasoning stream
-//! under their item id, which is also the id of the item the rollout
-//! records, so a live block is `<item id>#0`.
+//! Verified against Codex CLI 0.172 (steering on 0.179). Agent messages
+//! and reasoning stream under their item id, which is also the id of the
+//! item the rollout records, so a live block is `<item id>#0`.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -39,6 +39,8 @@ pub const OPTION_REQUEST_PREFIX: &str = "burrow-opt-";
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often an interrupt the running turn hasn't obeyed yet is repeated.
 const INTERRUPT_EVERY: Duration = Duration::from_millis(500);
+/// How long `turn/steer` may take to answer (it answers at once).
+const STEER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Notifications Burrow has no use for: suppressed at `initialize`.
 const OPT_OUT: &[&str] = &[
     "item/commandExecution/outputDelta",
@@ -793,6 +795,11 @@ pub fn turn_input(prompt: &Prompt) -> Vec<Value> {
     input
 }
 
+/// `turn/steer`'s parameters: `turn` must still be the running turn.
+pub fn steer_params(thread: &str, turn: &str, prompt: &Prompt) -> Value {
+    json!({"threadId": thread, "expectedTurnId": turn, "input": turn_input(prompt)})
+}
+
 /// The `turn/start` overrides that take a thread from permissions `from`
 /// to `to`: `approvalPolicy`, `approvalsReviewer` and `sandboxPolicy` (a
 /// policy object there, where opening a thread takes the mode's name).
@@ -896,6 +903,28 @@ impl SessionControl for AppServerControl {
             self.shared.in_turn.store(false, Ordering::Relaxed);
         }
         r
+    }
+
+    fn can_steer(&self) -> bool {
+        true
+    }
+
+    /// `turn/steer` into the running turn (verified on 0.179): the input
+    /// becomes a `userMessage` item of that turn, which the model reads at
+    /// its next step. It fails ("no active turn to steer") once the turn
+    /// has ended, and for a turn that takes none (a review, a compaction).
+    fn steer<'a>(&'a self, prompt: &'a Prompt) -> crate::Steering<'a> {
+        Box::pin(async move {
+            let turn = self.shared.turn.lock().unwrap().clone();
+            let Some(turn) = turn else {
+                anyhow::bail!("no Codex turn to steer");
+            };
+            let params = steer_params(&self.shared.tid(), &turn, prompt);
+            tokio::time::timeout(STEER_TIMEOUT, self.shared.call("turn/steer", params))
+                .await
+                .map_err(|_| anyhow::anyhow!("Codex did not answer turn/steer in time"))??;
+            Ok(())
+        })
     }
 
     fn interrupt(&self) -> anyhow::Result<()> {
@@ -1293,6 +1322,45 @@ mod tests {
             out.push(e);
         }
         out
+    }
+
+    /// `turn/steer` as Codex 0.179 answered it: the turn's id, or an error
+    /// once the turn has ended.
+    #[tokio::test]
+    async fn steering_goes_into_the_running_turn() {
+        let (s, _ev, mut out) = shared();
+        let control = AppServerControl { shared: s.clone() };
+        assert!(control.can_steer());
+        let p = Prompt::text("also this");
+        // No turn known yet: refused without asking.
+        assert!(control.steer(&p).await.is_err());
+        assert!(drain(&mut out).is_empty());
+        s.on_line(
+            &json!({"method": "turn/started", "params": {"threadId": "T", "turn": {"id": "turn-1", "status": "inProgress"}}})
+                .to_string(),
+        );
+        for (reply, ok) in [
+            (json!({"result": {"turnId": "turn-1"}}), true),
+            (
+                json!({"error": {"code": -32600, "message": "no active turn to steer"}}),
+                false,
+            ),
+        ] {
+            let answer = async {
+                let sent: Value = serde_json::from_str(&out.recv().await.unwrap()).unwrap();
+                let mut r = reply.clone();
+                r["id"] = sent["id"].clone();
+                s.on_line(&r.to_string());
+                sent
+            };
+            let (r, sent) = tokio::join!(control.steer(&p), answer);
+            assert_eq!(sent["method"], "turn/steer");
+            assert_eq!(
+                sent["params"],
+                json!({"threadId": "T", "expectedTurnId": "turn-1", "input": [{"type": "text", "text": "also this", "text_elements": []}]})
+            );
+            assert_eq!(r.is_ok(), ok, "{r:?}");
+        }
     }
 
     #[tokio::test]

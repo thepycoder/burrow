@@ -1,6 +1,7 @@
 //! Live test of the Antigravity adapter against the real `agy` CLI:
 //! start (a command behind a permission prompt) → read the log → live
-//! model and effort → resume with an MCP server → branch → list.
+//! model and effort → resume with an MCP server → branch → list; and
+//! steering a running turn.
 //!
 //! Skipped unless `BURROW_REAL_AGY=1`. It uses your own Antigravity sign-in
 //! and ~/.gemini, runs three short turns on `BURROW_AGY_SMOKE_MODEL`
@@ -289,4 +290,95 @@ async fn real_agy_start_resume_mcp_branch_list() {
         assert_eq!(mine.message_count, 3);
     }
     .await;
+}
+
+/// Steering: a second `session/prompt` during a turn joins it: one turn,
+/// whose reply follows it.
+#[tokio::test]
+async fn real_agy_steering() {
+    if std::env::var("BURROW_REAL_AGY").ok().as_deref() != Some("1") {
+        eprintln!("skipped: set BURROW_REAL_AGY=1");
+        return;
+    }
+    let model = std::env::var("BURROW_AGY_SMOKE_MODEL").unwrap_or_else(|_| "gemini-4-neon".into());
+    let adapter = AntigravityAdapter::new(AntigravityConfig::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_path_buf();
+    let cleanup = Cleanup {
+        bin: adapter.cfg.bin.clone(),
+        brain: adapter.brain_dir(),
+        ids: Default::default(),
+    };
+    let opts = RunOpts {
+        model: Some(model.clone()),
+        effort: Some("low".into()),
+        permission_mode: Some("auto".into()),
+        ..Default::default()
+    };
+    let mut live = adapter.start(&cwd, opts).await.unwrap();
+    let sid = live.session_id.clone();
+    cleanup.ids.lock().unwrap().push(sid.clone());
+    assert!(live.control.can_steer());
+    live.control
+        .send_user("Run the shell command `sleep 8` (one tool call), then reply with one short sentence saying it finished.")
+        .unwrap();
+    // Until the command runs (answering its permission, if asked).
+    let mut evs = Vec::new();
+    let mut started = None;
+    let r = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let next = match started {
+                Some(at) => match tokio::time::timeout_at(at, live.events.recv()).await {
+                    Ok(ev) => ev,
+                    Err(_) => return,
+                },
+                None => live.events.recv().await,
+            };
+            let Some(ev) = next else { return };
+            if let AgentEvent::PermissionRequest {
+                request_id, input, ..
+            } = &ev
+            {
+                let answer = PermissionAnswer::Allow {
+                    updated_input: input.clone(),
+                };
+                live.control.answer_permission(request_id, answer).unwrap();
+            }
+            if matches!(ev, AgentEvent::ToolUse { .. }) && started.is_none() {
+                started = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+            }
+            evs.push(ev);
+        }
+    })
+    .await;
+    assert!(r.is_ok() && started.is_some(), "no command: {evs:#?}");
+    live.control
+        .steer(&burrow_adapter::Prompt::text(
+            "Also: end your reply with the word PINEAPPLE.",
+        ))
+        .await
+        .unwrap();
+    evs.extend(turn(&mut live, true).await);
+    ok(&evs);
+    let ends = evs
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::TurnComplete { .. }))
+        .count();
+    assert_eq!(ends, 1, "{evs:#?}");
+    assert!(reply(&evs).contains("PINEAPPLE"), "{evs:#?}");
+    let parsed = adapter.read_session(&sid, Some(&cwd)).await.unwrap();
+    let msgs = parsed.messages_after(None).unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.role == Role::User && m.markdown.contains("PINEAPPLE")),
+        "{msgs:#?}"
+    );
+    // The turn is over: nothing to steer.
+    assert!(
+        live.control
+            .steer(&burrow_adapter::Prompt::text("late"))
+            .await
+            .is_err()
+    );
+    live.control.shutdown();
 }
