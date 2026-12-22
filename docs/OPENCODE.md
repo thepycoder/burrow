@@ -54,6 +54,8 @@ OpenCode talks to many providers (OpenRouter, OpenAI, GitHub Copilot, its own Op
 | Transcript | `transcript.rs` reads OpenCode's SQLite store `~/.local/share/opencode/opencode.db` read-only: `session_v2`, `session_message` and `session_part`. |
 | Plan (SPEC §6.8g) | Completed `todowrite` calls (`todos: [{content, status, priority}]`; `cancelled` steps are left out), live and from `session_part`, as OpenCode's own sidebar shows it. OpenCode 2.6.7 offers `todowrite` only with `"experimental": {"todo": true}` in `opencode.jsonc` (or `OPENCODE_FLAGS=todo`); Burrow leaves that to you. It sends no ACP `plan` update (handled if it does). |
 | Mirroring | Top-level, unarchived sessions with at least one prompt are listed. The data folder is watched; a change re-reads only the sessions updated since. |
+| Subagents | The client sets `opencode/child-session-updates` in `clientCapabilities._meta`; OpenCode then sends the child sessions' updates as `opencode/session/child_update` notifications (a status, or a session update of the child) instead of mixing them into the parent's stream. They become tasks in the tasks panel, the child session id as task id. Verified live on 2.6.7. |
+| Subagent trace | The child session from the store (only a session with a parent). |
 | Thread naming | `opencode run --standalone --archived --format json --model <a small model>`. |
 | Deleting | `opencode session delete --standalone <id>` (ACP's `session/delete` left the session in place on 2.5.1). |
 
@@ -62,6 +64,7 @@ OpenCode talks to many providers (OpenRouter, OpenAI, GitHub Copilot, its own Op
 - **Branches from earlier turns** aren't possible (see above). Editing a sent prompt makes a branch, so it works on the last prompt only.
 - **Deny messages and edited input** don't reach the agent: ACP answers a permission request with an option only.
 - **No effort levels, no ultracode.**
+- **A subagent can't be stopped alone**: ACP has no call for it. Interrupt stops the whole turn.
 
 `RUST_LOG=burrow_adapter=debug burrowd serve` logs the CLI's stderr.
 

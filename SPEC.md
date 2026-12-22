@@ -342,7 +342,23 @@ Claude Code runs subagents, background commands and workflow runs after its turn
 
 GitHub Copilot's subagents are listed the same way: its `subagent.started`, `tool.execution_start`, `assistant.message` and `subagent.completed`/`failed` runtime events (they carry the subagent's `agentId`) are turned into the `system` task events Claude Code would send, the `agentId` as task id. Their streamed text and reasoning, which ACP sends like the main agent's, is not shown in the conversation.
 
-A subagent's trace (what it was asked, its thinking, tool calls and reply) opens from its task in the panel, in place of the conversation, with a strip above it that names the subagent and leads back; the panel stays, to go from one subagent to the next. `ReadTrace { thread, task, from }` reads it from the session store (Copilot: the subagent's events in `events.jsonl`; Claude Code: `<session>/subagents/agent-<task id>.jsonl`), answered with `Trace` to that connection only. The client asks again, from its last message, whenever the task's progress changes. A trace is read-only: it can be copied from, not branched from. Daemons that answer it list the `task_trace` feature.
+Codex's subagents (multi-agent, 0.179) are listed from its app-server: the parent's `subAgentActivity` items (started, interacted, interrupted, completed) and `collabAgentToolCall` items (`spawnAgent`, `wait`, with each agent's state and last message) start and end the tasks, and the notifications of the child threads, which arrive on the same connection with the child's `threadId`, give their progress (tool calls) and outcome (their last reply). The child thread id is the task id. The child's own messages are not shown in the conversation.
+
+OpenCode's subagents (the `task` tool) are listed from its child sessions: the client advertises `opencode/child-session-updates` in `clientCapabilities._meta`, and OpenCode then sends the child sessions' updates as `opencode/session/child_update` notifications (a status: created, running, completed, interrupted, failed; or a session update of the child), not mixed into the parent's stream. The child session id is the task id.
+
+Antigravity's subagents (`invoke_subagent`) are separate conversations; ACP shows only the call. They are listed from the parent's `brain/<parent>/.system_generated/subagents/<id>.json` when the call completes, and ended when their report (a system message from them in the parent's log) is there, at the latest when the turn ends. They have no live progress.
+
+A subagent's trace (what it was asked, its thinking, tool calls and reply) opens from its task in the panel, in place of the conversation, with a strip above it that names the subagent and leads back; the panel stays, to go from one subagent to the next. A workflow's running agents open theirs too, asked for as `<workflow task id>/<label>`. `ReadTrace { thread, task, from }` reads it from the session store, answered with `Trace` to that connection only:
+
+- Claude Code: `<session>/subagents/agent-<task id>.jsonl`; a workflow agent's is in `<session>/subagents/workflows/<run id>/`, the one whose `.meta.json` description is its label (the run id is the `runId` of the Workflow call's result);
+- Copilot: the subagent's events in `events.jsonl`;
+- Codex: the child thread's rollout (its prompt is encrypted there, so the trace starts at its first step);
+- OpenCode: the child session (a session with a parent);
+- Antigravity: the subagent's own conversation log (without its prompt).
+
+The client asks again, from its last message, whenever the task's progress changes. A trace is read-only: it can be copied from, not branched from. Daemons that answer it list the `task_trace` feature. The phone shows a trace in a sheet.
+
+`StopTask { thread, task }` stops one running task and leaves the turn and the other tasks running. Claude Code: a `stop_task` control request (the task ends as `stopped`); Codex: `turn/interrupt` on the child thread's running turn. Copilot, OpenCode and Antigravity have no equivalent, so their tasks have no stop button (`backends::can_stop_task`). Daemons that take it list the `stop_task` feature; the panel shows a small stop button on running tasks where both hold.
 
 ### 6.8c Open in editor
 - The header's editor button (Ctrl+Shift+E) opens the folder the thread's agent works in and names it, as agents move between folders. Its arrow first offers the apps to open it with: the editors installed and the file manager (for 3D models and the like). Picking one opens the folder in it and is kept for that project, its worktrees included, so the button does the same from then on; its icon shows code or files. Below are the other folders (a worktree's main project, the other projects the agent worked in, where the session started), each opening in the app kept for it, and the last files the agent changed.

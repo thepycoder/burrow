@@ -53,6 +53,8 @@ Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Cla
 | Tree MCP tools | Passed as ACP `mcpServers` (stdio) in `session/new`, `load` and `fork`. The CLI asks permission for MCP tools even in Auto. |
 | Uploads | ACP `additionalDirectories`. |
 | Transcript | `transcript.rs` parses `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`: `USER_INPUT` steps (the text inside `<USER_REQUEST>`), `PLANNER_RESPONSE` steps (thinking, reply, tool calls) and tool result steps (`GENERIC`, `ASK_QUESTION`, `INVOKE_SUBAGENT`, ..., in order). Records are keyed by step: `s<n>`, `s<n>:think`, `s<n>:t<k>`. |
+| Subagents | `invoke_subagent` makes a conversation of its own; ACP shows only the call. When the call completes, the subagents in `brain/<parent>/.system_generated/subagents/<id>.json` become tasks (the conversation id as task id, the role as name); one ends when its report (a `SYSTEM_MESSAGE` with `sender=<id>`) is in the parent's log, at the latest when the turn ends. Verified on 1.6.1. |
+| Subagent trace | The subagent's own conversation log (without its prompt, which isn't in it). |
 | Thread naming | `agy -p <prompt> --output-format json --model gemini-4-neon --effort low` in a temp folder; the conversation this makes is deleted right after. |
 | Deleting | `agy conversations clean --yes <id>` removes `conversations/<id>.db` but leaves `brain/<id>`, so Burrow removes that too. |
 | Plan (SPEC §6.8g) | agy's `update_steps` tool (`steps: [{title, status}]`, status `pending`, `in_progress`, `done`): from the `tool_call` as it is announced, and from the log's last call. agy 1.6.1 sends no ACP `plan` update (handled if it does). Verified live on 1.6.1. |
@@ -64,6 +66,7 @@ Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Cla
 - **Deny messages and edited input** don't reach the agent: ACP answers a permission request with an option only.
 - **Ultracode** is Claude Code's; refused on Antigravity threads.
 - **Model list.** The pickers offer the base ids the `model` config option lists (1.5.21 to 1.5.25) (Gemini 4 Neon/Carbon/Hydrogen, the Gemini Pro orchestrators, Claude Opus/Sonnet 5.5; `view::ANTIGRAVITY_MODELS`, mirrored in `web/model.js`); "Antigravity's default" follows the account.
+- **Subagents have no live progress** (the files are read when the call completes and when the turn ends) and can't be stopped alone.
 - **No images from tool results** in the transcript yet (the log's `media` entries are ignored).
 
 `RUST_LOG=burrow_adapter=debug burrowd serve` logs the CLI's stderr.
