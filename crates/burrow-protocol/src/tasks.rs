@@ -162,6 +162,18 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// The id a workflow agent's trace is asked for with (`ReadTrace`): the
+/// workflow task's id and the agent's label. Workflow agents have no id of
+/// their own in the task events.
+pub fn workflow_agent_id(workflow: &str, label: &str) -> String {
+    format!("{workflow}/{label}")
+}
+
+/// A [`workflow_agent_id`] taken apart: (workflow task id, agent label).
+pub fn split_workflow_agent_id(id: &str) -> Option<(&str, &str)> {
+    id.split_once('/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

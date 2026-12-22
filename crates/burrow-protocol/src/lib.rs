@@ -778,6 +778,9 @@ pub mod features {
     /// The daemon answers `ReadTrace`: a subagent's trace can be opened
     /// from the background tasks panel.
     pub const TASK_TRACE: &str = "task_trace";
+    /// The daemon takes `StopTask` for threads whose agent can stop one of
+    /// its subagents (`backends::can_stop_task`).
+    pub const STOP_TASK: &str = "stop_task";
 }
 
 pub mod backends {
@@ -849,6 +852,13 @@ pub mod backends {
     /// Whether the agent can rewind a conversation in its session, so a
     /// sent prompt can be edited in place (`ClientMsg::EditMessage`).
     pub fn can_rewind(backend: &str) -> bool {
+        matches!(backend, CLAUDE | CODEX)
+    }
+
+    /// Whether the agent can stop one of its running subagents or
+    /// background tasks (`ClientMsg::StopTask`): Claude Code's `stop_task`,
+    /// Codex's `turn/interrupt` on the subagent's thread.
+    pub fn can_stop_task(backend: &str) -> bool {
         matches!(backend, CLAUDE | CODEX)
     }
 
@@ -1228,6 +1238,15 @@ pub enum ClientMsg {
         task: String,
         #[serde(default)]
         from: u32,
+    },
+    /// Stops one running [`BackgroundTask`] of the thread (a subagent, a
+    /// background command, a workflow), leaving the turn and the other
+    /// tasks running. The task reports how it ended as usual. Needs
+    /// [`features::STOP_TASK`] and an agent that can
+    /// (`backends::can_stop_task`).
+    StopTask {
+        thread: ThreadId,
+        task: String,
     },
     /// Start a new root session in `cwd` and send `text` as its first message.
     NewSession {

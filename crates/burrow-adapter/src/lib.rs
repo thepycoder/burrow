@@ -16,6 +16,7 @@ pub mod context;
 pub mod copilot;
 pub mod opencode;
 pub mod plan;
+pub mod subagents;
 pub mod testing;
 pub mod title;
 pub mod tool_summary;
@@ -269,6 +270,14 @@ pub trait SessionControl: Send + Sync {
         Box::pin(async { anyhow::bail!("this agent can't take a message during a turn") })
     }
     fn answer_permission(&self, request_id: &str, answer: PermissionAnswer) -> anyhow::Result<()>;
+    /// Stops running background task `task` (a [`burrow_protocol::BackgroundTask::id`]:
+    /// a subagent, a background command, a workflow), leaving the turn
+    /// and the other tasks running. Its end is reported as task events.
+    /// Agents that can't refuse here.
+    fn stop_task(&self, task: &str) -> anyhow::Result<()> {
+        let _ = task;
+        anyhow::bail!("this agent can't stop one of its tasks")
+    }
     /// Switches the running process to `model` without restarting it.
     /// Returns the request's id; the answer arrives later as
     /// [`AgentEvent::OptionAnswered`]. (There is no live way back to "no

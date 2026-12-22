@@ -38,6 +38,9 @@
 //!   record with `explicit: true`. Refused (a success with `rewound: false`)
 //!   mid-turn, for an unknown target, and when a later prompt is past
 //!   `last_seen_user_message_uuid` (or there is any, without it).
+//! * `stop_task` (verified on 2.1.353): the task is `killed`
+//!   (`task_updated`), then `task_notification` `stopped`; an unknown or
+//!   finished task is refused.
 //!
 //! Prompt directives (anywhere in the prompt):
 //!   [[slow]]          stream a long reply slowly (interrupt tests)
@@ -277,6 +280,8 @@ struct Session {
     /// `[[background:MS]]` tasks: when each set ends, and its number.
     background: Vec<(Instant, u32)>,
     bg_counter: u32,
+    /// Background tasks stopped with `stop_task`.
+    stopped: std::collections::HashSet<String>,
 }
 
 impl Session {
@@ -432,6 +437,19 @@ impl Session {
                 Err(format!("Unsupported control request subtype: {subtype}"))
             }
             "rewind_conversation" => Ok(self.rewind(req)),
+            "stop_task" => {
+                let id = req.get("task_id").and_then(Value::as_str).unwrap_or("");
+                let live = self.background.iter().any(|(_, n)| {
+                    [format!("bfake{n}"), format!("wfake{n}")].contains(&id.to_string())
+                });
+                if !live || !self.stopped.insert(id.to_string()) {
+                    return Err(format!("No running task with id {id}"));
+                }
+                let end = chrono::Utc::now().timestamp_millis();
+                self.out(json!({"type": "system", "subtype": "task_updated", "task_id": id, "patch": {"status": "killed", "end_time": end}, "uuid": new_uuid()}));
+                self.out(json!({"type": "system", "subtype": "task_notification", "task_id": id, "status": "stopped", "summary": "Stopped", "uuid": new_uuid()}));
+                Ok(json!({}))
+            }
             "get_settings" => Ok(json!({ "applied": {
                 "model": self.model, "effort": self.effort, "ultracode": self.ultracode,
                 "ultracodeRequested": self.ultracode, "ultracodeAvailable": true,
@@ -863,6 +881,9 @@ impl Session {
             ),
             (&w, "Dynamic workflow \"A fake workflow\" completed"),
         ] {
+            if self.stopped.contains(id.as_str()) {
+                continue;
+            }
             self.out(sys(
                 "task_updated",
                 json!({"task_id": id, "patch": {"status": "completed", "end_time": end}}),
@@ -1388,6 +1409,7 @@ fn main() {
         in_turn: false,
         background: Vec::new(),
         bg_counter: 0,
+        stopped: Default::default(),
     };
 
     loop {

@@ -3191,6 +3191,85 @@ async fn the_plan_comes_live_and_back_from_the_transcript() {
     );
 }
 
+/// A running background task stops on its own (`StopTask`, Claude Code's
+/// `stop_task`), the others running on; a subagent's trace is read from
+/// its transcript beside the session's (`ReadTrace`).
+#[tokio::test]
+async fn a_task_stops_alone_and_a_subagent_trace_reads() {
+    use burrow_protocol::{TaskKind, TaskStatus, features};
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "go [[background:4000]]", "auto").await;
+    let t = c.wait_thread(&root, |t| t.tasks.len() == 2).await;
+    assert!(!c.wait_turn(&root).await);
+    let bash = t.tasks[0].id.clone();
+    assert_eq!(t.tasks[0].kind, TaskKind::Bash);
+    match c
+        .request(ClientMsg::StopTask {
+            thread: root.clone(),
+            task: bash.clone(),
+        })
+        .await
+    {
+        ServerEvent::Ack { .. } => {}
+        other => panic!("expected an ack, got {other:?}"),
+    }
+    let t = c
+        .wait_thread(&root, |t| t.tasks[0].status == TaskStatus::Stopped)
+        .await;
+    assert!(t.tasks[1].is_running(), "the workflow runs on");
+    let ServerEvent::Snapshot { features, .. } = h.daemon.snapshot() else {
+        unreachable!()
+    };
+    assert!(features.iter().any(|f| f == features::STOP_TASK));
+    match c
+        .request(ClientMsg::StopTask {
+            thread: "nope".into(),
+            task: bash,
+        })
+        .await
+    {
+        ServerEvent::Error { code, .. } => assert_eq!(code, ErrorCode::NotFound),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    // A subagent's transcript, as Claude Code writes it.
+    let sid = h.daemon.thread(&root).unwrap().session_id;
+    let dir = session_file(&h, &sid).with_extension("").join("subagents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("agent-a9.jsonl"),
+        [
+            r#"{"type":"user","uuid":"s1","parentUuid":null,"isSidechain":true,"agentId":"a9","message":{"role":"user","content":"Map the storage layer."}}"#,
+            r#"{"type":"assistant","uuid":"s2","parentUuid":"s1","isSidechain":true,"agentId":"a9","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"It is SQLite."}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    // Answered with a Trace, to this connection only.
+    let mut read = async |from| {
+        c.send(ClientMsg::ReadTrace {
+            thread: root.clone(),
+            task: "a9".into(),
+            from,
+        })
+        .await;
+        loop {
+            if let ServerEvent::Trace { from, messages, .. } = c.recv().await {
+                break (from, messages);
+            }
+        }
+    };
+    let (from, messages) = read(0).await;
+    assert_eq!(from, 0);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].markdown, "It is SQLite.");
+    let (from, messages) = read(1).await;
+    assert_eq!((from, messages.len()), (1, 1));
+    // Past its end: read again whole.
+    assert_eq!(read(9).await.0, 0);
+}
+
 /// Runs one turn of `claude` outside Burrow: a new session `sid` (or a
 /// resumed one with `resume`) in the harness cwd.
 async fn outside_turn(h: &Harness, sid: &str, resume: bool, text: &str) {

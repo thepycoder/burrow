@@ -920,6 +920,29 @@ impl AgentAdapter for CodexAdapter {
         .await?
     }
 
+    /// A subagent's trace is its own thread's rollout (`agent_id` is the
+    /// child thread's id), which listing and mirroring skip.
+    async fn read_subagent(
+        &self,
+        _session_id: &str,
+        _cwd_hint: Option<&Path>,
+        agent_id: &str,
+    ) -> anyhow::Result<Vec<burrow_protocol::Message>> {
+        let (store, id) = (self.store.clone(), agent_id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let path = store
+                .locate_current(&id)
+                .ok_or_else(|| anyhow::anyhow!("no rollout for Codex subagent {id}"))?;
+            let (parsed, meta) = store.parse_path(&path)?;
+            anyhow::ensure!(
+                meta.is_some_and(|m| m.subagent),
+                "Codex thread {id} is not a subagent's"
+            );
+            Ok(parsed.messages_after(None).unwrap_or_default())
+        })
+        .await?
+    }
+
     async fn record_images(
         &self,
         session_id: &str,

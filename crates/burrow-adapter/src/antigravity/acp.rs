@@ -28,8 +28,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+use super::subagents;
 use super::tools::normalize;
 use crate::acp_form;
+use crate::subagents::Children;
 use crate::{AgentEvent, BlockKind, LiveSession, PermissionAnswer, Prompt, SessionControl};
 use burrow_protocol::PermissionContext;
 
@@ -76,6 +78,8 @@ pub struct LaunchPlan {
     /// Called with the conversation id once the process has exited: a
     /// throwaway conversation deletes itself.
     pub on_exit: Option<Box<dyn FnOnce(String) + Send>>,
+    /// The CLI's `brain` folder, where subagents are found.
+    pub brain: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +136,9 @@ struct Shared {
     images: AtomicBool,
     /// The conversation's config option ids (`model`, `thought_level`).
     config_ids: Mutex<Vec<String>>,
+    /// The CLI's `brain` folder, and the subagents found there.
+    brain: Option<PathBuf>,
+    children: Mutex<Children>,
 }
 
 fn key(id: &Value) -> String {
@@ -455,6 +462,7 @@ impl Shared {
             Pending::Prompt if self.prompt_out() => {}
             Pending::Prompt => {
                 self.calls.lock().unwrap().clear();
+                self.check_subagents(true);
                 self.end_stream();
                 let last_text = std::mem::take(&mut self.stream.lock().unwrap().last_text);
                 // The last steps are on disk by now.
@@ -524,7 +532,10 @@ impl Shared {
                 let status = u.get("status").and_then(Value::as_str);
                 if matches!(status, Some("completed" | "failed")) {
                     let tool_use_id = str_of(u, "toolCallId");
-                    self.calls.lock().unwrap().remove(&tool_use_id);
+                    let call = self.calls.lock().unwrap().remove(&tool_use_id);
+                    if call.is_some_and(|(name, _)| name == "task") {
+                        self.check_subagents(false);
+                    }
                     self.emit(AgentEvent::ToolResult {
                         tool_use_id,
                         is_error: status == Some("failed"),
@@ -575,6 +586,40 @@ impl Shared {
             .unwrap()
             .insert(request_id, Permission::Form(form));
         self.emit(ev);
+    }
+
+    /// Lists the subagents the conversation started that aren't yet
+    /// (after an `invoke_subagent` call), and at the end of a turn
+    /// (`turn_over`) ends those whose report has reached the parent (see
+    /// [`subagents`]). Subagents report nothing live over ACP.
+    fn check_subagents(&self, turn_over: bool) {
+        let Some(brain) = &self.brain else {
+            return;
+        };
+        let sid = self.sid();
+        if sid.is_empty() {
+            return;
+        }
+        let mut out = Vec::new();
+        let mut kids = self.children.lock().unwrap();
+        for s in subagents::spawned(brain, &sid) {
+            if !kids.knows(&s.id) {
+                out.push(kids.start(&s.id, &s.role, s.type_name.as_deref()));
+            }
+        }
+        let log = brain
+            .join(&sid)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        if turn_over && kids.any_running() {
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            for (id, report) in subagents::reports(&text) {
+                out.extend(kids.end(&id, "completed", Some(&report)));
+            }
+        }
+        drop(kids);
+        for v in out {
+            self.emit(AgentEvent::Task(v));
+        }
     }
 
     fn on_request(&self, method: &str, id: Value, params: Option<&Value>) {
@@ -898,6 +943,7 @@ pub async fn launch(plan: LaunchPlan) -> anyhow::Result<LiveSession> {
         add_dirs,
         options,
         on_exit,
+        brain,
     } = plan;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -938,7 +984,9 @@ pub async fn launch(plan: LaunchPlan) -> anyhow::Result<LiveSession> {
         }
     });
 
-    let shared = Arc::new(Shared::new(stdin_tx, Some(kill_tx), ev_tx.clone()));
+    let mut shared = Shared::new(stdin_tx, Some(kill_tx), ev_tx.clone());
+    shared.brain = brain;
+    let shared = Arc::new(shared);
 
     let reader_shared = shared.clone();
     let reader = tokio::spawn(async move {
@@ -1015,6 +1063,8 @@ impl Shared {
             stream: Mutex::new(Stream::default()),
             images: AtomicBool::new(false),
             config_ids: Mutex::new(Vec::new()),
+            brain: None,
+            children: Mutex::default(),
         }
     }
 }
@@ -1232,6 +1282,63 @@ mod tests {
             (n.as_str(), i["command"].as_str()),
             ("bash", Some("cargo test"))
         );
+    }
+
+    /// A subagent as Antigravity 1.6.1 runs it (captured): only its
+    /// `invoke_subagent` call goes over ACP; it is found in the parent's
+    /// `subagents/` folder, and its report in the parent's log.
+    #[test]
+    fn subagents_become_tasks() {
+        let (ev_tx, mut ev) = mpsc::unbounded_channel();
+        let (in_tx, mut input) = mpsc::unbounded_channel();
+        let brain = tempfile::tempdir().unwrap();
+        let mut sh = Shared::new(in_tx, None, ev_tx);
+        sh.brain = Some(brain.path().to_path_buf());
+        let s = Arc::new(sh);
+        *s.session_id.lock().unwrap() = "S".into();
+        let c = AcpControl { shared: s.clone() };
+        c.send_user("hi").unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut input)[0]).unwrap();
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "call_151", "name": "invoke_subagent", "args": {"Prompt": "Run echo hello-from-sub.", "Role": "Echoer", "TypeName": "research"}, "status": "in_progress", "kind": "other", "title": "Run invoke_subagent", "rawInput": {"Prompt": "Run echo hello-from-sub.", "Role": "Echoer", "TypeName": "research"}});
+        s.on_line(&update(call.clone()));
+        let dir = super::subagents::dir(brain.path(), "S");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("c1.json"),
+            r#"{"conversationId":"c1","subagentDescriptor":{"typeName":"research","role":"Echoer"},"state":"SUBAGENT_STATE_ALIVE","spawnStepIndex":2}"#,
+        )
+        .unwrap();
+        let mut done = call;
+        done["sessionUpdate"] = json!("tool_call_update");
+        done["status"] = json!("completed");
+        s.on_line(&update(done));
+        let logs = brain.path().join("S/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            r#"{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-22T09:09:47Z sender=c1 priority=MESSAGE_PRIORITY_HIGH content=hello-from-sub\n</SYSTEM_MESSAGE>"}"#,
+        )
+        .unwrap();
+        let mut book = crate::claude::tasks::TaskBook::default();
+        let feed = |book: &mut crate::claude::tasks::TaskBook, evs: Vec<AgentEvent>| {
+            for e in evs {
+                if let AgentEvent::Task(v) = e {
+                    book.apply(&v, 1_000);
+                }
+            }
+        };
+        feed(&mut book, drain(&mut ev));
+        assert!(book.any_running());
+        s.on_line(
+            &json!({"jsonrpc": "2.0", "id": sent["id"], "result": {"stopReason": "end_turn"}})
+                .to_string(),
+        );
+        feed(&mut book, drain(&mut ev));
+        let t = &book.list()[0];
+        assert_eq!((t.id.as_str(), t.name.as_str()), ("c1", "Echoer"));
+        assert_eq!(t.agent_type.as_deref(), Some("research"));
+        assert_eq!(t.status, burrow_protocol::TaskStatus::Completed);
+        assert_eq!(t.summary.as_deref(), Some("hello-from-sub"));
     }
 
     #[test]

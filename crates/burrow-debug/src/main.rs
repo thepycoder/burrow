@@ -107,6 +107,12 @@ enum Cmd {
     Interrupt {
         thread: String,
     },
+    /// Stop one running background task (TASK is its id), the turn and
+    /// other tasks running on.
+    StopTask {
+        thread: String,
+        task: String,
+    },
     /// Answer the pending permission request.
     Allow {
         thread: String,
@@ -533,6 +539,9 @@ async fn main() -> Result<()> {
         }
         Cmd::Interrupt { thread } => {
             c.request(ClientMsg::Interrupt { thread }).await?;
+        }
+        Cmd::StopTask { thread, task } => {
+            c.request(ClientMsg::StopTask { thread, task }).await?;
         }
         Cmd::Allow { thread } | Cmd::Deny { thread, .. }
             if c.model

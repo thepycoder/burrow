@@ -12,6 +12,7 @@ pub mod plan;
 pub mod process;
 mod record;
 pub mod stream;
+pub mod subagents;
 mod summary;
 pub mod tasks;
 pub mod transcript;
@@ -491,21 +492,13 @@ impl AgentAdapter for ClaudeAdapter {
         cwd_hint: Option<&Path>,
         agent_id: &str,
     ) -> anyhow::Result<Vec<burrow_protocol::Message>> {
-        anyhow::ensure!(
-            !agent_id.is_empty()
-                && agent_id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-            "not a subagent id: {agent_id}"
-        );
         let session = self
             .locate(session_id, cwd_hint)
             .ok_or_else(|| anyhow::anyhow!("session {session_id} not found"))?;
-        // `<project>/<session>.jsonl` → `<project>/<session>/subagents/`.
-        let path = session
-            .with_extension("")
-            .join("subagents")
-            .join(format!("agent-{agent_id}.jsonl"));
+        let agent_id = agent_id.to_string();
+        let path =
+            tokio::task::spawn_blocking(move || subagents::transcript_path(&session, &agent_id))
+                .await??;
         tokio::task::spawn_blocking(move || {
             let raw = std::fs::read_to_string(&path).map_err(|e| {
                 anyhow::anyhow!("no transcript for this subagent ({}): {e}", path.display())

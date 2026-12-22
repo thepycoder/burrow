@@ -1463,6 +1463,7 @@ impl Daemon {
             proto::features::TOPIC_STATUS.to_string(),
             proto::features::VISITS.to_string(),
             proto::features::TASK_TRACE.to_string(),
+            proto::features::STOP_TASK.to_string(),
         ];
         if self.0.dictation.is_some() {
             features.push(proto::features::DICTATION.to_string());
@@ -1852,6 +1853,9 @@ impl Daemon {
                 .await
                 .map(|_| vec![ack(None)]),
             ClientMsg::Interrupt { thread } => self.interrupt(&thread).map(|_| vec![ack(None)]),
+            ClientMsg::StopTask { thread, task } => {
+                self.stop_task(&thread, &task).map(|_| vec![ack(None)])
+            }
             ClientMsg::RemoveQueued { thread, id } => {
                 self.remove_queued(&thread, &id).map(|_| vec![ack(None)])
             }
@@ -3101,6 +3105,33 @@ impl Daemon {
                 .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
         }
         Ok(())
+    }
+
+    /// Stops one of the thread's running tasks (a subagent, a background
+    /// command), leaving its turn and other tasks running. The task's end
+    /// arrives as its agent reports it.
+    pub fn stop_task(&self, id: &str, task: &str) -> ApiResult<()> {
+        let t = self
+            .thread(id)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        if !proto::backends::can_stop_task(&t.backend) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "this agent can't stop one of its tasks".to_string(),
+            ));
+        }
+        let control = self
+            .0
+            .st
+            .lock()
+            .unwrap()
+            .live
+            .get(id)
+            .map(|l| l.control.clone())
+            .ok_or_else(|| ApiError::not_found("running task"))?;
+        control
+            .stop_task(task)
+            .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))
     }
 
     pub fn answer_permission(

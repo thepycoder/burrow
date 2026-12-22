@@ -29,6 +29,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::rollout::{ITEM_BLOCK, change_paths, tool_of_item, unwrap_shell};
+use crate::subagents::{Children, short_name};
+use crate::tool_summary::summarize_tool_input;
 use crate::{AgentEvent, BlockKind, LiveSession, PermissionAnswer, Prompt, SessionControl};
 
 const STDERR_TAIL_LINES: usize = 30;
@@ -184,6 +186,10 @@ struct Shared {
     /// Permission overrides for the next `turn/start` (a live change of
     /// permission mode); Codex keeps them for the turns after it.
     permission_overrides: Mutex<serde_json::Map<String, Value>>,
+    /// The thread's subagents (child threads, by id), and the turn each
+    /// runs now.
+    children: Mutex<Children>,
+    child_turns: Mutex<HashMap<String, String>>,
 }
 
 /// The map key of a JSON-RPC id.
@@ -375,10 +381,12 @@ impl Shared {
     }
 
     fn on_notification(&self, method: &str, params: &Value) {
-        // Only this process's thread (a fork's parent may report too).
+        // Only this process's thread (a fork's parent may report too), and
+        // its subagents' threads.
         if let Some(t) = str_of(params, "threadId")
             && t != self.tid()
         {
+            self.on_child(t, method, params);
             return;
         }
         if method.starts_with("item/") {
@@ -448,6 +456,7 @@ impl Shared {
                 let Some(item) = params.get("item") else {
                     return;
                 };
+                self.on_agent_item(item);
                 let id = str_of(item, "id").unwrap_or("").to_string();
                 let ty = str_of(item, "type").unwrap_or("");
                 let mut st = self.stream.lock().unwrap();
@@ -539,6 +548,118 @@ impl Shared {
             }),
             _ => {}
         }
+    }
+
+    /// Emits subagent task events (see [`crate::subagents`]).
+    fn emit_tasks(&self, evs: impl IntoIterator<Item = Value>) {
+        for v in evs {
+            self.emit(AgentEvent::Task(v));
+        }
+    }
+
+    /// A finished item about subagents, of this thread or of a subagent's:
+    /// `subAgentActivity` (Codex 0.173+: `agentThreadId`, `agentPath`,
+    /// `kind` started / interacted / interrupted / completed) and
+    /// `collabAgentToolCall` (`tool` spawnAgent with `receiverThreadIds`,
+    /// and `agentsStates` by thread). A subagent's id is its thread's.
+    fn on_agent_item(&self, item: &Value) {
+        let me = self.tid();
+        let mut kids = self.children.lock().unwrap();
+        let mut out = Vec::new();
+        match str_of(item, "type").unwrap_or("") {
+            "subAgentActivity" => {
+                let Some(id) = str_of(item, "agentThreadId").filter(|t| *t != me) else {
+                    return;
+                };
+                match str_of(item, "kind").unwrap_or("") {
+                    "started" if kids.knows(id) => out.extend(kids.resume(id)),
+                    "started" => {
+                        let name = short_name(str_of(item, "agentPath").unwrap_or(id));
+                        out.push(kids.start(id, &name, None));
+                    }
+                    "interrupted" => out.extend(kids.end(id, "stopped", None)),
+                    "completed" => out.extend(kids.end(id, "completed", None)),
+                    _ => {}
+                }
+            }
+            "collabAgentToolCall" => {
+                let spawned = str_of(item, "tool") == Some("spawnAgent");
+                let ids = item.get("receiverThreadIds").and_then(Value::as_array);
+                for id in ids.into_iter().flatten().filter_map(Value::as_str) {
+                    if spawned && !kids.knows(id) && id != me {
+                        let name = short_name(str_of(item, "prompt").unwrap_or("Subagent"));
+                        out.push(kids.start(id, &name, str_of(item, "model")));
+                    }
+                }
+                let states = item.get("agentsStates").and_then(Value::as_object);
+                for (id, st) in states.into_iter().flatten() {
+                    let status = match str_of(st, "status").unwrap_or("") {
+                        "completed" => "completed",
+                        "errored" => "failed",
+                        "interrupted" | "shutdown" | "notFound" => "stopped",
+                        _ => continue,
+                    };
+                    out.extend(kids.end(id, status, str_of(st, "message")));
+                }
+            }
+            _ => {}
+        }
+        drop(kids);
+        self.emit_tasks(out);
+    }
+
+    /// A notification of another thread: when it is a subagent's, what it
+    /// does (its tool calls, its reply, its turns) as its task's events.
+    fn on_child(&self, thread: &str, method: &str, params: &Value) {
+        if !self.children.lock().unwrap().knows(thread) {
+            return;
+        }
+        let mut out = Vec::new();
+        match method {
+            "turn/started" => {
+                if let Some(t) = params.pointer("/turn/id").and_then(Value::as_str) {
+                    self.child_turns
+                        .lock()
+                        .unwrap()
+                        .insert(thread.to_string(), t.to_string());
+                }
+                out.extend(self.children.lock().unwrap().resume(thread));
+            }
+            "item/started" => {
+                let item = params.get("item").unwrap_or(&Value::Null);
+                let agents = matches!(
+                    str_of(item, "type"),
+                    Some("subAgentActivity" | "collabAgentToolCall")
+                );
+                if let Some((name, input)) = tool_of_item(item).filter(|_| !agents) {
+                    let doing = summarize_tool_input(&name, &input);
+                    out.extend(self.children.lock().unwrap().tool(thread, &name, &doing));
+                }
+            }
+            "item/completed" => {
+                let item = params.get("item").unwrap_or(&Value::Null);
+                if str_of(item, "type") == Some("agentMessage")
+                    && let Some(t) = str_of(item, "text").filter(|t| !t.trim().is_empty())
+                {
+                    self.children.lock().unwrap().text(thread, None, t, false);
+                }
+                // Its own subagents.
+                self.on_agent_item(item);
+            }
+            "turn/completed" => {
+                self.child_turns.lock().unwrap().remove(thread);
+                let turn = params.get("turn").unwrap_or(&Value::Null);
+                let error = turn.pointer("/error/message").and_then(Value::as_str);
+                let mut kids = self.children.lock().unwrap();
+                match str_of(turn, "status") {
+                    Some("failed") => out.extend(kids.end(thread, "failed", error)),
+                    Some("interrupted") => out.extend(kids.end(thread, "stopped", None)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        self.emit_tasks(out);
     }
 
     /// `turn/completed`: the turn's end, with its status.
@@ -953,6 +1074,20 @@ impl SessionControl for AppServerControl {
         Ok(())
     }
 
+    /// A subagent's running turn is interrupted (`turn/interrupt` on its
+    /// thread); Codex then reports it `interrupted`.
+    fn stop_task(&self, task: &str) -> anyhow::Result<()> {
+        let turn = self.shared.child_turns.lock().unwrap().get(task).cloned();
+        let Some(turn) = turn else {
+            anyhow::bail!("this subagent isn't running a turn");
+        };
+        self.shared.request(
+            "turn/interrupt",
+            json!({"threadId": task, "turnId": turn}),
+            Pending::Call(oneshot::channel().0),
+        )
+    }
+
     fn answer_permission(&self, request_id: &str, answer: PermissionAnswer) -> anyhow::Result<()> {
         let a = self
             .shared
@@ -1175,6 +1310,8 @@ pub async fn launch(plan: LaunchPlan) -> anyhow::Result<LiveSession> {
         stream: Mutex::new(Stream::default()),
         options: Mutex::new(options.clone()),
         permission_overrides: Mutex::default(),
+        children: Mutex::default(),
+        child_turns: Mutex::default(),
     });
 
     let reader_shared = shared.clone();
@@ -1318,6 +1455,8 @@ mod tests {
             stream: Mutex::new(Stream::default()),
             options: Mutex::new(ThreadOptions::default()),
             permission_overrides: Mutex::default(),
+            children: Mutex::default(),
+            child_turns: Mutex::default(),
         });
         (s, ev_rx, stdin_rx)
     }
@@ -1455,6 +1594,76 @@ mod tests {
             })
         );
         assert_eq!(*s.turn.lock().unwrap(), None);
+    }
+
+    /// A subagent as Codex 0.179 reports it (captured): its
+    /// `subAgentActivity` items on this thread, its own turn and items on
+    /// its thread. It becomes a task; its turn can be stopped.
+    #[tokio::test]
+    async fn subagents_become_tasks() {
+        let (s, mut ev, mut out) = shared();
+        let control = AppServerControl { shared: s.clone() };
+        let item = |thread: &str, item: Value| json!({"method": "item/completed", "params": {"threadId": thread, "turnId": "turn-1", "item": item}});
+        let lines = [
+            item(
+                "T",
+                json!({"type": "subAgentActivity", "model": "gpt-6-luna", "reasoningEffort": "low", "id": "call_e1", "kind": "started", "agentThreadId": "C1", "agentPath": "/root/echo_sub", "startedAtMs": 1, "completedAtMs": 1}),
+            ),
+            json!({"method": "turn/started", "params": {"threadId": "C1", "turn": {"id": "turn-c1", "rootTurnId": "turn-1", "status": "inProgress"}}}),
+            json!({"method": "item/started", "params": {"threadId": "C1", "turnId": "turn-c1", "item": {"type": "commandExecution", "id": "exec-6", "command": "/usr/bin/zsh -lc 'echo hello-from-sub'", "cwd": "/w", "status": "inProgress"}}}),
+            // Not a subagent's: ignored.
+            json!({"method": "item/started", "params": {"threadId": "OTHER", "item": {"type": "commandExecution", "id": "exec-7", "command": "ls", "status": "inProgress"}}}),
+            item(
+                "C1",
+                json!({"type": "subAgentActivity", "id": "call_39", "kind": "interacted", "agentThreadId": "T", "agentPath": "/root"}),
+            ),
+            item(
+                "C1",
+                json!({"type": "agentMessage", "id": "msg_06", "text": "hello-from-sub", "phase": "final_answer"}),
+            ),
+            json!({"method": "turn/completed", "params": {"threadId": "C1", "turn": {"id": "turn-c1", "status": "completed"}}}),
+            item(
+                "T",
+                json!({"type": "subAgentActivity", "id": "subagent-completed-turn-c1", "kind": "completed", "agentThreadId": "C1", "agentPath": "/root/echo_sub"}),
+            ),
+        ];
+        for l in lines {
+            s.on_line(&l.to_string());
+        }
+        let mut book = crate::claude::tasks::TaskBook::default();
+        for e in drain(&mut ev) {
+            if let AgentEvent::Task(v) = e {
+                book.apply(&v, 1_000);
+            }
+        }
+        let tasks = book.list();
+        assert_eq!(tasks.len(), 1);
+        let t = &tasks[0];
+        assert_eq!((t.id.as_str(), t.name.as_str()), ("C1", "echo_sub"));
+        assert_eq!(t.kind, burrow_protocol::TaskKind::Agent);
+        assert_eq!(t.status, burrow_protocol::TaskStatus::Completed);
+        assert_eq!(t.summary.as_deref(), Some("hello-from-sub"));
+        assert_eq!(t.tool_uses, 1);
+
+        // Asked again, it runs another turn: stopping it interrupts that.
+        assert!(control.stop_task("C1").is_err(), "no turn runs");
+        s.on_line(&item("T", json!({"type": "subAgentActivity", "id": "call_5", "kind": "interacted", "agentThreadId": "C1", "agentPath": "/root/echo_sub"})).to_string());
+        s.on_line(&json!({"method": "turn/started", "params": {"threadId": "C1", "turn": {"id": "turn-c2"}}}).to_string());
+        drain(&mut out);
+        control.stop_task("C1").unwrap();
+        let sent: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert_eq!(sent["method"], "turn/interrupt");
+        assert_eq!(
+            sent["params"],
+            json!({"threadId": "C1", "turnId": "turn-c2"})
+        );
+        s.on_line(&json!({"method": "turn/completed", "params": {"threadId": "C1", "turn": {"id": "turn-c2", "status": "interrupted"}}}).to_string());
+        for e in drain(&mut ev) {
+            if let AgentEvent::Task(v) = e {
+                book.apply(&v, 2_000);
+            }
+        }
+        assert_eq!(book.list()[0].status, burrow_protocol::TaskStatus::Stopped);
     }
 
     #[tokio::test]

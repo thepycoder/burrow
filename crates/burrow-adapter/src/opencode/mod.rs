@@ -534,6 +534,29 @@ impl AgentAdapter for OpencodeAdapter {
         }
     }
 
+    /// A subagent's trace is its child session (`agent_id`), which the
+    /// listing leaves out.
+    async fn read_subagent(
+        &self,
+        _session_id: &str,
+        _cwd_hint: Option<&Path>,
+        agent_id: &str,
+    ) -> anyhow::Result<Vec<burrow_protocol::Message>> {
+        if !Self::is_valid_id(agent_id) {
+            anyhow::bail!("not an OpenCode session id: {agent_id}");
+        }
+        let db = self.db_path();
+        let id = agent_id.to_string();
+        let read = tokio::task::spawn_blocking(move || transcript::read(&db, &id)).await??;
+        match read {
+            Some((row, parsed)) if row.parent_id.is_some() => {
+                Ok(parsed.messages_after(None).unwrap_or_default())
+            }
+            Some(_) => anyhow::bail!("OpenCode session {agent_id} is not a subagent's"),
+            None => anyhow::bail!("OpenCode session {agent_id} not found"),
+        }
+    }
+
     async fn launch(
         &self,
         cwd: &Path,

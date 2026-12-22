@@ -19,6 +19,7 @@
 //! credentials: it only runs the binary with the user's own sign-in.
 
 pub mod acp;
+pub mod subagents;
 pub mod tools;
 pub mod transcript;
 
@@ -739,6 +740,29 @@ impl AgentAdapter for AntigravityAdapter {
         Ok(parsed)
     }
 
+    /// A subagent's trace is its own conversation's log; `agent_id` must
+    /// be one this conversation started.
+    async fn read_subagent(
+        &self,
+        session_id: &str,
+        _cwd_hint: Option<&Path>,
+        agent_id: &str,
+    ) -> anyhow::Result<Vec<burrow_protocol::Message>> {
+        let brain = self.brain_dir();
+        anyhow::ensure!(
+            Self::is_valid_id(session_id)
+                && Self::is_valid_id(agent_id)
+                && subagents::is_child(&brain, session_id, agent_id),
+            "{agent_id} is not a subagent of conversation {session_id}"
+        );
+        let path = self.transcript_path(agent_id);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let parsed = tokio::task::spawn_blocking(move || transcript::parse_file(&path)).await??;
+        Ok(parsed.messages_after(None).unwrap_or_default())
+    }
+
     async fn launch(
         &self,
         cwd: &Path,
@@ -788,6 +812,7 @@ impl AgentAdapter for AntigravityAdapter {
                 mode: session_mode(opts.permission_mode.as_deref()).map(str::to_string),
             },
             on_exit,
+            brain: Some(self.brain_dir()),
         };
         let live = acp::launch(plan).await?;
         if opts.no_persist {

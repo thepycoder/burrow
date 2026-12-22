@@ -31,10 +31,14 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::tools::normalize;
 use crate::acp_form;
+use crate::subagents::Children;
+use crate::tool_summary::summarize_tool_input;
 use crate::{AgentEvent, BlockKind, LiveSession, PermissionAnswer, Prompt, SessionControl};
 use burrow_protocol::{AgentModel, PermissionContext};
 
 const STDERR_TAIL_LINES: usize = 30;
+/// A subagent's news, when `initialize` asks for them apart.
+const CHILD_UPDATE: &str = "opencode/session/child_update";
 /// Ids of live option changes (models, effort), as for the other adapters.
 pub const OPTION_REQUEST_PREFIX: &str = "burrow-opt-";
 /// How long each handshake call (initialize, open, options) may take.
@@ -160,6 +164,10 @@ struct Shared {
     /// The `mode` option's value as last reported.
     mode: Mutex<Option<String>>,
     on_models: Option<OnModels>,
+    /// Subagents (child sessions, by id), and the agent each `subagent`
+    /// call asked for, by the description it gave (a child's title).
+    children: Mutex<Children>,
+    agents: Mutex<HashMap<String, String>>,
 }
 
 fn key(id: &Value) -> String {
@@ -468,11 +476,73 @@ impl Shared {
     }
 
     fn on_notification(&self, method: &str, params: &Value) {
-        if method != "session/update" || self.replaying.lock().unwrap().is_some() {
+        if self.replaying.lock().unwrap().is_some() {
             return;
         }
-        if let Some(u) = params.get("update") {
-            self.on_update(u);
+        match method {
+            "session/update" => {
+                if let Some(u) = params.get("update") {
+                    self.on_update(u);
+                }
+            }
+            CHILD_UPDATE => self.on_child(params),
+            _ => {}
+        }
+    }
+
+    /// A subagent's news (`opencode/session/child_update`, sent once
+    /// `initialize` asks for them): `{childSessionId, parentSessionId,
+    /// depth, title, type}`, `type` being `status` (`status`: created,
+    /// running, completed, interrupted, failed with `error`) or `update`
+    /// (`update`: the child's own `session/update`, its tool call ids
+    /// prefixed with the child's id). They become its task's events (see
+    /// [`crate::subagents`]); the conversation doesn't show them.
+    fn on_child(&self, p: &Value) {
+        let id = str_of(p, "childSessionId");
+        if id.is_empty() {
+            return;
+        }
+        let title = str_of(p, "title");
+        let mut kids = self.children.lock().unwrap();
+        let ev = match (str_of(p, "type").as_str(), str_of(p, "status").as_str()) {
+            ("status", "created" | "running") if !kids.knows(&id) => {
+                let agent = self.agents.lock().unwrap().get(&title).cloned();
+                Some(kids.start(&id, &title, agent.as_deref()))
+            }
+            ("status", "running") => kids.resume(&id),
+            ("status", "completed") => kids.end(&id, "completed", None),
+            ("status", "interrupted") => kids.end(&id, "stopped", None),
+            ("status", "failed") => {
+                let error = p.pointer("/error/message").and_then(Value::as_str);
+                kids.end(&id, "failed", error.or(Some("Failed")))
+            }
+            ("update", _) => {
+                let u = p.get("update").unwrap_or(&Value::Null);
+                match u.get("sessionUpdate").and_then(Value::as_str) {
+                    Some("tool_call") => {
+                        let (name, input) = tool_of(&raw_tool_name(u), u);
+                        kids.tool(&id, &name, &summarize_tool_input(&name, &input))
+                    }
+                    Some("tool_call_update") if u.get("rawInput").is_some() => {
+                        let (name, input) = tool_of(&raw_tool_name(u), u);
+                        says_what(&input)
+                            .then(|| kids.doing(&id, &name, &summarize_tool_input(&name, &input)))
+                            .flatten()
+                    }
+                    Some("agent_message_chunk") => {
+                        let text = u.pointer("/content/text").and_then(Value::as_str);
+                        let msg = u.get("messageId").and_then(Value::as_str);
+                        kids.text(&id, msg, text.unwrap_or(""), true);
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        drop(kids);
+        if let Some(v) = ev {
+            self.emit(AgentEvent::Task(v));
         }
     }
 
@@ -518,6 +588,7 @@ impl Shared {
             "tool_call_update" => {
                 let id = str_of(u, "toolCallId");
                 let status = u.get("status").and_then(Value::as_str);
+                self.note_subagent_call(u);
                 {
                     let mut calls = self.calls.lock().unwrap();
                     let call = calls.entry(id.clone()).or_insert_with(|| Call {
@@ -581,6 +652,22 @@ impl Shared {
             "plan" => self.emit(AgentEvent::Plan(crate::plan::acp(u))),
             // Our own prompt, commands, titles.
             _ => {}
+        }
+    }
+
+    /// A `subagent` (or `task`) call names the agent it starts and the
+    /// description its child session takes as title.
+    fn note_subagent_call(&self, u: &Value) {
+        let input = u.get("rawInput").unwrap_or(&Value::Null);
+        let field = |k: &str| input.get(k).and_then(Value::as_str);
+        if let (Some(d), Some(a)) = (
+            field("description"),
+            field("agent").or(field("subagent_type")),
+        ) {
+            self.agents
+                .lock()
+                .unwrap()
+                .insert(d.to_string(), a.to_string());
         }
     }
 
@@ -1166,6 +1253,8 @@ impl Shared {
             config_ids: Mutex::new(Vec::new()),
             mode: Mutex::new(None),
             on_models,
+            children: Mutex::default(),
+            agents: Mutex::default(),
         }
     }
 }
@@ -1222,6 +1311,8 @@ async fn handshake(
                     "fs": {"readTextFile": false, "writeTextFile": false},
                     "terminal": false,
                     "elicitation": acp_form::capability(),
+                    // Subagents' updates come apart, as CHILD_UPDATE.
+                    "_meta": {"opencode/child-session-updates": true},
                 },
                 "clientInfo": {"name": "burrow", "version": env!("CARGO_PKG_VERSION")},
             }),
@@ -1384,6 +1475,83 @@ mod tests {
 
     fn update(u: Value) -> String {
         json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S", "update": u}}).to_string()
+    }
+
+    /// A subagent as OpenCode 2.6.7 reports it with child-session updates
+    /// asked for (captured): the parent's `subagent` call, then the child's
+    /// `opencode/session/child_update` status and updates. It is a task;
+    /// its calls and text stay out of the conversation.
+    #[test]
+    fn subagents_become_tasks() {
+        let (s, mut ev, _) = shared();
+        let child = |rest: Value| {
+            let mut p = json!({"rootSessionId": "S", "childSessionId": "ses_c1", "parentSessionId": "S", "depth": 1, "title": "Run echo hello-from-sub"});
+            p.as_object_mut()
+                .unwrap()
+                .extend(rest.as_object().unwrap().clone());
+            json!({"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": p})
+                .to_string()
+        };
+        let meta = json!({"opencode/child-session": {"id": "ses_c1", "parentID": "S", "depth": 1, "title": "Run echo hello-from-sub"}});
+        for l in [
+            update(
+                json!({"sessionUpdate": "tool_call", "toolCallId": "call-e7", "name": "subagent", "title": "subagent", "kind": "think", "status": "pending", "rawInput": {}}),
+            ),
+            update(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-e7", "status": "in_progress", "kind": "think", "title": "subagent", "rawInput": {"agent": "general", "description": "Run echo hello-from-sub", "prompt": "Run the shell command echo hello-from-sub and reply with its output only."}}),
+            ),
+            child(json!({"type": "status", "status": "created"})),
+            child(json!({"type": "status", "status": "running"})),
+            child(
+                json!({"type": "update", "update": {"sessionUpdate": "tool_call", "toolCallId": "ses_c1:call-5d", "name": "shell", "title": "Run echo hello-from-sub: shell", "kind": "execute", "status": "pending", "rawInput": {"cwd": "/w"}, "_meta": meta}}),
+            ),
+            child(
+                json!({"type": "update", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "ses_c1:call-5d", "status": "in_progress", "kind": "execute", "title": "Run echo hello-from-sub: echo hello-from-sub", "rawInput": {"command": "echo hello-from-sub", "cwd": "/w"}, "_meta": meta}}),
+            ),
+            child(
+                json!({"type": "update", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "ses_c1:call-5d", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "hello-from-sub\n"}}], "_meta": meta}}),
+            ),
+            child(
+                json!({"type": "update", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "msg_29", "content": {"type": "text", "text": "hello"}, "_meta": meta}}),
+            ),
+            child(
+                json!({"type": "update", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "msg_29", "content": {"type": "text", "text": "-from-sub"}, "_meta": meta}}),
+            ),
+            child(json!({"type": "status", "status": "completed"})),
+        ] {
+            s.on_line(&l);
+        }
+        let evs = drain(&mut ev);
+        let mut book = crate::claude::tasks::TaskBook::default();
+        let mut doing = Vec::new();
+        for e in &evs {
+            match e {
+                AgentEvent::Task(v) => {
+                    book.apply(v, 1_000);
+                    if let Some(d) = v.get("description").and_then(Value::as_str) {
+                        doing.push(d.to_string());
+                    }
+                }
+                AgentEvent::ToolUse { name, .. } => assert_eq!(name, "task"),
+                AgentEvent::TextDelta { .. } => {
+                    panic!("the subagent's text is not the conversation's")
+                }
+                _ => {}
+            }
+        }
+        let t = &book.list()[0];
+        assert_eq!(
+            (t.id.as_str(), t.name.as_str()),
+            ("ses_c1", "Run echo hello-from-sub")
+        );
+        assert_eq!(t.agent_type.as_deref(), Some("general"));
+        assert_eq!(t.status, burrow_protocol::TaskStatus::Completed);
+        assert_eq!(t.summary.as_deref(), Some("hello-from-sub"));
+        assert_eq!(t.tool_uses, 1);
+        assert!(
+            doing.iter().any(|d| d.contains("echo hello-from-sub")),
+            "{doing:?}"
+        );
     }
 
     /// The `configOptions` OpenCode 2.5.1 answers `session/new` with (two

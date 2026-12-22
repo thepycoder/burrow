@@ -125,6 +125,11 @@ impl SessionControl for ProcessControl {
         self.write(stream::permission_response(request_id, &answer))
     }
 
+    fn stop_task(&self, task: &str) -> anyhow::Result<()> {
+        let n = self.next_req.fetch_add(1, Ordering::Relaxed);
+        self.write(stream::stop_task_request(&format!("burrow-stop-{n}"), task))
+    }
+
     fn set_model(&self, model: &str) -> anyhow::Result<String> {
         let id = self.option_request_id();
         self.write(stream::set_model_request(&id, model))?;

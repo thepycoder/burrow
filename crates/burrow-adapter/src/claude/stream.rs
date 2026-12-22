@@ -205,6 +205,11 @@ impl StreamParser {
                 if let Some(ev) = option_answer(response).or_else(|| rewind_answer(response)) {
                     out.events.push(ev);
                 }
+                if s(response, "request_id").is_some_and(|r| r.starts_with("burrow-stop-"))
+                    && s(response, "subtype").as_deref() == Some("error")
+                {
+                    tracing::warn!("claude refused to stop a task: {response}");
+                }
             }
             _ => {} // keep_alive, rate_limit_event, ...
         }
@@ -354,6 +359,13 @@ pub fn interrupt_request(request_id: &str) -> Value {
 pub const OPTION_REQUEST_PREFIX: &str = "burrow-opt-";
 
 /// Switches the model of a running process.
+/// Stops background task `task_id` (a subagent, a background command, a
+/// workflow) without stopping the turn. Its answer is not waited for: the
+/// task's end comes as its `task_notification`.
+pub fn stop_task_request(request_id: &str, task_id: &str) -> Value {
+    json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "stop_task", "task_id": task_id } })
+}
+
 pub fn set_model_request(request_id: &str, model: &str) -> Value {
     json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "set_model", "model": model } })
 }
