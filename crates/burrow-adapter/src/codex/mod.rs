@@ -21,7 +21,7 @@
 //! credentials: it only runs the binary with the user's own sign-in.
 
 pub mod app_server;
-pub mod citations;
+pub mod directives;
 pub mod rollout;
 
 use std::collections::HashMap;
