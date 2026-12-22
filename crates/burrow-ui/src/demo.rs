@@ -468,6 +468,27 @@ pub fn load_topics(s: &mut State) {
     });
 }
 
+/// The demo thread's plan (see `demo-plan`): two steps done, one running
+/// (with its running form), two to come.
+pub fn plan() -> Vec<PlanStep> {
+    let step = |text: &str, status, active: Option<&str>| PlanStep {
+        text: text.into(),
+        status,
+        active: active.map(str::to_string),
+    };
+    vec![
+        step("Read the heat pump's manual", PlanStatus::Completed, None),
+        step("Compare the three quotes", PlanStatus::Completed, None),
+        step(
+            "Work out the buffer tank size",
+            PlanStatus::InProgress,
+            Some("Working out the buffer tank size"),
+        ),
+        step("Check the subsidy rules", PlanStatus::Pending, None),
+        step("Write the recommendation", PlanStatus::Pending, None),
+    ]
+}
+
 /// Background tasks for the demo thread (see `demo-tasks`): a workflow in
 /// its second phase and a command running, an agent done, one failed.
 pub fn tasks(now: i64) -> Vec<burrow_protocol::BackgroundTask> {

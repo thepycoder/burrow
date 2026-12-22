@@ -20,6 +20,7 @@ mod left;
 mod menu;
 mod overlays;
 pub(crate) mod overview;
+mod plan;
 mod right;
 mod tasks;
 pub mod theme;

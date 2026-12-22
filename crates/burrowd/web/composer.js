@@ -38,6 +38,7 @@ import {
   splitCopilotMode,
   withQuote,
 } from "./model.js";
+import { renderPlan } from "./plan.js";
 import { renderTasks } from "./tasks.js";
 import { renderContext } from "./context.js";
 import { base64, decode, folderName, h, icon, memo, oneLine, store, toast, utf8, words } from "./util.js";
@@ -179,6 +180,7 @@ export function render() {
         ]
       : []),
   );
+  renderPlan($("cplan"), !S.newRoot && t, render);
   renderTasks($("ctasks"), !S.newRoot && t, render);
   renderQueue(t);
   renderChips();

@@ -4203,6 +4203,60 @@ fn background_tasks_show_above_the_composer() {
     let _ = text_rect(&rt, "4 done");
 }
 
+/// The plan panel: hidden without a plan; folded to "Plan done/total" and
+/// the current step, unfolded by its header to every step; folded again
+/// once all is done and no turn runs.
+#[test]
+fn the_plan_shows_above_the_composer() {
+    let mut rt = runtime();
+    assert!(rt.find("plan").is_none());
+    rt.update(|s, _| {
+        edit_thread(s, "root", |t| {
+            t.plan = demo::plan();
+            t.state = burrow_protocol::ThreadState::Running;
+        })
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("plan-toggle").is_some());
+    let _ = text_rect(&rt, "2/5");
+    let _ = text_rect(&rt, "Working out the buffer tank size");
+    assert!(rt.find("plan-current").is_some(), "folded at first");
+    assert!(rt.find("plan-step-0").is_none());
+    click(&mut rt, "plan-toggle");
+    for i in 0..5 {
+        assert!(rt.find(&format!("plan-step-{i}")).is_some(), "step {i}");
+    }
+    let _ = text_rect(&rt, "Check the subsidy rules");
+    assert!(rt.find("plan-current").is_none());
+    click(&mut rt, "plan-toggle");
+    assert!(rt.find("plan-step-0").is_none(), "folded");
+    click(&mut rt, "plan-toggle");
+    assert!(rt.find("plan-step-0").is_some());
+
+    // All done and the turn over: folded, though it was open.
+    rt.update(|s, _| {
+        edit_thread(s, "root", |t| {
+            for step in &mut t.plan {
+                step.status = burrow_protocol::PlanStatus::Completed;
+            }
+            t.state = burrow_protocol::ThreadState::Idle;
+        })
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let _ = text_rect(&rt, "5/5");
+    assert!(rt.find("plan-step-0").is_none());
+    assert!(rt.find("plan-current").is_none(), "no step left");
+
+    // An empty plan: no panel.
+    rt.update(|s, _| edit_thread(s, "root", |t| t.plan.clear()));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("plan").is_none());
+}
+
 #[test]
 fn a_pasted_screenshot_is_attached_and_text_still_pastes() {
     let data = std::env::temp_dir().join(format!("burrow-ui-paste-{}", std::process::id()));

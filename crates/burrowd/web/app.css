@@ -488,13 +488,26 @@ mark.hl.unread.end::after {
   padding: 8px; border-radius: 20px; background: var(--card); border: 1px solid var(--border);
 }
 #composer .card:focus-within { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
-#cbanner:empty, #cchips:empty, #cfiles:empty, #ctasks:empty { display: none; }
+#cbanner:empty, #cchips:empty, #cfiles:empty, #ctasks:empty, #cplan:empty { display: none; }
 /* Background tasks (SPEC §6.8b): a header that folds, then one card each. */
 #ctasks { display: flex; flex-direction: column; gap: 6px; }
 #ctasks .toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 2px; border-radius: 6px; text-align: left; }
 #ctasks .toggle .i { width: 13px; height: 13px; color: var(--text3); }
 #ctasks .toggle span { color: var(--text2); font-size: 12.5px; }
 #ctasks .toggle small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The plan (SPEC §6.8d): its header folds the steps, as the tasks'. */
+#cplan { display: flex; flex-direction: column; gap: 4px; }
+#cplan .toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 2px; border-radius: 6px; text-align: left; }
+#cplan .toggle .i { width: 13px; height: 13px; color: var(--text3); }
+#cplan .toggle span { color: var(--text2); font-size: 12.5px; }
+.psteps { display: flex; flex-direction: column; gap: 3px; max-height: 30vh; overflow-y: auto; }
+.pstep { display: flex; align-items: center; gap: 8px; padding-left: 4px; font-size: 14px; color: var(--text2); }
+.pstep span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pstep .i { width: 12px; height: 12px; flex: none; color: var(--text3); }
+.pstep .pmark { flex: none; width: 10px; height: 10px; margin: 1px; border-radius: 50%; border: 1.2px solid var(--text3); box-sizing: border-box; }
+.pstep.completed { color: var(--text3); }
+.pstep.in_progress { color: var(--text); }
+.pstep.in_progress .pmark { border: 1.8px solid var(--accent); animation: breathe 1.6s ease-in-out infinite; }
 .tlist { display: flex; flex-direction: column; gap: 6px; max-height: 38vh; overflow-y: auto; }
 .task { display: flex; flex-direction: column; gap: 3px; padding: 7px 10px; border-radius: 10px; background: var(--raised); }
 .task .thead { display: flex; align-items: center; gap: 7px; }

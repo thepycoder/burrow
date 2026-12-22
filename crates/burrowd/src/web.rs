@@ -45,6 +45,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     js!("drawer.js"),
     js!("tasks.js"),
     js!("context.js"),
+    js!("plan.js"),
     js!("images.js"),
     js!("util.js"),
     (

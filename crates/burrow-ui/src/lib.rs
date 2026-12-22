@@ -176,6 +176,8 @@ pub struct State {
     pub tasks_open: HashMap<ThreadId, bool>,
     /// The second the running tasks' elapsed times were drawn at.
     pub task_second: i64,
+    /// Plan panels unfolded or folded by hand, by thread (else folded).
+    pub plan_open: HashMap<ThreadId, bool>,
     /// Prompts' images, and the attachments' thumbnails.
     pub images: images::Images,
     /// This window's part in LaTeX math: rendered off the UI thread, it
@@ -401,6 +403,7 @@ impl Default for State {
             sending: Vec::new(),
             tasks_open: HashMap::new(),
             task_second: 0,
+            plan_open: HashMap::new(),
             images: images::Images::default(),
             math: rune_kit::math::Client::default(),
             opening: None,
@@ -2043,6 +2046,20 @@ fn demo_context_scene(s: &mut State) {
         .apply_event(&ServerEvent::ThreadUpdated { thread: t });
 }
 
+/// The plan panel above the composer, unfolded, beside the background
+/// tasks, while the demo thread runs.
+fn demo_plan_scene(s: &mut State) {
+    demo_tasks_scene(s);
+    let Some(mut t) = s.model.thread("root").cloned() else {
+        return;
+    };
+    t.plan = demo::plan();
+    t.state = ThreadState::Running;
+    s.plan_open.insert(t.id.clone(), true);
+    s.model
+        .apply_event(&ServerEvent::ThreadUpdated { thread: t });
+}
+
 /// The composer while dictating (native; elsewhere the plain demo).
 fn demo_dictation_scene(s: &mut State) {
     demo::load(s);
@@ -2094,6 +2111,7 @@ pub fn spec() -> AppSpec<State> {
             ("demo-editor", demo_editor_scene),
             ("demo-tasks", demo_tasks_scene),
             ("demo-context", demo_context_scene),
+            ("demo-plan", demo_plan_scene),
             ("demo-images", demo_images_scene),
             ("demo-remote", demo_remote_scene),
             ("demo-remote-connecting", demo_remote_connecting_scene),

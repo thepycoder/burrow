@@ -122,12 +122,17 @@ pub fn composer(
         card.fill(t.card).border(1.0, t.card_border)
     };
 
-    // The thread's background tasks (subagents, commands, workflows).
+    // The agent's plan, then the thread's background tasks (subagents,
+    // commands, workflows).
     if let Some(thread) = focus.and_then(|f| s.model.thread(f))
         && s.new_root.is_none()
-        && let Some(p) = super::tasks::panel(s, thread, &t)
     {
-        card = card.child(p);
+        if let Some(p) = super::plan::panel(s, thread, &t) {
+            card = card.child(p);
+        }
+        if let Some(p) = super::tasks::panel(s, thread, &t) {
+            card = card.child(p);
+        }
     }
 
     // What the message will start (a branch, a checkpoint), with Cancel.
