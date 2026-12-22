@@ -79,6 +79,9 @@ pub struct SessionOptions {
     /// The primary agent (`build`, `plan`); `None` leaves it as
     /// OpenCode's config or the session have it.
     pub mode: Option<String>,
+    /// A throwaway session that lists each model's reasoning levels (see
+    /// [`probe_efforts`]).
+    pub probe_efforts: bool,
 }
 
 pub struct LaunchPlan {
@@ -988,6 +991,8 @@ pub fn agent_model(id: &str, full: &str) -> AgentModel {
             name
         },
         provider,
+        efforts: Vec::new(),
+        default: false,
     }
 }
 
@@ -1544,7 +1549,53 @@ async fn handshake(
             }
         }
     }
+    if options.probe_efforts
+        && let Some(opts) = opened.get("configOptions")
+    {
+        probe_efforts(shared, &session_id, opts).await;
+    }
     Ok(())
+}
+
+/// Lists every model with its reasoning levels (OpenCode only names a
+/// model's levels while the session runs on it) and which one new sessions
+/// start on, by switching this throwaway session through them all (some
+/// 80 models in half a second). Ends on the model it started on: OpenCode
+/// opens new sessions on the model a session last used, so leaving it on
+/// the last one listed would change the user's default.
+async fn probe_efforts(shared: &Arc<Shared>, sid: &str, opts: &Value) {
+    let mut models = models_of(opts);
+    let Some(start) = config_value(opts, "model") else {
+        return;
+    };
+    if models.is_empty() {
+        return;
+    }
+    let set = |model: &str| json!({"sessionId": sid, "configId": "model", "value": model});
+    let levels = |opts: Option<&Value>| {
+        opts.and_then(effort_state)
+            .map(|(_, levels, _)| levels)
+            .unwrap_or_default()
+    };
+    let mut moved = false;
+    for m in &mut models {
+        if m.id == start {
+            m.default = true;
+            m.efforts = levels(Some(opts));
+            continue;
+        }
+        moved = true;
+        match shared.call("session/set_config_option", set(&m.id)).await {
+            Ok(r) => m.efforts = levels(r.get("configOptions")),
+            Err(e) => tracing::debug!("opencode: no levels for {}: {e:#}", m.id),
+        }
+    }
+    if moved && let Err(e) = shared.call("session/set_config_option", set(&start)).await {
+        tracing::warn!("opencode: could not set the probe back to {start}: {e:#}");
+    }
+    if let Some(f) = &shared.on_models {
+        f(models);
+    }
 }
 
 #[cfg(test)]
@@ -2039,6 +2090,64 @@ mod tests {
                 used: 14676,
                 window: Some(1048576)
             })]
+        );
+    }
+
+    /// The probe switches through every model, notes each one's levels and
+    /// which one it started on, and ends on that one again.
+    #[tokio::test]
+    async fn the_probe_lists_each_models_levels_and_sets_the_default_back() {
+        let (ev_tx, _ev) = mpsc::unbounded_channel();
+        let (in_tx, mut input) = mpsc::unbounded_channel();
+        let got: Arc<Mutex<Vec<Vec<AgentModel>>>> = Arc::default();
+        let got2 = got.clone();
+        let on: OnModels = Arc::new(move |m| got2.lock().unwrap().push(m));
+        let s = Arc::new(Shared::new(in_tx, None, ev_tx, Some(on)));
+        *s.session_id.lock().unwrap() = "S".into();
+        let opus = "github-copilot/claude-opus-5.5";
+        let start = options_with_effort("local/m", &["low", "high", "max"], "default");
+        let fake = async {
+            let mut set = Vec::new();
+            // Two other models, then back to the one it started on.
+            for _ in 0..3 {
+                let sent: Value = serde_json::from_str(&input.recv().await.unwrap()).unwrap();
+                let model = sent["params"]["value"].as_str().unwrap().to_string();
+                let opts = match model.as_str() {
+                    m if m == opus => {
+                        options_with_effort(opus, &["low", "xhigh", "max"], "default")
+                    }
+                    "local/m" => start.clone(),
+                    other => options(other, "build"),
+                };
+                s.on_line(
+                    &json!({"jsonrpc": "2.0", "id": sent["id"], "result": {"configOptions": opts}})
+                        .to_string(),
+                );
+                set.push(model);
+            }
+            set
+        };
+        let ((), set) = tokio::join!(probe_efforts(&s, "S", &start), fake);
+        assert_eq!(set, [opus, "openrouter/anthropic/claude-opus-5", "local/m"]);
+        let lists = got.lock().unwrap().clone();
+        let probed = lists.last().unwrap();
+        let summary: Vec<(&str, Vec<&str>, bool)> = probed
+            .iter()
+            .map(|m| {
+                (
+                    m.id.as_str(),
+                    m.efforts.iter().map(String::as_str).collect(),
+                    m.default,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (opus, vec!["low", "xhigh", "max"], false),
+                ("openrouter/anthropic/claude-opus-5", vec![], false),
+                ("local/m", vec!["low", "high", "max"], true),
+            ]
         );
     }
 

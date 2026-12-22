@@ -21,7 +21,7 @@ pub mod acp;
 pub mod tools;
 pub mod transcript;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -170,8 +170,21 @@ impl OpencodeAdapter {
         self.models.subscribe()
     }
 
-    fn set_models(models: &watch::Sender<Vec<AgentModel>>, list: Vec<AgentModel>) {
+    /// Takes in a model list. A session's plain list (no levels, no
+    /// default: OpenCode names those only for the model it runs on) keeps
+    /// what the probe found per model; the probe's own list replaces all.
+    fn set_models(models: &watch::Sender<Vec<AgentModel>>, mut list: Vec<AgentModel>) {
         models.send_if_modified(|cur| {
+            if !list.iter().any(|m| m.default || !m.efforts.is_empty()) {
+                let probed: HashMap<&str, &AgentModel> =
+                    cur.iter().map(|m| (m.id.as_str(), m)).collect();
+                for m in &mut list {
+                    if let Some(p) = probed.get(m.id.as_str()) {
+                        m.efforts = p.efforts.clone();
+                        m.default = p.default;
+                    }
+                }
+            }
             if *cur == list {
                 return false;
             }
@@ -602,6 +615,8 @@ impl AgentAdapter for OpencodeAdapter {
                 model: opts.model.clone(),
                 effort: opts.effort.clone(),
                 mode: session_mode(opts.permission_mode.as_deref()).map(str::to_string),
+                // Only Burrow's own probe runs in its scratch folder.
+                probe_efforts: cwd == Self::probe_dir(),
             },
             on_exit,
             on_models: Some(on_models),
@@ -723,6 +738,47 @@ mod tests {
         assert!(a.is_db_path(&dir.path().join("opencode.db-wal")));
         assert!(!a.is_db_path(&dir.path().join("opencode.db-shm")));
         assert_eq!(a.locate("ses_aaaaaaaa2", None), Some(a.db_path()));
+    }
+
+    /// A session's plain model list keeps the levels and default the probe
+    /// found; the probe's next list replaces them.
+    #[test]
+    fn probed_levels_survive_a_sessions_model_list() {
+        let a = OpencodeAdapter::new(OpencodeConfig::default());
+        let probed = |id: &str, efforts: &[&str], default: bool| AgentModel {
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default,
+            ..acp::agent_model(id, id)
+        };
+        OpencodeAdapter::set_models(
+            &a.models,
+            vec![
+                probed("tx/deepseek", &["low", "high", "max"], true),
+                probed("tx/glm", &[], false),
+            ],
+        );
+        OpencodeAdapter::set_models(
+            &a.models,
+            vec![
+                acp::agent_model("tx/deepseek", "tx/deepseek"),
+                acp::agent_model("tx/glm", "tx/glm"),
+                acp::agent_model("tx/new", "tx/new"),
+            ],
+        );
+        let now = a.models().borrow().clone();
+        assert_eq!(now[0].efforts, ["low", "high", "max"]);
+        assert!(now[0].default);
+        assert!(now[1].efforts.is_empty() && now[2].efforts.is_empty());
+        OpencodeAdapter::set_models(
+            &a.models,
+            vec![
+                probed("tx/deepseek", &[], false),
+                probed("tx/glm", &["max"], true),
+            ],
+        );
+        let now = a.models().borrow().clone();
+        assert!(now[0].efforts.is_empty() && !now[0].default);
+        assert_eq!(now[1].efforts, ["max"]);
     }
 
     #[test]

@@ -670,6 +670,8 @@ pub fn load_opencode(s: &mut State) {
         id: id.into(),
         name: name.into(),
         provider: provider.into(),
+        efforts: Vec::new(),
+        default: false,
     };
     let mut models = vec![
         m(

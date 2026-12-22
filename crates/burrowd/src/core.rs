@@ -3385,16 +3385,30 @@ impl Daemon {
 
     /// Sets the effort for a thread's next turns, like [`Self::set_model`].
     /// Only the agent's own levels are accepted (`backends::efforts`; for
-    /// OpenCode those its model reported, `Thread::efforts`): a live
-    /// `claude` takes any string silently.
+    /// OpenCode those its model reported, `Thread::efforts`, or before it
+    /// has, those the probe listed for the model): a live `claude` takes
+    /// any string silently.
     pub fn set_effort(&self, id: &str, effort: Option<String>) -> ApiResult<()> {
         let effort = effort
             .map(|e| e.trim().to_string())
             .filter(|e| !e.is_empty());
-        let (backend, reported) = self
+        let (backend, mut reported, model) = self
             .thread(id)
-            .map(|t| (t.backend, t.efforts))
+            .map(|t| (t.backend, t.efforts, t.model))
             .unwrap_or_default();
+        if reported.is_empty()
+            && backends::efforts_per_model(&backend)
+            && let Some(c) = &self.0.opencode
+        {
+            let want = model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+            reported = c
+                .models()
+                .borrow()
+                .iter()
+                .find(|m| want.map_or(m.default, |w| m.id == w))
+                .map(|m| m.efforts.clone())
+                .unwrap_or_default();
+        }
         if let Some(e) = &effort
             && !backends::thread_efforts(&backend, &reported)
                 .iter()

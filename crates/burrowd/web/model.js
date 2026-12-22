@@ -206,6 +206,17 @@ export const effortName = (v) => {
 export const threadEfforts = (backend, reported) =>
   backend === "opencode" ? (reported ?? []).map((v) => [v, effortName(v)]) : effortsOf(backend);
 
+/** The effort levels the composer offers (view::offered_efforts):
+ * threadEfforts, or for an OpenCode session that has reported none yet
+ * those the daemon's probe listed for `model` (none: the model new sessions
+ * start on). */
+export const offeredEfforts = (backend, reported, model) => {
+  if (backend !== "opencode" || reported?.length) return threadEfforts(backend, reported);
+  const want = model?.trim();
+  const m = agentModels(backend).find((x) => (want ? x.id === want : x.default));
+  return threadEfforts(backend, m?.efforts);
+};
+
 /** Everything the client knows: daemon state, then UI state. */
 export const S = {
   threads: new Map(),

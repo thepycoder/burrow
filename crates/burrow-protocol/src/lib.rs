@@ -738,6 +738,15 @@ pub struct AgentModel {
     /// The provider's name ("OpenRouter"); empty when there is none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
+    /// Its reasoning levels (OpenCode: its variants, without "default"),
+    /// as the daemon's probe found them; empty when it has none or before
+    /// the probe has run. A live session's own report goes first
+    /// (`Thread::efforts`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// The model a new session starts on when none is asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
 }
 
 impl AgentModel {

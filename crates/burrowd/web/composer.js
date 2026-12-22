@@ -18,7 +18,7 @@ import {
   copilotMode,
   defaultPermissionMode,
   EFFORTS,
-  threadEfforts,
+  offeredEfforts,
   hasFeature,
   isBusy,
   label,
@@ -134,12 +134,13 @@ function options() {
   if (S.newRoot) {
     const o = S.newOpts;
     const backend = o.backend ?? defaultBackendFor(o.topic, S.newRoot);
+    const model = o.model ?? setting(modelSetting(backend));
     return {
       backend,
-      model: o.model ?? setting(modelSetting(backend)),
+      model,
       effort: o.effort ?? setting("default_effort"),
-      // OpenCode's depend on the model: unknown until the session runs.
-      efforts: threadEfforts(backend, []),
+      // OpenCode's depend on the model: as the daemon's probe listed them.
+      efforts: offeredEfforts(backend, [], model),
       permission_mode: o.permission_mode ?? defaultPermissionMode(backend),
       ultracode: o.ultracode && backend === "claude",
     };
@@ -149,7 +150,7 @@ function options() {
     backend: t?.backend ?? "claude",
     model: t?.model,
     effort: t?.effort,
-    efforts: threadEfforts(t?.backend ?? "claude", t?.efforts),
+    efforts: offeredEfforts(t?.backend ?? "claude", t?.efforts, t?.model),
     permission_mode: t?.permission_mode,
     ultracode: !!t?.ultracode,
   };
@@ -749,7 +750,7 @@ export function permissionRows(cur, pick, backend = "claude") {
   ];
 }
 
-/** "Default" and the effort `levels` ([value, label]: threadEfforts). */
+/** "Default" and the effort `levels` ([value, label]: offeredEfforts). */
 export function effortRow(cur, pick, levels = EFFORTS) {
   return h(
     "div.chs",

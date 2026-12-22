@@ -755,6 +755,28 @@ pub fn thread_efforts(backend: &str, reported: &[String]) -> Vec<(String, String
     burrow_protocol::backends::thread_efforts(backend, reported)
 }
 
+/// The effort levels the composer offers: [`thread_efforts`], where the
+/// levels depend on the model and the session has reported none yet (a
+/// new session, or one whose agent hasn't run since the daemon started)
+/// those the agent listed for `model` (`None`: the one new sessions start
+/// on).
+pub fn offered_efforts(
+    m: &Model,
+    backend: &str,
+    reported: &[String],
+    model: Option<&str>,
+) -> Vec<(String, String)> {
+    if !reported.is_empty() || !burrow_protocol::backends::efforts_per_model(backend) {
+        return thread_efforts(backend, reported);
+    }
+    let want = model.map(str::trim).filter(|w| !w.is_empty());
+    let listed = listed_models(m, backend).iter().find(|x| match want {
+        Some(w) => x.id == w,
+        None => x.default,
+    });
+    thread_efforts(backend, listed.map_or(&[][..], |x| x.efforts.as_slice()))
+}
+
 // ---------------------------------------------------------------- editing a message
 
 /// Where an edited message goes. Like Claude's apps, an edit rewrites the
@@ -2985,6 +3007,50 @@ mod tests {
         assert_eq!(right_bar_offset(0.0, 10.0, &hl, &cards, 100.0, 300.0), 0.0);
     }
 
+    /// OpenCode's levels: the thread's own report first, else what the
+    /// probe listed for its model, or for the default model when it has none.
+    #[test]
+    fn opencode_levels_come_from_the_probe_until_the_session_reports() {
+        use burrow_protocol::{AgentModel, AgentModels, ServerEvent, backends};
+        let model = |id: &str, efforts: &[&str], default: bool| AgentModel {
+            id: id.into(),
+            name: id.into(),
+            provider: String::new(),
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default,
+        };
+        let mut m = Model::new();
+        let oc = backends::OPENCODE;
+        assert!(offered_efforts(&m, oc, &[], None).is_empty());
+        m.apply_event(&ServerEvent::AgentModels {
+            list: AgentModels {
+                backend: oc.into(),
+                models: vec![
+                    model("tx/deepseek", &["low", "high", "max"], true),
+                    model("tx/glm", &[], false),
+                ],
+            },
+        });
+        let values = |l: Vec<(String, String)>| l.into_iter().map(|(v, _)| v).collect::<Vec<_>>();
+        assert_eq!(
+            values(offered_efforts(&m, oc, &[], None)),
+            ["low", "high", "max"]
+        );
+        assert_eq!(
+            values(offered_efforts(&m, oc, &[], Some("tx/deepseek"))),
+            ["low", "high", "max"]
+        );
+        assert!(offered_efforts(&m, oc, &[], Some("tx/glm")).is_empty());
+        assert!(offered_efforts(&m, oc, &[], Some("tx/unknown")).is_empty());
+        let reported = ["minimal".to_string()];
+        assert_eq!(
+            values(offered_efforts(&m, oc, &reported, Some("tx/deepseek"))),
+            ["minimal"]
+        );
+        // Other agents keep their own.
+        assert_eq!(offered_efforts(&m, backends::CLAUDE, &[], None).len(), 5);
+    }
+
     #[test]
     fn opencode_models_are_listed_searched_and_labelled() {
         use burrow_protocol::{AgentModel, AgentModels, ServerEvent, backends, features};
@@ -2992,6 +3058,8 @@ mod tests {
             id: id.into(),
             name: name.into(),
             provider: provider.into(),
+            efforts: Vec::new(),
+            default: false,
         };
         let mut m = Model::new();
         m.features.push(features::OPENCODE.into());

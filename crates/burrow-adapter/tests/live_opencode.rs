@@ -171,3 +171,43 @@ async fn effort_is_set_and_kept_across_model_changes() {
     );
     assert_eq!(reset.as_deref(), Some("default"));
 }
+
+/// The model probe lists each model's levels and the model new sessions
+/// start on, and leaves that default as it found it (OpenCode opens new
+/// sessions on the model a session last used).
+#[tokio::test]
+async fn the_probe_lists_levels_and_keeps_the_default() {
+    if std::env::var("BURROW_REAL_OPENCODE").as_deref() != Ok("1") {
+        eprintln!("skipped: set BURROW_REAL_OPENCODE=1");
+        return;
+    }
+    let mut cfg = OpencodeConfig::default();
+    if let Ok(bin) = std::env::var("BURROW_OPENCODE_BIN") {
+        cfg.bin = bin.into();
+    }
+    let default_of = |a: &OpencodeAdapter| {
+        let models = a.models().borrow().clone();
+        let defaults: Vec<String> = models
+            .iter()
+            .filter(|m| m.default)
+            .map(|m| m.id.clone())
+            .collect();
+        assert_eq!(defaults.len(), 1, "one default model: {defaults:?}");
+        let with = models.iter().filter(|m| !m.efforts.is_empty()).count();
+        eprintln!(
+            "{} models, {with} with levels, default {}",
+            models.len(),
+            defaults[0]
+        );
+        assert!(with > 0, "no model has levels");
+        defaults[0].clone()
+    };
+    let first = OpencodeAdapter::new(cfg.clone());
+    first.probe_models().await.expect("probe");
+    let before = default_of(&first);
+    // Its throwaway session deletes itself once the process has gone.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let second = OpencodeAdapter::new(cfg);
+    second.probe_models().await.expect("probe");
+    assert_eq!(default_of(&second), before, "the probe changed the default");
+}

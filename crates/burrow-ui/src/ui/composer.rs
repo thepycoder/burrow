@@ -428,12 +428,6 @@ pub fn composer(
                 .unwrap_or_else(|| view::default_permission_mode(&s.model, &backend)),
         ),
     };
-    // The levels on offer: the agent's, or (OpenCode) the model's as its
-    // live session reported them; none known yet for a new session there.
-    let levels = view::thread_efforts(
-        &backend,
-        options_thread.map(|t| t.efforts.as_slice()).unwrap_or(&[]),
-    );
     let (model, effort) = match options_thread {
         Some(th_) => (th_.model.clone(), th_.effort.clone()),
         None => (
@@ -447,6 +441,14 @@ pub fn composer(
             }),
         ),
     };
+    // The levels on offer: the agent's, or (OpenCode) the model's as its
+    // live session reported them, else as the daemon's probe listed them.
+    let levels = view::offered_efforts(
+        &s.model,
+        &backend,
+        options_thread.map(|t| t.efforts.as_slice()).unwrap_or(&[]),
+        model.as_deref(),
+    );
     let picks_agent = options_thread.is_none() && view::offered_backends(&s.model).len() > 1;
     if s.agent_menu && picks_agent {
         card = card.child(agent_menu(s, &backend, dark));
