@@ -50,6 +50,8 @@ fn thread(
         queued: Vec::new(),
         tasks: Vec::new(),
         workspace: None,
+        plan: Vec::new(),
+        context: None,
     }
 }
 

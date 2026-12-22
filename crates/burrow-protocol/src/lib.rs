@@ -254,6 +254,17 @@ pub struct Thread {
     /// once its transcript has been read (opened, or changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+    /// The agent's plan for its current work: the to-do list it keeps
+    /// (Claude Code's `TodoWrite`, Codex's `turn/plan/updated`, ACP's `plan`
+    /// session update), latest version, in order. Not stored: a daemon
+    /// restart drops it until the agent sends it again (or its transcript
+    /// is read, for agents whose session files keep it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlanStep>,
+    /// How full the session's context window is, as the agent last
+    /// reported it. Not stored, like `plan`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -334,6 +345,54 @@ pub struct QueuedMessage {
     /// The message's files, as sent in [`ClientMsg::SendMessage`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
+}
+
+/// One step of [`Thread::plan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub text: String,
+    pub status: PlanStatus,
+    /// What the step reads as while it runs ("Running the tests"), when
+    /// the agent says (Claude Code's `activeForm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// Plan steps done and in total.
+pub fn plan_progress(plan: &[PlanStep]) -> (usize, usize) {
+    let done = plan
+        .iter()
+        .filter(|s| s.status == PlanStatus::Completed)
+        .count();
+    (done, plan.len())
+}
+
+/// [`Thread::context`]: tokens in the context window, as of the last
+/// model call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    /// Tokens the last model call took in (prompt, cached parts included)
+    /// plus what it wrote: what the next call starts from.
+    pub used: u64,
+    /// The model's context window in tokens, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+}
+
+impl ContextUsage {
+    /// `used` as a share of `window`, 0.0 to 1.0 (capped), when known.
+    pub fn fraction(&self) -> Option<f64> {
+        let w = self.window.filter(|w| *w > 0)?;
+        Some((self.used as f64 / w as f64).min(1.0))
+    }
 }
 
 impl Thread {
@@ -1855,6 +1914,8 @@ mod tests {
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,
+            plan: Vec::new(),
+            context: None,
         };
         let s = serde_json::to_string(&t).unwrap();
         assert_eq!(

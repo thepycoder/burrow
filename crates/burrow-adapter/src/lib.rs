@@ -91,6 +91,11 @@ pub enum AgentEvent {
     /// A background task event (`system/task_*`, `background_tasks_changed`;
     /// see [`claude::tasks`]), as sent.
     Task(serde_json::Value),
+    /// The agent's plan (to-do list) as it is now, whole: replaces the
+    /// last one. Empty: it has none (any more).
+    Plan(Vec<burrow_protocol::PlanStep>),
+    /// How full the context window is, after a model call.
+    ContextUsage(burrow_protocol::ContextUsage),
     MessageStart {
         api_id: String,
     },
@@ -241,6 +246,14 @@ pub trait SessionControl: Send + Sync {
         self.send_user(&prompt.text_with_image_paths())
     }
     fn interrupt(&self) -> anyhow::Result<()>;
+    /// Adds `prompt` to the turn that is running, for the agent to take in
+    /// at its next step, without stopping it (steering). Errs when the
+    /// agent can't (then the daemon stops the turn and sends the prompt
+    /// after it, as before). Only called while a turn runs.
+    fn steer(&self, prompt: &Prompt) -> anyhow::Result<()> {
+        let _ = prompt;
+        anyhow::bail!("this agent can't take a message during a turn")
+    }
     fn answer_permission(&self, request_id: &str, answer: PermissionAnswer) -> anyhow::Result<()>;
     /// Switches the running process to `model` without restarting it.
     /// Returns the request's id; the answer arrives later as

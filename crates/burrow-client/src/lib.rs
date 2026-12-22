@@ -827,6 +827,8 @@ pub(crate) mod fixtures {
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,
+            plan: Vec::new(),
+            context: None,
         }
     }
 

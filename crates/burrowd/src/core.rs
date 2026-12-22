@@ -2210,6 +2210,8 @@ impl Daemon {
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,
+            plan: Vec::new(),
+            context: None,
         };
         let session_id = Some(t.session_id.clone()).filter(|s| !s.is_empty());
         self.insert_thread(t)?;
@@ -2566,6 +2568,8 @@ impl Daemon {
             session_id: uuid::Uuid::new_v4().to_string(),
             cwd: parent.cwd.clone(),
             workspace: parent.workspace.clone(),
+            plan: Vec::new(),
+            context: None,
             tree_id: parent.tree_id.clone(),
             parent_id: Some(parent_id.to_string()),
             title: Some(excerpt(quote, 60)),
@@ -2696,6 +2700,8 @@ impl Daemon {
             session_id: uuid::Uuid::new_v4().to_string(),
             cwd: parent.cwd.clone(),
             workspace: parent.workspace.clone(),
+            plan: Vec::new(),
+            context: None,
             tree_id: parent.tree_id.clone(),
             parent_id: Some(parent_id.to_string()),
             title: Some(prompt_title(question, attachments, 60)),
@@ -3623,6 +3629,8 @@ impl Daemon {
                 };
                 self.tasks_changed(id, change);
             }
+            AgentEvent::Plan(plan) => self.volatile(id, |t| t.plan = plan),
+            AgentEvent::ContextUsage(c) => self.volatile(id, |t| t.context = Some(c)),
             AgentEvent::TextDelta {
                 api_id,
                 index,
@@ -3861,6 +3869,19 @@ impl Daemon {
                     d.send_tasks(&mut st, &id);
                 }
             });
+        }
+    }
+
+    /// Changes what isn't stored about a thread (its plan, its context
+    /// use) and tells clients, only when that changed anything.
+    fn volatile(&self, id: &str, f: impl FnOnce(&mut Thread)) {
+        let mut st = self.0.st.lock().unwrap();
+        if let Some(t) = st.threads.get_mut(id) {
+            let before = (t.plan.clone(), t.context);
+            f(t);
+            if (&t.plan, &t.context) != (&before.0, &before.1) {
+                self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+            }
         }
     }
 
@@ -5090,6 +5111,8 @@ impl Daemon {
                             queued: Vec::new(),
                             tasks: Vec::new(),
                             workspace: None,
+                            plan: Vec::new(),
+                            context: None,
                         });
                     }
                     Some(id) => {
@@ -5333,6 +5356,8 @@ impl Daemon {
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,
+            plan: Vec::new(),
+            context: None,
         })?;
         let _ = self.refresh(&id).await;
         Ok(id)
@@ -5668,6 +5693,8 @@ mod tests {
             queued: Vec::new(),
             tasks: Vec::new(),
             workspace: None,
+            plan: Vec::new(),
+            context: None,
         }
     }
 
