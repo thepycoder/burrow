@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, canContinue, editCutsBranches, editTarget, items, replyChoice, replyForkPoints, sendNowButton, transcript, withQuote } from "../model.js";
+import { S, apply, canContinue, editCutsBranches, editTarget, firstLine, items, relativeTo, replyChoice, replyForkPoints, sendNowButton, transcript, withQuote } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -438,4 +438,17 @@ test("a reply question's option sends itself, quoting the question when there ar
   assert.equal(replyChoice(one, 0, "Both"), "Both");
   const two = [{ title: "Which design?", options: ["Front"] }, { title: "Tea\nor coffee?", options: ["Tea"] }];
   assert.equal(replyChoice(two, 1, "Tea"), "> Tea\n> or coffee?\n\nTea");
+});
+
+test("a folded tool step shows a command's first line and paths from its folder", () => {
+  assert.equal(firstLine("  ls -la \n"), "ls -la");
+  assert.equal(firstLine("python3 - <<'PY'\nprint(1)\nPY"), "python3 - <<'PY' …");
+  assert.equal(relativeTo("/home/me/p/a/b.md", "/home/me/p/"), "a/b.md");
+  assert.equal(relativeTo("/home/me/pq/b.md", "/home/me/p"), "/home/me/pq/b.md");
+  assert.equal(relativeTo("/etc/hosts", undefined), "/etc/hosts");
+});
+
+test("a tool step keeps the files it names", () => {
+  const [a] = items([{ uuid: "u1", kind: "tool_use", name: "Edit", tool_use_id: "t1", markdown: "Edit: /w/a.md", files: ["/w/a.md"] }]);
+  assert.deepEqual(a.steps[0].files, ["/w/a.md"]);
 });

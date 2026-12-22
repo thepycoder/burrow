@@ -242,6 +242,8 @@ export const S = {
   opening: null,
   attachments: [],
   openActivity: new Set(),
+  /** Tool steps unfolded to their whole command: "<activity key>#<index>". */
+  openSteps: new Set(),
   expanded: new Set(),
   openProjects: new Set(),
   closedProjects: new Set(),
@@ -628,7 +630,7 @@ function toolName(raw) {
 
 /** Messages, with runs of thinking and tool steps folded into one activity
  * ({key, steps}) each (view::transcript_items). A step is {text} for
- * thinking or {tool, server, detail, result: [preview, isError] | null}. */
+ * thinking or {tool, server, detail, files, result: [preview, isError] | null}. */
 export function items(messages) {
   const out = [];
   let ids = [];
@@ -656,7 +658,7 @@ export function items(messages) {
       // The summary holds one line of a long command; `detail` all of it.
       let d = m.detail ?? m.markdown;
       if (m.detail == null && d.startsWith(m.name)) d = d.slice(m.name.length).replace(/^:/, "");
-      step = { tool, server, detail: d.trim(), result: null };
+      step = { tool, server, detail: d.trim(), files: m.files || [], result: null };
       id = m.tool_use_id;
     }
     if (last?.steps) last.steps.push(step);
@@ -667,6 +669,20 @@ export function items(messages) {
     ids.push(id);
   }
   return out;
+}
+
+/** A command's first line, " …" marking the lines it leaves out
+ * (view::first_line). */
+export function firstLine(s) {
+  const t = s.trim();
+  const n = t.indexOf("\n");
+  return n < 0 ? t : `${t.slice(0, n).trimEnd()} …`;
+}
+
+/** `path` as seen from the folder `cwd` (view::relative_to). */
+export function relativeTo(path, cwd) {
+  const c = (cwd || "").replace(/\/+$/, "");
+  return c && path.startsWith(c + "/") && path.length > c.length + 1 ? path.slice(c.length + 1) : path;
 }
 
 /** "Used 4 tools · kagi_search, navigate" (Activity::summary). */

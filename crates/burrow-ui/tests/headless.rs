@@ -3372,8 +3372,16 @@ fn an_activity_follows_its_tool_results() {
         },
     );
     text_rect(&rt, "Used 1 tool \u{00b7} Bash");
-    // Opened, it shows the whole command, line by line, and the result.
+    // Opened, each step shows its command's first line and its result's.
     click(&mut rt, "activity-m-call");
+    text_rect(&rt, "ls src \u{2026}");
+    text_rect(&rt, "lib.rs main.rs");
+    // A step opened shows the whole command, line by line.
+    click(&mut rt, "step-m-call-0");
+    // (It grows in over a few frames.)
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
     let shown = text_rect(&rt, &command);
     assert!(shown[3] > 62.0 * 12.0, "all 62 lines have room: {shown:?}");
     text_rect(&rt, "lib.rs main.rs");

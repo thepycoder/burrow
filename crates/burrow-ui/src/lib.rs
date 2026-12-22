@@ -167,6 +167,8 @@ pub struct State {
     pub drawer: bool,
     /// Activity blocks (tool and thinking steps) the user unfolded, by key.
     pub open_activity: HashSet<String>,
+    /// Tool steps unfolded to their whole command: (activity key, index).
+    pub open_steps: HashSet<(String, usize)>,
     /// The permission request whose whole command is unfolded, by id.
     pub open_permission: Option<String>,
     /// Files to attach to the next message (absolute paths).
@@ -438,6 +440,7 @@ impl Default for State {
             pulse: 0.0,
             drawer: false,
             open_activity: HashSet::new(),
+            open_steps: HashSet::new(),
             open_permission: None,
             attachments: Vec::new(),
             model_menu: false,
@@ -1884,6 +1887,94 @@ fn demo_overview_scene(s: &mut State) {
     s.show_overview();
 }
 
+/// A Codex turn's tool steps unfolded: long piped commands, a heredoc,
+/// an apply_patch on a file under the session's folder.
+fn demo_tools_scene(s: &mut State) {
+    demo::load(s);
+    let mut t = s.model.thread("root").expect("a demo thread").clone();
+    t.cwd = "/home/me/projects".into();
+    s.model
+        .apply_event(&ServerEvent::ThreadUpdated { thread: t });
+    let mut msgs = demo::messages();
+    let base = msgs[1].clone();
+    let call = |n: usize, name: &str, md: &str, detail: Option<&str>, files: &[&str]| {
+        let mut m = base.clone();
+        m.uuid = format!("m-tool{n}");
+        m.markdown = md.into();
+        m.kind = MessageKind::ToolUse {
+            tool_use_id: format!("tu{n}"),
+            name: name.into(),
+            detail: detail.map(str::to_string),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            line: None,
+        };
+        m
+    };
+    let result = |n: usize, md: &str, line: Option<u32>| {
+        let mut m = base.clone();
+        m.uuid = format!("m-res{n}");
+        m.role = burrow_protocol::Role::User;
+        m.markdown = md.into();
+        m.kind = MessageKind::ToolResult {
+            tool_use_id: format!("tu{n}"),
+            is_error: false,
+            line,
+        };
+        m
+    };
+    let c1 = "curl -fsS --max-time 8 'https://pypi.org/pypi/sdk-widget/json' | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j[\"info\"][\"version\"]); print(next(x[\"url\"] for x in j[\"urls\"] if x[\"filename\"].endswith(\".whl\")))'";
+    let c3 = "curl -fsS --max-time 10 -o /tmp/sdk-widget-0.0.12.whl 'https://files.pythonhosted.org/packages/13/79/405ac1c18916de6090a07e3aefe950a789379a8fc7318ab9ab7ebed70830/sdk_widget-0.0.12-py3-none-any.whl' && python3 - <<'PY'\nimport re,zipfile\nz=zipfile.ZipFile('/tmp/sdk-widget-0.0.12.whl')\nfor n in z.namelist():\n  if n.endswith('.py') and ('api' in n or 'client' in n or 'runner' in n):\n    source=z.read(n).decode()\n    print(n, len(source))\nPY";
+    let readme = "/home/me/projects/widget-handoff/README.md";
+    let steps = vec![
+        call(
+            1,
+            "shell",
+            &format!("shell: {}", c1.lines().next().unwrap()),
+            Some(c1),
+            &[],
+        ),
+        result(
+            1,
+            "0.0.12 https://files.pythonhosted.org/packages/13/79/405ac1c18916de6090a07e3aefe950a789379a8fc7318ab9ab7ebed70830/sdk_widget-0.0.12-py3-none-any.whl",
+            None,
+        ),
+        call(
+            2,
+            "apply_patch",
+            &format!("apply_patch: {readme}"),
+            None,
+            &[readme],
+        ),
+        result(
+            2,
+            "Success. Updated the following files: M widget-handoff/README.md",
+            Some(64),
+        ),
+        call(
+            3,
+            "shell",
+            &format!("shell: {}", c3.lines().next().unwrap()),
+            Some(c3),
+            &[],
+        ),
+        result(3, "sdk_widget/api.py 5120 sdk_widget/client.py 2048", None),
+        call(
+            4,
+            "shell",
+            "shell: rg -n \"def run\" widget-handoff",
+            None,
+            &[],
+        ),
+        result(4, "widget-handoff/run.py:12: def run(cfg):", None),
+    ];
+    msgs.splice(1..1, steps);
+    s.model.apply_event(&ServerEvent::Transcript {
+        thread: "root".into(),
+        messages: msgs,
+    });
+    s.open_activity.insert("m-tool1".into());
+}
+
 /// The agent in a worktree, the editor button's menu open, and an edit
 /// step unfolded.
 fn demo_editor_scene(s: &mut State) {
@@ -2206,6 +2297,7 @@ pub fn spec() -> AppSpec<State> {
             ("demo-opencode-models", demo_opencode_models_scene),
             ("demo-opencode-search", demo_opencode_search_scene),
             ("demo-editor", demo_editor_scene),
+            ("demo-tools", demo_tools_scene),
             ("demo-tasks", demo_tasks_scene),
             ("demo-context", demo_context_scene),
             ("demo-plan", demo_plan_scene),

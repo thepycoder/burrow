@@ -395,7 +395,20 @@ mark.hl.unread.end::after {
 .st-res { display: flex; gap: 6px; color: var(--text3); }
 .st-res .i { width: 14px; height: 14px; margin-top: 1px; }
 .st-res.err { color: var(--danger); }
-/* The whole command, its line breaks kept. */
+/* A tool step folds to one line of its command and one of its result. */
+.step.tool button.st-head {
+  width: 100%; min-width: 0; padding: 2px 4px; margin: 0 -4px; box-sizing: content-box; border: 0; border-radius: 6px;
+  background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.step.tool button.st-head:hover { background: var(--hover); }
+.step.tool .st-head strong { flex: none; }
+.st-line {
+  flex: 1; min-width: 0; font: 12.5px/1.45 var(--mono); color: var(--text2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.st-file { font: 12.5px/1.45 var(--mono); color: var(--accent); overflow-wrap: anywhere; }
+.step.tool:not(.open) .st-res:not(.err) span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Unfolded: the whole command, its line breaks kept. */
 .st-detail { white-space: pre-wrap; }
 .st-think { color: var(--text2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .thinking { display: flex; flex-direction: column; gap: 3px; color: var(--text2); font-size: 14px; }

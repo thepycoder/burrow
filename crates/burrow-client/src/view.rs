@@ -951,6 +951,25 @@ pub fn reply_choice(
     }
 }
 
+/// A command's first line, " …" marking the lines it leaves out.
+pub fn first_line(s: &str) -> String {
+    let s = s.trim();
+    match s.split_once('\n') {
+        Some((first, _)) => format!("{} \u{2026}", first.trim_end()),
+        None => s.to_string(),
+    }
+}
+
+/// `path` as seen from the folder `cwd`: below it, without its prefix;
+/// anywhere else, whole.
+pub fn relative_to(path: &str, cwd: &str) -> String {
+    let cwd = cwd.trim_end_matches('/');
+    match path.strip_prefix(cwd).and_then(|r| r.strip_prefix('/')) {
+        Some(rest) if !cwd.is_empty() && !rest.is_empty() => rest.to_string(),
+        _ => path.to_string(),
+    }
+}
+
 /// Whitespace collapsed to single spaces, cut at `max` characters (the
 /// first `max - 1` and an ellipsis). Stops reading once it has cut, so a
 /// long tool output costs no more than a short one.
@@ -1801,6 +1820,24 @@ pub fn right_bar_offset(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_folded_step_shows_a_commands_first_line_and_paths_from_its_folder() {
+        assert_eq!(super::first_line("  ls -la \n"), "ls -la");
+        assert_eq!(
+            super::first_line("python3 - <<'PY'\nprint(1)\nPY"),
+            "python3 - <<'PY' \u{2026}"
+        );
+        assert_eq!(
+            super::relative_to("/home/me/p/a/b.md", "/home/me/p/"),
+            "a/b.md"
+        );
+        assert_eq!(
+            super::relative_to("/home/me/pq/b.md", "/home/me/p"),
+            "/home/me/pq/b.md"
+        );
+        assert_eq!(super::relative_to("/etc/hosts", ""), "/etc/hosts");
+        assert_eq!(super::relative_to("/home/me/p", "/home/me/p"), "/home/me/p");
+    }
 
     #[test]
     fn a_reply_choice_quotes_its_question_when_there_are_several() {

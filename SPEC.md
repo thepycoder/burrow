@@ -217,7 +217,7 @@ Dark theme first. All text in conversations is rendered Markdown (code with synt
 - Soft text tones and icons throughout.
 - One clean sans font throughout (Google's Noto Sans, else the bundled Inter); replies optionally in a serif. Prompts sit in a bubble.
 - One accent colour for primary actions: Send, Branch, Allow.
-- Runs of thinking and tool calls fold into one collapsible activity row per run ("Used 3 tools · …"), each step with the whole command (or path, query, …) it ran, however long, and a preview of its result.
+- Runs of thinking and tool calls fold into one collapsible activity row per run ("Used 3 tools · …"), each step folded to one line of what it ran (the command's first line, or the path, query, …) and one line of its result. A click on a step unfolds the whole command, however long, and the whole result preview; an error's result shows whole either way. Files are named relative to the session's folder, and long words (URLs) break instead of running out of the card.
 - The composer has attach, a model, effort and permissions picker (exact versions per family; the agent's own permission modes), Branch from here, Stop and Send.
 - Each thread (and the New session page) keeps its own draft: text, attachments and a pending branch typed but not sent stay with it when you switch to another thread, and come back when you return. Drafts live in the client, not the daemon.
 - A long prompt scrolls inside the input once it reaches 40% of the window height. Past that point, a Maximize button lets the composer fill the centre column. The conversation is collapsed, keeping its scroll position, and it is restored when the message is sent or the button is pressed again.

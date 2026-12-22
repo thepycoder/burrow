@@ -177,6 +177,8 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         view::reply_fork_points(&s.model, thread)
     };
     let tr = s.model.transcript(thread);
+    // Tool steps name files relative to the session's folder.
+    let cwd = th.map(|x| x.cwd.as_str()).unwrap_or("");
     let serif = s.model.setting(REPLY_FONT) == "serif";
     let reply_md = th::markdown(&t, serif);
     let prompt_md = th::markdown(&t, false);
@@ -197,11 +199,17 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                     let open = s.open_activity.contains(&a.key) != (role == PaneRole::Trace);
                     // An activity is made from the messages it folds alone,
                     // so their revisions say when it changes.
-                    let version = (open, dark, &revs[a.messages.clone()]);
+                    let open_steps: Vec<usize> = s
+                        .open_steps
+                        .iter()
+                        .filter(|(k, _)| *k == a.key)
+                        .map(|(_, i)| *i)
+                        .collect();
+                    let version = (open, dark, &open_steps, cwd, &revs[a.messages.clone()]);
                     conv = conv.child(rune::memo(
                         format!("act-{thread}-{}", a.key),
                         version,
-                        || activity(a, thread, open, &t),
+                        || activity(a, thread, cwd, open, &open_steps, &t),
                     ));
                     // What its tools showed Claude (screenshots, image
                     // files it read) stays in view when it is folded.
@@ -822,7 +830,9 @@ const SENT_AT: TextStyle = TextStyle::new(11.0, 420.0);
 fn sent_at(ms: i64) -> Option<String> {
     use chrono::{Local, TimeZone};
     let at = Local.timestamp_millis_opt(ms).single()?;
-    let now = Local.timestamp_millis_opt(super::overlays::now_ms()).single()?;
+    let now = Local
+        .timestamp_millis_opt(super::overlays::now_ms())
+        .single()?;
     Some(sent_label(at.naive_local(), now.naive_local()))
 }
 
@@ -933,7 +943,14 @@ fn editor(s: &State, thread: &str, uuid: &str, t: &th::Theme) -> El {
 
 /// A run of thinking and tool steps: one line when folded ("Used 4 tools ·
 /// kagi_search, navigate"), each step with its result when open.
-fn activity(a: &view::Activity, thread: &str, open: bool, t: &th::Theme) -> El {
+fn activity(
+    a: &view::Activity,
+    thread: &str,
+    cwd: &str,
+    open: bool,
+    open_steps: &[usize],
+    t: &th::Theme,
+) -> El {
     let key = a.key.clone();
     let running = a.running();
     let glyph = if a.tool_count() == 0 {
@@ -993,104 +1010,169 @@ fn activity(a: &view::Activity, thread: &str, open: bool, t: &th::Theme) -> El {
             .fill(t.card)
             .border(1.0, t.separator);
         for (i, step) in a.steps.iter().enumerate() {
-            steps =
-                steps.child(match step {
-                    view::Step::Thinking { text: body } => col()
-                        .gap(3.0)
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .child(icon(&icons::SPARK, 13.0).color(t.text3))
-                                .child(text("Thinking").font(ty::SMALL).color(t.text3)),
-                        )
-                        .child(
-                            text(body.trim().to_string())
-                                .font(ty::SMALL)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                    view::Step::Tool {
-                        name,
-                        server,
-                        detail,
-                        files,
-                        line,
-                        result,
-                    } => {
-                        let mut title = row()
+            steps = steps.child(match step {
+                view::Step::Thinking { text: body } => col()
+                    .gap(3.0)
+                    .child(
+                        row()
                             .gap(6.0)
                             .center_y()
-                            .child(text(name.clone()).font(ty::UI_STRONG).color(t.text));
-                        if let Some(sv) = server {
-                            title = title.child(text(sv.clone()).font(ty::SMALL).color(t.text3));
-                        }
-                        let mut c = col().gap(3.0).child(title);
-                        // A step that is about files names them, to open.
-                        if !files.is_empty() {
-                            for (n, f) in files.iter().enumerate() {
-                                c = c.child(file_row(
-                                    thread,
-                                    f,
-                                    line.filter(|_| files.len() == 1),
-                                    format!("file-{}-{i}-{n}", a.key),
-                                    t,
-                                ));
-                            }
-                        } else if !detail.is_empty() {
-                            c = c.child(
-                                text(detail.clone())
-                                    .font(ty::MONO)
-                                    .color(t.text_secondary)
-                                    .wrap(),
-                            );
-                        }
-                        c.child(match result {
-                            Some((preview, is_error)) => {
-                                row()
-                                    .gap(6.0)
-                                    .child(
-                                        icon(
-                                            if *is_error {
-                                                &icons::CLOSE
-                                            } else {
-                                                &icons::CHECK
-                                            },
-                                            13.0,
-                                        )
-                                        .color(if *is_error { t.danger } else { t.text3 }),
-                                    )
-                                    .child(
-                                        text(if preview.is_empty() {
-                                            "(no output)".to_string()
-                                        } else {
-                                            preview.clone()
-                                        })
-                                        .font(ty::MONO)
-                                        .color(if *is_error { t.danger } else { t.text3 })
-                                        .wrap()
-                                        .grow(1.0)
-                                        .min_w(0.0),
-                                    )
-                            }
-                            None => text("running\u{2026}")
-                                .font(ty::SMALL)
-                                .color(t.accent)
-                                .looping(super::STEP.spec()),
-                        })
-                    }
-                });
+                            .child(icon(&icons::SPARK, 13.0).color(t.text3))
+                            .child(text("Thinking").font(ty::SMALL).color(t.text3)),
+                    )
+                    .child(
+                        text(body.trim().to_string())
+                            .font(ty::SMALL)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+                view::Step::Tool { .. } => {
+                    tool_step(step, &a.key, i, open_steps.contains(&i), thread, cwd, t)
+                }
+            });
         }
         block = block.child(steps);
     }
     block
 }
 
-/// A file a step reads or changes; a click opens it in the code editor.
-fn file_row(thread: &str, file: &str, line: Option<u32>, key: String, t: &th::Theme) -> El {
+/// One tool step. Folded: its name, the first line of what it was called
+/// with, and a line of its result. A click on its head unfolds the whole
+/// command and result; the files it touches stay links either way.
+#[allow(clippy::too_many_arguments)]
+fn tool_step(
+    step: &view::Step,
+    key: &str,
+    i: usize,
+    open: bool,
+    thread: &str,
+    cwd: &str,
+    t: &th::Theme,
+) -> El {
+    let view::Step::Tool {
+        name,
+        server,
+        detail,
+        files,
+        line,
+        result,
+    } = step
+    else {
+        return el();
+    };
+    let id = (key.to_string(), i);
+    let mut head = row()
+        .key(format!("step-{key}-{i}"))
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .radius(6.0)
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(if open { "Fold step" } else { "Unfold step" })
+        .on_press(move |s: &mut State| {
+            if !s.open_steps.remove(&id) {
+                s.open_steps.insert(id.clone());
+            }
+        })
+        .child(text(name.clone()).font(ty::UI_STRONG).color(t.text));
+    if let Some(sv) = server {
+        head = head.child(text(sv.clone()).font(ty::SMALL).color(t.text3));
+    }
+    let folded_detail = files.is_empty() && !open && !detail.trim().is_empty();
+    head = head.child(if folded_detail {
+        text(view::first_line(detail))
+            .font(ty::MONO)
+            .color(t.text_secondary)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0)
+    } else {
+        el().grow(1.0)
+    });
+    head = head.child(
+        icon(
+            if open {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            },
+            13.0,
+        )
+        .color(t.text3),
+    );
+    let mut c = col().gap(3.0).min_w(0.0).child(head);
+    // A step that is about files names them, to open.
+    for (n, f) in files.iter().enumerate() {
+        c = c.child(file_row(
+            thread,
+            f,
+            &view::relative_to(f, cwd),
+            line.filter(|_| files.len() == 1),
+            format!("file-{key}-{i}-{n}"),
+            t,
+        ));
+    }
+    if files.is_empty() && open && !detail.trim().is_empty() {
+        c = c.child(
+            text(detail.trim().to_string())
+                .font(ty::MONO)
+                .color(t.text_secondary)
+                .wrap_anywhere(),
+        );
+    }
+    c.child(match result {
+        Some((preview, is_error)) => {
+            let body = text(if preview.is_empty() {
+                "(no output)".to_string()
+            } else {
+                preview.clone()
+            })
+            .font(ty::MONO)
+            .color(if *is_error { t.danger } else { t.text3 })
+            .grow(1.0)
+            .min_w(0.0);
+            row()
+                .gap(6.0)
+                .child(
+                    icon(
+                        if *is_error {
+                            &icons::CLOSE
+                        } else {
+                            &icons::CHECK
+                        },
+                        13.0,
+                    )
+                    .color(if *is_error { t.danger } else { t.text3 }),
+                )
+                // An error is shown whole: it says what went wrong.
+                .child(if open || *is_error {
+                    body.wrap_anywhere()
+                } else {
+                    body.truncate()
+                })
+        }
+        None => text("running\u{2026}")
+            .font(ty::SMALL)
+            .color(t.accent)
+            .looping(super::STEP.spec()),
+    })
+}
+
+/// A file a step reads or changes, labelled `label`; a click opens it in
+/// the code editor.
+fn file_row(
+    thread: &str,
+    file: &str,
+    label: &str,
+    line: Option<u32>,
+    key: String,
+    t: &th::Theme,
+) -> El {
     let label = match line {
-        Some(n) => format!("{file}:{n}"),
-        None => file.to_string(),
+        Some(n) => format!("{label}:{n}"),
+        None => label.to_string(),
     };
     let (thread, path) = (thread.to_string(), file.to_string());
     row().child(

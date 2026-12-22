@@ -18,12 +18,14 @@ import {
   colorVar,
   editCutsBranches,
   editTarget,
+  firstLine,
   highlights,
   hlKind,
   items,
   isBusy,
   label,
   liveOf,
+  relativeTo,
   replyChoice,
   replyForkPoints,
   runningStep,
@@ -208,7 +210,7 @@ export function render(id) {
     if (it.steps) {
       const live = i === lastAct;
       const sig = `${it.steps.length}/${it.steps.filter((s) => s.result).length}/${live}`;
-      want.push(["a" + it.key, sig, "", () => activity(it, live)]);
+      want.push(["a" + it.key, sig, "", () => activity(it, live, t?.cwd)]);
       // What its tools showed Claude stays in view when it is folded.
       if (it.shown) {
         const imgs = it.shown.map((m) => `${m.uuid}:${m.images.length}`).join("|");
@@ -455,7 +457,7 @@ const notice = (m) => h("div.notice", null, h("span", { text: oneLine(m.markdown
 
 /** A run of thinking and tool steps, folded to one line; the steps are
  * built when first opened. */
-function activity(a, running) {
+function activity(a, running, cwd) {
   const run = running && runningStep(a);
   const sum = run ? `${run.tool} · ${oneLine(run.detail, 80)}` : activitySummary(a);
   const d = h("details.act", { open: S.openActivity.has(a.key) });
@@ -463,7 +465,7 @@ function activity(a, running) {
     h("summary", null, icon(a.steps.some((s) => s.tool) ? "tool" : "spark"), h(run ? "span.sum.pulse" : "span.sum", { text: sum })),
   );
   const fill = () => {
-    if (d.open && !d._steps) d.append((d._steps = steps(a)));
+    if (d.open && !d._steps) d.append((d._steps = steps(a, cwd)));
   };
   d.addEventListener("toggle", () => {
     if (d.open) S.openActivity.add(a.key);
@@ -474,34 +476,56 @@ function activity(a, running) {
   return d;
 }
 
-function steps(a) {
+function steps(a, cwd) {
   return h(
     "div.steps",
     null,
-    a.steps.map((s) =>
-      s.tool
-        ? h(
-            "div.step",
-            null,
-            h("div.st-head", null, h("strong", { text: s.tool }), s.server && h("small", { text: s.server })),
-            s.detail && h("code.st-detail", { text: s.detail }),
-            s.result
-              ? h(
-                  s.result[1] ? "div.st-res.err" : "div.st-res",
-                  null,
-                  icon(s.result[1] ? "close" : "check"),
-                  h("span", { text: s.result[0] || "(no output)" }),
-                )
-              : h("div.st-res.pulse", { text: "running…" }),
-          )
-        : h(
-            "div.step",
-            null,
-            h("div.st-head", null, icon("spark"), h("small", { text: "Thinking" })),
-            h("div.st-think", { text: s.text.trim() }),
-          ),
-    ),
+    a.steps.map((s, i) => (s.tool ? toolStep(s, `${a.key}#${i}`, cwd) : thinkingStep(s))),
   );
+}
+
+const thinkingStep = (s) =>
+  h(
+    "div.step",
+    null,
+    h("div.st-head", null, icon("spark"), h("small", { text: "Thinking" })),
+    h("div.st-think", { text: s.text.trim() }),
+  );
+
+/** One tool step (conv.rs tool_step). Folded: its name, the first line of
+ * what it was called with, and a line of its result; a tap on its head
+ * unfolds the whole command and result. */
+function toolStep(s, key, cwd) {
+  const files = s.files.map((f) => relativeTo(f, cwd));
+  const box = h("div.step.tool");
+  const fill = () => {
+    const open = S.openSteps.has(key);
+    box.classList.toggle("open", open);
+    const head = h(
+      "button.st-head",
+      { type: "button", "aria-expanded": String(open), onclick: () => (S.openSteps.has(key) ? S.openSteps.delete(key) : S.openSteps.add(key), fill()) },
+      h("strong", { text: s.tool }),
+      s.server && h("small", { text: s.server }),
+      h("span.st-line", { text: !files.length && !open ? firstLine(s.detail) : "" }),
+      icon(open ? "down" : "right"),
+    );
+    const kids = [
+      head,
+      ...files.map((f) => h("code.st-file", { text: f })),
+      !files.length && open && s.detail && h("code.st-detail", { text: s.detail }),
+      s.result
+        ? h(
+            s.result[1] ? "div.st-res.err" : "div.st-res",
+            null,
+            icon(s.result[1] ? "close" : "check"),
+            h("span", { text: s.result[0] || "(no output)" }),
+          )
+        : h("div.st-res.pulse", { text: "running…" }),
+    ];
+    box.replaceChildren(...kids.filter(Boolean));
+  };
+  fill();
+  return box;
 }
 
 /** A checkpoint branch's question (its title when the daemon hasn't read
