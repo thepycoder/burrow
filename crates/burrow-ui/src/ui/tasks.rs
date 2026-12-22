@@ -8,7 +8,8 @@
 
 use burrow_client::view;
 use burrow_protocol::{
-    AgentState, BackgroundTask, TaskKind, TaskStatus, Thread, tasks::format_elapsed,
+    AgentState, BackgroundTask, ClientMsg, TaskKind, TaskStatus, Thread, backends, features,
+    tasks::{format_elapsed, workflow_agent_id},
 };
 use rune::{Cursor, El, col, el, icon, row, text};
 
@@ -103,7 +104,18 @@ pub fn panel(s: &State, thread: &Thread, t: &th::Theme) -> Option<El> {
     let mut c = col().key("tasks").w_full().gap(6.0).child(header);
     if open {
         let now = now_ms();
-        let traces = s.model.has_feature(burrow_protocol::features::TASK_TRACE);
+        let traces = s.model.has_feature(features::TASK_TRACE);
+        let opts = CardOpts {
+            thread: &thread.id,
+            traces,
+            stop: s.model.has_feature(features::STOP_TASK)
+                && backends::can_stop_task(&thread.backend),
+            shown: s
+                .trace
+                .as_ref()
+                .filter(|(th, _)| *th == thread.id)
+                .map(|(_, id)| id.as_str()),
+        };
         // Running first (newest first), then the finished (newest first).
         let mut list: Vec<&BackgroundTask> = thread.tasks.iter().collect();
         list.reverse();
@@ -115,7 +127,7 @@ pub fn panel(s: &State, thread: &Thread, t: &th::Theme) -> Option<El> {
             .max_h(260.0)
             .scroll(rune::ScrollSpec::default())
             .children(list.into_iter().map(|task| {
-                let card = task_card(task, now, t);
+                let card = task_card(task, now, &opts, t);
                 if task.kind != TaskKind::Agent || !traces {
                     return card;
                 }
@@ -146,7 +158,39 @@ pub fn panel(s: &State, thread: &Thread, t: &th::Theme) -> Option<El> {
     Some(c)
 }
 
-fn task_card(task: &BackgroundTask, now: i64, t: &th::Theme) -> El {
+/// What a task card may offer besides showing the task.
+struct CardOpts<'a> {
+    thread: &'a str,
+    /// Subagent traces can be read (a workflow's running agents open theirs).
+    traces: bool,
+    /// A running task can be stopped alone.
+    stop: bool,
+    /// The task (or workflow agent) whose trace is shown.
+    shown: Option<&'a str>,
+}
+
+/// A small stop button for a running task.
+fn stop_button(thread: &str, task: &str, t: &th::Theme) -> El {
+    let (thread, id) = (thread.to_string(), task.to_string());
+    row()
+        .key(format!("task-stop-{task}"))
+        .padding(3.0)
+        .radius(6.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .hover_fill(t.hover)
+        .role("button")
+        .label("Stop this task")
+        .on_press(move |s: &mut State| {
+            s.send(ClientMsg::StopTask {
+                thread: thread.clone(),
+                task: id.clone(),
+            });
+        })
+        .child(icon(&icons::STOP, 12.0).color(t.text3))
+}
+
+fn task_card(task: &BackgroundTask, now: i64, o: &CardOpts, t: &th::Theme) -> El {
     let glyph = match task.kind {
         TaskKind::Bash => &icons::TERMINAL,
         TaskKind::Workflow => &icons::AGENTS,
@@ -189,7 +233,8 @@ fn task_card(task: &BackgroundTask, now: i64, t: &th::Theme) -> El {
                         .key(format!("task-status-{}", task.id))
                         .font(ty::SMALL)
                         .color(status_color),
-                ),
+                )
+                .children((running && o.stop).then(|| stop_button(o.thread, &task.id, t))),
         );
     // What it is and what it does now (or how it ended).
     let mut about: Vec<String> = Vec::new();
@@ -230,20 +275,41 @@ fn task_card(task: &BackgroundTask, now: i64, t: &th::Theme) -> El {
             Some(act) => format!("{} \u{2014} {act}", a.label),
             None => a.label.clone(),
         };
-        card = card.child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .pl(4.0)
-                .child(el().size(5.0, 5.0).radius(3.0).fill(t.accent))
-                .child(
-                    text(line)
-                        .font(ty::SMALL)
-                        .color(t.text_secondary)
-                        .truncate()
-                        .min_w(0.0),
-                ),
-        );
+        let mut agent = row()
+            .gap(6.0)
+            .center_y()
+            .pl(4.0)
+            .child(el().size(5.0, 5.0).radius(3.0).fill(t.accent))
+            .child(
+                text(line)
+                    .font(ty::SMALL)
+                    .color(t.text_secondary)
+                    .truncate()
+                    .min_w(0.0),
+            );
+        if o.traces {
+            // A workflow agent opens its own trace.
+            let id = workflow_agent_id(&task.id, &a.label);
+            let shown = o.shown == Some(id.as_str());
+            let thread = o.thread.to_string();
+            agent = agent
+                .key(format!("task-agent-{id}"))
+                .radius(6.0)
+                .pr(4.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(t.hover)
+                .role("button")
+                .label(if shown {
+                    "Back to the conversation"
+                } else {
+                    "Show this agent's trace"
+                })
+                .on_press(move |s: &mut State| s.toggle_trace(&thread, &id));
+            if shown {
+                agent = agent.border(1.0, t.accent);
+            }
+        }
+        card = card.child(agent);
     }
     if let Some(next) = task.up_next() {
         card = card.child(

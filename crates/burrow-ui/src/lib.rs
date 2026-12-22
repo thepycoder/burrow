@@ -738,12 +738,16 @@ impl State {
         self.trace_task = None;
     }
 
+    /// The task of a trace; for a workflow agent, its workflow.
     fn task_of(&self, thread: &str, task: &str) -> Option<burrow_protocol::BackgroundTask> {
-        self.model
-            .thread(thread)?
-            .tasks
+        let tasks = &self.model.thread(thread)?.tasks;
+        tasks
             .iter()
             .find(|t| t.id == task)
+            .or_else(|| {
+                let (workflow, _) = burrow_protocol::tasks::split_workflow_agent_id(task)?;
+                tasks.iter().find(|t| t.id == workflow)
+            })
             .cloned()
     }
 

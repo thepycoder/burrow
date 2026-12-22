@@ -4,7 +4,10 @@
 //! back; the panel stays below, to go from one subagent to the next.
 
 use burrow_client::trace_key;
-use burrow_protocol::{TaskStatus, tasks::format_elapsed};
+use burrow_protocol::{
+    AgentState, TaskStatus,
+    tasks::{format_elapsed, split_workflow_agent_id},
+};
 use rune::{Cursor, Cx, El, col, icon, row, text};
 
 use super::conv::{self, PaneRole};
@@ -14,14 +17,28 @@ use crate::State;
 
 pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, task: &str, dark: bool) -> El {
     let t = th::theme(dark);
-    let found = s
-        .model
-        .thread(thread)
-        .and_then(|th| th.tasks.iter().find(|x| x.id == task));
-    let name = found.map_or_else(|| "Subagent".to_string(), |x| x.name.clone());
+    let tasks = s.model.thread(thread).map(|th| th.tasks.as_slice());
+    let tasks = tasks.unwrap_or_default();
+    let found = tasks.iter().find(|x| x.id == task);
+    let mut name = found.map_or_else(|| "Subagent".to_string(), |x| x.name.clone());
     let mut about: Vec<String> = Vec::new();
     if let Some(a) = found.and_then(|x| x.agent_type.clone()) {
         about.push(a);
+    }
+    let mut agent_running = false;
+    // A workflow's agent: named by its label, its workflow said beside.
+    if found.is_none()
+        && let Some((workflow, label)) = split_workflow_agent_id(task)
+        && let Some(w) = tasks.iter().find(|x| x.id == workflow)
+    {
+        name = label.to_string();
+        about.push(w.workflow.clone().unwrap_or_else(|| w.name.clone()));
+        let running = w
+            .agents
+            .iter()
+            .any(|a| a.label == label && a.state == AgentState::Running);
+        about.push(if running { "running" } else { "finished" }.to_string());
+        agent_running = running;
     }
     if let Some(x) = found {
         let elapsed = format_elapsed(x.elapsed_ms(now_ms()));
@@ -32,7 +49,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, task: &str, dark: bool)
             TaskStatus::Stopped => format!("stopped \u{b7} {elapsed}"),
         });
     }
-    let running = found.is_some_and(|x| x.is_running());
+    let running = agent_running || found.is_some_and(|x| x.is_running());
     let back = row()
         .key("trace-back")
         .gap(6.0)

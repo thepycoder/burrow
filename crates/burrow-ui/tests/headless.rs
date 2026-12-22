@@ -4757,3 +4757,93 @@ fn a_subagents_trace_opens_from_the_tasks_panel() {
     assert!(rt.state.trace.is_none());
     assert!(rt.state.model.trace("root", "a1").is_none());
 }
+
+/// A running task has a stop button where the agent can stop one task
+/// alone; a workflow's running agent opens its own trace.
+#[test]
+fn a_task_stops_and_a_workflow_agent_opens_its_trace() {
+    let mut rt = runtime();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::TASK_TRACE.into());
+        edit_thread(s, "root", |t| t.tasks = demo::tasks(now));
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("task-stop-b1").is_none(), "daemon can't stop tasks");
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::STOP_TASK.into());
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("task-stop-b1").is_some());
+    assert!(rt.find("task-stop-w1").is_some());
+    assert!(rt.find("task-stop-a1").is_none(), "a1 is done");
+    rt.update(|s, _| s.outbox.clear());
+    click(&mut rt, "task-stop-b1");
+    assert_eq!(
+        sent(&rt),
+        vec![ClientMsg::StopTask {
+            thread: "root".into(),
+            task: "b1".into(),
+        }]
+    );
+
+    // On a subagent's card the button stops it, and opens no trace.
+    rt.update(|s, _| {
+        s.outbox.clear();
+        edit_thread(s, "root", |t| {
+            let a = t.tasks.iter_mut().find(|x| x.id == "a1").unwrap();
+            a.status = burrow_protocol::TaskStatus::Running;
+            a.ended_at = None;
+        });
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "task-stop-a1");
+    assert_eq!(
+        sent(&rt),
+        vec![ClientMsg::StopTask {
+            thread: "root".into(),
+            task: "a1".into(),
+        }]
+    );
+    assert!(rt.state.trace.is_none());
+
+    rt.update(|s, _| s.outbox.clear());
+    click(&mut rt, "task-agent-w1/verify:fork");
+    assert_eq!(
+        sent(&rt),
+        vec![ClientMsg::ReadTrace {
+            thread: "root".into(),
+            task: "w1/verify:fork".into(),
+            from: 0,
+        }]
+    );
+    assert!(rt.state.trace_task.as_ref().is_some_and(|t| t.id == "w1"));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let _ = text_rect(&rt, "verify:fork");
+    assert!(rt.find("trace-strip").is_some());
+
+    // An agent that can't stop one task has no stop button.
+    rt.update(|s, _| {
+        s.close_trace();
+        edit_thread(s, "root", |t| t.backend = "copilot".into());
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("task-stop-b1").is_none());
+}
