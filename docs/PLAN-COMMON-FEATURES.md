@@ -64,6 +64,20 @@ What: when an agent asks the user a multiple-choice question, Burrow shows its q
 
 The groundwork goes first. The five features are built side by side on their own branches from it, then merged one by one into `common-features`, tested together (`cargo test`, the UI's headless tests, `node --test` for the web client), pushed to `main` and installed.
 
+## Status (2026-12-22): built
+
+All five are in, specified in SPEC §6.8b (subagents) and §6.8d–g, with per-agent detail in the agents' docs. Checked against the real CLIs except where noted:
+
+| | Claude Code | Codex | Copilot | Antigravity | OpenCode |
+|---|---|---|---|---|---|
+| Subagents + trace | yes, stop too | yes, stop (unit-tested) | yes | after the call, no live progress, no stop | yes, no stop |
+| Plan | task tools (switched on with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`) | `update_plan` (switched on per thread) | `session.db` todos (not live-tested) | `update_steps` | `todowrite` (needs OpenCode's experimental flag) |
+| Steering | yes | yes | from 1.0.125 (not live-tested); 1.0.118 stops and sends | yes | yes |
+| Context meter | yes | yes | yes | count, window live only | count, window live only |
+| Questions | already had | `request_user_input` and async questions (unit-tested) | yes (not live-tested: quota) | yes | yes |
+
+Copilot's live checks were blocked by a used-up monthly quota.
+
 ## Not in this round
 
 Messaging a subagent or changing its model (Claude Code's `send_task_message` / `set_task_model`: internal, shapes unverified), Codex goals and review mode, Antigravity branching from any turn, auto mode's blocked calls, held messages from other sessions, model lists from `initialize`.
