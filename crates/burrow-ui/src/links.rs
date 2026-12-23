@@ -69,7 +69,10 @@ impl State {
         let text = path.to_string_lossy().into_owned();
         if path.is_dir() {
             self.open_folder(thread.unwrap_or_default(), Some(text));
-        } else if crate::editor::is_document(&path) || self.editors.found.is_empty() {
+        } else if crate::editor::is_document(&path)
+            || (crate::editor::is_web_page(&path) && line.or(at).is_none())
+            || self.editors.found.is_empty()
+        {
             if let Err(e) = (self.editors.run)(&crate::editor::default_app(text.clone())) {
                 self.error = Some(format!("Couldn't open {text}: {e}"));
             }

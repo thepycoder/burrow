@@ -4648,7 +4648,11 @@ fn in_a_worktree(rt: &mut Runtime<State>) -> (std::path::PathBuf, String, String
     let dir = std::env::temp_dir().join(format!("burrow-editor-{}-{n}", std::process::id()));
     let (main, wt) = (dir.join("app"), dir.join("app/wt/fix-login"));
     std::fs::create_dir_all(wt.join("src")).unwrap();
-    for f in [wt.join("src/a.rs"), main.join("shot.png")] {
+    for f in [
+        wt.join("src/a.rs"),
+        main.join("shot.png"),
+        wt.join("page.html"),
+    ] {
         std::fs::write(f, "x").unwrap();
     }
     let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
@@ -4792,6 +4796,11 @@ fn files_in_the_conversation_open_at_their_line() {
     assert_eq!(last(), format!("code {wt} --goto {file}:7"));
     link(&mut rt, "shot.png");
     assert!(last().ends_with(&format!(" {main}/shot.png")) && !last().starts_with("code"));
+    // A web page goes to the browser, unless a line of it is pointed at.
+    link(&mut rt, "page.html");
+    assert!(last().ends_with(&format!(" {wt}/page.html")) && !last().starts_with("code"));
+    link(&mut rt, "page.html:3");
+    assert_eq!(last(), format!("code {wt} --goto {wt}/page.html:3"));
     // In a window on another machine, over SSH.
     rt.update(|s, _| s.remote = Some(burrow_ui::hosts::demo()));
     let host = rt.state.remote.as_ref().unwrap().host.clone();

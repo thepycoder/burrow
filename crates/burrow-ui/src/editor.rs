@@ -390,6 +390,14 @@ pub fn is_document(path: &Path) -> bool {
         .is_some_and(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// Web pages: they open in the browser, unless a line of their code is
+/// pointed at.
+pub fn is_web_page(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
+}
+
 /// The last part of a path, for labels.
 pub fn name_of(path: &str) -> &str {
     path.trim_end_matches('/')
@@ -589,5 +597,7 @@ mod tests {
         assert!(is_document(Path::new("/a/part.STEP")));
         assert!(!is_document(Path::new("/a/.env")));
         assert!(!is_document(Path::new("/a/page.html")));
+        assert!(is_web_page(Path::new("/a/page.HTML")));
+        assert!(!is_web_page(Path::new("/a/page.rs")));
     }
 }
