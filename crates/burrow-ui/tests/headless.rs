@@ -1045,6 +1045,44 @@ fn loose_sessions_read_down_the_columns() {
     assert!(at[1].0 == at[0].0 && at[6].0 > at[0].0, "{at:?}");
 }
 
+/// Threads that wait on the user get a section between the hot topics and
+/// the earlier ones; Done takes a guess off it, an open prompt stays.
+#[test]
+fn the_overview_lists_what_waits_on_the_user() {
+    let mut rt = topic_runtime((1600.0, 1600.0));
+    rt.update(|s, _| {
+        s.show_overview();
+        for (id, why) in [("h1", Some("answer three questions")), ("v2", None)] {
+            let mut t = s.model.thread(id).unwrap().clone();
+            t.waiting = why.map(Into::into);
+            if why.is_none() {
+                t.state = burrow_protocol::ThreadState::NeedsInput;
+            }
+            s.model.apply_event(&ServerEvent::ThreadUpdated { thread: t });
+        }
+    });
+    settle(&mut rt);
+    let at = |rt: &Runtime<State>, key: &str| rt.find(key).unwrap_or_else(|| panic!("{key}"));
+    let (list, waits) = (at(&rt, "waiting"), at(&rt, "waiting-h1"));
+    assert!(at(&rt, "panel-voice").1 < list.1 && list.1 < at(&rt, "earlier-heating").1);
+    assert!(rt.find("waiting-v2").is_some() && rt.find("waiting-done-v2").is_none());
+    assert!(waits.1 > list.1);
+    click(&mut rt, "waiting-done-h1");
+    assert!(sent(&rt).contains(&ClientMsg::DismissWaiting {
+        thread: "h1".into()
+    }));
+    // Once the daemon has it, it's gone.
+    rt.update(|s, _| {
+        let mut t = s.model.thread("h1").unwrap().clone();
+        t.waiting = None;
+        s.model.apply_event(&ServerEvent::ThreadUpdated { thread: t });
+    });
+    settle(&mut rt);
+    assert!(rt.find("waiting-h1").is_none());
+    click(&mut rt, "waiting-v2");
+    assert_eq!(rt.state.nav.focus.as_deref(), Some("v2"));
+}
+
 /// Topics the user isn't in these days are a line each; it opens in place.
 #[test]
 fn earlier_topics_are_one_line_each() {

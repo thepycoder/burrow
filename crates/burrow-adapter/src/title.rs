@@ -26,11 +26,21 @@ pub const STATUS_MARKER: &str = "[Burrow: write a status]";
 /// [`MARKER`] for the prompts that write a thread's gist.
 pub const GIST_MARKER: &str = "[Burrow: write a gist]";
 
+/// [`MARKER`] for the prompts that judge whether a thread waits on the user.
+pub const WAITING_MARKER: &str = "[Burrow: does this wait on the person]";
+
+/// Every marker above.
+pub const MARKERS: [&str; 5] = [
+    MARKER,
+    FILING_MARKER,
+    STATUS_MARKER,
+    GIST_MARKER,
+    WAITING_MARKER,
+];
+
 /// Whether a session's title or first prompt is one of Burrow's own.
 pub fn is_own(text: &str) -> bool {
-    [MARKER, FILING_MARKER, STATUS_MARKER, GIST_MARKER]
-        .iter()
-        .any(|m| text.starts_with(m))
+    MARKERS.iter().any(|m| text.starts_with(m))
 }
 
 /// The whole prompt, for a CLI that takes no separate system prompt.

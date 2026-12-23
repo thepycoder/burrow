@@ -303,6 +303,12 @@ pub struct Thread {
     /// it is given once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conclusion_sent: Option<RecordUuid>,
+    /// What the thread still waits on the user for, as an agent's small
+    /// model reads the user's messages and the last reply (docs/WAITING.md);
+    /// `None`: it is done, the user said so ([`ClientMsg::DismissWaiting`]),
+    /// or it wasn't judged yet. Not stored on the thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 /// A branch's conclusion ([`Thread::conclusion`]).
@@ -861,6 +867,9 @@ pub mod features {
     pub const TOPIC_STATUS: &str = "topic_status";
     /// The daemon writes threads' gists (`ClientMsg::WatchGists`).
     pub const GISTS: &str = "gists";
+    /// The daemon judges which threads wait on the user
+    /// (`Thread::waiting`, `ClientMsg::DismissWaiting`).
+    pub const WAITING: &str = "waiting";
     /// The daemon keeps when threads were last opened (`ClientMsg::Visit`).
     pub const VISITS: &str = "visits";
     /// The daemon answers `ReadTrace`: a subagent's trace can be opened
@@ -1654,6 +1663,12 @@ pub enum ClientMsg {
     Visit {
         thread: ThreadId,
     },
+    /// The user says the thread no longer waits on them
+    /// ([`Thread::waiting`]): kept with the verdict it overrules, until
+    /// the thread goes on.
+    DismissWaiting {
+        thread: ThreadId,
+    },
     /// Pin a thread, or unpin it. Only the user changes it.
     SetTodo {
         thread: ThreadId,
@@ -2285,6 +2300,7 @@ mod tests {
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
+            waiting: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,

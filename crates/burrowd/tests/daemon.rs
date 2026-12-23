@@ -5185,3 +5185,35 @@ async fn a_session_continues_on_another_agent() {
     assert!(features.iter().any(|f| f == "cleared:claude"));
     assert!(!features.iter().any(|f| f == "cleared:codex"));
 }
+
+/// A thread whose last reply asks something waits on the user until they
+/// say it doesn't; one that answered doesn't. Both are kept.
+#[tokio::test]
+async fn threads_that_wait_on_the_user_are_found() {
+    let mut h = Harness::with_config(|cfg| cfg.waiting_settle = Duration::ZERO).await;
+    let mut c = h.client().await;
+    let asks = new_root(&mut c, &h, "Soil [[reply:Which one?]]", "default").await;
+    c.wait_turn(&asks).await;
+    let done = new_root(&mut c, &h, "Sand [[reply:Use compost.]]", "default").await;
+    c.wait_turn(&done).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while h.daemon.thread(&asks).unwrap().waiting.is_none()
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(h.daemon.thread(&asks).unwrap().waiting.as_deref(), Some("pick a soil"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.daemon.thread(&done).unwrap().waiting, None);
+
+    h.restart().await;
+    assert_eq!(h.daemon.thread(&asks).unwrap().waiting.as_deref(), Some("pick a soil"));
+    let mut c = h.client().await;
+    c.request(ClientMsg::DismissWaiting {
+        thread: asks.clone(),
+    })
+    .await;
+    assert_eq!(h.daemon.thread(&asks).unwrap().waiting, None);
+    h.restart().await;
+    assert_eq!(h.daemon.thread(&asks).unwrap().waiting, None);
+}

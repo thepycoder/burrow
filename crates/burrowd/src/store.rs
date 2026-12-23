@@ -79,6 +79,21 @@ CREATE TABLE IF NOT EXISTS thread_gist (
   digest        TEXT NOT NULL         -- of the text it was written from
 );
 
+-- Whether a thread waits on the user (docs/WAITING.md): one row per
+-- verdict, never deleted, to train a better judge on later. `input` is
+-- what the model judged; `dismissed_at` when the user said it was done.
+CREATE TABLE IF NOT EXISTS thread_waiting (
+  thread_id     TEXT NOT NULL,
+  digest        TEXT NOT NULL,        -- of `input`
+  input         TEXT NOT NULL,
+  waits         INTEGER NOT NULL,     -- the model's verdict
+  reason        TEXT NOT NULL,        -- what for; '' when done
+  judged_by     TEXT NOT NULL,        -- the backend asked
+  judged_at     INTEGER NOT NULL,
+  dismissed_at  INTEGER,              -- NULL: the user hasn't overruled it
+  PRIMARY KEY (thread_id, digest)
+);
+
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 -- Claude Code's session list summaries, kept across restarts so unchanged
@@ -154,6 +169,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
             .and_then(|j| serde_json::from_str(&j).ok()),
         concluding: None,
         conclusion_sent: r.get("conclusion_sent").unwrap_or(None),
+        waiting: None,
         steerable: false,
         tasks: Vec::new(),
         workspace: None,
@@ -610,6 +626,61 @@ impl Store {
         Ok(())
     }
 
+    /// Each thread's latest verdict: (thread, digest, what it waits for —
+    /// `None` when done or dismissed).
+    pub fn waiting(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, digest, waits, reason, dismissed_at FROM thread_waiting w
+             WHERE judged_at = (SELECT MAX(judged_at) FROM thread_waiting
+                                WHERE thread_id = w.thread_id)",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let waits = r.get::<_, i64>(2)? != 0 && r.get::<_, Option<i64>>(4)?.is_none();
+            Ok((r.get(0)?, r.get(1)?, waits.then(|| r.get(3)).transpose()?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A verdict on `input`; judged again, the new one replaces it but
+    /// the user's dismissal stays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_waiting(
+        &self,
+        thread: &str,
+        digest: &str,
+        input: &str,
+        reason: Option<&str>,
+        judged_by: &str,
+        judged_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO thread_waiting
+               (thread_id, digest, input, waits, reason, judged_by, judged_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (thread_id, digest) DO UPDATE SET
+               waits = ?4, reason = ?5, judged_by = ?6, judged_at = ?7",
+            params![
+                thread,
+                digest,
+                input,
+                reason.is_some() as i64,
+                reason.unwrap_or_default(),
+                judged_by,
+                judged_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The user says the verdict on `digest` is wrong: it's done.
+    pub fn dismiss_waiting(&self, thread: &str, digest: &str, at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread_waiting SET dismissed_at = ?3 WHERE thread_id = ?1 AND digest = ?2",
+            params![thread, digest, at],
+        )?;
+        Ok(())
+    }
+
     /// Whether something that happens once has ([`Self::set_done`]).
     pub fn is_done(&self, key: &str) -> Result<bool> {
         let n: i64 =
@@ -779,6 +850,7 @@ mod tests {
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
+            waiting: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,

@@ -34,6 +34,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::dictation::{self, Dictation};
 use crate::filing;
 use crate::gist;
+use crate::waiting;
 use crate::handover;
 use crate::images::{self, ImageCache};
 use crate::status;
@@ -82,6 +83,9 @@ pub struct DaemonConfig {
     /// Reads the agents' quota use from their accounts (see [`usage`]);
     /// only `burrowd serve` turns it on, so tests never use a sign-in.
     pub usage: bool,
+    /// How long a thread is left alone after it changed before it is
+    /// judged whether it waits on the user (docs/WAITING.md).
+    pub waiting_settle: Duration,
 }
 
 impl DaemonConfig {
@@ -100,6 +104,7 @@ impl DaemonConfig {
             access: crate::access::Access::default(),
             dictation: None,
             usage: false,
+            waiting_settle: Duration::from_millis(waiting::SETTLE_MS as u64),
         }
     }
 }
@@ -326,6 +331,11 @@ struct State {
     gists: HashMap<ThreadId, (proto::ThreadGist, String)>,
     /// Each thread's `updated_at` when its gist was last looked at.
     gist_seen: HashMap<ThreadId, i64>,
+    /// The digest of what each thread's latest waiting verdict was given
+    /// on (the verdict itself is [`Thread::waiting`]).
+    waiting: HashMap<ThreadId, String>,
+    /// Each thread's `updated_at` when it was last judged.
+    waiting_seen: HashMap<ThreadId, i64>,
     /// Each thread's background tasks, as its processes report them
     /// (listed on the thread: [`Thread::tasks`]).
     tasks: HashMap<ThreadId, TaskBook>,
@@ -1103,6 +1113,15 @@ impl Daemon {
             .into_iter()
             .map(|(g, digest)| (g.thread.clone(), (g, digest)))
             .collect();
+        let mut threads: HashMap<ThreadId, Thread> =
+            threads.into_iter().map(|t| (t.id.clone(), t)).collect();
+        let mut waits = HashMap::new();
+        for (id, digest, reason) in store.waiting()? {
+            if let Some(t) = threads.get_mut(&id) {
+                t.waiting = reason;
+                waits.insert(id, digest);
+            }
+        }
         let d = Daemon(Arc::new(Inner {
             cfg,
             adapter,
@@ -1114,7 +1133,8 @@ impl Daemon {
             dictation,
             store: Mutex::new(store),
             st: Mutex::new(State {
-                threads: threads.into_iter().map(|t| (t.id.clone(), t)).collect(),
+                threads,
+                waiting: waits,
                 settings,
                 topics,
                 statuses,
@@ -1162,6 +1182,7 @@ impl Daemon {
         d.spawn_first_filing();
         d.spawn_status_writer();
         d.spawn_gist_writer();
+        d.spawn_waiting_judge();
         if d.0.cfg.watch_sessions
             && let Err(e) = d.start_watcher()
         {
@@ -1682,6 +1703,7 @@ impl Daemon {
             proto::features::TOPICS.to_string(),
             proto::features::TOPIC_STATUS.to_string(),
             proto::features::GISTS.to_string(),
+            proto::features::WAITING.to_string(),
             proto::features::VISITS.to_string(),
             proto::features::TASK_TRACE.to_string(),
             proto::features::STOP_TASK.to_string(),
@@ -2210,7 +2232,12 @@ impl Daemon {
                 .await
                 .inspect(|_| {
                     self.unarchive(&thread);
-                    self.visit(&thread);
+                    // An answer: it no longer waits on them, until judged
+                    // again after the turn.
+                    self.amend(&thread, |t| {
+                        t.visited_at = now_ms();
+                        t.waiting = None;
+                    });
                 })
                 .map(|_| vec![ack(None)]),
             ClientMsg::EditMessage {
@@ -2334,6 +2361,9 @@ impl Daemon {
             }
             ClientMsg::SetTopicWork { topic, work } => {
                 self.set_topic_work(&topic, work).map(|_| vec![ack(None)])
+            }
+            ClientMsg::DismissWaiting { thread } => {
+                self.dismiss_waiting(&thread).map(|_| vec![ack(None)])
             }
             ClientMsg::SetTodo { thread, todo } => self
                 .amend(&thread, |t| t.todo = todo)
@@ -2683,6 +2713,7 @@ impl Daemon {
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
+            waiting: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,
@@ -3113,6 +3144,7 @@ impl Daemon {
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
+            waiting: None,
             steerable: false,
             tasks: Vec::new(),
         };
@@ -3270,6 +3302,7 @@ impl Daemon {
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
+            waiting: None,
             steerable: false,
             tasks: Vec::new(),
             plan: Vec::new(),
@@ -3387,6 +3420,7 @@ impl Daemon {
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
+            waiting: None,
             steerable: false,
             tasks: Vec::new(),
         };
@@ -5398,6 +5432,134 @@ impl Daemon {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Judges the threads that may wait on the user, every few seconds.
+    fn spawn_waiting_judge(&self) {
+        let weak = Arc::downgrade(&self.0);
+        let every = self
+            .0
+            .cfg
+            .waiting_settle
+            .clamp(Duration::from_millis(200), Duration::from_secs(10));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(d) = weak.upgrade().map(Daemon) else {
+                    return;
+                };
+                d.judge_waiting().await;
+            }
+        });
+    }
+
+    async fn judge_waiting(&self) {
+        use futures::StreamExt;
+        /// Judged at once, and the most in one round (a first run has
+        /// hundreds to do).
+        const AT_ONCE: usize = 2;
+        const PER_ROUND: usize = 8;
+        let due: Vec<Thread> = {
+            let st = self.0.st.lock().unwrap();
+            let settle = self.0.cfg.waiting_settle.as_millis() as i64;
+            waiting::due(&st.threads, &st.waiting_seen, now_ms(), settle)
+                .into_iter()
+                .take(PER_ROUND)
+                .cloned()
+                .collect()
+        };
+        futures::stream::iter(due)
+            .for_each_concurrent(AT_ONCE, |t| async move {
+                self.0
+                    .st
+                    .lock()
+                    .unwrap()
+                    .waiting_seen
+                    .insert(t.id.clone(), t.updated_at);
+                if let Err(e) = self.judge(&t).await {
+                    tracing::warn!(thread = %t.id, "judging whether it waits: {e:#}");
+                }
+            })
+            .await;
+    }
+
+    /// Has the first agent that may read `t` say whether it waits on the
+    /// user, unless its chat says the same as when that was last judged.
+    async fn judge(&self, t: &Thread) -> anyhow::Result<()> {
+        let messages = self.read_view(t).await?;
+        let Some(q) = waiting::Question::new(t, &messages) else {
+            return Ok(());
+        };
+        let same = {
+            let st = self.0.st.lock().unwrap();
+            st.waiting.get(&t.id) == Some(&q.digest)
+        };
+        if same {
+            return Ok(());
+        }
+        let mut failed = None;
+        for judge in gist::writers(t, &self.0.cfg.access) {
+            let reply = match self.agent(&judge) {
+                Ok(a) => a.ask(waiting::INSTRUCTIONS, &q.prompt).await,
+                Err(e) => Err(e),
+            };
+            let verdict = match reply {
+                Ok(r) => waiting::read(&r),
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
+                }
+            };
+            let Some(verdict) = verdict else { continue };
+            let reason = match verdict {
+                waiting::Verdict::Done => None,
+                waiting::Verdict::Waiting(r) => Some(r),
+            };
+            self.0.store.lock().unwrap().save_waiting(
+                &t.id,
+                &q.digest,
+                &q.input,
+                reason.as_deref(),
+                &judge,
+                now_ms(),
+            )?;
+            self.0
+                .st
+                .lock()
+                .unwrap()
+                .waiting
+                .insert(t.id.clone(), q.digest);
+            self.note(&t.id, |t| t.waiting = reason);
+            return Ok(());
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// The user says thread `id` doesn't wait on them.
+    fn dismiss_waiting(&self, id: &str) -> ApiResult<()> {
+        let digest = self.0.st.lock().unwrap().waiting.get(id).cloned();
+        if let Some(digest) = digest {
+            self.0
+                .store
+                .lock()
+                .unwrap()
+                .dismiss_waiting(id, &digest, now_ms())?;
+        }
+        self.note(id, |t| t.waiting = None)
+            .map(|_| ())
+            .ok_or_else(|| ApiError::not_found("thread"))
+    }
+
+    /// As [`Self::amend`], for what isn't stored on the thread.
+    fn note(&self, id: &str, f: impl FnOnce(&mut Thread)) -> Option<Thread> {
+        let t = {
+            let mut st = self.0.st.lock().unwrap();
+            let t = st.threads.get_mut(id)?;
+            f(t);
+            t.clone()
+        };
+        self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+        Some(t)
+    }
+
     fn emit_statuses(&self) {
         let (statuses, writing) = statuses_of(&self.0.st.lock().unwrap());
         self.emit(ServerEvent::TopicStatuses { statuses, writing });
@@ -6240,6 +6402,7 @@ impl Daemon {
                             conclusion: None,
                             concluding: None,
                             conclusion_sent: None,
+                            waiting: None,
                             steerable: false,
                             tasks: Vec::new(),
                             workspace: None,
@@ -6521,6 +6684,7 @@ impl Daemon {
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
+            waiting: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,
@@ -6739,6 +6903,7 @@ mod tests {
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
+            waiting: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,

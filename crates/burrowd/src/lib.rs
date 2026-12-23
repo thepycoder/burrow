@@ -21,6 +21,7 @@ pub mod status;
 pub mod store;
 pub mod uploads;
 pub mod usage;
+pub mod waiting;
 pub mod web;
 pub mod workspace;
 

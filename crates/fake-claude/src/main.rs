@@ -1253,6 +1253,13 @@ fn main() {
         } else if input.starts_with("[Burrow: write a gist]") {
             // With the noise a model may add.
             println!("**Gist:** fake keywords, test \u{b7} done: answered");
+        } else if input.starts_with("[Burrow: does this wait on the person]") {
+            // Thinking aloud first, as a model may.
+            if input.contains("Which one?") {
+                println!("It asks a question.\nWAITING: pick a soil");
+            } else {
+                println!("DONE");
+            }
         } else {
             println!("{}", fake_title(&input));
         }

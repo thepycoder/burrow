@@ -1553,6 +1553,28 @@ pub fn todo_rows(model: &Model) -> Vec<ThreadRow> {
     v.into_iter().map(|t| thread_row(model, t)).collect()
 }
 
+/// The threads that wait on the user (archived ones aside), the latest
+/// first: one asking for a permission or an answer now, or one whose last
+/// reply leaves them something to do ([`Thread::waiting`]), unless a turn
+/// runs in it.
+pub fn waiting(model: &Model) -> Vec<&Thread> {
+    let mut v: Vec<&Thread> = model
+        .threads()
+        .filter(|t| {
+            t.state == ThreadState::NeedsInput
+                || (t.waiting.is_some() && !t.state.is_busy())
+        })
+        .filter(|t| !is_archived(model, t))
+        .collect();
+    v.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
+    v
+}
+
+/// Where a thread sits, for a row outside the trees (see [`ThreadRow`]).
+pub fn place(model: &Model, t: &Thread) -> String {
+    context(model, t)
+}
+
 /// Threads the Recent section lists.
 pub const RECENT_THREADS: usize = 5;
 

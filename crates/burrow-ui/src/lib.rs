@@ -1781,6 +1781,14 @@ impl State {
         });
     }
 
+    /// The user says `thread` no longer waits on them (the overview's
+    /// Waiting on you).
+    pub fn dismiss_waiting(&mut self, thread: &str) {
+        self.send(ClientMsg::DismissWaiting {
+            thread: thread.to_string(),
+        });
+    }
+
     /// Pins a thread in the left bar, or unpins it.
     pub fn set_todo(&mut self, thread: &str, todo: bool) {
         self.send(ClientMsg::SetTodo {
@@ -1990,6 +1998,16 @@ fn demo_scene(s: &mut State) {
 fn demo_overview_scene(s: &mut State) {
     demo::load(s);
     demo::load_topics(s);
+    // Two that wait on the user.
+    for (id, why) in [("h1", "answer three questions about the layout"), ("v2", "")] {
+        if let Some(mut t) = s.model.thread(id).cloned() {
+            t.waiting = (!why.is_empty()).then(|| why.into());
+            if why.is_empty() {
+                t.state = burrow_protocol::ThreadState::NeedsInput;
+            }
+            s.model.apply_event(&ServerEvent::ThreadUpdated { thread: t });
+        }
+    }
     s.show_overview();
 }
 

@@ -806,6 +806,7 @@ pub(crate) mod fixtures {
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
+            waiting: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,

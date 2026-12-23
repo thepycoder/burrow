@@ -112,6 +112,20 @@ pub fn page(s: &State, cx: &mut Cx<State>, c: El, dark: bool, narrow: bool) -> E
         // Its sessions in as many columns as the panels above.
         body = body.child(panel(s, g, now, searching, (n, width), dark));
     }
+    let waits = view::waiting(&s.model);
+    if !searching && !waits.is_empty() {
+        body = body.child(heading("WAITING ON YOU")).child(
+            col()
+                .key("waiting")
+                .w_full()
+                .gap(2.0)
+                .padding(6.0)
+                .radius(14.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .children(waits.into_iter().map(|th| waiting_row(s, th, now, dark))),
+        );
+    }
     if !earlier.is_empty() {
         body = body
             .child(heading("EARLIER"))
@@ -263,6 +277,70 @@ fn earlier_row(s: &State, g: &TopicGroup, now: i64, dark: bool) -> El {
     line.on_press(move |s: &mut State| {
         s.topic_folds.insert(key.clone(), true);
     })
+}
+
+/// A thread that waits on the user: what for, where it sits, and Done for
+/// when it doesn't (the verdict is a small model's guess).
+fn waiting_row(s: &State, th: &burrow_protocol::Thread, now: i64, dark: bool) -> El {
+    let t = th::theme(dark);
+    let what = match &th.pending {
+        Some(p) => format!("Waits for you: {}", p.summary),
+        None if th.state == ThreadState::NeedsInput => "Waits for your answer".into(),
+        None => th.waiting.clone().unwrap_or_default(),
+    };
+    let what = what.chars().next().map_or(what.clone(), |c| {
+        c.to_uppercase().chain(what.chars().skip(1)).collect()
+    });
+    let top = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(mark(th, dark))
+        .child(
+            text(view::label(th, 12))
+                .font(ty::UI_STRONG)
+                .color(t.text)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(view::place(&s.model, th))
+                .font(ty::SMALL)
+                .color(t.text3)
+                .truncate()
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0),
+        )
+        .child(text(age(now - th.updated_at)).font(ty::SMALL).color(t.text3));
+    let body = col()
+        .key(format!("waiting-{}", th.id))
+        .w_full()
+        .gap(2.0)
+        .child(top)
+        .child(
+            text(what)
+                .font(ty::SMALL)
+                .color(t.text_secondary)
+                .truncate()
+                .px(16.0),
+        );
+    let mut line = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(press_row(body, &th.id, &t).grow(1.0).w(0.0).min_w(0.0));
+    // A prompt that is open really waits; only a guess can be waved off.
+    if th.state != ThreadState::NeedsInput {
+        let id = th.id.clone();
+        line = line.child(
+            th::secondary("Done", Some(&icons::CHECK), format!("waiting-done-{id}"), &t)
+                .help("It doesn't need me: take it off this list")
+                .on_press(move |s: &mut State| s.dismiss_waiting(&id)),
+        );
+    }
+    line
 }
 
 fn quiet_pill(g: &TopicGroup, t: &th::Theme) -> El {
