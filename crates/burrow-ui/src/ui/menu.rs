@@ -38,7 +38,6 @@ pub fn arrow_key(kind: MenuKind) -> &'static str {
         MenuKind::Thread
         | MenuKind::Text
         | MenuKind::MoveTo
-        | MenuKind::ContinueOn
         | MenuKind::Topic
         | MenuKind::TopicButton => "",
     }
@@ -120,9 +119,6 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
     if m.kind == MenuKind::MoveTo {
         return move_items(s, &id);
     }
-    if m.kind == MenuKind::ContinueOn {
-        return continue_items(s, &id);
-    }
     let branch = th.anchor.as_ref().is_some_and(|a| !a.handover);
     let mut v = Vec::new();
     match m.kind {
@@ -192,16 +188,6 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                         }),
                 );
             }
-            if !continue_items(s, &id).is_empty() {
-                let (cont_id, at) = (id.clone(), m.at);
-                v.push(
-                    item("Continue on another agent\u{2026}", "continue-on")
-                        .icon(&icons::CHEVRON_RIGHT)
-                        .on_select(move |s: &mut State| {
-                            open(s, &cont_id, at, MenuKind::ContinueOn)
-                        }),
-                );
-            }
             let (move_id, at) = (id.clone(), m.at);
             v.push(
                 item("Move to topic\u{2026}", "move")
@@ -253,7 +239,6 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
         MenuKind::Text
         | MenuKind::Editor
         | MenuKind::MoveTo
-        | MenuKind::ContinueOn
         | MenuKind::Topic
         | MenuKind::TopicButton => {}
     }
@@ -261,30 +246,6 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
 }
 
 /// The topics `thread`'s tree can be filed under, its own one ticked.
-/// The agents `thread` can continue on: those offered here other than its
-/// own, and for a work session only those cleared for work. None while a
-/// turn runs or before it has a session.
-fn continue_items(s: &State, thread: &str) -> Vec<MenuItem> {
-    use burrow_protocol::{backends, features};
-    let Some(th) = s.model.thread(thread) else {
-        return Vec::new();
-    };
-    if !s.model.has_feature(features::CONTINUE_ON) || th.session_id.is_empty() || th.state.is_busy()
-    {
-        return Vec::new();
-    }
-    burrow_client::view::offered_backends(&s.model)
-        .into_iter()
-        .filter(|b| *b != th.backend)
-        .filter(|b| !th.work || s.model.has_feature(&features::cleared(b)))
-        .map(|b| {
-            let id = thread.to_string();
-            item(backends::label(b), &format!("continue-{b}"))
-                .on_select(move |s: &mut State| s.continue_on(&id, b))
-        })
-        .collect()
-}
-
 fn move_items(s: &State, thread: &str) -> Vec<MenuItem> {
     let now = burrow_client::view::topic_of(&s.model, thread).map(|t| t.id.as_str());
     let mut topics: Vec<_> = s.model.topics.iter().collect();

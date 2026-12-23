@@ -512,11 +512,24 @@ pub fn composer(
         options_thread.map(|t| t.efforts.as_slice()).unwrap_or(&[]),
         model.as_deref(),
     );
-    let picks_agent = options_thread.is_none() && view::offered_backends(&s.model).len() > 1;
+    // An existing thread's next message may go to another agent, with the
+    // conversation so far (not while branching: a branch keeps its
+    // parent's agent).
+    let switch_thread = options_thread
+        .filter(|_| s.branch.is_none())
+        .map(|th_| th_.id.as_str());
+    let choices = match switch_thread {
+        Some(id) => s.switch_choices(id),
+        None if view::offered_backends(&s.model).len() > 1 => view::offered_backends(&s.model),
+        None => Vec::new(),
+    };
+    let switching = switch_thread.and_then(|id| s.switch_target(id));
+    let shown_backend = switching.unwrap_or(&backend).to_string();
+    let picks_agent = !choices.is_empty();
     if s.agent_menu && picks_agent {
-        card = card.child(agent_menu(s, &backend, dark));
+        card = card.child(agent_menu(s, switch_thread, &choices, &shown_backend, dark));
     }
-    if s.model_menu {
+    if s.model_menu && switching.is_none() {
         card = card.child(model_menu(
             s,
             options,
@@ -534,13 +547,23 @@ pub fn composer(
     // A new session picks its agent when the daemon offers more than one:
     // the pill opens their list.
     if picks_agent {
-        let label = backends::short_label(&backend);
+        let label = backends::short_label(&shown_backend);
+        let help = match switching {
+            Some(b) => format!(
+                "Your next message goes to {} with this whole conversation; click to pick another agent",
+                backends::label(b)
+            ),
+            None => format!(
+                "Runs on {}; click to pick another agent",
+                backends::label(&backend)
+            ),
+        };
+        let mut pill = th::pill(label, Some(&icons::AGENTS), "backend", &t);
+        if switching.is_some() {
+            pill = pill.fill(t.accent_soft());
+        }
         controls = controls.child(
-            th::pill(label, Some(&icons::AGENTS), "backend", &t)
-                .help(format!(
-                    "Runs on {}; click to pick another agent",
-                    backends::label(&backend)
-                ))
+            pill.help(help)
                 .child(
                     icon(
                         if s.agent_menu {
@@ -571,33 +594,39 @@ pub fn composer(
         pill_label.push_str(" \u{00b7} ");
         pill_label.push_str(&p);
     }
-    controls = controls.child(
-        th::pill(&pill_label, Some(&icons::SPARK), "model", &t)
-            .shrink()
-            .min_w(0.0)
-            .child(
-                icon(
-                    if s.model_menu {
-                        &icons::CHEVRON_DOWN
-                    } else {
-                        &icons::CHEVRON_RIGHT
-                    },
-                    12.0,
+    // A switch starts on the new agent's default model.
+    if switching.is_none() {
+        controls = controls.child(
+            th::pill(&pill_label, Some(&icons::SPARK), "model", &t)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    icon(
+                        if s.model_menu {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        12.0,
+                    )
+                    .color(t.text3),
                 )
-                .color(t.text3),
-            )
-            .on_press(|s: &mut State| {
-                s.model_menu = !s.model_menu;
-                s.agent_menu = false;
-                // A fresh search each time the picker opens.
-                if s.model_menu {
-                    s.model_filter.clear();
-                    s.model_provider = None;
-                }
-            }),
-    );
+                .on_press(|s: &mut State| {
+                    s.model_menu = !s.model_menu;
+                    s.agent_menu = false;
+                    // A fresh search each time the picker opens.
+                    if s.model_menu {
+                        s.model_filter.clear();
+                        s.model_provider = None;
+                    }
+                }),
+        );
+    }
     // How full the thread's context window is.
-    if let Some(m) = options_thread.and_then(|th_| super::context::meter(th_, &t)) {
+    if let Some(m) = options_thread
+        .filter(|_| switching.is_none())
+        .and_then(|th_| super::context::meter(th_, &t))
+    {
         controls = controls.child(m);
     }
     let (ultracode, help) = match (options_thread, &s.branch) {
@@ -615,7 +644,7 @@ pub fn composer(
         ),
     };
     // Ultracode is a Claude Code mode.
-    if view::is_claude(&backend) {
+    if view::is_claude(&backend) && switching.is_none() {
         controls = controls.child(ultracode_pill(ultracode, help, narrow, &t));
     }
     controls = controls.child(el().grow(1.0));
@@ -880,9 +909,16 @@ fn usage_line(s: &State, backend: &str, dark: bool) -> Option<El> {
     )
 }
 
-/// The agents a new session can run on, the current one marked: the
-/// agent pill's list. Picking one switches the session being composed.
-fn agent_menu(s: &State, current: &str, dark: bool) -> El {
+/// The agent pill's list, the current one marked: the agents a new
+/// session can run on (picking one switches the session being composed),
+/// or those `thread`'s next message can go to.
+fn agent_menu(
+    s: &State,
+    thread: Option<&str>,
+    choices: &[&'static str],
+    current: &str,
+    dark: bool,
+) -> El {
     let t = th::theme(dark);
     let mut list = col()
         .key("agent-menu")
@@ -898,7 +934,7 @@ fn agent_menu(s: &State, current: &str, dark: bool) -> El {
                 .padding(4.0)
                 .px(8.0),
         );
-    for b in view::offered_backends(&s.model) {
+    for &b in choices {
         let on = b == current;
         let mut item = row()
             .w_full()
@@ -920,9 +956,13 @@ fn agent_menu(s: &State, current: &str, dark: bool) -> El {
         if let Some(u) = usage_line(s, b, dark) {
             name = name.child(u);
         }
-        item = item
-            .child(name)
-            .on_press(move |s: &mut State| s.set_new_backend(b));
+        item = item.child(name).on_press({
+            let thread = thread.map(str::to_string);
+            move |s: &mut State| match &thread {
+                Some(id) => s.pick_switch(id, b),
+                None => s.set_new_backend(b),
+            }
+        });
         if on {
             item = item
                 .fill(t.accent_soft())

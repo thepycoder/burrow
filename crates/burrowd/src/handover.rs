@@ -6,8 +6,10 @@
 
 use burrow_protocol::{Message, MessageKind, Role, Thread, ThreadState, backends};
 
-/// How much of the old session's end goes into the first message.
-const TAIL_CHARS: usize = 8_000;
+/// How much of the old session goes into the first message: about 30k
+/// tokens, which every agent's window takes with room to work. A longer
+/// session goes without its tool calls, then only its end.
+const TAIL_CHARS: usize = 120_000;
 
 /// A thread's messages as plain text: user and assistant messages, and
 /// with `tools` the tool calls and (the start of) their results.
@@ -59,7 +61,10 @@ pub fn context(parent: &Thread, view: &[Message], mcp: bool) -> String {
             id = parent.id
         ));
     }
-    let text = transcript_text(view, true);
+    let mut text = transcript_text(view, true);
+    if text.chars().count() > TAIL_CHARS {
+        text = transcript_text(view, false);
+    }
     let total = text.chars().count();
     let tail: String = text
         .chars()
@@ -69,9 +74,9 @@ pub fn context(parent: &Thread, view: &[Message], mcp: bool) -> String {
         out.push_str("\n\nIt had no messages yet.");
     } else {
         out.push_str(&format!(
-            "\n\nHow it ended{}:\n\n<previous-session agent=\"{}\">\n{}\n</previous-session>",
+            "\n\nThe conversation so far{}:\n\n<previous-session agent=\"{}\">\n{}\n</previous-session>",
             if total > TAIL_CHARS {
-                " (the last part; read the rest as above)"
+                " (its last part, without tool calls; read the rest as above)"
             } else {
                 ""
             },
@@ -132,10 +137,10 @@ mod tests {
         assert!(!context(&t, &view, false).contains("burrow_read_thread"));
         t.state = ThreadState::Idle;
         assert!(!context(&t, &view, true).contains("failed"));
-        let long = said("assistant", &"x".repeat(20_000));
+        let long = said("assistant", &"x".repeat(200_000));
         let c = context(&t, &[long], true);
         assert!(
-            c.len() < 10_000 && c.contains("the last part"),
+            c.len() < 130_000 && c.contains("its last part"),
             "{}",
             c.len()
         );

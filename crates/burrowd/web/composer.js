@@ -90,7 +90,7 @@ export function init() {
     A.sheet("Model and effort", modelSheet);
   };
   $("ultra").onclick = toggleUltracode;
-  $("backendpill").onclick = () => S.newRoot && A.sheet("Agent", agentSheet);
+  $("backendpill").onclick = () => (S.newRoot || switchChoices(S.threads.get(S.focus)).length) && A.sheet("Agent", agentSheet);
   $("mic").onclick = mic;
   $("dict-cancel").onclick = cancelDictation;
   audio.onchange = () => {
@@ -159,6 +159,25 @@ function options() {
   };
 }
 
+/** The agents `t`'s next message may go to, its own first: those offered
+ * here, and for a work session only those cleared for work. None while a
+ * turn runs, before it has a session, or while branching (a branch runs on
+ * its parent's agent). */
+function switchChoices(t) {
+  if (!t || S.branch || !hasFeature("continue_on") || !t.session_id || isBusy(t)) return [];
+  const all = offeredBackends();
+  const v = [...all.filter((b) => b === t.backend), ...all.filter((b) => b !== t.backend && (!t.work || hasFeature(`cleared:${b}`)))];
+  return v.length > 1 ? v : [];
+}
+
+/** The other agent the focused thread's next message goes to, with the
+ * conversation so far (`continue_on`), if one is picked. */
+function switchTarget() {
+  const w = S.switchTo;
+  const t = S.threads.get(S.focus);
+  return !S.newRoot && w && t && w.thread === t.id && switchChoices(t).includes(w.backend) ? w.backend : null;
+}
+
 /** The reply a checkpoint branch starts after, on one line. */
 const replyText = (b) => oneLine(S.transcripts.get(b.parent)?.messages.find((m) => m.uuid === b.at)?.markdown, 200);
 
@@ -205,14 +224,21 @@ export function render() {
   const eff = o.efforts.find(([v]) => v === o.effort)?.[1] ?? null;
   const perm = permissionLabel(o.backend, o.permission_mode);
   $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "") + (perm ? ` · ${perm}` : "");
+  // Another agent picked: it starts on its default model.
+  const to = switchTarget();
+  $("modelpill").hidden = !!to;
   // How full the thread's context window is (not for a new session).
-  renderContext($("ctxmeter"), !S.newRoot && optionsThread());
+  renderContext($("ctxmeter"), !S.newRoot && !to && optionsThread());
   $("ultra").setAttribute("aria-checked", String(o.ultracode));
-  // Ultracode is a Claude Code mode; a new session picks its agent.
-  $("ultra").hidden = o.backend !== "claude";
-  $("backendpill").hidden = !(S.newRoot && offeredBackends().length > 1);
-  $("backendpill-label").textContent = backendShortLabel(o.backend);
-  $("backendpill").title = `Runs on ${backendLabel(o.backend)}; tap to pick another agent`;
+  // Ultracode is a Claude Code mode.
+  $("ultra").hidden = o.backend !== "claude" || !!to;
+  // A new session picks its agent; a thread's next message may go to another.
+  $("backendpill").hidden = !(S.newRoot ? offeredBackends().length > 1 : switchChoices(t).length);
+  $("backendpill").classList.toggle("on", !!to);
+  $("backendpill-label").textContent = backendShortLabel(to ?? o.backend);
+  $("backendpill").title = to
+    ? `Your next message goes to ${backendLabel(to)} with this whole conversation; tap to pick another agent`
+    : `Runs on ${backendLabel(o.backend)}; tap to pick another agent`;
   const tr = S.transcripts.get(S.focus);
   $("cpbtn").hidden = !!(b || S.newRoot || !tr?.messages.length);
   $("stop").hidden = !!S.newRoot || !isBusy(t);
@@ -501,6 +527,11 @@ export function submit() {
       backend,
     };
     kind = "root";
+  } else if (switchTarget()) {
+    // Opens in the old thread's place once the daemon names it.
+    msg = { type: "continue_on", thread: S.focus, backend: switchTarget(), text };
+    S.switchTo = null;
+    kind = "root";
   } else if (S.branch) {
     msg = S.branch.checkpoint ? { type: "checkpoint", parent: S.branch.parent, at: S.branch.at, text } : forkMsg(S.branch, text);
     kind = "fork";
@@ -585,17 +616,27 @@ function usageNote(b, tag, full = false) {
 /** The agents the daemon offers for the new session, the current one
  * marked: a list rather than a pill that cycles, as there can be five. */
 function agentSheet(body) {
-  const cur = options().backend;
+  const t = !S.newRoot && S.threads.get(S.focus);
+  const cur = (t && switchTarget()) ?? options().backend;
+  const pick = (b) => {
+    if (t) S.switchTo = b === t.backend ? null : { thread: t.id, backend: b };
+    else pickBackend(b);
+    render();
+  };
   body.replaceChildren(
-    ...offeredBackends().map((b) =>
+    ...(t ? switchChoices(t) : offeredBackends()).map((b) =>
       h(
         "button.row.mi",
-        { type: "button", "aria-pressed": String(b === cur), onclick: () => (pickBackend(b), history.back()) },
+        { type: "button", "aria-pressed": String(b === cur), onclick: () => (pick(b), history.back()) },
         icon(b === cur ? "check" : "agents"),
         h("span.ag", null, h("span", { text: backendLabel(b) }), usageNote(b, "span")),
       ),
     ),
-    h("p.note", { text: "Branches always run on their parent's agent." }),
+    h("p.note", {
+      text: t
+        ? "Another agent gets this whole conversation with your next message, and takes over this thread."
+        : "Branches always run on their parent's agent.",
+    }),
   );
 }
 

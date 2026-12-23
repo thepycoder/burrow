@@ -124,8 +124,9 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         .px(pad_x);
     let th = s.model.thread(thread);
     // A branch pins what it came from above its own conversation (SPEC §6.2).
+    // A thread continued on another agent shows the earlier part instead.
     if let Some(th) = th
-        && let Some(a) = &th.anchor
+        && let Some(a) = th.anchor.as_ref().filter(|a| !a.handover)
     {
         let bar = view::thread_rgb(th, dark).map(rgb).unwrap_or(t.separator);
         let pinned = if a.checkpoint {

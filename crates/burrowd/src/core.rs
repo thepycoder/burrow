@@ -2241,8 +2241,9 @@ impl Daemon {
                 text,
                 attachments,
                 ..
-            } => self
-                .fork(
+            } => {
+                let parent = self.owner_of(&parent, &message_uuid).await;
+                self.fork(
                     &parent,
                     &message_uuid,
                     (start, end, &quote),
@@ -2251,17 +2252,23 @@ impl Daemon {
                 )
                 .await
                 .inspect(|_| self.unarchive(&parent))
-                .map(|id| vec![ack(Some(id))]),
+                .map(|id| vec![ack(Some(id))])
+            }
             ClientMsg::Checkpoint {
                 parent,
                 at,
                 text,
                 attachments,
-            } => self
-                .checkpoint(&parent, at.as_deref(), &text, &attachments)
-                .await
-                .inspect(|_| self.unarchive(&parent))
-                .map(|id| vec![ack(Some(id))]),
+            } => {
+                let parent = match at.as_deref() {
+                    Some(u) => self.owner_of(&parent, u).await,
+                    None => parent,
+                };
+                self.checkpoint(&parent, at.as_deref(), &text, &attachments)
+                    .await
+                    .inspect(|_| self.unarchive(&parent))
+                    .map(|id| vec![ack(Some(id))])
+            }
             ClientMsg::ContinueOn {
                 thread,
                 backend,
@@ -2481,7 +2488,7 @@ impl Daemon {
         let _g = self.0.refresh_lock.lock().await;
         // A thread whose session file doesn't exist yet (just started, or a
         // fork waiting for its parent) has an empty transcript.
-        let messages = self.read_view(&t).await.unwrap_or_else(|e| {
+        let messages = self.shown_view(&t).await.unwrap_or_else(|e| {
             tracing::debug!("open {id}: {e:#}");
             vec![]
         });
@@ -2807,10 +2814,15 @@ impl Daemon {
             .read_view(&t)
             .await
             .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
-        let i = view
-            .iter()
-            .position(|m| m.uuid == uuid)
-            .ok_or_else(|| ApiError::not_found("message"))?;
+        let Some(i) = view.iter().position(|m| m.uuid == uuid) else {
+            if t.anchor.as_ref().is_some_and(|a| a.handover) {
+                return Err(ApiError::new(
+                    ErrorCode::BadRequest,
+                    "that prompt went to the agent before the switch: branch from it instead",
+                ));
+            }
+            return Err(ApiError::not_found("message"));
+        };
         let msg = &view[i];
         if msg.role != Role::User || msg.kind != MessageKind::Text {
             return Err(ApiError::new(
@@ -3185,8 +3197,9 @@ impl Daemon {
             ));
         }
         check_attachments(attachments)?;
+        // All of it, from before earlier switches too.
         let view = self
-            .read_view(&parent)
+            .shown_view(&parent)
             .await
             .map_err(|e| ApiError::new(ErrorCode::Backend, format!("{e:#}")))?;
         let at = latest_text(&view).map(|m| m.uuid.clone());
@@ -5471,6 +5484,84 @@ impl Daemon {
         thread_view(t, parsed)
     }
 
+    /// What clients see of `t`: for a thread continued on another agent,
+    /// the earlier agents' messages up to the switch and a notice of it,
+    /// then its own (their turns numbered on after the earlier ones).
+    async fn shown_view(&self, t: &Thread) -> anyhow::Result<Vec<Message>> {
+        let own = self.read_view(t).await?;
+        let mut msgs = self.inherited(t).await;
+        if msgs.is_empty() {
+            return Ok(own);
+        }
+        let base = msgs.last().map_or(0, |m| m.turn + 1);
+        msgs.extend(own.into_iter().map(|mut m| {
+            m.turn += base;
+            m
+        }));
+        Ok(msgs)
+    }
+
+    /// For a thread continued on another agent: its parent's shown view up
+    /// to the reply it continued from, then "Continued on …". Boxed: a
+    /// chain of switches recurses.
+    fn inherited<'a>(
+        &'a self,
+        t: &'a Thread,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Message>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(a) = t.anchor.as_ref().filter(|a| a.handover) else {
+                return vec![];
+            };
+            let Some(parent) = self.thread(&a.parent_id) else {
+                return vec![];
+            };
+            let mut msgs = self.shown_view(&parent).await.unwrap_or_else(|e| {
+                tracing::debug!(thread = %parent.id, "reading the earlier agent's part: {e:#}");
+                vec![]
+            });
+            if let Some(i) = msgs.iter().position(|m| m.uuid == a.message_uuid) {
+                msgs.truncate(i + 1);
+            }
+            msgs.push(Message {
+                uuid: format!("handover:{}", t.id),
+                role: Role::System,
+                kind: MessageKind::Notice,
+                markdown: format!("Continued on {}", backends::label(&t.backend)),
+                turn: msgs.last().map_or(0, |m| m.turn),
+                api_id: None,
+                block_index: None,
+                unanchorable: Some(proto::Unanchorable::NotText),
+                timestamp: Some(t.created_at),
+                is_fork_prompt: false,
+                note: None,
+                html: None,
+                images: Vec::new(),
+                questions: Vec::new(),
+            });
+            msgs
+        })
+    }
+
+    /// The thread message `uuid` of `id`'s view comes from: `id`, or for
+    /// a message from before a switch of agents, the earlier thread that
+    /// holds it. Branching from it forks that one.
+    async fn owner_of(&self, id: &str, uuid: &str) -> ThreadId {
+        let mut id = id.to_string();
+        loop {
+            let Some(t) = self.thread(&id) else {
+                return id;
+            };
+            let Some(a) = t.anchor.as_ref().filter(|a| a.handover) else {
+                return id;
+            };
+            let own = self.read_view(&t).await.unwrap_or_default();
+            if own.iter().any(|m| m.uuid == uuid) {
+                return id;
+            }
+            id = a.parent_id.clone();
+        }
+    }
+
     async fn read_view(&self, t: &Thread) -> anyhow::Result<Vec<Message>> {
         if t.session_id.is_empty() {
             return Ok(vec![]);
@@ -5634,7 +5725,7 @@ impl Daemon {
         if t.session_id.is_empty() || located.is_none() {
             return Ok(());
         }
-        let msgs = self.read_view(&t).await?;
+        let msgs = self.shown_view(&t).await?;
         let last_answer_line = msgs
             .iter()
             .rev()

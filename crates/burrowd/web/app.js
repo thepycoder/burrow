@@ -699,8 +699,6 @@ function threadMenu(body) {
             send({ type: "set_archived", thread: t.id, archived: true });
           }),
         ),
-      continueTargets(t).length > 0 &&
-        item("right", "Continue on another agent…", () => A.sheet("Continue on", (b) => continueMenu(b, t))),
       t.session_id &&
         item(
           "terminal",
@@ -742,34 +740,6 @@ function threadMenu(body) {
             }),
           ),
     ].filter(Boolean),
-  );
-}
-
-/** The agents `t` can continue on (docs/PROFILES.md step 4): those offered
- * here but its own, and for a work session only those cleared for work.
- * None while a turn runs or before it has a session. */
-function continueTargets(t) {
-  if (!hasFeature("continue_on") || !t.session_id || isBusy(t)) return [];
-  return offeredBackends().filter((b) => b !== t.backend && (!t.work || hasFeature(`cleared:${b}`)));
-}
-
-/** Picks the agent; the new session opens once the daemon names it. */
-function continueMenu(body, t) {
-  body.append(
-    ...continueTargets(t).map((b) =>
-      h(
-        "button.row.mi",
-        {
-          type: "button",
-          onclick: () => {
-            dismiss();
-            A.afterSend("edit", request({ type: "continue_on", thread: t.id, backend: b }), null);
-          },
-        },
-        icon("right"),
-        h("span", { text: backendLabel(b) }),
-      ),
-    ),
   );
 }
 

@@ -199,8 +199,15 @@ pub struct State {
     pub math: rune_kit::math::Client,
     /// Model picker menu is open.
     pub model_menu: bool,
-    /// The agent list of a new session's agent pill is open.
+    /// The agent list of the composer's agent pill is open.
     pub agent_menu: bool,
+    /// (thread, agent): another agent picked in that thread's composer.
+    /// The next message goes to it, with the conversation so far
+    /// (`ClientMsg::ContinueOn`).
+    pub switch_to: Option<(ThreadId, String)>,
+    /// A message sent that way, until the daemon answers: (request, text,
+    /// files), put back in the composer if it refuses.
+    pub switching: Option<(u64, String, Vec<String>)>,
     /// The search in a picker of listed models (OpenCode's), and the
     /// provider opened there ("" for models without one).
     pub model_filter: TextEdit,
@@ -355,7 +362,6 @@ pub enum MenuKind {
     /// The topics to file a thread under ("Move to topic" in its menu).
     MoveTo,
     /// The agents a thread can continue on ("Continue on another agent").
-    ContinueOn,
     /// Right-click on a topic: `thread` is the topic's id here.
     Topic,
     /// The same menu, from the topic's button in the overview.
@@ -397,6 +403,9 @@ pub enum AfterAck {
     Imported,
     /// An edited message started a branch (or session): open it.
     Edited,
+    /// A message went to another agent: its thread takes the old one's
+    /// place on screen.
+    Switched,
 }
 
 impl Default for State {
@@ -456,6 +465,8 @@ impl Default for State {
             attachments: Vec::new(),
             model_menu: false,
             agent_menu: false,
+            switch_to: None,
+            switching: None,
             model_filter: TextEdit::new(""),
             model_provider: None,
             composer_max: false,
@@ -880,6 +891,10 @@ impl State {
                             AfterAck::NewRoot | AfterAck::Imported => {
                                 self.nav.open(&self.model, &id)
                             }
+                            AfterAck::Switched => {
+                                self.switching = None;
+                                self.nav.open(&self.model, &id)
+                            }
                             AfterAck::Edited => match self.model.thread(&id) {
                                 Some(t) if t.parent_id.is_some() => {
                                     self.nav.open_child(&self.model, &id, !self.narrow.get())
@@ -897,6 +912,15 @@ impl State {
                 if let Some(r) = req {
                     self.pending_nav.retain(|(q, _)| q != r);
                     self.queued_edits.retain(|(q, _)| q != r);
+                    if let Some((_, text, files)) = self.switching.take_if(|(q, ..)| q == r) {
+                        let draft = self.composer.text.trim().to_string();
+                        self.composer = TextEdit::new(if draft.is_empty() {
+                            text
+                        } else {
+                            format!("{text}\n\n{draft}")
+                        });
+                        self.add_attachments(files);
+                    }
                     if let Some(pos) = self.sending.iter().position(|m| m.req == *r) {
                         let m = self.sending.remove(pos);
                         self.give_back(m);
@@ -1170,6 +1194,19 @@ impl State {
             let r = self.send(req);
             self.pending_nav.push((r, AfterAck::ForkSent));
             self.open_branch(r, b, text, attachments);
+        } else if let Some((f, backend)) = self.focused().and_then(|f| {
+            self.switch_target(f)
+                .map(|b| (f.to_string(), b.to_string()))
+        }) {
+            self.switch_to = None;
+            let r = self.send(ClientMsg::ContinueOn {
+                thread: f,
+                backend,
+                text: text.clone(),
+                attachments: attachments.clone(),
+            });
+            self.pending_nav.push((r, AfterAck::Switched));
+            self.switching = Some((r, text, attachments));
         } else if let Some(f) = self.focused().map(str::to_string) {
             // The prompt and its reply come at the end: the view goes there,
             // wherever it was (a highlight "Up" centred, say).
@@ -1618,19 +1655,6 @@ impl State {
     }
 
     /// Files a thread's tree under a topic, or under none.
-    /// Carries `thread` on with `backend` (docs/PROFILES.md step 4), and
-    /// opens the new session once the daemon names it.
-    pub fn continue_on(&mut self, thread: &str, backend: &str) {
-        self.thread_menu = None;
-        let r = self.send(ClientMsg::ContinueOn {
-            thread: thread.to_string(),
-            backend: backend.to_string(),
-            text: String::new(),
-            attachments: Vec::new(),
-        });
-        self.pending_nav.push((r, AfterAck::Edited));
-    }
-
     pub fn set_topic(&mut self, thread: &str, topic: Option<TopicId>) {
         self.thread_menu = None;
         self.send(ClientMsg::SetTopic {
@@ -1670,6 +1694,50 @@ impl State {
             }
             .to_string()
         })
+    }
+
+    /// The agents `thread`'s next message may go to, its own first: those
+    /// offered here, and for a work session only those cleared for work.
+    /// Empty while a turn runs, before it has a session, or when the
+    /// daemon can't switch.
+    pub fn switch_choices(&self, thread: &str) -> Vec<&'static str> {
+        use burrow_protocol::features;
+        let Some(th) = self.model.thread(thread) else {
+            return Vec::new();
+        };
+        if !self.model.has_feature(features::CONTINUE_ON)
+            || th.session_id.is_empty()
+            || th.state.is_busy()
+        {
+            return Vec::new();
+        }
+        let offered = burrow_client::view::offered_backends(&self.model);
+        let own = offered.iter().copied().filter(|b| *b == th.backend);
+        let others = offered
+            .iter()
+            .copied()
+            .filter(|b| *b != th.backend)
+            .filter(|b| !th.work || self.model.has_feature(&features::cleared(b)));
+        let v: Vec<_> = own.chain(others).collect();
+        if v.len() > 1 { v } else { Vec::new() }
+    }
+
+    /// The other agent `thread`'s next message goes to, if one is picked
+    /// and still allowed.
+    pub fn switch_target(&self, thread: &str) -> Option<&str> {
+        let (t, b) = self.switch_to.as_ref()?;
+        (t == thread && self.switch_choices(thread).contains(&b.as_str())).then_some(b.as_str())
+    }
+
+    /// Picks the agent for `thread`'s next message from its composer's
+    /// agent list; its own agent drops the switch.
+    pub fn pick_switch(&mut self, thread: &str, backend: &str) {
+        self.agent_menu = false;
+        let own = self
+            .model
+            .thread(thread)
+            .is_some_and(|t| t.backend == backend);
+        self.switch_to = (!own).then(|| (thread.to_string(), backend.to_string()));
     }
 
     /// The agent picked from a new session's agent list. Their models

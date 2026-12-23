@@ -1237,8 +1237,16 @@ async fn checkpoint_branches_keep_the_parent() {
         let reply = assistant_text(&m)[0];
         assert!(reply.contains("I see 3 user texts: [first"), "{reply}");
         // The checkpoint's scope rule went first (the fake shows the start).
-        assert!(reply.contains("<burrow> You are a branch in Burrow"), "{reply}");
-        assert!(first.note.as_deref().is_some_and(|n| n.contains("one direction")));
+        assert!(
+            reply.contains("<burrow> You are a branch in Burrow"),
+            "{reply}"
+        );
+        assert!(
+            first
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("one direction"))
+        );
     }
     // The parent is untouched.
     let after = c.open(&root).await;
@@ -5097,10 +5105,49 @@ async fn a_session_continues_on_another_agent() {
     let a = t.anchor.as_ref().unwrap();
     assert!(a.checkpoint && a.handover, "{a:?}");
     assert!(!t.work);
-    // Shown as what the user asked; the agent got the whole hand-over.
+    // Shown as one conversation: the old agent's part, a notice of the
+    // switch, then what the user asked; the agent got the whole hand-over.
     let view = c.open(&id).await;
-    let first = view.iter().find(|m| m.role == Role::User).unwrap();
-    assert_eq!(first.markdown, "Go on with the lexer");
+    let users: Vec<_> = view
+        .iter()
+        .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .map(|m| m.markdown.as_str())
+        .collect();
+    assert_eq!(
+        users,
+        ["Fix the parser", "Go on with the lexer"],
+        "{view:?}"
+    );
+    let switch = view
+        .iter()
+        .position(|m| m.kind == MessageKind::Notice && m.markdown.starts_with("Continued on"))
+        .expect("a notice of the switch");
+    let asked = view
+        .iter()
+        .position(|m| m.markdown == "Go on with the lexer")
+        .unwrap();
+    assert!(switch < asked);
+    assert!(view[asked].turn > view[switch].turn);
+    // Branching from the old agent's part forks the old session.
+    let old_reply = view[..switch]
+        .iter()
+        .rfind(|m| m.role == Role::Assistant && m.kind == MessageKind::Text)
+        .unwrap()
+        .uuid
+        .clone();
+    let b = c
+        .ack_thread(ClientMsg::Checkpoint {
+            parent: id.clone(),
+            at: Some(old_reply),
+            text: "Another way".into(),
+            attachments: vec![],
+        })
+        .await;
+    c.wait_turn(&b).await;
+    assert_eq!(
+        h.daemon.thread(&b).unwrap().parent_id.as_deref(),
+        Some(root.as_str())
+    );
     let file = std::fs::read_to_string(
         burrow_adapter::claude::ClaudeAdapter::new(burrow_adapter::claude::ClaudeConfig {
             config_dir: Some(h.claude_dir.clone()),

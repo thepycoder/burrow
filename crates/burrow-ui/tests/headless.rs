@@ -5088,3 +5088,73 @@ fn sessions_and_topics_move_to_the_other_side() {
         })
     );
 }
+
+/// The agent pill of a thread's composer: another agent picked there gets
+/// the next message with the conversation so far (`ContinueOn`), and the
+/// thread it starts opens in the old one's place.
+#[test]
+fn the_next_message_can_go_to_another_agent() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    open(&mut rt, "root");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("backend").is_none(), "nothing to switch to");
+    rt.update(|s, _| {
+        for f in [
+            burrow_protocol::features::COPILOT,
+            burrow_protocol::features::CONTINUE_ON,
+        ] {
+            s.model.features.push(f.into());
+        }
+    });
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    pick_agent(&mut rt, "copilot");
+    assert_eq!(
+        rt.state.switch_to,
+        Some(("root".to_string(), "copilot".to_string()))
+    );
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("model").is_none(), "it starts on its default model");
+    rt.update(|s, tx| {
+        s.composer = rune::TextEdit::new("Carry on with the tests");
+        s.submit(tx);
+    });
+    let j = rt.state.outbox.last().expect("something sent");
+    match serde_json::from_str::<burrow_protocol::ClientEnvelope>(j)
+        .unwrap()
+        .msg
+    {
+        ClientMsg::ContinueOn {
+            thread,
+            backend,
+            text,
+            ..
+        } => {
+            assert_eq!(thread, "root");
+            assert_eq!(backend, "copilot");
+            assert_eq!(text, "Carry on with the tests");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(rt.state.switch_to.is_none(), "one message only");
+    // Refused: the message comes back.
+    let req = last_req(&rt);
+    reply(
+        &mut rt,
+        ServerEvent::Error {
+            req: Some(req),
+            code: burrow_protocol::ErrorCode::Backend,
+            message: "Copilot isn't available here".into(),
+            thread: None,
+        },
+    );
+    assert_eq!(rt.state.composer.text, "Carry on with the tests");
+
+    // Back to its own agent: a plain reply.
+    pick_agent(&mut rt, "copilot");
+    pick_agent(&mut rt, "claude");
+    assert!(rt.state.switch_to.is_none());
+}

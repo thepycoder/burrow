@@ -653,7 +653,8 @@ function pin(p, t) {
   const sig = a ? `${a.quote}|${colorVar(t)}|${label(parent, 8)}` : "";
   if (p.pinSig === sig) return;
   p.pinSig = sig;
-  if (!a) return p.pin.replaceChildren();
+  // A thread continued on another agent shows the earlier part instead.
+  if (!a || a.handover) return p.pin.replaceChildren();
   const b = h(
     "button.pin",
     { type: "button", "aria-label": "Back to the passage in the parent" },
