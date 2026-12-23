@@ -273,7 +273,7 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
     pick: impl Fn(Option<String>) -> H,
 ) -> Vec<El> {
     let current = current.unwrap_or("");
-    let caption = |c: &'static str| (align || !c.is_empty()).then_some(c);
+    let caption = |c: &str| (align || !c.is_empty()).then_some(c.to_string());
     if backends::lists_models(backend) {
         return listed_model_rows(s, current, prefix, dark, backend, pick);
     }
@@ -288,13 +288,13 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
             .on_press(pick(None)),
         );
         let mut rows = Vec::new();
-        for (caption_text, items) in view::model_groups(backend) {
+        for (caption_text, items) in view::model_groups(&s.model, backend) {
             let mut choices: Vec<El> = items
                 .into_iter()
                 .map(|(id, short, full)| {
                     choice(&short, format!("{prefix}{id}"), current == id, dark)
                         .label(full)
-                        .on_press(pick(Some(id.to_string())))
+                        .on_press(pick(Some(id)))
                 })
                 .collect();
             if caption_text.is_empty()
@@ -302,11 +302,11 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
             {
                 choices.insert(0, d);
             }
-            rows.push(choice_row(caption(caption_text), choices, dark));
+            rows.push(choice_row(caption(&caption_text).as_deref(), choices, dark));
         }
         // No uncaptioned row (Codex's): the default gets one of its own.
         if let Some(d) = default {
-            rows.insert(0, choice_row(caption(""), vec![d], dark));
+            rows.insert(0, choice_row(caption("").as_deref(), vec![d], dark));
         }
         return rows;
     }
@@ -317,31 +317,23 @@ pub(crate) fn model_rows<H: Fn(&mut State) + 'static>(
         dark,
     )
     .on_press(pick(None));
-    let mut rows = vec![choice_row(caption(""), vec![default], dark)];
-    for (family, alias) in view::MODEL_FAMILIES {
+    let mut rows = vec![choice_row(caption("").as_deref(), vec![default], dark)];
+    for f in view::claude_families(&s.model) {
         let latest = choice(
             "Latest",
-            format!("{prefix}{alias}"),
-            current.eq_ignore_ascii_case(alias),
+            format!("{prefix}{}", f.alias),
+            current.eq_ignore_ascii_case(&f.alias),
             dark,
         )
-        .label(format!("{family} (latest)"))
-        .on_press(pick(Some(alias.to_string())));
-        let versions = view::MODELS
-            .iter()
-            .filter(|m| m.family == *family)
-            .map(|m| {
-                choice(
-                    m.version,
-                    format!("{prefix}{}", m.id),
-                    current == m.id,
-                    dark,
-                )
-                .label(format!("{} {}", m.family, m.version))
-                .on_press(pick(Some(m.id.to_string())))
-            });
+        .label(format!("{} (latest)", f.name))
+        .on_press(pick(Some(f.alias.clone())));
+        let versions = f.versions.iter().map(|(id, version)| {
+            choice(version, format!("{prefix}{id}"), current == id, dark)
+                .label(format!("{} {version}", f.name))
+                .on_press(pick(Some(id.clone())))
+        });
         let choices = std::iter::once(latest).chain(versions).collect();
-        rows.push(choice_row(Some(family), choices, dark));
+        rows.push(choice_row(Some(&f.name), choices, dark));
     }
     rows
 }

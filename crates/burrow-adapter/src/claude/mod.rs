@@ -180,6 +180,11 @@ impl ClaudeAdapter {
         (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     }
 
+    /// Asks Claude Code for the models it offers (`crate::models`).
+    pub async fn probe_models(&self) -> anyhow::Result<Vec<burrow_protocol::AgentModel>> {
+        crate::models::probe_claude(self.base_command()).await
+    }
+
     fn base_command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.cfg.bin);
         if self.cfg.env_clear {

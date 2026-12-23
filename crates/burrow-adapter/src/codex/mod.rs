@@ -223,6 +223,11 @@ impl CodexAdapter {
         self.store.session_of_path(path)
     }
 
+    /// Asks Codex for the models it offers (`crate::models`).
+    pub async fn probe_models(&self) -> anyhow::Result<Vec<burrow_protocol::AgentModel>> {
+        crate::models::probe_codex(self.base_command()).await
+    }
+
     fn base_command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.cfg.bin);
         if let Some(h) = &self.cfg.home {

@@ -14,6 +14,7 @@ pub mod claude;
 pub mod codex;
 pub mod context;
 pub mod copilot;
+pub mod models;
 pub mod opencode;
 pub mod plan;
 pub mod subagents;
@@ -81,6 +82,11 @@ pub enum AgentEvent {
         session_id: String,
         model: Option<String>,
         permission_mode: Option<String>,
+    },
+    /// The models the agent offers, as a session it opened listed them
+    /// (ACP agents: [`models::acp_models`]).
+    ModelsListed {
+        models: Vec<burrow_protocol::AgentModel>,
     },
     /// A later `system/init`: a turn starts. One the agent starts by
     /// itself (a background task ended) arrives while no turn runs.

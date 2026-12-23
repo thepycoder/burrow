@@ -86,6 +86,10 @@ pub struct DaemonConfig {
     /// How long a thread is left alone after it changed before it is
     /// judged whether it waits on the user (docs/WAITING.md).
     pub waiting_settle: Duration,
+    /// Asks Claude Code and Codex for their models now and then (see
+    /// [`Daemon::spawn_model_probes`]); only `burrowd serve` turns it on,
+    /// so tests never start the real CLIs.
+    pub probe_models: bool,
 }
 
 impl DaemonConfig {
@@ -105,6 +109,7 @@ impl DaemonConfig {
             dictation: None,
             usage: false,
             waiting_settle: Duration::from_millis(waiting::SETTLE_MS as u64),
+            probe_models: false,
         }
     }
 }
@@ -791,6 +796,10 @@ struct Inner {
     /// Agents to read the quota use of soon: one just ended a turn.
     usage_due: Mutex<HashSet<String>>,
     usage_wake: Arc<tokio::sync::Notify>,
+    /// The models each agent listed itself (docs/MODELS.md), by backend;
+    /// kept in `<data dir>/agent-models.json` across restarts. OpenCode's
+    /// live in its adapter.
+    listed_models: Mutex<HashMap<String, Vec<proto::AgentModel>>>,
 }
 
 #[derive(Clone)]
@@ -800,6 +809,32 @@ pub struct Daemon(Arc<Inner>);
 /// clients (a workflow's agents report every tool call); starts and ends
 /// go out at once.
 const TASK_PROGRESS_EVERY: Duration = Duration::from_secs(1);
+
+/// How often Claude Code and Codex are asked for their models
+/// (`DaemonConfig::probe_models`).
+const MODEL_PROBE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// Where the agents' own model lists are kept (`Inner::listed_models`).
+const LISTED_MODELS_FILE: &str = "agent-models.json";
+
+/// The agents' model lists as last saved; empty when there are none (yet)
+/// or the file can't be read.
+fn load_listed_models(data_dir: &std::path::Path) -> HashMap<String, Vec<proto::AgentModel>> {
+    std::fs::read(data_dir.join(LISTED_MODELS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_listed_models(
+    data_dir: &std::path::Path,
+    all: &HashMap<String, Vec<proto::AgentModel>>,
+) -> anyhow::Result<()> {
+    let path = data_dir.join(LISTED_MODELS_FILE);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(all)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
 
 /// How often every agent's quota use is read (`DaemonConfig::usage`).
 const USAGE_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -1042,6 +1077,7 @@ impl Daemon {
     /// Opens the store, normalizes threads left running by a previous process,
     /// and starts background tasks. Must run inside a tokio runtime.
     pub async fn start(cfg: DaemonConfig) -> anyhow::Result<Self> {
+        let listed_models = load_listed_models(&cfg.data_dir);
         std::fs::create_dir_all(&cfg.data_dir)?;
         std::fs::create_dir_all(cfg.data_dir.join("mcp"))?;
         // Absolute: sessions run in their own cwd.
@@ -1155,6 +1191,7 @@ impl Daemon {
             images: Mutex::new(ImageCache::default()),
             usage: Mutex::new(HashMap::new()),
             usage_due: Mutex::new(HashSet::new()),
+            listed_models: Mutex::new(listed_models),
             usage_wake: Arc::new(tokio::sync::Notify::new()),
         }));
         // Fill in derived fields (question, last answer) from the transcripts.
@@ -1217,6 +1254,9 @@ impl Daemon {
         }
         if d.0.cfg.usage {
             d.spawn_usage();
+        }
+        if d.0.cfg.probe_models {
+            d.spawn_model_probes();
         }
         if d.mirroring() {
             let d2 = d.clone();
@@ -1409,17 +1449,90 @@ impl Daemon {
 
     /// The models of agents that list theirs at run time, for a Snapshot.
     fn agent_models(&self) -> Vec<proto::AgentModels> {
-        self.0
+        let mut out: Vec<proto::AgentModels> = self
+            .0
+            .listed_models
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(b, m)| !backends::lists_models(b) && !m.is_empty())
+            .map(|(b, m)| proto::AgentModels {
+                backend: b.clone(),
+                models: m.clone(),
+            })
+            .collect();
+        if let Some(models) = self
+            .0
             .opencode
             .as_ref()
             .map(|c| c.models().borrow().clone())
             .filter(|m| !m.is_empty())
-            .map(|models| proto::AgentModels {
+        {
+            out.push(proto::AgentModels {
                 backend: backends::OPENCODE.into(),
                 models,
-            })
-            .into_iter()
-            .collect()
+            });
+        }
+        out.sort_by(|a, b| a.backend.cmp(&b.backend));
+        out
+    }
+
+    /// Takes in the models `backend` listed: kept, saved and sent to every
+    /// client when they changed. An empty list (an agent that lists none)
+    /// keeps the last one.
+    fn set_listed_models(&self, backend: &str, models: Vec<proto::AgentModel>) {
+        if models.is_empty() || backends::lists_models(backend) {
+            return;
+        }
+        let all = {
+            let mut map = self.0.listed_models.lock().unwrap();
+            if map.get(backend) == Some(&models) {
+                return;
+            }
+            map.insert(backend.to_string(), models.clone());
+            map.clone()
+        };
+        tracing::info!("{backend} lists {} models", models.len());
+        if let Err(e) = save_listed_models(&self.0.cfg.data_dir, &all) {
+            tracing::warn!("saving the agents' models: {e:#}");
+        }
+        self.emit(ServerEvent::AgentModels {
+            list: proto::AgentModels {
+                backend: backend.to_string(),
+                models,
+            },
+        });
+    }
+
+    /// Asks Claude Code and Codex for their models at start, then every
+    /// [`MODEL_PROBE_EVERY`], so a new model shows once the CLI knows it.
+    /// The ACP agents list theirs as their sessions open
+    /// (`AgentEvent::ModelsListed`).
+    fn spawn_model_probes(&self) {
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else { return };
+                let d = Daemon(inner);
+                let claude = d.0.adapter.clone();
+                if burrow_adapter::installed(&claude.cfg.bin) {
+                    match claude.probe_models().await {
+                        Ok(m) => d.set_listed_models(backends::CLAUDE, m),
+                        Err(e) => tracing::warn!("{e:#}"),
+                    }
+                }
+                if let Some(c) = d.0.codex.clone()
+                    && burrow_adapter::installed(&c.cfg.bin)
+                {
+                    match c.probe_models().await {
+                        Ok(m) => d.set_listed_models(backends::CODEX, m),
+                        Err(e) => tracing::warn!("{e:#}"),
+                    }
+                }
+                drop(d);
+                tokio::time::sleep(MODEL_PROBE_EVERY).await;
+            }
+        });
     }
 
     /// Whether this daemon runs new threads on `backend`: Copilot and Codex
@@ -4439,6 +4552,11 @@ impl Daemon {
             AgentEvent::SessionIdAssigned { session_id, .. } => {
                 if self.thread(id).is_some_and(|t| t.session_id != session_id) {
                     self.update(id, |t| t.session_id = session_id);
+                }
+            }
+            AgentEvent::ModelsListed { models } => {
+                if let Some(t) = self.thread(id) {
+                    self.set_listed_models(&t.backend, models);
                 }
             }
             AgentEvent::TurnStarted if current => self.turn_started(id),

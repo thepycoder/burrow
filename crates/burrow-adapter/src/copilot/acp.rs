@@ -1258,6 +1258,10 @@ async fn handshake(
         }
     };
     *shared.session_id.lock().unwrap() = session_id.clone();
+    let models = crate::models::acp_models(&opened);
+    if !models.is_empty() {
+        shared.emit(AgentEvent::ModelsListed { models });
+    }
     let current_model = opened
         .pointer("/models/currentModelId")
         .and_then(Value::as_str)

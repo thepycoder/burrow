@@ -26,11 +26,13 @@ export const MODELS = [
   ["claude-fable-5-2", "Fable", "5.2"],
   ["claude-fable-5-1", "Fable", "5.1"],
   ["claude-fable-5", "Fable", "5"],
+  ["claude-opus-5-6", "Opus", "5.6"],
   ["claude-opus-5-5", "Opus", "5.5"],
   ["claude-opus-5", "Opus", "5"],
   ["claude-opus-4-8", "Opus", "4.8"],
   ["claude-opus-4-7", "Opus", "4.7"],
   ["claude-opus-4-6", "Opus", "4.6"],
+  ["claude-sonnet-5-6", "Sonnet", "5.6"],
   ["claude-sonnet-5-5", "Sonnet", "5.5"],
   ["claude-sonnet-5", "Sonnet", "5"],
   ["claude-sonnet-4-6", "Sonnet", "4.6"],
@@ -69,19 +71,32 @@ const COPILOT_GROUPS = [
   ["Gemini", "gemini-", "Gemini "],
   ["MAI", "mai-", "MAI "],
 ];
-/** [[caption, [[id, short, label]]]], "Auto" first on its own. */
-export function copilotGroups() {
+/** [id, label] models into rows by `groups` ([caption, id prefix, label
+ * prefix]), in the order they first appear, the rest under "Other"
+ * (view::grouped). `unparen`: "(Neon)" reads "Neon". */
+function grouped(models, groups, unparen = false) {
   const out = [];
-  for (const [id, label] of COPILOT_MODELS) {
-    const g = COPILOT_GROUPS.find(([, p]) => id.startsWith(p));
+  for (const [id, label] of models) {
+    const g = groups.find(([, p]) => id.startsWith(p));
     const caption = g ? g[0] : "Other";
-    const short = g && label.startsWith(g[2]) ? label.slice(g[2].length) : label;
+    let short = g && label.startsWith(g[2]) ? label.slice(g[2].length) : label;
+    if (unparen) short = short.replace(/^\((.*)\)$/, "$1");
     let row = out.find((r) => r[0] === caption);
     if (!row) out.push((row = [caption, []]));
     row[1].push([id, short, label]);
   }
   return out;
 }
+/** The [id, label] models a picker offers for Copilot, Codex or
+ * Antigravity (view::agent_models): the ones the agent listed itself
+ * (docs/MODELS.md), else Burrow's own list. */
+export function agentModelList(backend) {
+  const listed = agentModels(backend);
+  if (listed.length) return listed.map((m) => [m.id, m.name || m.id]);
+  return backend === "copilot" ? COPILOT_MODELS : backend === "codex" ? CODEX_MODELS : backend === "antigravity" ? ANTIGRAVITY_MODELS : [];
+}
+/** [[caption, [[id, short, label]]]], "Auto" first on its own. */
+export const copilotGroups = (models = agentModelList("copilot")) => grouped(models, COPILOT_GROUPS);
 /** [id, label]: the models Codex offers (view::CODEX_MODELS), its default
  * first. */
 export const CODEX_MODELS = [
@@ -97,7 +112,7 @@ export const CODEX_MODELS = [
 ];
 /** CODEX_MODELS for a picker, like copilotGroups: one row of GPT models
  * (view::codex_model_groups). */
-export const codexGroups = () => [["GPT", CODEX_MODELS.map(([id, label]) => [id, label.replace(/^GPT-/, ""), label])]];
+export const codexGroups = (models = agentModelList("codex")) => grouped(models, [["GPT", "gpt-", "GPT-"]]);
 /** [id, label]: the models Antigravity offers (view::ANTIGRAVITY_MODELS). */
 export const ANTIGRAVITY_MODELS = [
   ["gemini-4-neon", "Gemini 4 Neon"],
@@ -117,16 +132,33 @@ const ANTIGRAVITY_GROUPS = [
 ];
 /** ANTIGRAVITY_MODELS for a picker: rows of Gemini, Orchestrator and Claude
  * models (view::antigravity_model_groups). */
-export function antigravityGroups() {
+export const antigravityGroups = (models = agentModelList("antigravity")) => grouped(models, ANTIGRAVITY_GROUPS, true);
+/** Claude Code's picker rows, [[family, alias, [[id, version]]]], versions
+ * newest first (view::claude_families): from the list Claude Code gave the
+ * daemon ("Opus 5.6"), else MODELS. */
+export function claudeFamilies() {
+  const listed = agentModels("claude");
+  if (!listed.length) return FAMILIES.map(([fam, alias]) => [fam, alias, MODELS.filter((m) => m[1] === fam).map((m) => [m[0], m[2]])]);
   const out = [];
-  for (const [id, label] of ANTIGRAVITY_MODELS) {
-    const g = ANTIGRAVITY_GROUPS.find(([, p]) => id.startsWith(p));
-    const caption = g ? g[0] : "Other";
-    const short = (g && label.startsWith(g[2]) ? label.slice(g[2].length) : label).replace(/^\((.*)\)$/, "$1");
-    let row = out.find((r) => r[0] === caption);
-    if (!row) out.push((row = [caption, []]));
-    row[1].push([id, short, label]);
+  for (const x of listed) {
+    const name = x.name || x.id;
+    const mm = name.match(/^(.*) (\d\S*)$/);
+    const fam = mm ? mm[1] : name;
+    let f = out.find((r) => r[0] === fam);
+    if (!f) out.push((f = [fam, fam.toLowerCase(), []]));
+    f[2].push([x.id, mm ? mm[2] : name]);
   }
+  const key = (v) => v.split(".").map((n) => parseInt(n, 10) || 0);
+  const newer = (a, b) => {
+    const x = key(a[1]);
+    const y = key(b[1]);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      const d = (y[i] ?? -1) - (x[i] ?? -1);
+      if (d) return d;
+    }
+    return 0;
+  };
+  for (const f of out) f[2].sort(newer);
   return out;
 }
 /** The model rows of a picker for a backend other than Claude Code

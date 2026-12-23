@@ -1171,6 +1171,10 @@ async fn handshake(
     if let Some(opts) = opened.get("configOptions") {
         *shared.config_ids.lock().unwrap() = config_ids(opts);
     }
+    let models = crate::models::acp_models(&opened);
+    if !models.is_empty() {
+        shared.emit(AgentEvent::ModelsListed { models });
+    }
     // The `model` option's value (`gemini-4-neon`), which is what Burrow
     // sets; `models.currentModelId` adds the level (`gemini-4-neon-high`).
     let current_model = opened

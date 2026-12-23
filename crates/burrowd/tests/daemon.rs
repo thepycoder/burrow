@@ -827,6 +827,38 @@ async fn earlier_sessions_are_filed_once() {
 /// Codex only run when the daemon has that backend (test daemons don't).
 /// The snapshot then offers neither.
 #[tokio::test]
+async fn agents_models_are_asked_for_and_kept() {
+    let listed = |h: &Harness| {
+        let ServerEvent::Snapshot { agent_models, .. } = h.daemon.snapshot() else {
+            panic!()
+        };
+        agent_models
+            .into_iter()
+            .find(|l| l.backend == "claude")
+            .map(|l| l.models)
+    };
+    let mut h = Harness::with_config(|c| c.probe_models = true).await;
+    let mut models = None;
+    for _ in 0..100 {
+        models = listed(&h);
+        if models.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let models = models.expect("Claude Code's models are listed");
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["claude-opus-5-6", "claude-opus-5-5"]
+    );
+    assert!(models[0].default);
+    assert_eq!(models[0].efforts, ["low", "medium", "high"]);
+    // Kept across a restart that doesn't ask again.
+    h.restart().await;
+    assert_eq!(listed(&h), Some(models));
+}
+
+#[tokio::test]
 async fn backends_are_checked() {
     let h = Harness::new().await;
     let mut c = h.client().await;

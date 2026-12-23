@@ -6,10 +6,9 @@
 import { buffered, isOpen, request, send, whenOpen } from "./conn.js";
 import {
   A,
-  FAMILIES,
+  claudeFamilies,
   MAX_AUDIO_BYTES,
   MAX_UPLOAD_BYTES,
-  MODELS,
   S,
   COPILOT_AGENT_MODES,
   PERMISSION_MODES,
@@ -680,8 +679,8 @@ export function modelRows(cur, pick, backend = "claude") {
     return rows;
   }
   const rows = [h("div.chs", null, choice("Claude Code's default", !cur, () => pick(null)))];
-  for (const [fam, alias] of FAMILIES) {
-    const versions = MODELS.filter((m) => m[1] === fam).map((m) => choice(m[2], cur === m[0], () => pick(m[0]), `${fam} ${m[2]}`));
+  for (const [fam, alias, list] of claudeFamilies()) {
+    const versions = list.map(([id, ver]) => choice(ver, cur === id, () => pick(id), `${fam} ${ver}`));
     rows.push(
       h(
         "div.chrow",

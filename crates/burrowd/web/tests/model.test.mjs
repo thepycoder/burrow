@@ -539,3 +539,29 @@ test("threads that left this window's side are dropped", async () => {
   assert.deepEqual(trees().map((n) => n.t.id), ["y"]);
   S.threads.clear();
 });
+
+test("pickers follow the models an agent listed itself", async () => {
+  const m = await import("../model.js");
+  const saved = m.S.agentModels;
+  m.S.agentModels = {};
+  // Nothing listed yet: Burrow's own lists.
+  assert.equal(m.claudeFamilies()[0][0], "Fable");
+  assert.equal(m.agentModelList("codex"), m.CODEX_MODELS);
+  m.S.agentModels = {
+    claude: [
+      { id: "claude-opus-5-6", name: "Opus 5.6" },
+      { id: "claude-fable-5-2", name: "Fable 5.2" },
+      { id: "claude-opus-5", name: "Opus 5" },
+      { id: "claude-opus-5-5", name: "Opus 5.5" },
+    ],
+    codex: [{ id: "gpt-7-nova", name: "GPT-7 Nova" }],
+  };
+  const f = m.claudeFamilies();
+  assert.deepEqual(f.map((x) => x[0]), ["Opus", "Fable"]);
+  assert.equal(f[0][1], "opus");
+  assert.deepEqual(f[0][2].map((v) => v[1]), ["5.6", "5.5", "5"]);
+  assert.equal(m.modelLabel("claude-opus-5-6"), "Opus 5.6");
+  assert.deepEqual(m.modelGroups("codex"), [["GPT", [["gpt-7-nova", "7 Nova", "GPT-7 Nova"]]]]);
+  assert.equal(m.agentModelList("copilot"), m.COPILOT_MODELS);
+  m.S.agentModels = saved;
+});

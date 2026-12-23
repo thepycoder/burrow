@@ -433,6 +433,13 @@ impl Session {
                 }
                 Ok(Value::Null)
             }
+            // The SDK handshake: what the daemon's model probe reads.
+            "initialize" => Ok(json!({"models": [
+                {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)"},
+                {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6",
+                 "supportedEffortLevels": ["low", "medium", "high"]},
+                {"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "overflow": true},
+            ]})),
             "rewind_conversation" if refuse => {
                 Err(format!("Unsupported control request subtype: {subtype}"))
             }

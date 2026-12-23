@@ -355,6 +355,7 @@ async fn run() -> anyhow::Result<()> {
             tracing::info!("dictation: {}", dictation::describe(&stt));
             cfg.dictation = stt.ok();
             cfg.usage = file.usage != Some(false);
+            cfg.probe_models = true;
             let daemon = Daemon::start(cfg).await?;
             let status = daemon.check_backends().await;
             for p in &status.problems {

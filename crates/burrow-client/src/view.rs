@@ -261,11 +261,13 @@ pub const MODELS: &[ModelChoice] = &[
     m("claude-fable-5-2", "Fable", "5.2"),
     m("claude-fable-5-1", "Fable", "5.1"),
     m("claude-fable-5", "Fable", "5"),
+    m("claude-opus-5-6", "Opus", "5.6"),
     m("claude-opus-5-5", "Opus", "5.5"),
     m("claude-opus-5", "Opus", "5"),
     m("claude-opus-4-8", "Opus", "4.8"),
     m("claude-opus-4-7", "Opus", "4.7"),
     m("claude-opus-4-6", "Opus", "4.6"),
+    m("claude-sonnet-5-6", "Sonnet", "5.6"),
     m("claude-sonnet-5-5", "Sonnet", "5.5"),
     m("claude-sonnet-5", "Sonnet", "5"),
     m("claude-sonnet-4-6", "Sonnet", "4.6"),
@@ -436,102 +438,161 @@ pub fn model_label_for(m: &Model, backend: &str, id: Option<&str>) -> String {
 }
 
 /// The models a picker offers for `backend` other than Claude Code (whose
-/// picker is by family): `None` for Claude.
-pub fn agent_models(backend: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    if is_copilot(backend) {
-        Some(COPILOT_MODELS)
+/// picker is by family, [`claude_families`]) and OpenCode, as (id, label):
+/// the ones the agent listed itself (docs/MODELS.md), else Burrow's own
+/// list from when it was written. `None` for Claude Code.
+pub fn agent_models(m: &Model, backend: &str) -> Option<Vec<(String, String)>> {
+    let known: &[(&str, &str)] = if is_copilot(backend) {
+        COPILOT_MODELS
     } else if is_codex(backend) {
-        Some(CODEX_MODELS)
+        CODEX_MODELS
     } else if is_antigravity(backend) {
-        Some(ANTIGRAVITY_MODELS)
+        ANTIGRAVITY_MODELS
     } else {
-        None
-    }
+        return None;
+    };
+    let listed = listed_models(m, backend);
+    Some(if listed.is_empty() {
+        known
+            .iter()
+            .map(|(id, l)| (id.to_string(), l.to_string()))
+            .collect()
+    } else {
+        listed
+            .iter()
+            .map(|x| (x.id.clone(), x.name.clone()))
+            .collect()
+    })
 }
 
-/// One row of [`copilot_model_groups`]: its caption, and (id, short name,
-/// full name) per model.
-pub type ModelGroup = (&'static str, Vec<(&'static str, String, &'static str)>);
+/// One row of [`model_groups`]: its caption, and (id, short name, full
+/// name) per model.
+pub type ModelGroup = (String, Vec<(String, String, String)>);
 
-/// [`COPILOT_MODELS`] grouped for a picker: (caption, [(id, short name,
-/// full name)]), "Auto" first in a row of its own.
-pub fn copilot_model_groups() -> Vec<ModelGroup> {
-    const GROUPS: &[(&str, &str, &str)] = &[
-        ("", "auto", ""),
-        ("Claude", "claude-", "Claude "),
-        ("GPT", "gpt-", "GPT-"),
-        ("Gemini", "gemini-", "Gemini "),
-        ("MAI", "mai-", "MAI "),
-    ];
+/// `models` in rows by `groups` (caption, id prefix, label prefix taken
+/// off for the short name), in the order they first appear; the rest in
+/// "Other". `unparen` drops brackets around the short name
+/// ("(Neon)" → "Neon").
+fn grouped(
+    models: &[(String, String)],
+    groups: &[(&str, &str, &str)],
+    unparen: bool,
+) -> Vec<ModelGroup> {
     let mut out: Vec<ModelGroup> = Vec::new();
-    for (id, label) in COPILOT_MODELS {
-        let (caption, short) = GROUPS
+    for (id, label) in models {
+        let (caption, short) = groups
             .iter()
             .find(|(_, prefix, _)| id.starts_with(prefix))
             .map(|(c, _, lp)| (*c, label.strip_prefix(lp).unwrap_or(label)))
             .unwrap_or(("Other", label));
-        let item = (*id, short.to_string(), *label);
-        match out.iter_mut().find(|(c, _)| *c == caption) {
+        let short = if unparen {
+            short.trim_start_matches('(').trim_end_matches(')')
+        } else {
+            short
+        };
+        let item = (id.clone(), short.to_string(), label.clone());
+        match out.iter_mut().find(|(c, _)| c == caption) {
             Some((_, items)) => items.push(item),
-            None => out.push((caption, vec![item])),
-        }
-    }
-    out
-}
-
-/// [`CODEX_MODELS`] for a picker, in [`copilot_model_groups`]'s shape:
-/// one row of GPT models.
-pub fn codex_model_groups() -> Vec<ModelGroup> {
-    let items = CODEX_MODELS
-        .iter()
-        .map(|(id, label)| {
-            (
-                *id,
-                label.strip_prefix("GPT-").unwrap_or(label).to_string(),
-                *label,
-            )
-        })
-        .collect();
-    vec![("GPT", items)]
-}
-
-/// [`ANTIGRAVITY_MODELS`] for a picker: rows of Gemini, Orchestrator and
-/// Claude models.
-pub fn antigravity_model_groups() -> Vec<ModelGroup> {
-    const GROUPS: &[(&str, &str, &str)] = &[
-        ("Gemini", "gemini-4", "Gemini "),
-        ("Orchestrator", "gemini-pro-orchestrator", "Orchestrator "),
-        ("Claude", "claude-", "Claude "),
-    ];
-    let mut out: Vec<ModelGroup> = Vec::new();
-    for (id, label) in ANTIGRAVITY_MODELS {
-        let (caption, short) = GROUPS
-            .iter()
-            .find(|(_, prefix, _)| id.starts_with(prefix))
-            .map(|(c, _, lp)| (*c, label.strip_prefix(lp).unwrap_or(label)))
-            .unwrap_or(("Other", label));
-        let short = short.trim_start_matches('(').trim_end_matches(')');
-        let item = (*id, short.to_string(), *label);
-        match out.iter_mut().find(|(c, _)| *c == caption) {
-            Some((_, items)) => items.push(item),
-            None => out.push((caption, vec![item])),
+            None => out.push((caption.to_string(), vec![item])),
         }
     }
     out
 }
 
 /// The model rows of a picker for `backend` (Copilot, Codex or
-/// Antigravity); empty for Claude Code.
-pub fn model_groups(backend: &str) -> Vec<ModelGroup> {
+/// Antigravity) from [`agent_models`]: Copilot's by maker with "Auto"
+/// first in a row of its own, Codex's one row of GPT models,
+/// Antigravity's Gemini, Orchestrator and Claude. Empty for the others.
+pub fn model_groups(m: &Model, backend: &str) -> Vec<ModelGroup> {
+    let Some(models) = agent_models(m, backend) else {
+        return Vec::new();
+    };
     if is_copilot(backend) {
-        copilot_model_groups()
+        grouped(
+            &models,
+            &[
+                ("", "auto", ""),
+                ("Claude", "claude-", "Claude "),
+                ("GPT", "gpt-", "GPT-"),
+                ("Gemini", "gemini-", "Gemini "),
+                ("MAI", "mai-", "MAI "),
+            ],
+            false,
+        )
     } else if is_codex(backend) {
-        codex_model_groups()
-    } else if is_antigravity(backend) {
-        antigravity_model_groups()
+        grouped(&models, &[("GPT", "gpt-", "GPT-")], false)
     } else {
-        Vec::new()
+        grouped(
+            &models,
+            &[
+                ("Gemini", "gemini-4", "Gemini "),
+                ("Orchestrator", "gemini-pro-orchestrator", "Orchestrator "),
+                ("Claude", "claude-", "Claude "),
+            ],
+            true,
+        )
     }
+}
+
+/// A row of Claude Code's model picker: a family, Claude Code's alias for
+/// its latest model (`opus`), and its versions newest first, as (id,
+/// version).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelFamily {
+    pub name: String,
+    pub alias: String,
+    pub versions: Vec<(String, String)>,
+}
+
+/// Claude Code's models by family: from the list it gave the daemon (its
+/// names read "Opus 5.6"; families in its order), else [`MODELS`].
+pub fn claude_families(m: &Model) -> Vec<ModelFamily> {
+    let listed = listed_models(m, burrow_protocol::backends::CLAUDE);
+    if listed.is_empty() {
+        return MODEL_FAMILIES
+            .iter()
+            .map(|(f, alias)| ModelFamily {
+                name: f.to_string(),
+                alias: alias.to_string(),
+                versions: MODELS
+                    .iter()
+                    .filter(|c| c.family == *f)
+                    .map(|c| (c.id.to_string(), c.version.to_string()))
+                    .collect(),
+            })
+            .collect();
+    }
+    let mut out: Vec<ModelFamily> = Vec::new();
+    for x in listed {
+        let (family, version) = match x.name.rsplit_once(' ') {
+            Some((f, v)) if v.starts_with(|c: char| c.is_ascii_digit()) => (f, v),
+            _ => (x.name.as_str(), ""),
+        };
+        let version = if version.is_empty() {
+            x.name.as_str()
+        } else {
+            version
+        };
+        let entry = (x.id.clone(), version.to_string());
+        match out.iter_mut().find(|f| f.name == family) {
+            Some(f) => f.versions.push(entry),
+            None => out.push(ModelFamily {
+                name: family.to_string(),
+                alias: family.to_lowercase(),
+                versions: vec![entry],
+            }),
+        }
+    }
+    for f in &mut out {
+        f.versions
+            .sort_by_key(|v| std::cmp::Reverse(version_key(&v.1)));
+    }
+    out
+}
+
+/// "5.6" → [5, 6], for newest-first ordering.
+fn version_key(v: &str) -> Vec<u32> {
+    v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
 }
 
 /// An agent's quota use, for the agent and model pickers.
@@ -2162,15 +2223,16 @@ mod tests {
         assert_eq!(model_label(Some("opus")), "Opus (latest)");
         assert_eq!(model_label(Some("some-new-model")), "some-new-model");
         assert_eq!(model_label(Some("gpt-6.1-terra")), "GPT-6.1 Terra");
-        let groups = copilot_model_groups();
-        let captions: Vec<_> = groups.iter().map(|(c, _)| *c).collect();
+        let none = crate::Model::default();
+        let groups = model_groups(&none, "copilot");
+        let captions: Vec<_> = groups.iter().map(|(c, _)| c.as_str()).collect();
         assert_eq!(captions, ["", "Claude", "GPT", "Gemini", "MAI"]);
         assert_eq!(
             groups[1].1[0],
             (
-                "claude-sonnet-5.5",
-                "Sonnet 5.5".into(),
-                "Claude Sonnet 5.5"
+                "claude-sonnet-5.5".to_string(),
+                "Sonnet 5.5".to_string(),
+                "Claude Sonnet 5.5".to_string()
             )
         );
         assert_eq!(groups[2].1[0].1, "6.2 Sol");
@@ -2197,15 +2259,22 @@ mod tests {
             efforts("antigravity").last(),
             Some(&("xhigh", "Extra high"))
         );
-        assert_eq!(agent_models("antigravity"), Some(ANTIGRAVITY_MODELS));
-        let agy = model_groups("antigravity");
         assert_eq!(
-            agy.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            agent_models(&none, "antigravity").map(|v| v.len()),
+            Some(ANTIGRAVITY_MODELS.len())
+        );
+        let agy = model_groups(&none, "antigravity");
+        assert_eq!(
+            agy.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
             ["Gemini", "Orchestrator", "Claude"]
         );
         assert_eq!(
             agy[0].1[0],
-            ("gemini-4-neon", "4 Neon".into(), "Gemini 4 Neon")
+            (
+                "gemini-4-neon".to_string(),
+                "4 Neon".to_string(),
+                "Gemini 4 Neon".to_string()
+            )
         );
         assert_eq!(agy[1].1[0].1, "Neon");
         assert!(!is_claude("antigravity"));
@@ -2213,16 +2282,19 @@ mod tests {
         assert_eq!(model_label(Some("gpt-6-luna")), "GPT-6 Luna");
         assert_eq!(model_label(Some("gpt-5.6-luna")), "GPT-5.6 Luna");
         assert_eq!(model_label(Some("gpt-6.3-astra")), "GPT-6.3 Astra");
-        let codex = model_groups("codex");
+        let codex = model_groups(&none, "codex");
         assert_eq!(codex.len(), 1);
         assert_eq!(codex[0].1.len(), CODEX_MODELS.len());
         assert_eq!(
             codex[0].1[0],
-            ("gpt-6.2-sol", "6.2 Sol".into(), "GPT-6.2 Sol")
+            (
+                "gpt-6.2-sol".to_string(),
+                "6.2 Sol".to_string(),
+                "GPT-6.2 Sol".to_string()
+            )
         );
-        assert!(model_groups("claude").is_empty());
-        assert_eq!(agent_models("codex"), Some(CODEX_MODELS));
-        assert_eq!(agent_models("claude"), None);
+        assert!(model_groups(&none, "claude").is_empty());
+        assert_eq!(agent_models(&none, "claude"), None);
         assert!(is_claude("claude") && is_claude("") && !is_claude("codex"));
         // Codex follows the setting once the daemon has it; the pill cycles
         // through what it offers.
@@ -2285,6 +2357,67 @@ mod tests {
             assert!(MODELS.iter().any(|m| m.family == *f));
             assert_eq!(model_label(Some(alias)), format!("{f} (latest)"));
         }
+    }
+
+    #[test]
+    fn pickers_follow_the_models_an_agent_listed() {
+        use burrow_protocol::{AgentModel, AgentModels, ServerEvent};
+        let am = |id: &str, name: &str| AgentModel {
+            id: id.into(),
+            name: name.into(),
+            provider: String::new(),
+            efforts: vec![],
+            default: false,
+        };
+        let mut m = crate::Model::default();
+        // Nothing listed yet: Burrow's own lists.
+        assert_eq!(claude_families(&m)[0].name, "Fable");
+        m.apply_event(&ServerEvent::AgentModels {
+            list: AgentModels {
+                backend: "claude".into(),
+                models: vec![
+                    am("claude-opus-5-6", "Opus 5.6"),
+                    am("claude-fable-5-2", "Fable 5.2"),
+                    am("claude-opus-4-8", "Opus 4.8"),
+                    am("claude-opus-5-5", "Opus 5.5"),
+                    am("claude-haiku-4-5-20251001", "Haiku 4.5"),
+                ],
+            },
+        });
+        let f = claude_families(&m);
+        assert_eq!(
+            f.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["Opus", "Fable", "Haiku"]
+        );
+        assert_eq!(f[0].alias, "opus");
+        assert_eq!(
+            f[0].versions
+                .iter()
+                .map(|v| v.1.as_str())
+                .collect::<Vec<_>>(),
+            ["5.6", "5.5", "4.8"]
+        );
+        assert_eq!(
+            model_label_for(&m, "claude", Some("claude-opus-5-6")),
+            "Opus 5.6"
+        );
+        m.apply_event(&ServerEvent::AgentModels {
+            list: AgentModels {
+                backend: "codex".into(),
+                models: vec![
+                    am("gpt-7-nova", "GPT-7 Nova"),
+                    am("gpt-6.3-astra", "GPT-6.3 Astra"),
+                ],
+            },
+        });
+        let codex = model_groups(&m, "codex");
+        assert_eq!(codex[0].1.len(), 2);
+        assert_eq!(codex[0].1[0].1, "7 Nova");
+        // Copilot listed nothing: still Burrow's list.
+        assert_eq!(
+            agent_models(&m, "copilot").map(|v| v.len()),
+            Some(COPILOT_MODELS.len())
+        );
     }
 
     #[test]
