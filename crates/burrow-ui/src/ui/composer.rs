@@ -6,7 +6,7 @@
 //! here, Stop and Send.
 
 use burrow_client::view;
-use burrow_protocol::{ClientMsg, QueuedMessage, backends, features, settings};
+use burrow_protocol::{ClientMsg, QueuedMessage, backends, settings};
 use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use super::theme::{self as th, ty};
