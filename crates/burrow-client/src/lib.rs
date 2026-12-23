@@ -295,6 +295,10 @@ pub struct Model {
     pub statuses: Vec<TopicStatus>,
     /// Topics whose status is being written.
     pub status_writing: Vec<TopicId>,
+    /// Threads' gists, as far as asked for (`ClientMsg::WatchGists`).
+    pub gists: HashMap<ThreadId, String>,
+    /// Changes whenever `gists` does.
+    pub gists_rev: u64,
     pub transcripts: HashMap<ThreadId, Transcript>,
     /// Bring-back chips waiting in a parent's composer.
     pub chips: HashMap<ThreadId, Vec<BringBackChip>>,
@@ -307,6 +311,8 @@ pub struct Model {
     pub last_seq: u64,
     pub protocol: u32,
     pub connected: bool,
+    /// Snapshots taken: one per connection to the daemon.
+    pub snapshots: u64,
     /// Optional daemon capabilities from the Snapshot (`burrow_protocol::features`).
     pub features: Vec<String>,
     /// The models of agents that list theirs at run time
@@ -504,6 +510,7 @@ impl Model {
                 self.protocol = *protocol;
                 self.features = features.clone();
                 self.connected = true;
+                self.snapshots += 1;
                 self.threads.clear();
                 self.children.clear();
                 // Even with no threads to put: the old ones are gone.
@@ -538,6 +545,12 @@ impl Model {
             ServerEvent::TopicStatuses { statuses, writing } => {
                 self.statuses = statuses.clone();
                 self.status_writing = writing.clone();
+            }
+            ServerEvent::Gists { gists } => {
+                for g in gists {
+                    self.gists.insert(g.thread.clone(), g.text.clone());
+                }
+                self.gists_rev = next_rev();
             }
             ServerEvent::ThreadUpdated { thread } => {
                 let prev = self.put_thread(thread.clone());

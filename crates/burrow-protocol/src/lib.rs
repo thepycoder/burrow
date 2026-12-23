@@ -335,6 +335,18 @@ pub struct TopicStatus {
     pub left_out: usize,
 }
 
+/// A thread at a glance: a few keywords and where it stands, at most eight
+/// words, by its own agent's small model (or one cleared to read it).
+/// Written while a client shows them ([`ClientMsg::WatchGists`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadGist {
+    pub thread: ThreadId,
+    /// "keywords · status", e.g. "anchor quotes, tree · waiting: approve layout".
+    pub text: String,
+    /// Unix milliseconds.
+    pub written_at: i64,
+}
+
 /// One sentence of a [`TopicStatus`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusLine {
@@ -802,6 +814,8 @@ pub mod features {
     pub const TOPICS: &str = "topics";
     /// The daemon writes the topics' statuses (`ClientMsg::WatchStatuses`).
     pub const TOPIC_STATUS: &str = "topic_status";
+    /// The daemon writes threads' gists (`ClientMsg::WatchGists`).
+    pub const GISTS: &str = "gists";
     /// The daemon keeps when threads were last opened (`ClientMsg::Visit`).
     pub const VISITS: &str = "visits";
     /// The daemon answers `ReadTrace`: a subagent's trace can be opened
@@ -1594,6 +1608,12 @@ pub enum ClientMsg {
     WatchStatuses {
         on: bool,
     },
+    /// This connection shows threads' gists, or no longer does. Turning
+    /// them on answers with all of them (`Gists`); while on, the daemon
+    /// writes those that are out of date.
+    WatchGists {
+        on: bool,
+    },
     DeleteTopic {
         topic: TopicId,
     },
@@ -1744,6 +1764,10 @@ pub enum ServerEvent {
     TopicStatuses {
         statuses: Vec<TopicStatus>,
         writing: Vec<TopicId>,
+    },
+    /// Threads' gists: these were written (or, after `WatchGists`, all).
+    Gists {
+        gists: Vec<ThreadGist>,
     },
     ThreadUpdated {
         thread: Thread,

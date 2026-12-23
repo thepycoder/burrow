@@ -33,6 +33,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::dictation::{self, Dictation};
 use crate::filing;
+use crate::gist;
 use crate::handover;
 use crate::images::{self, ImageCache};
 use crate::status;
@@ -325,6 +326,10 @@ struct State {
     /// Topics whose status no agent could write; tried again when a client
     /// next starts watching, or something changes.
     status_failed: HashSet<TopicId>,
+    /// Each thread's gist, and the digest of what it was written from.
+    gists: HashMap<ThreadId, (proto::ThreadGist, String)>,
+    /// Each thread's `updated_at` when its gist was last looked at.
+    gist_seen: HashMap<ThreadId, i64>,
     /// Each thread's background tasks, as its processes report them
     /// (listed on the thread: [`Thread::tasks`]).
     tasks: HashMap<ThreadId, TaskBook>,
@@ -542,6 +547,8 @@ pub struct Subscriptions {
     open: HashMap<ThreadId, u64>,
     /// It shows the topics' statuses ([`ClientMsg::WatchStatuses`]).
     statuses: bool,
+    /// It shows threads' gists ([`ClientMsg::WatchGists`]).
+    gists: bool,
     /// The side of its window when work windows are on (docs/PROFILES.md):
     /// it is sent that side's sessions and topics only, and what it starts
     /// is of that side. `None`: everything, as without profiles.
@@ -569,6 +576,10 @@ impl Subscriptions {
     /// What of a bus event this connection is sent: all of it without a
     /// window; in one, nothing of the other side's sessions and topics.
     pub fn shown<'a>(&self, ev: &'a ServerEvent) -> Option<Cow<'a, ServerEvent>> {
+        // Only to those that show them.
+        if matches!(ev, ServerEvent::Gists { .. }) && !self.gists {
+            return None;
+        }
         let Some(w) = self.window else {
             return Some(Cow::Borrowed(ev));
         };
@@ -588,6 +599,13 @@ impl Subscriptions {
             | ServerEvent::BringBackReady { parent: thread, .. } => {
                 (thread_side(thread) != Some(!w)).then_some(Cow::Borrowed(ev))
             }
+            ServerEvent::Gists { gists } => Some(Cow::Owned(ServerEvent::Gists {
+                gists: gists
+                    .iter()
+                    .filter(|g| thread_side(&g.thread) == Some(w))
+                    .cloned()
+                    .collect(),
+            })),
             ServerEvent::Topics { topics } => Some(Cow::Owned(ServerEvent::Topics {
                 topics: topics.iter().filter(|t| t.work == w).cloned().collect(),
             })),
@@ -627,6 +645,37 @@ impl Subscriptions {
             drop(st);
             d.status_wake.notify_one();
         }
+    }
+
+    /// Starts or stops showing gists. Starting answers with all of them on
+    /// this connection's side.
+    fn watch_gists(&mut self, on: bool) -> Option<ServerEvent> {
+        let d = &self.daemon.0;
+        match (self.gists, on) {
+            (false, true) => {
+                d.gist_watchers.fetch_add(1, Ordering::AcqRel);
+            }
+            (true, false) => {
+                d.gist_watchers.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
+        self.gists = on;
+        if !on {
+            return None;
+        }
+        let st = d.st.lock().unwrap();
+        let side = |id: &str| {
+            let t = st.threads.get(id);
+            t.is_some_and(|t| self.window.is_none_or(|w| w == t.work))
+        };
+        let gists = st
+            .gists
+            .values()
+            .filter(|(g, _)| side(&g.thread))
+            .map(|(g, _)| g.clone())
+            .collect();
+        Some(ServerEvent::Gists { gists })
     }
 
     /// Opens `id` (again, if it is open: a fresh copy) and returns its
@@ -691,6 +740,7 @@ impl Subscriptions {
 impl Drop for Subscriptions {
     fn drop(&mut self) {
         self.watch_statuses(false);
+        self.watch_gists(false);
         for id in self.open.keys() {
             self.daemon.release_view(id);
         }
@@ -724,6 +774,8 @@ struct Inner {
     status_watchers: AtomicUsize,
     /// A status may be out of date (see [`Daemon::spawn_status_writer`]).
     status_wake: tokio::sync::Notify,
+    /// Connections that show threads' gists.
+    gist_watchers: AtomicUsize,
     /// Backend problems clients should see (e.g. `claude` not signed in).
     problems: Mutex<Vec<String>>,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
@@ -1038,6 +1090,11 @@ impl Daemon {
             .into_iter()
             .map(|(s, digest)| (s.topic.clone(), (s, digest)))
             .collect();
+        let gists = store
+            .gists()?
+            .into_iter()
+            .map(|(g, digest)| (g.thread.clone(), (g, digest)))
+            .collect();
         let d = Daemon(Arc::new(Inner {
             cfg,
             adapter,
@@ -1053,6 +1110,7 @@ impl Daemon {
                 settings,
                 topics,
                 statuses,
+                gists,
                 synced_titles,
                 ..Default::default()
             }),
@@ -1063,6 +1121,7 @@ impl Daemon {
             filing_lock: tokio::sync::Mutex::new(()),
             status_watchers: AtomicUsize::new(0),
             status_wake: tokio::sync::Notify::new(),
+            gist_watchers: AtomicUsize::new(0),
             problems: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
             images: Mutex::new(ImageCache::default()),
@@ -1094,6 +1153,7 @@ impl Daemon {
         d.spawn_upload_pruning();
         d.spawn_first_filing();
         d.spawn_status_writer();
+        d.spawn_gist_writer();
         if d.0.cfg.watch_sessions
             && let Err(e) = d.start_watcher()
         {
@@ -1491,6 +1551,7 @@ impl Daemon {
             daemon: self.clone(),
             open: HashMap::new(),
             statuses: false,
+            gists: false,
             window: None,
         }
     }
@@ -1612,6 +1673,7 @@ impl Daemon {
             proto::features::EDIT_IN_PLACE.to_string(),
             proto::features::TOPICS.to_string(),
             proto::features::TOPIC_STATUS.to_string(),
+            proto::features::GISTS.to_string(),
             proto::features::VISITS.to_string(),
             proto::features::TASK_TRACE.to_string(),
             proto::features::STOP_TASK.to_string(),
@@ -2270,6 +2332,10 @@ impl Daemon {
             ClientMsg::WatchStatuses { on } => {
                 subs.watch_statuses(on);
                 Ok(vec![ack(None)])
+            }
+            ClientMsg::WatchGists { on } => {
+                let all = subs.watch_gists(on);
+                Ok(std::iter::once(ack(None)).chain(all).collect())
             }
             ClientMsg::DeleteTopic { topic } => self.delete_topic(&topic).map(|_| vec![ack(None)]),
             ClientMsg::SetTopic { thread, topic } => {
@@ -5113,6 +5179,103 @@ impl Daemon {
                 store.save_status(&status, &q.digest)?;
                 st.statuses.insert(topic.id.clone(), (status, q.digest));
             }
+            return Ok(());
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Writes the gists that are out of date, every few seconds while a
+    /// client shows them.
+    fn spawn_gist_writer(&self) {
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let Some(d) = weak.upgrade().map(Daemon) else {
+                    return;
+                };
+                if d.0.gist_watchers.load(Ordering::Acquire) > 0 {
+                    d.write_gists().await;
+                }
+            }
+        });
+    }
+
+    async fn write_gists(&self) {
+        use futures::StreamExt;
+        /// Gists written at once, and the most before watchers are looked
+        /// at again (a first run has hundreds to do).
+        const AT_ONCE: usize = 3;
+        const PER_ROUND: usize = 12;
+        let due: Vec<Thread> = {
+            let st = self.0.st.lock().unwrap();
+            gist::due(&st.threads, &st.gist_seen, now_ms())
+                .into_iter()
+                .take(PER_ROUND)
+                .cloned()
+                .collect()
+        };
+        futures::stream::iter(due)
+            .for_each_concurrent(AT_ONCE, |t| async move {
+                if self.0.gist_watchers.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                self.0
+                    .st
+                    .lock()
+                    .unwrap()
+                    .gist_seen
+                    .insert(t.id.clone(), t.updated_at);
+                if let Err(e) = self.write_gist(&t).await {
+                    tracing::warn!(thread = %t.id, "writing the gist: {e:#}");
+                }
+            })
+            .await;
+    }
+
+    /// Has the first agent that may read `t` write its gist, unless its chat
+    /// says the same as when it was last written.
+    async fn write_gist(&self, t: &Thread) -> anyhow::Result<()> {
+        let messages = self.read_view(t).await?;
+        let Some(q) = gist::Question::new(t, &messages) else {
+            return Ok(());
+        };
+        let same = {
+            let st = self.0.st.lock().unwrap();
+            st.gists.get(&t.id).is_some_and(|g| g.1 == q.digest)
+        };
+        if same {
+            return Ok(());
+        }
+        let mut failed = None;
+        for writer in gist::writers(t, &self.0.cfg.access) {
+            let reply = match self.agent(&writer) {
+                Ok(a) => a.ask(gist::INSTRUCTIONS, &q.prompt).await,
+                Err(e) => Err(e),
+            };
+            let text = match reply {
+                Ok(r) => gist::read(&r),
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
+                }
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let g = proto::ThreadGist {
+                thread: t.id.clone(),
+                text,
+                written_at: now_ms(),
+            };
+            self.0.store.lock().unwrap().save_gist(&g, &q.digest)?;
+            self.0
+                .st
+                .lock()
+                .unwrap()
+                .gists
+                .insert(t.id.clone(), (g.clone(), q.digest));
+            self.emit(ServerEvent::Gists { gists: vec![g] });
             return Ok(());
         }
         failed.map_or(Ok(()), Err)

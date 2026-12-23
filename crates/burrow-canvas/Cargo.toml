@@ -1,0 +1,25 @@
+# The map window (docs/CANVAS.md): every topic, session and branch on a
+# zoomable plane, steering the Burrow window it opened from. Optional:
+# burrow-ui's `canvas` feature pulls it in; without it nothing of it builds.
+# It is a member of burrow-ui's workspace (same Rune pin and patches), so
+# build and test it from there: `cd crates/burrow-ui && cargo test -p burrow-canvas`.
+[package]
+name = "burrow-canvas"
+version = "0.1.0"
+edition = "2024"
+workspace = "../burrow-ui"
+license = "MIT"
+description = "Burrow's map window: topics, sessions and branches on a zoomable canvas."
+
+[dependencies]
+burrow-protocol = { path = "../burrow-protocol" }
+burrow-client = { path = "../burrow-client" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+rune = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+
+[dev-dependencies]
+# examples/live.rs reads a running burrowd.
+tungstenite = "0.26"

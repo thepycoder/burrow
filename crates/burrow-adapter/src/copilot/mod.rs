@@ -555,8 +555,8 @@ impl AgentAdapter for CopilotAdapter {
                 }
                 let mine =
                     std::fs::read_to_string(e.path().join("events.jsonl")).is_ok_and(|raw| {
-                        use crate::title::{FILING_MARKER, MARKER, STATUS_MARKER};
-                        [MARKER, FILING_MARKER, STATUS_MARKER]
+                        use crate::title::{FILING_MARKER, GIST_MARKER, MARKER, STATUS_MARKER};
+                        [MARKER, FILING_MARKER, STATUS_MARKER, GIST_MARKER]
                             .iter()
                             .any(|m| raw.contains(m))
                     });

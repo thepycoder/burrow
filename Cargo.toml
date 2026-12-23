@@ -8,9 +8,9 @@ members = [
     "crates/burrow-debug",
     "crates/fake-claude",
 ]
-# crates/burrow-ui is a separate workspace (Rune pins its own toolchain and
+# crates/burrow-ui is a separate workspace (with crates/burrow-canvas in it) (Rune pins its own toolchain and
 # [patch.crates-io]); build it from its directory.
-exclude = ["crates/burrow-ui"]
+exclude = ["crates/burrow-ui", "crates/burrow-canvas"]
 default-members = [
     "crates/burrow-protocol",
     "crates/burrow-adapter",

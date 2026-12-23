@@ -698,6 +698,43 @@ async fn topics_get_a_status_while_watched() {
     assert_eq!(statuses(&h), []);
 }
 
+/// Gists are written while a client shows them, by the thread's own agent,
+/// and kept.
+#[tokio::test]
+async fn threads_get_a_gist_while_watched() {
+    let mut h = Harness::with_config(|_| {}).await;
+    let mut c = h.client().await;
+    let id = new_root(&mut c, &h, "Soil [[reply:Use compost.]]", "default").await;
+    c.wait_turn(&id).await;
+    // Turning them on answers with all there are: none yet.
+    c.request(ClientMsg::WatchGists { on: true }).await;
+    let first = c
+        .wait_for(|ev| matches!(ev, ServerEvent::Gists { .. }))
+        .await;
+    assert_eq!(first, ServerEvent::Gists { gists: vec![] });
+    let ServerEvent::Gists { gists } = c
+        .wait_for(|ev| matches!(ev, ServerEvent::Gists { gists } if !gists.is_empty()))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(gists.len(), 1);
+    assert_eq!(gists[0].thread, id);
+    // The model's label is dropped.
+    assert_eq!(gists[0].text, "fake keywords, test \u{b7} done: answered");
+
+    h.restart().await;
+    let mut c = h.client().await;
+    c.request(ClientMsg::WatchGists { on: true }).await;
+    let ServerEvent::Gists { gists: kept } = c
+        .wait_for(|ev| matches!(ev, ServerEvent::Gists { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(kept, gists);
+}
+
 /// An agent that can't write one leaves the old; looking again tries again.
 #[tokio::test]
 async fn a_failed_status_is_tried_again() {

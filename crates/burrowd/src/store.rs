@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use burrow_adapter::SessionSummary;
 use burrow_adapter::claude::{CachedSummary, SummaryChanges};
-use burrow_protocol::{Anchor, Thread, ThreadState, TitleSource, Topic, TopicStatus, backends};
+use burrow_protocol::{
+    Anchor, Thread, ThreadGist, ThreadState, TitleSource, Topic, TopicStatus, backends,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 const SCHEMA: &str = r#"
@@ -66,6 +68,14 @@ CREATE TABLE IF NOT EXISTS topic (
 CREATE TABLE IF NOT EXISTS topic_status (
   topic_id      TEXT PRIMARY KEY,
   status        TEXT NOT NULL,        -- JSON: burrow_protocol::TopicStatus
+  digest        TEXT NOT NULL         -- of the text it was written from
+);
+
+-- A thread's gist (docs/CANVAS.md).
+CREATE TABLE IF NOT EXISTS thread_gist (
+  thread_id     TEXT PRIMARY KEY,
+  gist          TEXT NOT NULL,
+  written_at    INTEGER NOT NULL,
   digest        TEXT NOT NULL         -- of the text it was written from
 );
 
@@ -538,6 +548,32 @@ impl Store {
         self.conn.execute(
             "INSERT OR REPLACE INTO topic_status (topic_id, status, digest) VALUES (?1, ?2, ?3)",
             params![s.topic, serde_json::to_string(s)?, digest],
+        )?;
+        Ok(())
+    }
+
+    /// The threads' gists, each with the digest of what it was written from.
+    pub fn gists(&self) -> Result<Vec<(ThreadGist, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT thread_id, gist, written_at, digest FROM thread_gist")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                ThreadGist {
+                    thread: r.get(0)?,
+                    text: r.get(1)?,
+                    written_at: r.get(2)?,
+                },
+                r.get(3)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_gist(&self, g: &ThreadGist, digest: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO thread_gist (thread_id, gist, written_at, digest) VALUES (?1, ?2, ?3, ?4)",
+            params![g.thread, g.text, g.written_at, digest],
         )?;
         Ok(())
     }

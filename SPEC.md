@@ -19,7 +19,7 @@ Why: one answer usually raises several follow-up questions that go in different 
 ### Non-goals (v1)
 
 - System-wide / push notifications.
-- Codex adapter, per-branch git worktrees, canvas view (v2).
+- Codex adapter, per-branch git worktrees (v2). The canvas view became the map window (docs/CANVAS.md).
 - NAS hosting, multiple threads per passage, multi-user, auth beyond a local token.
 - Syncing Burrow's branch structure back into Claude Code (Claude Code only sees plain sessions).
 
@@ -30,7 +30,7 @@ Why: one answer usually raises several follow-up questions that go in different 
 | D1 | Primary use is thinking/research; code editing later. | Branches that write to the same dir conflict; worktrees solve that in v2. |
 | D2 | A fork is a **true fork**: full parent history up to and including the anchored message, plus the quote. | The model knows what "this" refers to; shared prefix hits the prompt cache. |
 | D3 | Branches are independent. **Bring back** is explicit: the child produces a summary that lands in the parent's composer as an editable chip. | No surprise context pollution. |
-| D4 | Navigation is by highlights (Google-Docs-comment style), not tabs. Canvas is a later extra. | The text that spawned a thread is the best handle for it. |
+| D4 | Navigation is by highlights (Google-Docs-comment style), not tabs. The map window (docs/CANVAS.md) is an extra on a second screen. | The text that spawned a thread is the best handle for it. |
 | D5 | Local Rust daemon + clients. Desktop is the primary host (it has the files, browser, `claude` login). Phone reaches it over Tailscale. | Agent capabilities live where the daemon runs. |
 | D6 | Transcripts are owned by each CLI's own store (`~/.claude/projects/...`). Burrow's DB only stores tree, anchors, colours, read state. | Two-way with Claude Code for free; backend-agnostic. |
 | D7 | Build our own backend (not opencode). | opencode's Claude provider disables Claude Code's own tools/CLAUDE.md/skills/MCP/hooks and owns history in its DB; its API churns weekly. |
@@ -474,7 +474,7 @@ Everything in §6 except mobile polish: conversation view, highlights + fork flo
 
 ### v2
 
-Codex adapter (`codex app-server` JSON-RPC, `thread/fork` with `lastTurnId`; protocol crate in openai/codex `codex-rs`), per-branch git worktrees for forks switched to "act" mode, canvas view, NAS hosting, Android APK, more than one thread per passage.
+Codex adapter (`codex app-server` JSON-RPC, `thread/fork` with `lastTurnId`; protocol crate in openai/codex `codex-rs`), per-branch git worktrees for forks switched to "act" mode, NAS hosting, Android APK, more than one thread per passage.
 
 ## 11. Repo housekeeping (step 0)
 

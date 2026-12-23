@@ -244,7 +244,7 @@ impl Question {
 
 /// What was said in a thread: how it began, then its last messages, the
 /// very last one at more length.
-fn thread_text(t: &Thread, messages: &[Message]) -> String {
+pub(crate) fn thread_text(t: &Thread, messages: &[Message]) -> String {
     let said: Vec<&Message> = messages
         .iter()
         .filter(|m| m.kind == MessageKind::Text && m.role != Role::System)

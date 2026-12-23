@@ -1250,6 +1250,9 @@ fn main() {
             println!("{}", fake_filing(&input));
         } else if input.starts_with("[Burrow: write a status]") {
             println!("{}", fake_status(&input));
+        } else if input.starts_with("[Burrow: write a gist]") {
+            // With the noise a model may add.
+            println!("**Gist:** fake keywords, test \u{b7} done: answered");
         } else {
             println!("{}", fake_title(&input));
         }

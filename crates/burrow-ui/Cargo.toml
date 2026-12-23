@@ -5,6 +5,8 @@
 #   cargo test           # headless runtime tests, no GPU needed
 # The root workspace excludes this crate.
 [workspace]
+# The map window, an optional part (feature `canvas`).
+members = [".", "../burrow-canvas"]
 
 [package]
 name = "burrow-ui"
@@ -21,11 +23,16 @@ name = "burrow-ui"
 path = "src/main.rs"
 
 [features]
+default = ["canvas"]
 hot = ["rune/hot"]
+# The map window (docs/CANVAS.md). Build without it:
+# `cargo build --no-default-features`.
+canvas = ["dep:burrow-canvas"]
 
 [dependencies]
 burrow-protocol = { path = "../burrow-protocol" }
 burrow-client = { path = "../burrow-client" }
+burrow-canvas = { path = "../burrow-canvas", optional = true }
 serde_json = "1"
 # Local time for when a prompt was sent.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

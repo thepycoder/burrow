@@ -47,6 +47,20 @@ fn trees_memo(
     rune::memo(id, version, build)
 }
 
+/// Opens the map window beside this one (docs/CANVAS.md), when built in.
+fn map_button(t: &th::Theme) -> Option<El> {
+    #[cfg(feature = "canvas")]
+    if burrow_canvas::available() {
+        return Some(
+            th::icon_button(&burrow_canvas::ICON, "Map", "map-open", t)
+                .help("Every topic and session on a map, in its own window")
+                .on_press(|_s: &mut State| burrow_canvas::toggle()),
+        );
+    }
+    let _ = t;
+    None
+}
+
 /// `touch`: the pointer can't hover (a phone, a tablet), so row actions
 /// show at rest.
 pub fn bar(s: &State, dark: bool, touch: bool) -> El {
@@ -82,6 +96,7 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                 ),
             None => text("Burrow").font(ty::TITLE).color(t.text).grow(1.0),
         })
+        .children(map_button(&t))
         .child(
             th::icon_button(&icons::SIDEBAR, "Hide sidebar", "hide-left", &t).on_press(
                 |s: &mut State| {
