@@ -553,10 +553,8 @@ impl AgentAdapter for CopilotAdapter {
                 if before.contains(&e.file_name()) {
                     continue;
                 }
-                let mine =
-                    std::fs::read_to_string(e.path().join("events.jsonl")).is_ok_and(|raw| {
-                        crate::title::MARKERS.iter().any(|m| raw.contains(m))
-                    });
+                let mine = std::fs::read_to_string(e.path().join("events.jsonl"))
+                    .is_ok_and(|raw| crate::title::MARKERS.iter().any(|m| raw.contains(m)));
                 if mine && let Err(err) = std::fs::remove_dir_all(e.path()) {
                     tracing::warn!("deleting title session {}: {err}", e.path().display());
                 }

@@ -140,6 +140,10 @@ enum ApprovalKind {
     /// `item/tool/requestUserInput` (`request_user_input`, Plan mode):
     /// `{answers: {<id>: {answers: [..]}}}`. Its questions' ids and texts.
     Questions(Vec<(String, String)>),
+    /// `mcpServer/elicitation/request` asking to run an MCP tool
+    /// (`_meta.codex_approval_kind: "mcp_tool_call"`, empty form):
+    /// `{action, content, _meta}`.
+    McpTool,
 }
 
 /// An approval request the agent waits on.
@@ -708,8 +712,12 @@ impl Shared {
                 self.on_questions(id, params);
                 return;
             }
+            "mcpServer/elicitation/request" if is_mcp_tool_approval(params) => {
+                ApprovalKind::McpTool
+            }
             "mcpServer/elicitation/request" => {
-                // No form to show: decline, and the agent goes on.
+                // Another server's form: none to show, decline, and the
+                // agent goes on.
                 let _ = self.write(json!({
                     "id": id,
                     "result": {"action": "decline", "content": null, "_meta": null},
@@ -752,6 +760,38 @@ impl Shared {
                     "apply_patch",
                     json!({"path": paths.join(", "), "files": paths, "reason": reason, "grant_root": params.get("grantRoot")}),
                 )
+            }
+            "mcpServer/elicitation/request" => {
+                // Named as the tool call itself is (`rollout::tool_of`).
+                let meta = params.get("_meta").unwrap_or(&Value::Null);
+                let tool = format!(
+                    "mcp__{}__{}",
+                    str_of(params, "serverName").unwrap_or("mcp"),
+                    str_of(meta, "tool_name").unwrap_or("tool")
+                );
+                let input = meta.get("tool_params").cloned().unwrap_or(json!({}));
+                let message = str_of(params, "message").filter(|m| !m.is_empty());
+                let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let request_id = format!("codex-perm-{n}");
+                self.approvals.lock().unwrap().insert(
+                    request_id.clone(),
+                    Approval {
+                        rpc_id: id,
+                        kind,
+                        asked: Value::Null,
+                    },
+                );
+                self.emit(AgentEvent::PermissionRequest {
+                    request_id,
+                    tool,
+                    input,
+                    tool_use_id: None,
+                    context: burrow_protocol::PermissionContext {
+                        intention: message.map(str::to_string),
+                        ..Default::default()
+                    },
+                });
+                return;
             }
             _ => (
                 "permissions",
@@ -860,6 +900,16 @@ impl Shared {
             }}),
             // Skipped or cancelled: no answers.
             ApprovalKind::Questions(_) => json!({"answers": {}}),
+            // Decline: "user rejected", the turn goes on. Cancel: abort.
+            ApprovalKind::McpTool => match answer {
+                Answer::Allow => json!({"action": "accept", "content": null, "_meta": null}),
+                Answer::Deny => json!({"action": "decline", "content": null, "_meta": null}),
+                Answer::Cancel => json!({
+                    "action": "cancel",
+                    "content": null,
+                    "_meta": {"codex_approval_cancellation_reason": "interrupted"},
+                }),
+            },
         };
         self.write(json!({"id": a.rpc_id, "result": result}))
     }
@@ -899,6 +949,20 @@ impl Shared {
             }
         }
     }
+}
+
+/// Whether an `mcpServer/elicitation/request` is Codex asking to run an MCP
+/// tool: an empty form marked `codex_approval_kind: "mcp_tool_call"`.
+fn is_mcp_tool_approval(params: &Value) -> bool {
+    params
+        .pointer("/_meta/codex_approval_kind")
+        .and_then(Value::as_str)
+        == Some("mcp_tool_call")
+        && params.get("mode").and_then(Value::as_str) == Some("form")
+        && params
+            .pointer("/requestedSchema/properties")
+            .and_then(Value::as_object)
+            .is_none_or(|p| p.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1664,6 +1728,91 @@ mod tests {
             }
         }
         assert_eq!(book.list()[0].status, burrow_protocol::TaskStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_approvals_are_asked() {
+        let (s, mut ev, mut out) = shared();
+        let control = AppServerControl { shared: s.clone() };
+        let ask = |id: u64| {
+            json!({"method": "mcpServer/elicitation/request", "id": id, "params": {
+                "threadId": "T", "turnId": "turn-1", "serverName": "leafen",
+                "mode": "form", "message": "Allow the leafen MCP server to run tool \"notion-create-pages\"?",
+                "requestedSchema": {"type": "object", "properties": {}},
+                "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+                          "tool_name": "notion-create-pages", "tool_params": {"title": "Hi"}},
+            }})
+            .to_string()
+        };
+        let request = |ev: &mut mpsc::UnboundedReceiver<AgentEvent>| {
+            drain(ev)
+                .into_iter()
+                .find_map(|e| match e {
+                    AgentEvent::PermissionRequest {
+                        request_id,
+                        tool,
+                        input,
+                        context,
+                        ..
+                    } => Some((request_id, tool, input, context.intention)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        s.on_line(&ask(5));
+        let (rid, tool, input, why) = request(&mut ev);
+        assert_eq!(tool, "mcp__leafen__notion-create-pages");
+        assert_eq!(input, json!({"title": "Hi"}));
+        assert!(why.unwrap().contains("notion-create-pages"));
+        assert!(drain(&mut out).is_empty(), "waits for the user");
+        control
+            .answer_permission(
+                &rid,
+                PermissionAnswer::Allow {
+                    updated_input: Value::Null,
+                },
+            )
+            .unwrap();
+        let reply: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert_eq!(
+            reply,
+            json!({"id": 5, "result": {"action": "accept", "content": null, "_meta": null}})
+        );
+
+        s.on_line(&ask(6));
+        let (rid, ..) = request(&mut ev);
+        control
+            .answer_permission(
+                &rid,
+                PermissionAnswer::Deny {
+                    message: String::new(),
+                },
+            )
+            .unwrap();
+        let reply: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert_eq!(reply["result"]["action"], "decline");
+
+        s.on_line(&ask(7));
+        request(&mut ev);
+        control.interrupt().unwrap();
+        let reply: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert_eq!(reply["result"]["action"], "cancel");
+
+        // A server's own form is still declined without a card.
+        s.on_line(
+            &json!({"method": "mcpServer/elicitation/request", "id": 8, "params": {
+                "threadId": "T", "serverName": "x", "mode": "form", "message": "Name?",
+                "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}},
+            }})
+            .to_string(),
+        );
+        let reply: Value = serde_json::from_str(&drain(&mut out)[0]).unwrap();
+        assert_eq!(reply["result"]["action"], "decline");
+        assert!(
+            !drain(&mut ev)
+                .iter()
+                .any(|e| matches!(e, AgentEvent::PermissionRequest { .. }))
+        );
     }
 
     #[tokio::test]
