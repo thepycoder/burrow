@@ -104,11 +104,18 @@ mkdir -p "$APPS"
 sed -e "s|@BIN@|$BIN|g" -e "s|^Icon=burrow$|Icon=$ICONS/burrow.svg|" \
   packaging/linux/burrow.desktop.in >"$APPS/burrow.desktop"
 # Work windows on (a [work] section in burrowd's config.toml, see
-# docs/PROFILES.md): the launcher's menu opens one too.
+# docs/PROFILES.md): a second launcher, "Burrow Work", opens one.
 DATA=${BURROW_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/burrow}
 if grep -q '^\[work\]' "$DATA/config.toml" 2>/dev/null; then
-  sed -i 's/^Actions=\(.*\)$/Actions=open-work;\1/' "$APPS/burrow.desktop"
-  printf '\n[Desktop Action open-work]\nName=Burrow for work\nExec=%s/burrow --work\n' "$BIN" >>"$APPS/burrow.desktop"
+  sed -e "s|^Name=Burrow$|Name=Burrow Work|" \
+    -e "s|^GenericName=.*|GenericName=Burrow for work sessions|" \
+    -e "s|^Exec=$BIN/burrow$|Exec=$BIN/burrow --work|" \
+    -e "s|^StartupWMClass=burrow$|StartupWMClass=burrow-work|" \
+    -e "s|^Keywords=|Keywords=work;|" \
+    "$APPS/burrow.desktop" >"$APPS/burrow-work.desktop"
+  chmod 644 "$APPS/burrow-work.desktop"
+else
+  rm -f "$APPS/burrow-work.desktop"
 fi
 chmod 644 "$APPS/burrow.desktop"
 refresh

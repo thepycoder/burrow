@@ -33,9 +33,11 @@ fn main() {
             .any(|a| a == "--snap" || a == "--tree" || a == "--script");
     let demo = args.iter().any(|a| a == "--demo");
 
-    // Wayland app_id / X11 WM_CLASS: matches burrow.desktop, so the desktop
-    // shows the launcher's name and icon for the window.
-    rune::set_app_id("burrow");
+    // Wayland app_id / X11 WM_CLASS: matches burrow.desktop (or
+    // burrow-work.desktop for a work window), so the desktop shows that
+    // launcher's name and icon and keeps the two apart in the task bar.
+    let work = arg("--profile").as_deref() == Some("work");
+    rune::set_app_id(if work { "burrow-work" } else { "burrow" });
     // A recording in progress stops with the app (and its file goes).
     let app = rune::App::new(burrow_ui::spec()).on_quit(|s, _| s.cancel_dictation());
     let handle = app.handle();
@@ -60,7 +62,6 @@ fn main() {
         let token = arg("--token")
             .or_else(conn::token_from_config)
             .unwrap_or_default();
-        let work = arg("--profile").as_deref() == Some("work");
         conn::spawn(addr, token, work, handle);
     }
     app.run();

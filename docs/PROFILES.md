@@ -55,7 +55,7 @@ With profiles on, a window belongs to one profile, chosen when it opens; everyth
 - Web / phone: `/?profile=work`, sent on the connection. Two home-screen icons are possible from two start URLs.
 - A window lists only its own profile: left bar, overview, topics, search, Recent, Pinned, the import list. A work window's agent picker offers only cleared agents.
 - Look: Hobby stays exactly as it is. Work gets dark blue sidebars and header (`Theme::app`) instead of the dark grey, a light blue tint in the light theme, and the title "Burrow · Work". That is the only visible difference.
-- `scripts/install-desktop.sh` adds "Burrow for work" to the launcher's menu when config.toml has `[work]`.
+- `scripts/install-desktop.sh` installs a second launcher, "Burrow Work" (`burrow-work.desktop`), when config.toml has `[work]`. A work window has its own app id (`burrow-work`), so the task bar keeps it apart from the hobby window.
 
 ## Step 3: search and read across sessions (MCP)
 
