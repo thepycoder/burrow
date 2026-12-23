@@ -1801,6 +1801,18 @@ pub enum ServerEvent {
         kind: DeltaKind,
         text: String,
     },
+    /// Only to connections that asked for HTML (the phone), after a
+    /// `Delta` or `Streaming` that finished a paragraph of a streaming text
+    /// block: the block's text up to the end of its last finished paragraph
+    /// (outside a code fence), rendered. `len` is that prefix's length in
+    /// UTF-16 code units, so the client shows `html` for it and plain text
+    /// for the rest.
+    LiveHtml {
+        thread: ThreadId,
+        live_id: String,
+        len: usize,
+        html: String,
+    },
     /// A live block finished. Connections that have the thread open get its
     /// record in a transcript event (`MessagesAppended`, `TranscriptTail`,
     /// or `Transcript`), matched by `api_id`/`block_index`; others don't.

@@ -25,11 +25,12 @@
 //! Markdown, so every client sees the same structure.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::ops::Range;
 
 use burrow_protocol::file_link::is_local_image;
-use burrow_protocol::{MessageKind, ServerEvent};
+use burrow_protocol::{DeltaKind, MessageKind, ServerEvent};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 /// Adds `Message::html` to the text messages (prompts and replies) an event
@@ -73,6 +74,106 @@ pub fn render(markdown: &str) -> String {
     }
     w.close();
     w.out
+}
+
+/// One connection's streaming text blocks, so the finished paragraphs of a
+/// reply show as Markdown while the rest still streams in
+/// ([`ServerEvent::LiveHtml`]). It sees exactly the events the connection
+/// is sent, so its text is the client's.
+#[derive(Default)]
+pub struct Live {
+    /// (thread, live id) → the block's text so far and its rendered prefix.
+    blocks: HashMap<(String, String), (String, usize)>,
+}
+
+impl Live {
+    /// The `LiveHtml` events to send after `ev`.
+    pub fn after(&mut self, ev: &ServerEvent) -> Vec<ServerEvent> {
+        match ev {
+            ServerEvent::Delta {
+                thread,
+                live_id,
+                kind: DeltaKind::Text,
+                text,
+            } => {
+                let key = (thread.clone(), live_id.clone());
+                let b = self.blocks.entry(key).or_default();
+                b.0.push_str(text);
+                self.grown(thread, live_id).into_iter().collect()
+            }
+            ServerEvent::Streaming { thread, blocks } => {
+                self.blocks.retain(|(t, _), _| t != thread);
+                let mut out = Vec::new();
+                for b in blocks.iter().filter(|b| b.kind == DeltaKind::Text) {
+                    let key = (thread.clone(), b.live_id.clone());
+                    self.blocks.insert(key, (b.text.clone(), 0));
+                    out.extend(self.grown(thread, &b.live_id));
+                }
+                out
+            }
+            ServerEvent::MessageComplete { thread, live_id } => {
+                self.blocks.remove(&(thread.clone(), live_id.clone()));
+                Vec::new()
+            }
+            ServerEvent::TurnComplete { thread, .. } => {
+                self.blocks.retain(|(t, _), _| t != thread);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A `LiveHtml` when the block's finished part grew.
+    fn grown(&mut self, thread: &str, live_id: &str) -> Option<ServerEvent> {
+        let (text, shown) = self
+            .blocks
+            .get_mut(&(thread.to_owned(), live_id.to_owned()))?;
+        let end = finished(text);
+        if end <= *shown {
+            return None;
+        }
+        *shown = end;
+        let done = &text[..end];
+        Some(ServerEvent::LiveHtml {
+            thread: thread.to_owned(),
+            live_id: live_id.to_owned(),
+            len: done.encode_utf16().count(),
+            html: render(done),
+        })
+    }
+}
+
+/// The byte length of `text`'s finished paragraphs: up to its last blank
+/// line or closed code fence that is outside a code fence. What comes after
+/// may still change how it parses (a table, a list, a fence).
+fn finished(text: &str) -> usize {
+    let mut end = 0;
+    let mut fence: Option<(u8, usize)> = None; // the open fence: its char and length
+    let mut pos = 0;
+    // Only whole lines: the last one may still be growing.
+    while let Some(nl) = text[pos..].find('\n') {
+        let line = &text[pos..pos + nl];
+        let next = pos + nl + 1;
+        let t = line.trim_start_matches(' ');
+        let marker = (line.len() - t.len() < 4)
+            .then(|| {
+                let c = *t.as_bytes().first()?;
+                let n = t.bytes().take_while(|&b| b == c).count();
+                ((c == b'`' || c == b'~') && n >= 3).then_some((c, n))
+            })
+            .flatten();
+        match (fence, marker) {
+            (None, Some(m)) => fence = Some(m),
+            (Some((c, n)), Some((mc, mn))) if mc == c && mn >= n && t[mn..].trim().is_empty() => {
+                fence = None;
+                end = next;
+            }
+            (None, None) if line.trim().is_empty() => end = next,
+            _ => {}
+        }
+        pos = next;
+    }
+    end
 }
 
 struct Writer<'a> {
@@ -391,6 +492,61 @@ fn escape(out: &mut String, s: &str, attr: bool) {
 mod tests {
     use super::*;
     use burrow_protocol::{Message, Role};
+
+    #[test]
+    fn finished_paragraphs_stop_at_blank_lines_outside_fences() {
+        assert_eq!(finished("one line still growing"), 0);
+        assert_eq!(finished("para\n\nnext"), 6);
+        assert_eq!(finished("| a | b |\n|---|---|\n| 1 | 2 |\n"), 0);
+        // A blank line inside an open fence doesn't count; the close does.
+        let open = "intro\n\n```rust\nfn a() {}\n\nfn b() {}\n";
+        assert_eq!(finished(open), 7);
+        let closed = format!("{open}```\nafter");
+        assert_eq!(finished(&closed), closed.len() - "after".len());
+        // A shorter or different fence doesn't close it.
+        assert_eq!(finished("````\n```\n\n"), 0);
+        assert_eq!(finished("~~~\n```\n~~~\n"), 12);
+    }
+
+    #[test]
+    fn live_sends_html_when_a_paragraph_finishes() {
+        let delta = |text: &str| ServerEvent::Delta {
+            thread: "t".into(),
+            live_id: "m#0".into(),
+            kind: burrow_protocol::DeltaKind::Text,
+            text: text.into(),
+        };
+        let mut live = Live::default();
+        assert!(live.after(&delta("**héllo**")).is_empty());
+        let out = live.after(&delta(" world\n\nnext"));
+        let [ServerEvent::LiveHtml { len, html, .. }] = out.as_slice() else {
+            panic!("{out:?}")
+        };
+        assert_eq!(*len, "**héllo** world\n\n".encode_utf16().count());
+        assert!(html.contains("<strong>"), "{html}");
+        // Nothing new finished: nothing sent.
+        assert!(live.after(&delta(" more")).is_empty());
+        // A reconnect's copy replaces the text held.
+        let streaming = ServerEvent::Streaming {
+            thread: "t".into(),
+            blocks: vec![burrow_protocol::StreamingBlock {
+                live_id: "m#0".into(),
+                kind: burrow_protocol::DeltaKind::Text,
+                text: "# Title\n\n".into(),
+                done: false,
+            }],
+        };
+        let out = live.after(&streaming);
+        assert!(
+            matches!(out.as_slice(), [ServerEvent::LiveHtml { len: 9, .. }]),
+            "{out:?}"
+        );
+        live.after(&ServerEvent::MessageComplete {
+            thread: "t".into(),
+            live_id: "m#0".into(),
+        });
+        assert!(live.blocks.is_empty());
+    }
 
     const TAGS: &[&str] = &[
         "p",

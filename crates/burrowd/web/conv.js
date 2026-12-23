@@ -348,7 +348,7 @@ export function renderLive(id) {
       p.live.append(n);
     }
     n._l = l;
-    n._set(l.text);
+    n._set(l);
   }
   const t = S.threads.get(id);
   p.tail.querySelector(".typing")?.toggleAttribute("hidden", !!live.length || t?.state !== "running");
@@ -358,20 +358,31 @@ function liveNode(kind) {
   if (kind === "thinking") {
     const out = h("div.th-tail");
     const n = h("div.thinking", null, h("div.th-head", null, icon("spark"), h("span.pulse", { text: "Thinking…" })), out);
-    n._set = (text) => {
+    n._set = ({ text }) => {
       out.textContent = Array.from(oneLine(text.slice(-600), 600)).slice(-180).join("");
     };
     return n;
   }
-  // A block per line, each ending with its line break: drawn as one text
-  // would be, but new words lay out only the last line again.
-  const md = h("div.md.stream");
+  // The finished paragraphs as the daemon's HTML (`live_html`), then the
+  // rest as plain text: a block per line, each ending with its line break,
+  // so new words lay out only the last line again.
+  const done = h("div");
+  const md = h("div.stream");
   let t;
   const line = () => md.append(h("p", null, (t = document.createTextNode(""))));
-  line();
   let len = 0; // characters of the text shown
-  const n = h("div.msg.asst", null, md);
-  n._set = (text) => {
+  let html = null; // the HTML shown, and the characters it stands for
+  let from = 0;
+  const n = h("div.msg.asst", null, h("div.md", null, done, md));
+  n._set = (l) => {
+    const text = l.text;
+    if (l.html != null && l.html !== html) {
+      done.innerHTML = html = l.html;
+      from = l.htmlLen;
+      md.replaceChildren();
+      line();
+      len = from;
+    } else if (!t) line();
     if (text.length <= len) return;
     for (let i = text.indexOf("\n", len); i >= 0; i = text.indexOf("\n", len)) {
       t.appendData(text.slice(len, i + 1));

@@ -49,6 +49,17 @@ test("the blocks streaming when a thread was opened replace what was held of the
   assert.notEqual(live[0], before);
 });
 
+test("a streaming block takes the HTML of its finished paragraphs", () => {
+  apply({ type: "delta", thread: "t", live_id: "m1#0", kind: "text", text: "**Hi**\n\nmore" });
+  apply({ type: "live_html", thread: "t", live_id: "m1#0", len: 8, html: "<p><strong>Hi</strong></p>" });
+  const l = S.live.get("t")[0];
+  assert.equal(l.htmlLen, 8);
+  assert.equal(l.html, "<p><strong>Hi</strong></p>");
+  // HTML for more text than held (a block whose start it lacks) is left out.
+  apply({ type: "live_html", thread: "t", live_id: "m1#0", len: 99, html: "<p>x</p>" });
+  assert.equal(S.live.get("t")[0].htmlLen, 8);
+});
+
 test("a transcript arriving ends the wait for it", () => {
   const tr = transcript("t");
   tr.opening = true;

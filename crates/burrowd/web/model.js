@@ -439,6 +439,12 @@ export function apply(ev) {
       else S.live.set(ev.thread, [...live, { id: ev.live_id, kind: ev.kind, text: ev.text, done: false }]);
       break;
     }
+    case "live_html": {
+      // The finished paragraphs of a streaming text block, rendered.
+      const l = liveOf(ev.thread).find((x) => x.id === ev.live_id);
+      if (l && ev.len <= l.text.length) Object.assign(l, { html: ev.html, htmlLen: ev.len });
+      break;
+    }
     case "streaming":
       // The blocks streaming when the transcript just opened was read, with
       // their text so far: what was held of them may lack their start.

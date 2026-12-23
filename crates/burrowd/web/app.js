@@ -174,6 +174,7 @@ function onEvent(m, settled, first) {
       if (focused) invalidate("conv", "composer");
       break;
     case "delta":
+    case "live_html":
     case "streaming":
     case "message_complete":
       if (focused) invalidate("live");

@@ -629,6 +629,8 @@ impl Model {
                     })
                     .collect();
             }
+            // Only for the phone, which renders no Markdown itself.
+            ServerEvent::LiveHtml { .. } => {}
             ServerEvent::MessageComplete { thread, live_id } => {
                 if let Some(l) = self
                     .transcripts

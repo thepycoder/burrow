@@ -127,18 +127,29 @@ struct Out {
     html: bool,
     /// Large messages go out compressed (`z=1`).
     z: bool,
+    /// Streaming text blocks, for their HTML (only with `html`).
+    live: crate::html::Live,
 }
 
 impl Out {
     /// Queues one event; [`Self::flush`] sends what is queued.
     async fn feed(&mut self, mut ev: Cow<'_, ServerEvent>) -> Result<(), axum::Error> {
-        if self.html {
-            crate::html::annotate(&mut ev);
+        if !self.html {
+            return self.send(&ev).await;
         }
+        crate::html::annotate(&mut ev);
+        self.send(&ev).await?;
+        for extra in self.live.after(&ev) {
+            self.send(&extra).await?;
+        }
+        Ok(())
+    }
+
+    async fn send(&mut self, ev: &ServerEvent) -> Result<(), axum::Error> {
         self.seq += 1;
         let json = match serde_json::to_string(&Frame {
             seq: self.seq,
-            event: &ev,
+            event: ev,
         }) {
             Ok(json) => json,
             Err(e) => {
@@ -406,6 +417,7 @@ async fn connection(
             seq: 0,
             html,
             z,
+            live: Default::default(),
         },
         daemon,
     };
