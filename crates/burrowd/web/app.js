@@ -721,15 +721,24 @@ function threadMenu(body) {
           t.todo ? "Unpin" : "Pin",
           close(() => send({ type: "set_todo", thread: t.id, todo: !t.todo })),
         ),
-      hasFeature("work_window") &&
-        item(
-          "back",
-          "Move to hobby",
-          close(() => {
-            send({ type: "set_work", thread: t.id, work: false });
-            toast("Moved to hobby. Move it back from Hobby at the bottom of the session list.");
-          }),
-        ),
+      hasFeature("profiles") &&
+        (hasFeature("work_window")
+          ? item(
+              "back",
+              "Move to hobby",
+              close(() => {
+                send({ type: "set_work", thread: t.id, work: false });
+                toast("Moved to hobby: it's in the normal window now.");
+              }),
+            )
+          : item(
+              "back",
+              "Move to work",
+              close(() => {
+                send({ type: "set_work", thread: t.id, work: true });
+                toast("Moved to work: it's in Burrow Work now.");
+              }),
+            )),
       t.archived
         ? item("unarchive", "Restore to the lists", close(() => send({ type: "set_archived", thread: t.id, archived: false })))
         : item(

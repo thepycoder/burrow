@@ -3,7 +3,7 @@
 
 use super::theme::{self as th, ty};
 use burrow_client::view::{self, Swatch, TopicKind};
-use burrow_protocol::{ThreadState, backends};
+use burrow_protocol::ThreadState;
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use super::{MARKER, dot, icons, link, marker, menu, state_color, thread_color};
@@ -356,7 +356,6 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
         }
         list = list.children(imported.into_iter().map(block));
         list = list.child(archived_block(s, touch, dark));
-        list = list.child(hobby_block(s, touch, dark));
     }
 
     let footer = row()
@@ -736,73 +735,6 @@ fn archived_block(s: &State, touch: bool, dark: bool) -> El {
         } else {
             item.hover_fill(t.hover)
         };
-        block = block.child(item);
-    }
-    block
-}
-
-/// A work window's hobby sessions on agents cleared for work, collapsed by
-/// default, each with a button that moves it to work (docs/PROFILES.md).
-fn hobby_block(s: &State, touch: bool, dark: bool) -> El {
-    let t = th::theme(dark);
-    let rows = view::hobby_rows(&s.model);
-    let mut block = col().w_full().gap(2.0);
-    if rows.is_empty() {
-        return block;
-    }
-    let open = s.hobby_open;
-    block = block.child(el().h(8.0)).child(
-        fold_row("hobby-toggle", &format!("HOBBY ({})", rows.len()), open, &t)
-            .on_press(|s: &mut State| s.hobby_open = !s.hobby_open),
-    );
-    if !open {
-        return block;
-    }
-    for r in rows {
-        let move_id = r.thread_id.clone();
-        let agent = s
-            .model
-            .hobby
-            .get(&r.thread_id)
-            .map(|t| backends::label(&t.backend))
-            .unwrap_or_default();
-        let item = row()
-            .key(format!("hobby-{}", r.thread_id))
-            .w_full()
-            .gap(6.0)
-            .padding(5.0)
-            .px(8.0)
-            .radius(8.0)
-            .center_y()
-            .hover_group()
-            .hover_fill(t.hover)
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        text(r.label.clone())
-                            .font(ty::UI)
-                            .color(t.text_secondary)
-                            .truncate(),
-                    )
-                    .child(
-                        text(format!("{agent} \u{00b7} {}", r.context))
-                            .font(ty::SMALL)
-                            .color(t.text3)
-                            .truncate(),
-                    ),
-            )
-            .child(
-                row_action(
-                    &icons::IMPORT,
-                    "Move to work",
-                    format!("to-work-{}", r.thread_id),
-                    touch,
-                    &t,
-                )
-                .on_press(move |s: &mut State| s.set_work(&move_id, true)),
-            );
         block = block.child(item);
     }
     block

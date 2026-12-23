@@ -235,8 +235,6 @@ pub struct State {
     pub quiet_open: bool,
     /// The left bar's Archived section is open.
     pub archived_open: bool,
-    /// A work window's Hobby block (sessions to move to work) is open.
-    pub hobby_open: bool,
     /// The thread menu that is open: a right-click on a thread, or the
     /// arrow beside Up or Bring back.
     pub thread_menu: Option<ThreadMenu>,
@@ -468,7 +466,6 @@ impl Default for State {
             watching: false,
             quiet_open: false,
             archived_open: false,
-            hobby_open: false,
             thread_menu: None,
             selected_text: None,
             selected_at: None,

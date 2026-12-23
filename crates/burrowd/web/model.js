@@ -280,10 +280,6 @@ export const S = {
   /** Topics a search shows all matches of. */
   allMatches: new Set(),
   archivedOpen: false,
-  /** A work window's hobby sessions on agents cleared for work, kept out of
-   * every list but the drawer's Hobby block (docs/PROFILES.md). */
-  hobby: new Map(),
-  hobbyOpen: false,
   filter: "",
 };
 
@@ -316,9 +312,6 @@ export const A = {};
 /** A setting's value; the Snapshot carries every one, defaults included. */
 export const setting = (k) => S.settings.get(k) ?? "";
 export const hasFeature = (f) => S.features.includes(f);
-
-/** A hobby thread a work window was sent, to keep apart (`S.hobby`). */
-const keptApart = (t) => !t.work && hasFeature("work_window");
 
 /** `id`'s transcript entry, made (empty, not loaded) when missing. */
 export function transcript(id) {
@@ -355,8 +348,7 @@ export function apply(ev) {
       S.agentModels = Object.fromEntries((ev.agent_models || []).map((l) => [l.backend, l.models]));
       S.usage = Object.fromEntries((ev.usage || []).map((u) => [u.backend, u]));
       S.topics = ev.topics || [];
-      S.threads = new Map(ev.threads.filter((t) => !keptApart(t)).map((t) => [t.id, t]));
-      S.hobby = new Map(ev.threads.filter(keptApart).map((t) => [t.id, t]));
+      S.threads = new Map(ev.threads.map((t) => [t.id, t]));
       S.settings = new Map(ev.settings);
       S.ver++;
       // Kept for display, reloaded on the next OpenThread.
@@ -376,17 +368,10 @@ export function apply(ev) {
       S.topics = ev.topics;
       break;
     case "threads_removed":
-      for (const id of ev.threads) S.threads.delete(id), S.hobby.delete(id);
+      for (const id of ev.threads) S.threads.delete(id);
       S.ver++;
       break;
     case "thread_updated": {
-      if (keptApart(ev.thread)) {
-        S.threads.delete(ev.thread.id);
-        S.hobby.set(ev.thread.id, ev.thread);
-        S.ver++;
-        break;
-      }
-      S.hobby.delete(ev.thread.id);
       const prev = S.threads.get(ev.thread.id);
       S.threads.set(ev.thread.id, ev.thread);
       S.ver++;
@@ -923,15 +908,6 @@ export function archivedRows() {
     .filter((t) => t.archived)
     .sort((a, b) => b.updated_at - a.updated_at || (b.id < a.id ? -1 : 1))
     .map((t) => ({ t, context: context(t) }));
-}
-
-/** A work window's hobby sessions, roots only, newest first: what it can
- * move to work (view::hobby_rows). */
-export function hobbyRows() {
-  return [...S.hobby.values()]
-    .filter((t) => t.parent_id == null && !t.archived)
-    .sort((a, b) => b.updated_at - a.updated_at || (b.id < a.id ? -1 : 1))
-    .map((t) => ({ t, context: `${backendLabel(t.backend)} · ${rootContext(t)}` }));
 }
 
 /** Pinned threads, archived ones aside, oldest first (view::todo_rows). */

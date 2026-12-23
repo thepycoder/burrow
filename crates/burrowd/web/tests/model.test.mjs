@@ -529,25 +529,11 @@ test("a new session starts on the agent last used in its topic, else its folder 
   S.threads.clear();
 });
 
-test("a work window keeps hobby sessions apart, and moves drop them", async () => {
-  const { hobbyRows, trees } = await import("../model.js");
-  const th = (id, work, extra = {}) => ({ id, tree_id: id, backend: "codex", session_id: id, cwd: "/w/proj", title: id, state: "idle", created_at: 1, updated_at: 1, work, ...extra });
-  apply({ type: "snapshot", threads: [th("w", true), th("h", false)], settings: [], features: ["work_window"], topics: [] });
-  assert.deepEqual(trees().map((n) => n.t.id), ["w"]);
-  assert.deepEqual(hobbyRows().map((r) => [r.t.id, r.context]), [["h", "Codex · proj"]]);
-  // Moved to work: out of Hobby, into the lists.
-  apply({ type: "threads_removed", threads: ["h"] });
-  apply({ type: "thread_updated", thread: th("h", true) });
-  assert.deepEqual(trees().map((n) => n.t.id).sort(), ["h", "w"]);
-  assert.deepEqual(hobbyRows(), []);
-  // Moved to hobby: kept apart again.
-  apply({ type: "threads_removed", threads: ["w"] });
-  apply({ type: "thread_updated", thread: th("w", false) });
-  assert.deepEqual(trees().map((n) => n.t.id), ["h"]);
-  assert.deepEqual(hobbyRows().map((r) => r.t.id), ["w"]);
-  // A hobby window just drops what left it.
-  apply({ type: "snapshot", threads: [th("x", false)], settings: [], features: [], topics: [] });
+test("threads that left this window's side are dropped", async () => {
+  const { trees } = await import("../model.js");
+  const th = (id) => ({ id, tree_id: id, backend: "codex", session_id: id, cwd: "/w/proj", title: id, state: "idle", created_at: 1, updated_at: 1 });
+  apply({ type: "snapshot", threads: [th("x"), th("y")], settings: [], features: ["profiles"], topics: [] });
   apply({ type: "threads_removed", threads: ["x"] });
-  assert.deepEqual(trees(), []);
+  assert.deepEqual(trees().map((n) => n.t.id), ["y"]);
   S.threads.clear();
 });

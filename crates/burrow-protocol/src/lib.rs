@@ -813,10 +813,11 @@ pub mod features {
     /// The daemon accepts `GetLinkedImage`.
     pub const LINKED_IMAGES: &str = "linked_images";
     /// This connection is a work window (docs/PROFILES.md): it lists work
-    /// sessions only, and what it starts is work. Clients tint it. It is
-    /// also sent the hobby threads of agents cleared for work (`work`
-    /// false), for clients to keep apart and offer `SetWork` on.
+    /// sessions only, and what it starts is work. Clients tint it.
     pub const WORK_WINDOW: &str = "work_window";
+    /// Work and hobby are on (`[work]` in config.toml): sessions and topics
+    /// move between them (`SetWork`, `SetTopicWork`), from either window.
+    pub const PROFILES: &str = "profiles";
     /// [`crate::ClientMsg::ContinueOn`] is understood.
     pub const CONTINUE_ON: &str = "continue_on";
 
@@ -1562,11 +1563,17 @@ pub enum ClientMsg {
         thread: ThreadId,
         todo: bool,
     },
-    /// Move a thread's whole tree to work or to hobby (docs/PROFILES.md).
-    /// Only from a work window; a tree goes to work only when every thread
-    /// in it runs on an agent cleared for work. It leaves its topic.
+    /// Move a thread's whole tree to work or to hobby (docs/PROFILES.md),
+    /// from either window, with profiles on ([`features::PROFILES`]). It
+    /// leaves its topic and is filed again on its new side.
     SetWork {
         thread: ThreadId,
+        work: bool,
+    },
+    /// Move a topic and all its sessions to work or to hobby. A topic of the
+    /// same name on that side takes them instead.
+    SetTopicWork {
+        topic: TopicId,
         work: bool,
     },
     /// Make a topic and file `threads` under it. A topic already called

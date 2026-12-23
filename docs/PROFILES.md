@@ -37,13 +37,14 @@ agents = ["codex", "copilot"]   # optional: the agents cleared for work (default
 
 With the section, the window decides: everything started in a work window is work, everything started elsewhere hobby, whatever the agent. OpenCode stays uncleared even when it runs an OpenAI model.
 
-A session's profile is set when it starts. The only control is in a work window (added 2026-12-23, after the migration put every Codex and Copilot session on the work side, hobby projects too):
+A session's profile is set when it starts, and either window moves it to the other side (changed 2026-12-23, after the migration put every Codex and Copilot session on the work side, hobby projects too, and left work done on Claude in hobby):
 
-- **Move to hobby** in a session's menu (desktop and phone) moves its whole tree to hobby. From then on Claude, Antigravity and OpenCode may read it.
-- A collapsed **Hobby** block at the bottom of the work window's session list holds the hobby sessions of cleared agents, each with **Move to work**. A tree with a branch on an uncleared agent can't move to work.
-- A moved tree leaves its topic (topics are of one side) and the window of its old side at once (`ThreadsRemoved`). `ClientMsg::SetWork` does it; the daemon refuses it from a hobby window.
+- **Move to work** (hobby window) or **Move to hobby** (work window) in a session's menu, desktop and phone, moves its whole tree. It leaves its topic, which is of the other side, and is filed again on the new side.
+- The same in a topic's menu (desktop) moves the topic with all its sessions; a topic of the same name on the other side takes them instead.
+- Any agent's session may move to work. A work session that ran on an agent not cleared for work (Claude, say) keeps running there, as that agent wrote it; it is filed by a cleared agent, and other uncleared agents can't read it. New sessions in a work window still start only on cleared agents.
+- `ClientMsg::SetWork` / `SetTopicWork`; the window the session left drops it at once (`ThreadsRemoved`). Both need profiles on (`features::PROFILES`).
 
-No badges and no picker; a hobby window has no profile controls at all.
+No badges and no picker.
 
 ## Step 1: profile on sessions and topics
 

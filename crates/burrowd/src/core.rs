@@ -578,9 +578,7 @@ impl Subscriptions {
         };
         match ev {
             ServerEvent::ThreadUpdated { thread } => {
-                let access = &self.daemon.0.cfg.access;
-                (thread.work == w || (w && access.cleared(&thread.backend)))
-                    .then_some(Cow::Borrowed(ev))
+                (thread.work == w).then_some(Cow::Borrowed(ev))
             }
             ServerEvent::PermissionRequest { thread, .. }
             | ServerEvent::TurnComplete { thread, .. }
@@ -1553,21 +1551,14 @@ impl Daemon {
     pub fn snapshot_for(&self, window: Option<bool>) -> ServerEvent {
         let st = self.0.st.lock().unwrap();
         let side = |work: bool| window.is_none_or(|w| w == work);
-        // A work window also gets the hobby threads of cleared agents, to
-        // offer moving them to work (`SetWork`); clients keep them apart.
-        let access = &self.0.cfg.access;
-        let movable = |t: &Thread| window == Some(true) && access.cleared(&t.backend);
         let mut threads: Vec<Thread> = st
             .threads
             .values()
-            .filter(|t| side(t.work) || movable(t))
+            .filter(|t| side(t.work))
             .cloned()
             .collect();
         threads.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-        let mut active: Vec<&Thread> = threads
-            .iter()
-            .filter(|t| side(t.work) && t.is_active())
-            .collect();
+        let mut active: Vec<&Thread> = threads.iter().filter(|t| t.is_active()).collect();
         active.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let active = active.into_iter().map(|t| t.id.clone()).collect();
         let settings = st.settings.clone();
@@ -1596,6 +1587,9 @@ impl Daemon {
     /// work.
     fn features_for(&self, window: Option<bool>) -> Vec<String> {
         let mut features = self.features();
+        if self.0.cfg.access.windows() {
+            features.push(proto::features::PROFILES.to_string());
+        }
         if window != Some(true) {
             return features;
         }
@@ -1831,57 +1825,105 @@ impl Daemon {
         Ok(())
     }
 
-    /// Moves `thread`'s whole tree to work or hobby (`ClientMsg::SetWork`),
-    /// out of its topic. Only a work window may, and a tree goes to work
-    /// only when every thread in it runs on an agent cleared for work.
-    fn set_work(&self, thread: &str, work: bool, window: Option<bool>) -> ApiResult<()> {
-        if window != Some(true) {
-            return Err(ApiError::new(
-                ErrorCode::BadRequest,
-                "sessions move between work and hobby from a work window",
-            ));
+    /// Moves `thread`'s whole tree to work or hobby (`ClientMsg::SetWork`):
+    /// it leaves its topic, which is of the other side, and is filed again
+    /// on its new one. From either window, with profiles on.
+    fn set_work(&self, thread: &str, work: bool) -> ApiResult<()> {
+        self.profiles_on()?;
+        let root = self
+            .thread(thread)
+            .map(|t| t.tree_id)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        self.move_trees(std::slice::from_ref(&root), work, |t| {
+            t.topic = None;
+            t.topic_set = false;
+        });
+        let d = self.clone();
+        tokio::spawn(async move { d.file_after_turn(&root).await });
+        Ok(())
+    }
+
+    /// Moves a topic and every session in it to work or hobby
+    /// (`ClientMsg::SetTopicWork`). A topic of the same name already on that
+    /// side takes its sessions, and this one goes.
+    fn set_topic_work(&self, topic: &str, work: bool) -> ApiResult<()> {
+        self.profiles_on()?;
+        let (name, side) = self
+            .topics()
+            .into_iter()
+            .find(|t| t.id == topic)
+            .map(|t| (t.name, t.work))
+            .ok_or_else(|| ApiError::not_found("topic"))?;
+        if side == work {
+            return Ok(());
         }
-        let access = &self.0.cfg.access;
-        let moved: Vec<Thread> = {
-            let mut st = self.0.st.lock().unwrap();
-            let tree = st
-                .threads
-                .get(thread)
-                .map(|t| t.tree_id.clone())
-                .ok_or_else(|| ApiError::not_found("thread"))?;
-            let ids: Vec<ThreadId> = st
-                .threads
+        let twin = self
+            .topics()
+            .into_iter()
+            .find(|t| t.work == work && same_name(&t.name, &name))
+            .map(|t| t.id);
+        let roots: Vec<ThreadId> = {
+            let st = self.0.st.lock().unwrap();
+            st.threads
                 .values()
-                .filter(|t| t.tree_id == tree && t.work != work)
+                .filter(|t| t.is_root() && t.topic.as_deref() == Some(topic))
                 .map(|t| t.id.clone())
-                .collect();
-            if work
-                && let Some(t) = st
-                    .threads
-                    .values()
-                    .find(|t| t.tree_id == tree && !access.cleared(&t.backend))
-            {
-                return Err(ApiError::new(
-                    ErrorCode::BadRequest,
-                    format!(
-                        "this session has a branch on {}, which isn't cleared for work",
-                        backends::label(&t.backend)
-                    ),
-                ));
+                .collect()
+        };
+        let into = twin.clone().unwrap_or_else(|| topic.to_string());
+        self.move_trees(&roots, work, |t| {
+            if t.is_root() {
+                t.topic = Some(into.clone());
             }
-            ids.iter()
-                .filter_map(|id| {
-                    let t = st.threads.get_mut(id)?;
+        });
+        match twin {
+            Some(_) => self.delete_topic(topic)?,
+            None => self.change_topics(|topics, store| {
+                if let Some(t) = topics.iter_mut().find(|t| t.id == topic) {
                     t.work = work;
-                    // Topics are of one side: it leaves its old one.
-                    t.topic = None;
-                    t.topic_set = false;
-                    Some(t.clone())
+                    store.save_topic(t)?;
+                }
+                Ok(())
+            })?,
+        }
+        self.0.status_wake.notify_one();
+        Ok(())
+    }
+
+    fn profiles_on(&self) -> ApiResult<()> {
+        if self.0.cfg.access.windows() {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "work and hobby are off: add [work] to config.toml",
+            ))
+        }
+    }
+
+    /// Moves the trees `roots` to side `work`, with `f` applied to each of
+    /// their threads; tells every window (`ThreadsRemoved` to the side they
+    /// left, `ThreadUpdated` to the one they joined).
+    fn move_trees(&self, roots: &[ThreadId], work: bool, f: impl Fn(&mut Thread)) {
+        let moved: Vec<Thread> = {
+            let mut guard = self.0.st.lock().unwrap();
+            let st = &mut *guard;
+            // Filed again on the new side (`file_after_turn`).
+            for r in roots {
+                st.sorted.remove(r);
+            }
+            st.threads
+                .values_mut()
+                .filter(|t| roots.contains(&t.tree_id) && t.work != work)
+                .map(|t| {
+                    t.work = work;
+                    f(t);
+                    t.clone()
                 })
                 .collect()
         };
         if moved.is_empty() {
-            return Ok(());
+            return;
         }
         {
             let store = self.0.store.lock().unwrap();
@@ -1898,7 +1940,6 @@ impl Daemon {
             self.emit(ServerEvent::ThreadUpdated { thread: t });
         }
         self.0.status_wake.notify_one();
-        Ok(())
     }
 
     /// Like [`Self::update`], but filing isn't activity: `updated_at` stays,
@@ -2210,9 +2251,12 @@ impl Daemon {
                 .update(&thread, |t| t.archived = archived)
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
-            ClientMsg::SetWork { thread, work } => self
-                .set_work(&thread, work, subs.window())
-                .map(|_| vec![ack(None)]),
+            ClientMsg::SetWork { thread, work } => {
+                self.set_work(&thread, work).map(|_| vec![ack(None)])
+            }
+            ClientMsg::SetTopicWork { topic, work } => {
+                self.set_topic_work(&topic, work).map(|_| vec![ack(None)])
+            }
             ClientMsg::SetTodo { thread, todo } => self
                 .amend(&thread, |t| t.todo = todo)
                 .map(|_| vec![ack(None)])
@@ -4835,16 +4879,26 @@ impl Daemon {
         };
         let about = title_digest(&t, &self.read_view(&t).await?);
         let about = burrow_adapter::tool_summary::truncate_chars(&about, 2000);
-        let question = {
+        let access = &self.0.cfg.access;
+        let (question, by) = {
             let st = self.0.st.lock().unwrap();
             let Some(t) = st.threads.get(root).filter(|t| filing::can_file(t)) else {
                 return Ok(());
             };
-            // Filed with its own side, by its own agent, which may read
-            // that side (a work session runs on a cleared agent).
-            if !self.0.cfg.access.may_see(&t.backend, t) {
-                return Ok(());
-            }
+            // Filed with its own side, by its own agent when it may read
+            // that side; else (a work session moved there from Claude, say)
+            // by an agent cleared for work.
+            let by = if access.may_see(&t.backend, t) {
+                t.backend.clone()
+            } else {
+                match [backends::CODEX, backends::COPILOT]
+                    .into_iter()
+                    .find(|b| access.cleared(b))
+                {
+                    Some(b) => b.to_string(),
+                    None => return Ok(()),
+                }
+            };
             let mut sessions = vec![t];
             sessions.extend(
                 filing::loose(&st.threads, t.work, now_ms())
@@ -4852,9 +4906,9 @@ impl Daemon {
                     .filter(|o| o.id != root),
             );
             let topics = filing::topics_for(&st.threads, &st.topics, t.work);
-            filing::Question::new(sessions, &topics, Some(&about))
+            (filing::Question::new(sessions, &topics, Some(&about)), by)
         };
-        self.ask_to_file(question, &t.backend, t.work).await
+        self.ask_to_file(question, &by, t.work).await
     }
 
     /// Asks `backend` the question, if there is one, and files what it says.

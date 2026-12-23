@@ -112,7 +112,7 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
         )];
     }
     if matches!(m.kind, MenuKind::Topic | MenuKind::TopicButton) {
-        return topic_items(&id);
+        return topic_items(s, &id);
     }
     let Some(th) = s.model.thread(&id) else {
         return Vec::new();
@@ -225,16 +225,14 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                         s.set_todo(&todo_id, !todo);
                     }),
             );
-            if s.model.has_feature(features::WORK_WINDOW) {
-                let hobby_id = id.clone();
-                v.push(
-                    item("Move to hobby", "move-to-hobby")
-                        .icon(&icons::ARROW_LEFT)
-                        .on_select(move |s: &mut State| {
-                            s.thread_menu = None;
-                            s.set_work(&hobby_id, false);
-                        }),
-                );
+            if let Some((label, work)) = side_move(s) {
+                let side_id = id.clone();
+                v.push(item(label, "move-side").icon(&icons::ARROW_LEFT).on_select(
+                    move |s: &mut State| {
+                        s.thread_menu = None;
+                        s.set_work(&side_id, work);
+                    },
+                ));
             }
             v.push(if th.archived {
                 item("Restore", "restore")
@@ -322,9 +320,9 @@ fn move_items(s: &State, thread: &str) -> Vec<MenuItem> {
     v
 }
 
-fn topic_items(topic: &str) -> Vec<MenuItem> {
+fn topic_items(s: &State, topic: &str) -> Vec<MenuItem> {
     let (new, rename, delete) = (topic.to_string(), topic.to_string(), topic.to_string());
-    vec![
+    let mut v = vec![
         item("New session", "topic-new")
             .icon(&icons::PLUS)
             .on_select_tx(move |s: &mut State, tx: &mut Tx| {
@@ -345,7 +343,35 @@ fn topic_items(topic: &str) -> Vec<MenuItem> {
                     topic: delete.clone(),
                 });
             }),
-    ]
+    ];
+    if let Some((label, work)) = side_move(s) {
+        let topic = topic.to_string();
+        v.push(
+            item(&format!("{label} with its sessions"), "topic-move-side")
+                .icon(&icons::ARROW_LEFT)
+                .on_select(move |s: &mut State| {
+                    s.thread_menu = None;
+                    s.send(ClientMsg::SetTopicWork {
+                        topic: topic.clone(),
+                        work,
+                    });
+                }),
+        );
+    }
+    v
+}
+
+/// "Move to work" in a hobby window, "Move to hobby" in a work one, with
+/// the side it moves to; nothing when profiles are off (docs/PROFILES.md).
+fn side_move(s: &State) -> Option<(&'static str, bool)> {
+    if !s.model.has_feature(features::PROFILES) {
+        return None;
+    }
+    Some(if s.model.has_feature(features::WORK_WINDOW) {
+        ("Move to hobby", false)
+    } else {
+        ("Move to work", true)
+    })
 }
 
 /// The apps to open the folder `thread`'s agent works in with (picked once,

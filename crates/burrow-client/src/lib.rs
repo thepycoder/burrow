@@ -288,10 +288,6 @@ pub struct Model {
     children: HashMap<ThreadId, Vec<ThreadId>>,
     /// Changes whenever a thread does (see [`Model::threads_rev`]).
     threads_rev: u64,
-    /// In a work window, the hobby threads of agents cleared for work, kept
-    /// out of every list but the one that moves them to work
-    /// (`ClientMsg::SetWork`, docs/PROFILES.md).
-    pub hobby: HashMap<ThreadId, Thread>,
     pub settings: Vec<(String, String)>,
     /// Oldest first.
     pub topics: Vec<Topic>,
@@ -413,19 +409,10 @@ impl Model {
             .filter_map(|c| self.threads.get(c))
     }
 
-    /// A hobby thread a work window was sent, to keep apart
-    /// ([`Model::hobby`]).
-    fn kept_apart(&self, t: &Thread) -> bool {
-        !t.work && self.has_feature(burrow_protocol::features::WORK_WINDOW)
-    }
-
-    /// Drops a thread from the lists, keeping the children index in step.
+    /// Drops a thread that left this window's side (`ThreadsRemoved`),
+    /// keeping the children index in step.
     fn remove_thread(&mut self, id: &str) {
-        let hobby = self.hobby.remove(id).is_some();
         let Some(t) = self.threads.remove(id) else {
-            if hobby {
-                self.threads_rev = next_rev();
-            }
             return;
         };
         if let Some(kids) = t.parent_id.and_then(|p| self.children.get_mut(&p)) {
@@ -435,16 +422,8 @@ impl Model {
     }
 
     /// Stores a thread, keeping the children index in step; returns the
-    /// previous version. A work window's hobby threads go to
-    /// [`Model::hobby`] instead.
+    /// previous version.
     fn put_thread(&mut self, t: Thread) -> Option<Thread> {
-        if self.kept_apart(&t) {
-            self.remove_thread(&t.id);
-            self.hobby.insert(t.id.clone(), t);
-            self.threads_rev = next_rev();
-            return None;
-        }
-        self.hobby.remove(&t.id);
         let parent = t.parent_id.clone();
         let id = t.id.clone();
         let prev = self.threads.insert(id.clone(), t);
@@ -527,7 +506,6 @@ impl Model {
                 self.connected = true;
                 self.threads.clear();
                 self.children.clear();
-                self.hobby.clear();
                 // Even with no threads to put: the old ones are gone.
                 self.threads_rev = next_rev();
                 for t in threads {
