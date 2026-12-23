@@ -545,7 +545,8 @@ impl Store {
     pub fn save_topic(&self, t: &Topic) -> Result<()> {
         self.conn.execute(
             "INSERT INTO topic (id, name, created_at, named_by, work) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, named_by = excluded.named_by",
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, named_by = excluded.named_by,
+                                           work = excluded.work",
             params![t.id, t.name, t.created_at, t.named_by, t.work as i64],
         )?;
         Ok(())
@@ -903,6 +904,30 @@ mod tests {
         // And it opens again without migrating twice.
         drop(store);
         Store::open(&path).unwrap();
+    }
+
+    #[test]
+    fn topic_profile_moves_survive_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("burrow.db");
+        let mut topic = Topic {
+            id: "one".into(),
+            name: "Project".into(),
+            created_at: 0,
+            named_by: None,
+            work: false,
+        };
+        let mut store = Store::open(&path).unwrap();
+        store.save_topic(&topic).unwrap();
+        for work in [true, false] {
+            topic.work = work;
+            store.save_topic(&topic).unwrap();
+            drop(store);
+            store = Store::open(&path).unwrap();
+            let topics = store.topics().unwrap();
+            assert_eq!(topics.len(), 1);
+            assert_eq!(topics[0].work, work);
+        }
     }
 
     #[test]
