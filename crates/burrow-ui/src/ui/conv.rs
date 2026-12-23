@@ -814,9 +814,13 @@ fn message(
                     };
                     foot = foot.child(edit);
                 }
+                let c = match &m.note {
+                    Some(note) => c.child(note_pill(s, &m.uuid, note, t)),
+                    None => c,
+                };
                 c.child(foot)
             } else {
-                render(message_markdown(&m.markdown))
+                conclusion_frame(s, thread, m, render(message_markdown(&m.markdown)), t)
             };
             let (uuid, thr) = (m.uuid.clone(), thread.to_string());
             let (uuid2, thr2) = (m.uuid.clone(), thread.to_string());
@@ -863,6 +867,107 @@ fn message(
             )
             .child(el().h(1.0).grow(1.0).fill(t.separator)),
     }
+}
+
+/// Burrow's note in front of a prompt (docs/CONCLUSIONS.md), folded into
+/// a pill under it: what the agent was told about marked branches, or a
+/// branch's scope. A click unfolds it.
+fn note_pill(s: &State, uuid: &str, note: &str, t: &th::Theme) -> El {
+    let open = s.open_notes.contains(uuid);
+    let branches = note.matches("\n- Branch ").count();
+    let label = match branches {
+        0 => "Burrow's note".to_string(),
+        1 => "1 marked branch".to_string(),
+        n => format!("{n} marked branches"),
+    };
+    let id = uuid.to_string();
+    let pill = th::pill(&label, Some(&icons::MARK), format!("note-{uuid}"), t)
+        .help(if open {
+            "Fold what the agent was told"
+        } else {
+            "What the agent was told with this message"
+        })
+        .on_press(move |s: &mut State| {
+            if !s.open_notes.remove(&id) {
+                s.open_notes.insert(id.clone());
+            }
+        });
+    let mut c = col().gap(4.0).items_end().max_w(560.0).child(pill);
+    if open {
+        c = c.child(
+            el().padding(8.0).px(10.0).radius(8.0).fill(t.raised).child(
+                text(note.to_string())
+                    .font(ty::SMALL)
+                    .color(t.text_secondary)
+                    .wrap()
+                    .selectable(true),
+            ),
+        );
+    }
+    c
+}
+
+/// An agent reply in a branch: badged when it is the branch's conclusion;
+/// the latest reply otherwise offers, under the pointer, "Use as
+/// conclusion" (earlier ones don't, to keep the conversation tight).
+fn conclusion_frame(s: &State, thread: &str, m: &Message, body: El, t: &th::Theme) -> El {
+    let Some(th_) = s
+        .model
+        .thread(thread)
+        .filter(|t| t.anchor.as_ref().is_some_and(|a| !a.handover))
+    else {
+        return body;
+    };
+    let is_it = th_.conclusion.as_ref().filter(|c| c.message_uuid == m.uuid);
+    if let Some(c) = is_it {
+        let label = if c.stale {
+            "Conclusion \u{00b7} outdated"
+        } else {
+            "Conclusion"
+        };
+        return col().w_full().gap(4.0).child(body).child(
+            row().child(
+                th::pill(
+                    label,
+                    Some(&icons::CHECK),
+                    format!("conclusion-{}", m.uuid),
+                    t,
+                )
+                .help("What the thread above is told of this branch"),
+            ),
+        );
+    }
+    let latest = s
+        .model
+        .transcript(thread)
+        .and_then(|tr| {
+            tr.messages()
+                .iter()
+                .rev()
+                .find(|x| x.role == Role::Assistant && x.kind == MessageKind::Text)
+        })
+        .is_some_and(|x| x.uuid == m.uuid);
+    if !latest || th_.state.is_busy() {
+        return body;
+    }
+    let shown = s.hover_msg.as_deref() == Some(m.uuid.as_str());
+    let (thr, uuid) = (thread.to_string(), m.uuid.clone());
+    let mut use_it = th::ghost(
+        "Use as conclusion",
+        Some(&icons::CHECK),
+        format!("use-conclusion-{}", m.uuid),
+        t,
+    );
+    use_it = if shown {
+        use_it.on_press(move |s: &mut State| s.use_as_conclusion(&thr, &uuid))
+    } else {
+        use_it.opacity(0.0)
+    };
+    col()
+        .w_full()
+        .gap(2.0)
+        .child(body)
+        .child(row().child(use_it))
 }
 
 /// The time under a prompt: small, so it doesn't compete with the text.
@@ -1259,6 +1364,7 @@ fn error_block(thread: &str, message: &str, resume: Option<String>, t: &th::Them
                     thread: thread.clone(),
                     text: burrow_protocol::CONTINUE_PROMPT.into(),
                     attachments: Vec::new(),
+                    refine: false,
                 });
             }),
         );

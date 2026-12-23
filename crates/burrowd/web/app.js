@@ -19,6 +19,7 @@ import {
   colorVar,
   editTarget,
   hasFeature,
+  isBranch,
   isBusy,
   kids,
   label,
@@ -179,9 +180,6 @@ function onEvent(m, settled, first) {
     case "message_complete":
       if (focused) invalidate("live");
       break;
-    case "bring_back_ready":
-      invalidate("composer");
-      break;
     case "trace":
       invalidate("sheet");
       break;
@@ -212,12 +210,6 @@ function onEvent(m, settled, first) {
     // Bring the permission or question card into view.
     if (kind === "needs_input" && id === S.focus) pendingScroll = { id };
     if (kind === "reload" && conv.paneOf(id)) load(id);
-  }
-  // Bring back: the summary goes into the parent's composer if it is open.
-  for (const [kind, parent, child] of cues) {
-    if (kind !== "summary") continue;
-    if (parent === S.focus && !S.newRoot && !S.opening) composer.insertSummary(parent, child);
-    else toast("Bring back: the summary waits in the parent's composer.");
   }
 }
 
@@ -339,30 +331,18 @@ A.openFromActive = (id) => {
   else show(id);
 };
 
-/** Bring back: the parent opens at once; the branch's summary goes into
- * its composer when it is ready, and a card says it is coming meanwhile.
- * Asking again while it is written waits for the same one. */
-A.bringBack = (child) => {
-  const t = S.threads.get(child);
-  if (!t?.parent_id) return;
-  const asked = S.bringing.get(child);
-  if (asked) asked.dismissed = false;
-  else {
-    // The new summary replaces one still waiting.
-    const chips = S.chips.get(t.parent_id);
-    if (chips) S.chips.set(t.parent_id, chips.filter((c) => c.child_id !== child));
-    S.bringing.set(child, { parent: t.parent_id, dismissed: false });
-    request({ type: "bring_back", thread: child }).catch((e) => {
-      S.bringing.delete(child);
-      showError(e.message);
-      invalidate("composer");
-    });
-  }
-  if (S.focus === t.parent_id) {
-    dismiss();
-    invalidate("composer");
-  } else show(t.parent_id, { hl: child });
+/** Marks a branch for its parent, or unmarks it (docs/CONCLUSIONS.md). */
+A.toggleMark = (id) => {
+  const t = S.threads.get(id);
+  if (t) request({ type: "set_marked", thread: id, on: !t.marked }).catch((e) => showError(e.message));
 };
+
+/** Asks a branch for its conclusion. */
+A.conclude = (id) => request({ type: "conclude", thread: id }).catch((e) => showError(e.message));
+
+/** Makes reply `uuid` the branch's conclusion. */
+A.useAsConclusion = (id, uuid) =>
+  request({ type: "set_conclusion", thread: id, message: uuid }).catch((e) => showError(e.message));
 
 A.up = () => {
   const t = S.threads.get(S.focus);
@@ -684,7 +664,7 @@ wide.addEventListener("change", () => {
   invalidate(...ALL);
 });
 
-/** Rename, re-roll the colour, regenerate the name, bring back, continue in a terminal, mark to
+/** Rename, re-roll the colour, regenerate the name, mark for parent, conclude, continue in a terminal, pin,
  * do, and archive or restore. */
 function threadMenu(body) {
   const t = S.threads.get(S.focus);
@@ -700,13 +680,24 @@ function threadMenu(body) {
       item("pencil", "Rename", () => A.sheet("Rename", rename)),
       t.color && item("refresh", "New colour", close(() => send({ type: "reroll_color", thread: t.id }))),
       t.session_id && item("refresh", "Regenerate name", close(() => send({ type: "regenerate_title", thread: t.id }))),
-      t.parent_id &&
+      isBranch(t) &&
         item(
           "back",
-          "Bring back a summary to the parent",
-          // Not `close`: its history step back would land after the parent
-          // opened, and show the branch again. Opening it closes the sheet.
-          () => A.bringBack(t.id),
+          t.marked ? "Unmark for parent" : "Mark for parent (the thread above hears its conclusion)",
+          close(() => A.toggleMark(t.id)),
+        ),
+      isBranch(t) &&
+        !["waiting", "writing"].includes(t.concluding?.state) &&
+        item("check", t.conclusion ? "Conclude again" : "Conclude", close(() => A.conclude(t.id))),
+      isBranch(t) &&
+        !t.archived &&
+        item(
+          "archive",
+          "Mark and archive",
+          close(() => {
+            send({ type: "set_marked", thread: t.id, on: true });
+            send({ type: "set_archived", thread: t.id, archived: true });
+          }),
         ),
       continueTargets(t).length > 0 &&
         item("right", "Continue on another agent…", () => A.sheet("Continue on", (b) => continueMenu(b, t))),

@@ -50,6 +50,17 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .color(t.text_secondary),
             );
         }
+        let marks = match (card.marked, card.concluded) {
+            (true, Some(false)) => "marked \u{00b7} concluded",
+            (true, Some(true)) => "marked \u{00b7} went on after its conclusion",
+            (true, None) => "marked",
+            (false, Some(false)) => "concluded",
+            (false, Some(true)) => "went on after its conclusion",
+            (false, None) => "",
+        };
+        if !marks.is_empty() {
+            meta = meta.child(text(marks).font(ty::SMALL).color(t.text_secondary));
+        }
         if !state_label.is_empty() {
             meta = meta.child(text(state_label).font(ty::SMALL).color(if card.style.dot {
                 color

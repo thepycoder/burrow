@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, canContinue, editCutsBranches, editTarget, firstLine, items, relativeTo, replyChoice, replyForkPoints, sendNowButton, transcript, withQuote } from "../model.js";
+import { S, apply, canContinue, conclusionPending, markedKids, refining, editCutsBranches, editTarget, firstLine, items, relativeTo, replyChoice, replyForkPoints, sendNowButton, transcript, withQuote } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -351,36 +351,27 @@ test("a queued reply's button says whether it steers or stops the turn", () => {
   assert.deepEqual(sendNowButton(undefined), { label: "Stop and send", icon: "stop" });
 });
 
-// Bring back (SPEC §6.8): one card per branch, and a summary asked for
-// here is cued so it can go into the composer.
-const ready = (child, summary) => ({
-  type: "bring_back_ready",
-  parent: "root",
-  chip: { child_id: child, color: null, quote_excerpt: "q", summary },
-});
-
-test("a summary asked for here is cued, and replaces the branch's older one", () => {
-  S.chips.clear();
-  S.bringing.clear();
-  assert.deepEqual(apply(ready("a", "one")), [], "not asked from here: just a card");
-  S.bringing.set("a", { parent: "root", dismissed: false });
-  assert.deepEqual(apply(ready("a", "two")), [["summary", "root", "a"]]);
-  assert.deepEqual(
-    S.chips.get("root").map((c) => c.summary),
-    ["two"],
+// Marked branches (docs/CONCLUSIONS.md).
+test("a parent's marked branches, those it waits for, and whether a message refines", () => {
+  S.threads = new Map(
+    [
+      { id: "root" },
+      { id: "a", parent_id: "root", anchor: {}, created_at: 2, marked: true, concluding: { state: "writing" } },
+      { id: "b", parent_id: "root", anchor: {}, created_at: 1, marked: true, conclusion: { message_uuid: "m", stale: false } },
+      { id: "c", parent_id: "root", anchor: {}, created_at: 3 },
+    ].map((t) => [t.id, t]),
   );
-  assert.equal(S.bringing.size, 0);
-});
-
-test("a dismissed or failed summary leaves nothing", () => {
-  S.chips.clear();
-  S.bringing.clear();
-  S.bringing.set("a", { parent: "root", dismissed: true });
-  assert.deepEqual(apply(ready("a", "late")), []);
-  assert.equal(S.chips.get("root"), undefined);
-  S.bringing.set("b", { parent: "root", dismissed: false });
-  apply({ type: "error", code: "backend", message: "Bring back failed", thread: "b" });
-  assert.equal(S.bringing.size, 0);
+  S.ver++;
+  assert.deepEqual(markedKids("root").map((t) => t.id), ["b", "a"]);
+  assert.deepEqual(markedKids("root").filter(conclusionPending).map((t) => t.id), ["a"]);
+  const b = S.threads.get("b");
+  assert.equal(refining(b), true);
+  S.noRefine.set("b", "m");
+  assert.equal(refining(b), false, "its chip was closed");
+  b.conclusion = { message_uuid: "n", stale: false };
+  assert.equal(refining(b), true, "a new conclusion shows it again");
+  b.conclusion.stale = true;
+  assert.equal(refining(b), false);
 });
 
 test("a new thread's seeded prompt stays until Claude has written it", () => {

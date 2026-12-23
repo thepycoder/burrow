@@ -15,7 +15,10 @@ pub fn transcript_text(msgs: &[Message], tools: bool) -> String {
     let mut out = String::new();
     for m in msgs {
         let line = match (&m.role, &m.kind) {
-            (Role::User, MessageKind::Text) => format!("User: {}\n\n", m.markdown),
+            (Role::User, MessageKind::Text) => match &m.note {
+                Some(note) => format!("User: [Burrow's note]\n{note}\n\n{}\n\n", m.markdown),
+                None => format!("User: {}\n\n", m.markdown),
+            },
             (Role::Assistant, MessageKind::Text) => format!("Assistant: {}\n\n", m.markdown),
             (_, MessageKind::ToolUse { .. }) if tools => format!("[tool] {}\n", m.markdown),
             (_, MessageKind::ToolResult { is_error, .. }) if tools => format!(

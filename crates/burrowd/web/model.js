@@ -240,11 +240,11 @@ export const S = {
    * (one opened mid-reply shows the whole block), until their records
    * arrive or the turn ends. */
   live: new Map(),
-  /** parent → bring-back chips waiting in its composer, one per branch. */
-  chips: new Map(),
-  /** branch → {parent, dismissed} for the summaries asked for here and
-   * not in yet (a dismissed one is dropped when it arrives). */
-  bringing: new Map(),
+  /** branch → the conclusion whose "Refines the conclusion" chip was
+   * closed (a new conclusion shows it again). */
+  noRefine: new Map(),
+  /** User messages whose Burrow note is unfolded. */
+  openNotes: new Set(),
   importable: null,
   /** Bumped on every thread change (memoises `kids`). */
   ver: 0,
@@ -354,9 +354,6 @@ export function apply(ev) {
       // Kept for display, reloaded on the next OpenThread.
       for (const t of S.transcripts.values()) t.loaded = false;
       S.live.clear();
-      // A summary finished while disconnected is lost; one still being
-      // written arrives as a card, without being waited for.
-      S.bringing.clear();
       break;
     case "agent_models":
       S.agentModels[ev.backend] = ev.models || [];
@@ -462,18 +459,6 @@ export function apply(ev) {
       S.live.delete(ev.thread);
       cues.push([ev.is_error ? "failed" : "finished", ev.thread]);
       break;
-    case "bring_back_ready": {
-      const child = ev.chip.child_id;
-      const asked = S.bringing.get(child);
-      S.bringing.delete(child);
-      if (asked?.dismissed) break;
-      // One card per branch: a newer summary replaces the older.
-      const list = (S.chips.get(ev.parent) || []).filter((c) => c.child_id !== child);
-      list.push(ev.chip);
-      S.chips.set(ev.parent, list);
-      if (asked) cues.push(["summary", ev.parent, child]);
-      break;
-    }
     case "importable":
       S.importable = ev.projects;
       break;
@@ -482,8 +467,6 @@ export function apply(ev) {
       break;
     case "error":
       if (ev.code === "overlap" && ev.thread) cues.push(["flash", ev.thread]);
-      // A summary failing names its branch, not a request.
-      if (ev.req == null && ev.thread) S.bringing.delete(ev.thread);
       break;
   }
   return cues;
@@ -507,6 +490,23 @@ export function kids(id) {
   }
   return kidsMap.get(id) || [];
 }
+
+/** `parent`'s branches marked for it (docs/CONCLUSIONS.md), oldest first. */
+export function markedKids(parent) {
+  return kids(parent)
+    .filter((t) => t.marked)
+    .sort((a, b) => a.created_at - b.created_at);
+}
+
+/** Its conclusion is still to come: a message to the parent waits. */
+export const conclusionPending = (t) => t.marked && ["waiting", "writing"].includes(t.concluding?.state);
+
+/** A message sent in `t` now refines its conclusion (the chip wasn't closed). */
+export const refining = (t) =>
+  !!t?.conclusion && !t.conclusion.stale && S.noRefine.get(t.id) !== t.conclusion.message_uuid;
+
+/** A branch (not a session continued on another agent). */
+export const isBranch = (t) => !!t?.anchor && !t.anchor.handover;
 
 /** Archived itself or below an archived thread: left out of the drawer,
  * Active and the unread counts (view::is_archived). */

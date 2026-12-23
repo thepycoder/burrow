@@ -145,6 +145,15 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         topic: r.get("topic_id").unwrap_or(None),
         topic_set: r.get::<_, i64>("topic_set").unwrap_or(0) != 0,
         queued: Vec::new(),
+        // Columns added by `migrate` (docs/CONCLUSIONS.md).
+        marked: r.get::<_, i64>("marked").unwrap_or(0) != 0,
+        conclusion: r
+            .get::<_, Option<String>>("conclusion")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str(&j).ok()),
+        concluding: None,
+        conclusion_sent: r.get("conclusion_sent").unwrap_or(None),
         steerable: false,
         tasks: Vec::new(),
         workspace: None,
@@ -278,6 +287,14 @@ fn migrate(conn: &Connection) -> Result<()> {
              COMMIT;"
         ))?;
     }
+    if !has_column(conn, "thread", "marked")? {
+        // Marked branches and their conclusions (docs/CONCLUSIONS.md).
+        conn.execute_batch(
+            "ALTER TABLE thread ADD COLUMN marked INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE thread ADD COLUMN conclusion TEXT;  -- JSON: proto::Conclusion
+             ALTER TABLE thread ADD COLUMN conclusion_sent TEXT;",
+        )?;
+    }
     // One thread per passage (D11), but any number of checkpoints per turn.
     conn.execute_batch(
         "DROP INDEX IF EXISTS one_thread_per_passage;
@@ -291,8 +308,9 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
                              model, effort, permission_mode, imported, created_at, updated_at, ultracode,
-                             archived, todo, title_source, topic_id, topic_set, visited_at, work)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                             archived, todo, title_source, topic_id, topic_set, visited_at, work,
+                             marked, conclusion, conclusion_sent)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
     )?
     .execute(params![
             t.id,
@@ -318,7 +336,10 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
             t.topic,
             t.topic_set as i64,
             t.visited_at,
-            t.work as i64
+            t.work as i64,
+            t.marked as i64,
+            conclusion_json(t),
+            t.conclusion_sent
         ],
     )?;
     Ok(())
@@ -329,7 +350,8 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         "UPDATE thread SET session_id = ?2, title = ?3, color = ?4, state = ?5, unread = ?6,
                            model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
                            ultracode = ?11, archived = ?12, todo = ?13, title_source = ?14,
-                           topic_id = ?15, topic_set = ?16, visited_at = ?17, work = ?18
+                           topic_id = ?15, topic_set = ?16, visited_at = ?17, work = ?18,
+                           marked = ?19, conclusion = ?20, conclusion_sent = ?21
          WHERE id = ?1",
     )?
     .execute(params![
@@ -350,9 +372,18 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         t.topic,
         t.topic_set as i64,
         t.visited_at,
-        t.work as i64
+        t.work as i64,
+        t.marked as i64,
+        conclusion_json(t),
+        t.conclusion_sent
     ])?;
     Ok(())
+}
+
+fn conclusion_json(t: &Thread) -> Option<String> {
+    t.conclusion
+        .as_ref()
+        .and_then(|c| serde_json::to_string(c).ok())
 }
 
 /// `settings` with the folder new sessions start in filled in
@@ -743,6 +774,10 @@ mod tests {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            marked: false,
+            conclusion: None,
+            concluding: None,
+            conclusion_sent: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,

@@ -18,7 +18,16 @@ use crate::{PendingBranch, State};
 /// messages during a turn (`steer`, [`burrow_protocol::Thread::steerable`]);
 /// otherwise it reads "Stop and send": it stops the turn so the reply goes
 /// out next.
-fn queued_card(thread: &str, q: &QueuedMessage, steer: bool, narrow: bool, t: &th::Theme) -> El {
+/// `waits`: the marked branches whose conclusion it waits for, if that
+/// (and not a turn) holds it.
+fn queued_card(
+    thread: &str,
+    q: &QueuedMessage,
+    steer: bool,
+    waits: Option<&str>,
+    narrow: bool,
+    t: &th::Theme,
+) -> El {
     let (edit_thread, edit_q) = (thread.to_string(), q.clone());
     let (now_thread, now_id) = (thread.to_string(), q.id.clone());
     let (cancel_thread, cancel_id) = (thread.to_string(), q.id.clone());
@@ -29,7 +38,7 @@ fn queued_card(thread: &str, q: &QueuedMessage, steer: bool, narrow: bool, t: &t
         th::ghost("Edit", Some(&icons::PENCIL), edit_key, t)
     };
     let now_key = format!("queued-now-{}", q.id);
-    let (now_label, now_icon) = if steer {
+    let (now_label, now_icon) = if steer || waits.is_some() {
         ("Send now", &icons::SEND)
     } else {
         ("Stop and send", &icons::STOP)
@@ -48,7 +57,16 @@ fn queued_card(thread: &str, q: &QueuedMessage, steer: bool, narrow: bool, t: &t
         .radius(10.0)
         .fill(t.raised)
         .center_y()
-        .child(text("Queued").font(ty::SMALL).color(t.text3))
+        .child(
+            text(match waits {
+                Some(w) => format!("Waits for the conclusion of {w}"),
+                None => "Queued".into(),
+            })
+            .font(ty::SMALL)
+            .color(t.text3)
+            .truncate()
+            .max_w(220.0),
+        )
         .child(
             text(match view::words(&q.text, 40) {
                 w if w.is_empty() => files_note(q.attachments.len()),
@@ -195,15 +213,17 @@ pub fn composer(
         None => {}
     }
 
-    // Bring-back summaries (SPEC §6.8): those being written, then those
-    // waiting to be inserted. One card per branch, each can be closed.
-    if let Some(f) = focus {
+    // Marked branches (docs/CONCLUSIONS.md): what the thread will be told
+    // of each with the next message. And in a concluded branch, whether
+    // the next message refines its conclusion.
+    if let Some(f) = focus.filter(|_| s.new_root.is_none()) {
         let card_row = |key: String, color: Option<&str>| {
             row()
                 .key(key)
                 .gap(8.0)
-                .padding(7.0)
-                .px(10.0)
+                .padding(5.0)
+                .pl(10.0)
+                .pr(5.0)
                 .radius(10.0)
                 .fill(t.raised)
                 .center_y()
@@ -214,59 +234,83 @@ pub fn composer(
                         .fill(swatch_rgb(color, dark).unwrap_or(t.separator)),
                 )
         };
-        let close = |key: String| th::icon_button(&icons::CLOSE, "Dismiss", key, &t);
-        for b in s.model.bringing_to(f) {
-            let child = s.model.thread(&b.child);
-            let label = child.map(|c| view::label(c, 8)).unwrap_or_default();
-            let id = b.child.clone();
+        for b in s.model.marked_children(f) {
+            use burrow_protocol::Concluding;
+            let label = view::label(b, 6);
+            let (status, redo, failed) = match (&b.concluding, &b.conclusion) {
+                (Some(Concluding::Writing), _) => ("writing its conclusion\u{2026}", false, false),
+                (Some(Concluding::Waiting), _) => ("concludes after its turn", false, false),
+                (Some(Concluding::Failed { .. }), _) => ("conclusion failed", true, true),
+                (None, Some(c)) if c.stale => ("continued after its conclusion", true, false),
+                (None, Some(_)) => ("conclusion ready", false, false),
+                (None, None) => ("no conclusion", true, false),
+            };
+            let (redo_id, unmark_id) = (b.id.clone(), b.id.clone());
+            let mut chip = card_row(format!("marked-{}", b.id), b.color.as_deref())
+                .child(text(label).font(ty::UI).color(t.text).truncate().min_w(0.0))
+                .child({
+                    let mut st = text(status)
+                        .font(ty::SMALL)
+                        .color(if failed { t.danger } else { t.text3 })
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0);
+                    if matches!(b.concluding, Some(Concluding::Writing)) {
+                        st = st.looping(super::THINKING.spec());
+                    }
+                    st
+                });
+            if redo {
+                chip = chip.child(
+                    th::ghost(
+                        if failed { "Retry" } else { "Conclude" },
+                        Some(&icons::CHECK),
+                        format!("marked-conclude-{}", b.id),
+                        &t,
+                    )
+                    .on_press(move |s: &mut State| s.conclude(&redo_id)),
+                );
+            }
+            card = card.child(
+                chip.child(
+                    th::icon_button(
+                        &icons::CLOSE,
+                        "Unmark",
+                        format!("marked-unmark-{}", b.id),
+                        &t,
+                    )
+                    .on_press(move |s: &mut State| s.toggle_marked(&unmark_id)),
+                ),
+            );
+        }
+        if s.refining(f)
+            && let Some(c) = s.model.thread(f).and_then(|t| t.conclusion.as_ref())
+        {
+            let (id, uuid) = (f.to_string(), c.message_uuid.clone());
             card = card.child(
                 card_row(
-                    format!("bringing-{}", b.child),
-                    child.and_then(|c| c.color.as_deref()),
+                    "refining".into(),
+                    s.model.thread(f).and_then(|t| t.color.as_deref()),
                 )
                 .child(
-                    text(format!("Summarizing {label}\u{2026}"))
-                        .font(ty::UI)
-                        .color(t.text_secondary)
-                        .looping(super::THINKING.spec())
+                    text("Refines the conclusion: its reply replaces it")
+                        .font(ty::SMALL)
+                        .color(t.text3)
                         .truncate()
                         .grow(1.0)
                         .min_w(0.0),
                 )
                 .child(
-                    close(format!("bringing-close-{}", b.child))
-                        .on_press(move |s: &mut State| s.model.dismiss_bringing(&id)),
+                    th::icon_button(
+                        &icons::CLOSE,
+                        "Send an ordinary message instead",
+                        "refining-off",
+                        &t,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.no_refine.insert(id.clone(), uuid.clone());
+                    }),
                 ),
-            );
-        }
-        for chip in s.model.chips.get(f).into_iter().flatten() {
-            let body = chip.to_text();
-            let (parent, child) = (f.to_string(), chip.child_id.clone());
-            let (parent2, child2) = (parent.clone(), child.clone());
-            card = card.child(
-                card_row(format!("chip-{}", chip.child_id), chip.color.as_deref())
-                    .child(
-                        text(view::words(&body, 24))
-                            .font(ty::UI)
-                            .color(t.text)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(
-                        th::ghost("Insert", None, format!("chip-insert-{}", chip.child_id), &t)
-                            .on_press(move |s: &mut State| {
-                                // Into the composer, editable; nothing is sent.
-                                if let Some(c) = s.model.take_chip(&parent, &child) {
-                                    s.insert_summary(&c.to_text());
-                                }
-                            }),
-                    )
-                    .child(close(format!("chip-close-{}", chip.child_id)).on_press(
-                        move |s: &mut State| {
-                            s.model.take_chip(&parent2, &child2);
-                        },
-                    )),
             );
         }
     }
@@ -277,8 +321,27 @@ pub fn composer(
         && let Some(thread) = s.model.thread(f)
         && s.new_root.is_none()
     {
+        // Not held by a turn but by marked branches' conclusions.
+        let waits = (!thread.state.is_busy())
+            .then(|| {
+                let names: Vec<String> = s
+                    .model
+                    .awaited_conclusions(f)
+                    .into_iter()
+                    .map(|b| view::label(b, 5))
+                    .collect();
+                (!names.is_empty()).then(|| names.join(", "))
+            })
+            .flatten();
         for q in &thread.queued {
-            card = card.child(queued_card(f, q, thread.steerable, narrow, &t));
+            card = card.child(queued_card(
+                f,
+                q,
+                thread.steerable,
+                waits.as_deref(),
+                narrow,
+                &t,
+            ));
         }
     }
 

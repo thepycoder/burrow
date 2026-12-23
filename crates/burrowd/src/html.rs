@@ -882,6 +882,7 @@ mod tests {
             unanchorable: None,
             timestamp: None,
             is_fork_prompt: false,
+            note: None,
             html: None,
         };
         let shared = ServerEvent::Transcript {

@@ -921,7 +921,7 @@ fn menu_button(narrow: bool, left_open: bool, dark: bool) -> El {
 }
 
 /// Breadcrumb (root → focus, tinted crumbs) plus the thread's actions:
-/// rename, re-roll colour, bring back, Up (SPEC §6.7, §6.8).
+/// rename, re-roll colour, mark for parent, Up (SPEC §6.7, §6.8).
 fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
     let t = theme::theme(dark);
     let mut r = header_bar(dark).child(menu_button(narrow, s.left_open, dark));
@@ -1106,15 +1106,23 @@ fn header(s: &State, focus: &str, dark: bool, narrow: bool) -> El {
             .child(el().w(4.0))
             .child(split_button(button, MenuKind::Editor, focus, &t));
     }
-    if th.is_some_and(|t| t.parent_id.is_some()) {
+    // Mark for parent (docs/CONCLUSIONS.md): a toggle, lit while on.
+    if let Some(b) = th.filter(|t| t.anchor.as_ref().is_some_and(|a| !a.handover)) {
         let child = focus.to_string();
-        r = r.child(el().w(4.0)).child(split_button(
-            theme::secondary("Bring back", Some(&icons::BRING_BACK), "bring-back", &t)
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.bring_back(&child, tx)),
-            MenuKind::BringBack,
-            focus,
-            &t,
-        ));
+        let mut button = if b.marked {
+            theme::secondary("Marked", Some(&icons::MARK), "mark", &t)
+                .fill(t.accent_soft())
+                .help(
+                    "The thread above hears about this branch and its conclusion. Click to unmark.",
+                )
+        } else {
+            theme::secondary("Mark for parent", Some(&icons::MARK), "mark", &t)
+                .help("Let the thread above hear about this branch, with its conclusion")
+        };
+        button = button.on_press(move |s: &mut State| s.toggle_marked(&child));
+        r = r
+            .child(el().w(4.0))
+            .child(split_button(button, MenuKind::Mark, focus, &t));
     }
     // Up: a branch's parent, or from a session to the overview (in the
     // same place, so the hand finds it).
@@ -1159,7 +1167,7 @@ fn split_button(button: El, kind: MenuKind, thread: &str, t: &theme::Theme) -> E
         .help(match kind {
             MenuKind::Up => "Up and archive",
             MenuKind::Editor => "Open with another app, other folders, changed files",
-            _ => "Bring back and archive",
+            _ => "Conclude, mark and archive",
         })
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(t.text_secondary))
         .on_press(move |s: &mut State| menu::open(s, &id, (0.0, 0.0), kind));

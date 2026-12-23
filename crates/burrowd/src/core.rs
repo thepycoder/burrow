@@ -24,10 +24,10 @@ use burrow_adapter::{
     RunOpts, SessionControl, SessionSummary,
 };
 use burrow_protocol::{
-    self as proto, Anchor, BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode,
-    ImportableProject, ImportableSession, Message, MessageKind, PermissionRequest, QueuedMessage,
-    Role, ServerEvent, ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, TitleSource,
-    Topic, TopicId, TopicStatus, backends, palette, settings,
+    self as proto, Anchor, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode, ImportableProject,
+    ImportableSession, Message, MessageKind, PermissionRequest, QueuedMessage, Role, ServerEvent,
+    ServerMsg, StreamingBlock, Thread, ThreadId, ThreadState, TitleSource, Topic, TopicId,
+    TopicStatus, backends, palette, settings,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -40,10 +40,6 @@ use crate::status;
 use crate::store::Store;
 use crate::uploads::{self, UploadError};
 use crate::usage;
-
-pub const BRING_BACK_PROMPT: &str = "Summarize what this branch of the conversation found, for the parent \
-conversation it was forked from. Be concise: 2-6 sentences or a short bullet list, no preamble, and do not \
-use any tools. Focus on conclusions and anything the parent thread should act on.";
 
 /// Characters of context kept on each side of an anchor (text-quote selector).
 const CONTEXT_CHARS: usize = 32;
@@ -304,9 +300,9 @@ struct State {
     /// Trees their agent was asked to file since the daemon started (see
     /// [`Daemon::file_after_turn`]): each once, unless the asking failed.
     sorted: HashSet<ThreadId>,
-    /// Branches whose bring-back summary is being written: asking again
-    /// waits for the same one (one card per branch in the parent).
-    bringing_back: HashSet<ThreadId>,
+    /// Threads whose running turn writes their conclusion (Conclude, or a
+    /// message sent with `refine`; docs/CONCLUSIONS.md).
+    conclusion_turns: HashSet<ThreadId>,
     /// A mirror sync is scheduled.
     sync_pending: bool,
     /// Claude Code's title for each mirrored session at the last sync, so a
@@ -595,8 +591,7 @@ impl Subscriptions {
             | ServerEvent::TurnComplete { thread, .. }
             | ServerEvent::ToolEvent { thread, .. }
             | ServerEvent::Delta { thread, .. }
-            | ServerEvent::MessageComplete { thread, .. }
-            | ServerEvent::BringBackReady { parent: thread, .. } => {
+            | ServerEvent::MessageComplete { thread, .. } => {
                 (thread_side(thread) != Some(!w)).then_some(Cow::Borrowed(ev))
             }
             ServerEvent::Gists { gists } => Some(Cow::Owned(ServerEvent::Gists {
@@ -1008,6 +1003,16 @@ pub fn thread_view(t: &Thread, parsed: &burrow_adapter::ParsedSession) -> Vec<Me
                 .unwrap_or_else(|| parsed.messages_since(t.created_at - 5_000)),
         },
     };
+    for m in msgs
+        .iter_mut()
+        .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+    {
+        if let Some((note, rest)) = proto::split_note(&m.markdown) {
+            let (note, rest) = (note.to_string(), rest.to_string());
+            m.note = Some(note);
+            m.markdown = rest;
+        }
+    }
     if let Some(a) = t.anchor.as_ref().filter(|a| !a.checkpoint)
         && let Some(first) = msgs
             .iter_mut()
@@ -1019,6 +1024,9 @@ pub fn thread_view(t: &Thread, parsed: &burrow_adapter::ParsedSession) -> Vec<Me
     }
     msgs
 }
+
+mod conclusions;
+use conclusions::waits_for_branches;
 
 impl Daemon {
     /// Opens the store, normalizes threads left running by a previous process,
@@ -2196,8 +2204,9 @@ impl Daemon {
                 thread,
                 text,
                 attachments,
+                refine,
             } => self
-                .send_message(&thread, &text, &attachments)
+                .send_message(&thread, &text, &attachments, refine)
                 .await
                 .inspect(|_| {
                     self.unarchive(&thread);
@@ -2341,7 +2350,14 @@ impl Daemon {
             ClientMsg::SetTopic { thread, topic } => {
                 self.set_topic(&thread, topic).map(|_| vec![ack(None)])
             }
-            ClientMsg::BringBack { thread } => self.bring_back(&thread).map(|_| vec![ack(None)]),
+            ClientMsg::SetMarked { thread, on } => {
+                self.set_marked(&thread, on).await.map(|_| vec![ack(None)])
+            }
+            ClientMsg::Conclude { thread } => self.conclude(&thread).await.map(|_| vec![ack(None)]),
+            ClientMsg::SetConclusion { thread, message } => self
+                .set_conclusion(&thread, &message)
+                .await
+                .map(|_| vec![ack(None)]),
             ClientMsg::Transcribe { audio, mime } => self
                 .transcribe(audio, mime)
                 .await
@@ -2656,6 +2672,10 @@ impl Daemon {
             topic_set: topic.is_some(),
             topic,
             queued: Vec::new(),
+            marked: false,
+            conclusion: None,
+            concluding: None,
+            conclusion_sent: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,
@@ -2675,12 +2695,29 @@ impl Daemon {
     }
 
     /// Sends `text` with `attachments` (absolute paths) to thread `id`, or
-    /// queues it behind the turn that is running.
+    /// queues it behind the turn that is running, or behind the
+    /// conclusions of its marked branches still to come. With `refine`, its
+    /// reply becomes the branch's conclusion.
     pub async fn send_message(
         &self,
         id: &str,
         text: &str,
         attachments: &[String],
+        refine: bool,
+    ) -> ApiResult<()> {
+        self.send_or_queue(id, text, attachments, refine, true)
+            .await
+    }
+
+    /// [`Self::send_message`]; without `wait`, it doesn't wait for marked
+    /// branches (sent with "Send now", or already waited).
+    async fn send_or_queue(
+        &self,
+        id: &str,
+        text: &str,
+        attachments: &[String],
+        refine: bool,
+        wait: bool,
     ) -> ApiResult<()> {
         let t = self
             .thread(id)
@@ -2696,11 +2733,11 @@ impl Daemon {
         // Never queue into a running turn (SPEC §5.3: queued mid-turn messages
         // are lost on resume and would blur fork points). Hold it instead,
         // also while a live option change may still be refused.
-        if t.state.is_busy() || held {
-            self.queue_message(id, text, attachments);
+        if t.state.is_busy() || held || (wait && self.waits_for_branches(id)) {
+            self.queue_message(id, text, attachments, refine);
             return Ok(());
         }
-        let prompt = build_prompt(text, attachments).await?;
+        let prompt = self.outgoing(id, text, attachments).await?;
         if !has_live {
             if t.session_id.is_empty() {
                 return Err(ApiError::new(ErrorCode::Busy, "thread has no session yet"));
@@ -2723,7 +2760,7 @@ impl Daemon {
                 return Err(ApiError::new(ErrorCode::Backend, format!("{e:#}")));
             }
         }
-        self.start_turn(id, &prompt)
+        self.begin_turn(id, &prompt, refine || text == proto::CONCLUDE_PROMPT)
     }
 
     /// Edits sent prompt `uuid` of thread `id` in place (SPEC §6.2c): the
@@ -3060,11 +3097,18 @@ impl Daemon {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            marked: false,
+            conclusion: None,
+            concluding: None,
+            conclusion_sent: None,
             steerable: false,
             tasks: Vec::new(),
         };
         let child_session = child.session_id.clone();
-        let prompt = proto::fork_prompt(quote, question);
+        let prompt = proto::with_note(
+            conclusions::PASSAGE_RULE,
+            &proto::fork_prompt(quote, question),
+        );
         match fork_at {
             Some(at) => {
                 self.insert_thread(child)?;
@@ -3209,6 +3253,10 @@ impl Daemon {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            marked: false,
+            conclusion: None,
+            concluding: None,
+            conclusion_sent: None,
             steerable: false,
             tasks: Vec::new(),
             plan: Vec::new(),
@@ -3322,10 +3370,15 @@ impl Daemon {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            marked: false,
+            conclusion: None,
+            concluding: None,
+            conclusion_sent: None,
             steerable: false,
             tasks: Vec::new(),
         };
         let child_session = child.session_id.clone();
+        let prompt = proto::with_note(conclusions::CHECKPOINT_RULE, question);
         match fork_at {
             Some(at) => {
                 self.insert_thread(child)?;
@@ -3334,13 +3387,13 @@ impl Daemon {
                     &parent.session_id,
                     &at,
                     &child_session,
-                    (question, attachments),
+                    (&prompt, attachments),
                 )
                 .await
             }
             None => {
                 let wait = Deferred {
-                    prompt: question.to_string(),
+                    prompt,
                     attachments: attachments.to_vec(),
                     latest,
                 };
@@ -3357,8 +3410,12 @@ impl Daemon {
         id: &'a str,
         text: &'a str,
         attachments: &'a [String],
+        refine: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiResult<()>> + Send + 'a>> {
-        Box::pin(async move { self.send_message(id, text, attachments).await })
+        Box::pin(async move {
+            self.send_or_queue(id, text, attachments, refine, false)
+                .await
+        })
     }
 
     /// Boxed (with an explicit `Send`) to break the async recursion
@@ -3486,13 +3543,15 @@ impl Daemon {
     }
 
     /// Adds `text` to the thread's queue, to go out when its turn ends.
-    fn queue_message(&self, id: &str, text: &str, attachments: &[String]) {
+    fn queue_message(&self, id: &str, text: &str, attachments: &[String], refine: bool) {
         let mut st = self.0.st.lock().unwrap();
         st.next_queued += 1;
         let entry = QueuedMessage {
             id: format!("q{}", st.next_queued),
             text: text.to_string(),
             attachments: attachments.to_vec(),
+            refine,
+            skip_wait: false,
         };
         if let Some(t) = st.threads.get_mut(id) {
             t.queued.push(entry);
@@ -3537,6 +3596,29 @@ impl Daemon {
     /// running (the thread is held by something else), it just goes out
     /// first once that clears.
     pub async fn send_queued_now(&self, id: &str, queued_id: &str) -> ApiResult<()> {
+        // Waiting for marked branches, not for a turn: out now, without them.
+        let unblocked = {
+            let mut st = self.0.st.lock().unwrap();
+            let running = turn_pending(&st, id);
+            let waiting = !running && waits_for_branches(&st, id);
+            match st.threads.get_mut(id) {
+                Some(t) if waiting => {
+                    let Some(pos) = t.queued.iter().position(|q| q.id == queued_id) else {
+                        return Err(ApiError::not_found("queued message (already sent?)"));
+                    };
+                    let mut entry = t.queued.remove(pos);
+                    entry.skip_wait = true;
+                    t.queued.insert(0, entry);
+                    self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
+                    true
+                }
+                _ => false,
+            }
+        };
+        if unblocked {
+            self.deliver_held(id).await;
+            return Ok(());
+        }
         let steer = {
             let mut st = self.0.st.lock().unwrap();
             // Not while option answers are out: one may restart the process.
@@ -4243,12 +4325,19 @@ impl Daemon {
             }
         }
         self.clear_asks(id);
+        let conclusion_failed = self.0.st.lock().unwrap().conclusion_turns.remove(id);
         self.update(id, |t| {
             t.state = ThreadState::Error;
-            t.error = Some(message);
+            t.error = Some(message.clone());
             t.pending = None;
             t.unread = true;
+            if conclusion_failed || t.concluding.is_some() {
+                t.concluding = Some(proto::Concluding::Failed {
+                    error: excerpt(&message, 300),
+                });
+            }
         });
+        self.release_parent(id);
         // Forks waiting for its turn to end start from where it got to: no
         // turn of it is running, and none is about to.
         let waited_on = {
@@ -4672,6 +4761,7 @@ impl Daemon {
         }
         self.usage_after_turn(id);
         self.0.status_wake.notify_one();
+        self.conclusion_after_turn(id, failed || interrupted).await;
         self.start_deferred_forks(id).await;
         self.deliver_held(id).await;
     }
@@ -4687,6 +4777,16 @@ impl Daemon {
             }) {
                 return;
             }
+            // Marked branches' conclusions still to come hold it, unless
+            // the user said "Send now".
+            if st
+                .threads
+                .get(id)
+                .is_some_and(|t| t.queued.first().is_some_and(|q| !q.skip_wait))
+                && waits_for_branches(&st, id)
+            {
+                return;
+            }
             let t = st.threads.get_mut(id).filter(|t| !t.queued.is_empty());
             t.map(|t| {
                 let next = t.queued.remove(0);
@@ -4697,13 +4797,17 @@ impl Daemon {
         let Some(next) = next else { return };
         let live = self.0.st.lock().unwrap().live.contains_key(id);
         let res = if live {
-            match build_prompt(&next.text, &next.attachments).await {
-                Ok(prompt) => self.start_turn(id, &prompt),
+            match self.outgoing(id, &next.text, &next.attachments).await {
+                Ok(prompt) => self.begin_turn(
+                    id,
+                    &prompt,
+                    next.refine || next.text == proto::CONCLUDE_PROMPT,
+                ),
                 Err(e) => Err(e),
             }
         } else {
             // Stopped for new options: resume with them as flags.
-            self.resume_and_send(id, &next.text, &next.attachments)
+            self.resume_and_send(id, &next.text, &next.attachments, next.refine)
                 .await
         };
         if let Err(e) = res {
@@ -6041,6 +6145,10 @@ impl Daemon {
                             topic: None,
                             topic_set: false,
                             queued: Vec::new(),
+                            marked: false,
+                            conclusion: None,
+                            concluding: None,
+                            conclusion_sent: None,
                             steerable: false,
                             tasks: Vec::new(),
                             workspace: None,
@@ -6318,6 +6426,10 @@ impl Daemon {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            marked: false,
+            conclusion: None,
+            concluding: None,
+            conclusion_sent: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,
@@ -6328,134 +6440,6 @@ impl Daemon {
         })?;
         let _ = self.refresh(&id).await;
         Ok(id)
-    }
-
-    // ------------------------------------------------------------ bring back
-
-    pub fn bring_back(&self, child_id: &str) -> ApiResult<()> {
-        let child = self
-            .thread(child_id)
-            .ok_or_else(|| ApiError::not_found("thread"))?;
-        let parent_id = child
-            .parent_id
-            .clone()
-            .ok_or_else(|| ApiError::new(ErrorCode::BadRequest, "a root thread has no parent"))?;
-        if child.state.is_busy() {
-            return Err(ApiError::new(
-                ErrorCode::Busy,
-                "wait for this branch to finish",
-            ));
-        }
-        // Already summarizing: its BringBackReady answers this click too.
-        if !self
-            .0
-            .st
-            .lock()
-            .unwrap()
-            .bringing_back
-            .insert(child.id.clone())
-        {
-            return Ok(());
-        }
-        let d = self.clone();
-        tokio::spawn(async move {
-            let res = d.summarize(&child).await;
-            d.0.st.lock().unwrap().bringing_back.remove(&child.id);
-            match res {
-                Ok(summary) => {
-                    let chip = BringBackChip {
-                        child_id: child.id.clone(),
-                        color: child.color.clone(),
-                        quote_excerpt: excerpt(
-                            match child.anchor.as_ref() {
-                                Some(a) if !a.checkpoint => a.quote.as_str(),
-                                _ => child.question.as_deref().unwrap_or(""),
-                            },
-                            40,
-                        ),
-                        summary,
-                    };
-                    d.emit(ServerEvent::BringBackReady {
-                        parent: parent_id,
-                        chip,
-                    });
-                }
-                Err(e) => d.emit(ServerEvent::Error {
-                    req: None,
-                    code: ErrorCode::Backend,
-                    message: format!("Bring back failed: {e:#}"),
-                    thread: Some(child.id.clone()),
-                }),
-            }
-        });
-        Ok(())
-    }
-
-    /// Asks a throwaway, unpersisted fork of `child` for a summary (SPEC §6.8).
-    async fn summarize(&self, child: &Thread) -> anyhow::Result<String> {
-        let parsed = self.read_parsed(child).await?;
-        let at = parsed
-            .last_indexable()
-            .context("branch has no messages yet")?
-            .uuid
-            .clone();
-        let opts = RunOpts {
-            model: child.model.clone(),
-            effort: child.effort.clone(),
-            permission_mode: child.permission_mode.clone(),
-            mcp_configs: vec![],
-            no_persist: true,
-            session_id: None,
-            // A short summary, without tools: no multi-agent workflow.
-            ultracode: false,
-            add_dirs: vec![],
-        };
-        let launch = Launch::Fork {
-            parent_session_id: child.session_id.clone(),
-            at_uuid: at,
-        };
-        let mut live = self
-            .agent(&child.backend)?
-            .launch(Path::new(&child.cwd), launch, opts)
-            .await?;
-        live.control.send_user(BRING_BACK_PROMPT)?;
-        let result = tokio::time::timeout(Duration::from_secs(300), async {
-            let mut text = String::new();
-            while let Some(ev) = live.events.recv().await {
-                match ev {
-                    AgentEvent::TextDelta { text: t, .. } => text.push_str(&t),
-                    AgentEvent::PermissionRequest { request_id, .. } => {
-                        let _ = live.control.answer_permission(
-                            &request_id,
-                            PermissionAnswer::Deny {
-                                message: "Summarize from what you already know; do not use tools."
-                                    .into(),
-                            },
-                        );
-                    }
-                    AgentEvent::TurnComplete {
-                        is_error, result, ..
-                    } => {
-                        if is_error {
-                            anyhow::bail!(
-                                "{}",
-                                result.unwrap_or_else(|| "summary turn failed".into())
-                            );
-                        }
-                        return Ok(result.filter(|r| !r.trim().is_empty()).unwrap_or(text));
-                    }
-                    AgentEvent::Exited { code, stderr_tail } => {
-                        anyhow::bail!("the agent exited ({code:?}): {stderr_tail}")
-                    }
-                    _ => {}
-                }
-            }
-            anyhow::bail!("no result")
-        })
-        .await
-        .context("summary timed out")?;
-        live.control.shutdown();
-        Ok(result?.trim().to_string())
     }
 }
 
@@ -6563,6 +6547,7 @@ mod tests {
             unanchorable: None,
             timestamp: None,
             is_fork_prompt: false,
+            note: None,
             html: None,
         }
     }
@@ -6659,6 +6644,10 @@ mod tests {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            marked: false,
+            conclusion: None,
+            concluding: None,
+            conclusion_sent: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,

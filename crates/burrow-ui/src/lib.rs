@@ -114,6 +114,11 @@ pub struct State {
     pub selection_hint: Option<&'static str>,
     /// Highlight (child id) to flash, and when the flash started.
     pub flash: Option<(ThreadId, rune::time::Instant)>,
+    /// Branches whose composer chip "Refines the conclusion" was closed,
+    /// with the conclusion it was closed on (a new one shows it again).
+    pub no_refine: HashMap<ThreadId, String>,
+    /// User messages whose Burrow note is unfolded.
+    pub open_notes: HashSet<String>,
     /// Requests whose Ack should navigate (req id → what to do).
     pub pending_nav: Vec<(u64, AfterAck)>,
     /// Queued messages taken back for editing, by request: they go into the
@@ -238,7 +243,7 @@ pub struct State {
     /// The left bar's Archived section is open.
     pub archived_open: bool,
     /// The thread menu that is open: a right-click on a thread, or the
-    /// arrow beside Up or Bring back.
+    /// arrow beside Up or Mark for parent.
     pub thread_menu: Option<ThreadMenu>,
     /// The text last selected in a conversation, for the Copy of a menu
     /// opened over it (that menu replaces the text's own).
@@ -359,8 +364,8 @@ pub enum MenuKind {
     Text,
     /// The arrow beside Up: "Up and archive".
     Up,
-    /// The arrow beside Bring back: "Bring back and archive".
-    BringBack,
+    /// The arrow beside Mark for parent: Conclude, "Mark and archive".
+    Mark,
     /// The arrow beside the editor button: the app to open the folder
     /// with, the other folders, and the files the agent changed lately.
     Editor,
@@ -409,6 +414,8 @@ impl Default for State {
             selection: None,
             selection_hint: None,
             flash: None,
+            no_refine: HashMap::new(),
+            open_notes: HashSet::new(),
             pending_nav: Vec::new(),
             queued_edits: Vec::new(),
             sending: Vec::new(),
@@ -814,16 +821,6 @@ impl State {
                     self.cue_sound(&id, c_kind(&self.model, &id))
                 }
                 Cue::Failed(_) => {}
-                // Bring back: into the parent's composer if it is open.
-                Cue::Summary { parent, child } => {
-                    if self.focused() == Some(parent.as_str())
-                        && self.new_root.is_none()
-                        && self.opening.is_none()
-                        && let Some(chip) = self.model.take_chip(&parent, &child)
-                    {
-                        self.insert_summary(&chip.to_text());
-                    }
-                }
                 Cue::OutOfStep(id) => {
                     if self.visible().any(|v| v == id) {
                         self.send(ClientMsg::OpenThread { thread: id });
@@ -1006,6 +1003,8 @@ impl State {
             id: String::new(),
             text: m.text,
             attachments: m.attachments,
+            refine: false,
+            skip_wait: false,
         };
         if self.focused() == Some(m.thread.as_str()) && self.new_root.is_none() {
             self.restore_to_composer(&[q]);
@@ -1184,6 +1183,7 @@ impl State {
                 thread: f.clone(),
                 text: text.clone(),
                 attachments: attachments.clone(),
+                refine: self.refining(&f),
             });
             if shown {
                 self.sending.push(Sending {
@@ -1212,6 +1212,7 @@ impl State {
             thread: thread.to_string(),
             text: text.clone(),
             attachments: Vec::new(),
+            refine: false,
         });
         if shown {
             self.sending.push(Sending {
@@ -1472,35 +1473,37 @@ impl State {
         }
     }
 
-    /// Bring back: the parent opens at once, and the branch's summary goes
-    /// into its composer when it is ready (meanwhile a card says it is
-    /// coming). Asking again while it is written waits for the same one.
-    pub fn bring_back(&mut self, child: &str, tx: &mut Tx) {
-        if !self.model.awaits_summary(child) {
-            let r = self.send(ClientMsg::BringBack {
-                thread: child.to_string(),
-            });
-            self.model.bring_back(child, r);
-        }
-        let target = if self.focused() == Some(child) {
-            self.nav.up(&self.model)
-        } else {
-            let parent = self.model.thread(child).and_then(|t| t.parent_id.clone());
-            parent.map(|p| self.nav.open(&self.model, &p))
-        };
-        if let Some(t) = target {
-            self.go(t, tx);
-        }
+    /// Marks a branch for its parent, or unmarks it.
+    pub fn toggle_marked(&mut self, child: &str) {
+        let on = !self.model.thread(child).is_some_and(|t| t.marked);
+        self.send(ClientMsg::SetMarked {
+            thread: child.to_string(),
+            on,
+        });
     }
 
-    /// Puts a summary into the composer, after what is there; nothing is sent.
-    pub fn insert_summary(&mut self, body: &str) {
-        let mut txt = self.composer.text.clone();
-        if !txt.is_empty() {
-            txt.push_str("\n\n");
-        }
-        txt.push_str(body);
-        self.composer = TextEdit::new(txt);
+    /// Asks a branch for its conclusion.
+    pub fn conclude(&mut self, child: &str) {
+        self.send(ClientMsg::Conclude {
+            thread: child.to_string(),
+        });
+    }
+
+    /// Makes reply `uuid` the branch's conclusion.
+    pub fn use_as_conclusion(&mut self, thread: &str, uuid: &str) {
+        self.send(ClientMsg::SetConclusion {
+            thread: thread.to_string(),
+            message: uuid.to_string(),
+        });
+    }
+
+    /// A message sent in `thread` now refines its conclusion: it has a
+    /// current one, and the composer's chip saying so wasn't closed.
+    pub fn refining(&self, thread: &str) -> bool {
+        self.model
+            .thread(thread)
+            .and_then(|t| t.conclusion.as_ref())
+            .is_some_and(|c| !c.stale && self.no_refine.get(thread) != Some(&c.message_uuid))
     }
 
     pub fn show_overlay(&mut self, o: Overlay) {
@@ -1737,11 +1740,17 @@ impl State {
         }
     }
 
-    /// Bring back, archiving the branch: its summary still comes to the
-    /// parent's composer (it is written by a throwaway fork).
-    pub fn bring_back_and_archive(&mut self, child: &str, tx: &mut Tx) {
+    /// Marks the branch for its parent and archives it: its conclusion
+    /// still counts there (docs/CONCLUSIONS.md).
+    pub fn mark_and_archive(&mut self, child: &str, tx: &mut Tx) {
+        self.send(ClientMsg::SetMarked {
+            thread: child.to_string(),
+            on: true,
+        });
         self.set_archived(child, true);
-        self.bring_back(child, tx);
+        if self.focused() == Some(child) {
+            self.go_up(tx);
+        }
     }
 
     /// Ultracode pill: flips the mode of the composer's thread (the daemon
@@ -2121,19 +2130,52 @@ fn demo_opening_scene(s: &mut State) {
     });
 }
 
-/// Bring back: one summary being written, one waiting to be inserted.
-fn demo_bringing_scene(s: &mut State) {
+/// Marked branches: one concluded, one writing its conclusion.
+fn demo_marked_scene(s: &mut State) {
     demo::load(s);
-    s.model.bring_back("c-running", 1);
-    s.model.apply_event(&ServerEvent::BringBackReady {
-        parent: "root".into(),
-        chip: burrow_protocol::BringBackChip {
-            child_id: "c-done".into(),
-            color: Some("blue".into()),
-            quote_excerpt: "the parser".into(),
-            summary: "It keeps the buffer to reuse its allocation; safe to drop.".into(),
-        },
+    for (id, concluded) in [("c-done", true), ("c-running", false)] {
+        let Some(mut t) = s.model.thread(id).cloned() else {
+            continue;
+        };
+        t.marked = true;
+        if concluded {
+            t.conclusion = Some(burrow_protocol::Conclusion {
+                message_uuid: "x".into(),
+                text: "It keeps the buffer to reuse its allocation; safe to drop.".into(),
+                at: 0,
+                stale: false,
+            });
+        } else {
+            t.concluding = Some(burrow_protocol::Concluding::Writing);
+        }
+        s.model
+            .apply_event(&ServerEvent::ThreadUpdated { thread: t });
+    }
+}
+
+/// A marked branch open beside its parent, its last reply the conclusion.
+fn demo_concluded_scene(s: &mut State) {
+    demo_marked_scene(s);
+    let messages = demo::branch_messages();
+    if let (Some(mut t), Some(last)) = (
+        s.model.thread("c-done").cloned(),
+        messages
+            .iter()
+            .rev()
+            .find(|m| m.role == burrow_protocol::Role::Assistant),
+    ) {
+        if let Some(c) = t.conclusion.as_mut() {
+            c.message_uuid = last.uuid.clone();
+        }
+        s.model
+            .apply_event(&ServerEvent::ThreadUpdated { thread: t });
+    }
+    s.model.apply_event(&ServerEvent::Transcript {
+        thread: "c-done".into(),
+        messages,
     });
+    s.nav.focus = Some("c-done".into());
+    s.opened = vec!["c-done".into()];
 }
 
 /// A new session with every agent on, its agent pill's list open.
@@ -2322,7 +2364,8 @@ pub fn spec() -> AppSpec<State> {
             ("demo-dictation", demo_dictation_scene),
             ("demo-comments", demo_comments_scene),
             ("demo-opening", demo_opening_scene),
-            ("demo-bringing", demo_bringing_scene),
+            ("demo-marked", demo_marked_scene),
+            ("demo-concluded", demo_concluded_scene),
             ("demo-settings", demo_settings_scene),
             ("demo-agents", demo_agents_scene),
             ("demo-opencode-models", demo_opencode_models_scene),

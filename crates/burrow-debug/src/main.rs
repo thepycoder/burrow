@@ -122,7 +122,14 @@ enum Cmd {
         #[arg(default_value = "Denied from burrow-debug")]
         message: String,
     },
-    BringBack {
+    /// Mark a branch for its parent (asks for its conclusion if it has none).
+    Mark {
+        thread: String,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Ask a branch for its conclusion.
+    Conclude {
         thread: String,
     },
     Read {
@@ -430,6 +437,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Send { thread, text } => {
             c.request(ClientMsg::SendMessage {
+                refine: false,
                 attachments: Vec::new(),
                 thread: thread.clone(),
                 text,
@@ -587,18 +595,11 @@ async fn main() -> Result<()> {
                 c.follow(&thread).await?;
             }
         }
-        Cmd::BringBack { thread } => {
-            c.request(ClientMsg::BringBack { thread }).await?;
-            loop {
-                match c.next().await? {
-                    ServerEvent::BringBackReady { chip, .. } => {
-                        println!("{}", chip.to_text());
-                        break;
-                    }
-                    ServerEvent::Error { message, .. } => bail!(message),
-                    _ => {}
-                }
-            }
+        Cmd::Mark { thread, off } => {
+            c.request(ClientMsg::SetMarked { thread, on: !off }).await?;
+        }
+        Cmd::Conclude { thread } => {
+            c.request(ClientMsg::Conclude { thread }).await?;
         }
         Cmd::Read { thread } => {
             c.request(ClientMsg::MarkRead { thread }).await?;

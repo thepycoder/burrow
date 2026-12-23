@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use burrow_protocol::{
-    ClientEnvelope, ClientMsg, ErrorCode, Message, MessageKind, Role, ServerEvent, ServerMsg,
-    Thread, ThreadState, TitleSource,
+    self as proto, ClientEnvelope, ClientMsg, ErrorCode, Message, MessageKind, Role, ServerEvent,
+    ServerMsg, Thread, ThreadState, TitleSource,
 };
 use burrowd::{Daemon, DaemonConfig};
 use futures::{SinkExt, StreamExt};
@@ -537,6 +537,7 @@ async fn sessions_are_filed_into_topics() {
     h.restart().await;
     let mut c = h.client().await;
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: third.clone(),
         text: "More".into(),
@@ -597,6 +598,7 @@ async fn only_messages_make_a_session_recent() {
     assert!(at(&h) > before - day);
     c = h.client().await;
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: id.clone(),
         text: "More".into(),
@@ -665,6 +667,7 @@ async fn topics_get_a_status_while_watched() {
     assert_eq!(statuses(&h), [first.clone()]);
     // A turn that ends does, while someone looks.
     let more = |text: &str| ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: id.clone(),
         text: text.into(),
@@ -995,6 +998,7 @@ async fn new_session_fork_and_views() {
 
     // A second parent turn, so we can check the fork doesn't see it.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "later question".into(),
@@ -1139,6 +1143,7 @@ async fn deferred_fork_waits_for_parent_turn() {
 
     // Messages sent to the parent while busy are held, not queued mid-turn.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "held message".into(),
@@ -1190,6 +1195,7 @@ async fn checkpoint_branches_keep_the_parent() {
     let root = new_root(&mut c, &h, "first [[reply:Overview one.]]", "auto").await;
     assert!(!c.wait_turn(&root).await);
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "second [[reply:Overview two.]]".into(),
@@ -1230,7 +1236,9 @@ async fn checkpoint_branches_keep_the_parent() {
         assert!(!first.is_fork_prompt);
         let reply = assistant_text(&m)[0];
         assert!(reply.contains("I see 3 user texts: [first"), "{reply}");
-        assert!(reply.contains(q), "{reply}");
+        // The checkpoint's scope rule went first (the fake shows the start).
+        assert!(reply.contains("<burrow> You are a branch in Burrow"), "{reply}");
+        assert!(first.note.as_deref().is_some_and(|n| n.contains("one direction")));
     }
     // The parent is untouched.
     let after = c.open(&root).await;
@@ -1266,6 +1274,7 @@ async fn checkpoint_branches_keep_the_parent() {
 
     // While the parent runs, the checkpoint waits for the turn to end.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "third [[slow]]".into(),
@@ -1320,6 +1329,7 @@ async fn edits_rewrite_the_thread_in_place() {
     assert!(!c.wait_turn(&root).await);
     for text in ["second [[reply:Two.]]", "third [[reply:Three.]]"] {
         c.request(ClientMsg::SendMessage {
+            refine: false,
             attachments: Vec::new(),
             thread: root.clone(),
             text: text.into(),
@@ -1415,6 +1425,7 @@ async fn edits_that_cannot_be_made_in_place() {
     let root = new_root(&mut c, &h, "first [[reply:One.]]", "auto").await;
     assert!(!c.wait_turn(&root).await);
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "second [[reply:Two words.]]".into(),
@@ -1443,6 +1454,7 @@ async fn edits_that_cannot_be_made_in_place() {
 
     // A running turn.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "third [[slow]]".into(),
@@ -1505,6 +1517,7 @@ async fn a_checkpoint_right_after_a_message_follows_its_turn() {
     };
     signal("-STOP");
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "third [[reply:Three.]]".into(),
@@ -1647,6 +1660,7 @@ async fn permission_deny_and_api_error() {
 
     // API error → error state, then recovers on the next turn.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "[[error]]".into(),
@@ -1658,6 +1672,7 @@ async fn permission_deny_and_api_error() {
         .await;
     assert!(t.error.unwrap().contains("API Error"));
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "fine now".into(),
@@ -1670,6 +1685,7 @@ async fn permission_deny_and_api_error() {
     // Crash → error with stderr, and the turn ends (clients drop what it
     // streamed).
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "[[crash]]".into(),
@@ -1682,6 +1698,7 @@ async fn permission_deny_and_api_error() {
     assert!(t.error.unwrap().contains("simulated crash"));
     // ...and resumes on the next message.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "after crash".into(),
@@ -1712,6 +1729,7 @@ async fn interrupt_is_not_an_error() {
     );
     // The same process takes the next turn.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "continue".into(),
@@ -1733,6 +1751,7 @@ async fn a_queued_message_can_be_sent_now() {
         .await;
     for text in ["one", "two", "three"] {
         c.request(ClientMsg::SendMessage {
+            refine: false,
             attachments: Vec::new(),
             thread: root.clone(),
             text: text.into(),
@@ -1801,6 +1820,7 @@ async fn a_steered_message_joins_the_running_turn() {
     let req = t.pending.unwrap();
     for text in ["later", "steer me"] {
         c.request(ClientMsg::SendMessage {
+            refine: false,
             attachments: Vec::new(),
             thread: root.clone(),
             text: text.into(),
@@ -1866,6 +1886,7 @@ async fn queued_messages_are_listed_and_can_be_removed() {
         .await;
     for text in ["one", "two", "three"] {
         c.request(ClientMsg::SendMessage {
+            refine: false,
             attachments: Vec::new(),
             thread: root.clone(),
             text: text.into(),
@@ -1922,6 +1943,7 @@ async fn interrupt_drops_the_queue() {
     c.wait_for(|e| matches!(e, ServerEvent::Delta { thread, .. } if *thread == root))
         .await;
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "later".into(),
@@ -1948,7 +1970,7 @@ async fn interrupt_drops_the_queue() {
 }
 
 #[tokio::test]
-async fn bring_back_reroll_and_settings() {
+async fn marked_branches_conclude_for_their_parent() {
     let h = Harness::new().await;
     let mut c = h.client().await;
     let root = new_root(&mut c, &h, "topic [[reply:Alpha beta gamma.]]", "auto").await;
@@ -1963,63 +1985,28 @@ async fn bring_back_reroll_and_settings() {
         .ack_thread(fork_msg(&root, &reply, "beta", "tell me about beta"))
         .await;
     c.wait_turn(&child).await;
-    let sessions_before = std::fs::read_dir(h.claude_dir.join("projects"))
-        .unwrap()
-        .flatten()
-        .map(|d| std::fs::read_dir(d.path()).unwrap().count())
-        .sum::<usize>();
-
-    // Asked twice (two clicks, or the phone and the desktop): one summary.
-    for _ in 0..2 {
-        assert!(matches!(
-            c.request(ClientMsg::BringBack {
-                thread: child.clone(),
-            })
-            .await,
-            ServerEvent::Ack { .. }
-        ));
-    }
-    let chip = match c
-        .wait_for(|e| matches!(e, ServerEvent::BringBackReady { .. }))
+    // The branch was told it is one, in a note its view takes out.
+    let first = c
+        .open(&child)
         .await
-    {
-        ServerEvent::BringBackReady { parent, chip } => {
-            assert_eq!(parent, root);
-            chip
-        }
-        _ => unreachable!(),
-    };
-    assert_eq!(chip.child_id, child);
-    assert_eq!(chip.quote_excerpt, "beta");
-    let second = tokio::time::timeout(
-        Duration::from_secs(2),
-        c.wait_for(|e| matches!(e, ServerEvent::BringBackReady { .. })),
-    )
-    .await;
+        .into_iter()
+        .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .unwrap();
+    assert!(first.is_fork_prompt, "{first:?}");
+    assert_eq!(first.markdown, "tell me about beta");
     assert!(
-        second.is_err(),
-        "the second ask waited for the first summary"
+        first
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("side branch")),
+        "{first:?}"
     );
-    // The summary fork saw the child's history plus the summary prompt.
-    assert!(
-        chip.summary.contains("I see 3 user texts"),
-        "{}",
-        chip.summary
-    );
-    assert!(chip.to_text().starts_with("From \u{201c}beta\u{201d}: "));
-    let sessions_after = std::fs::read_dir(h.claude_dir.join("projects"))
-        .unwrap()
-        .flatten()
-        .map(|d| std::fs::read_dir(d.path()).unwrap().count())
-        .sum::<usize>();
-    assert_eq!(
-        sessions_before, sessions_after,
-        "bring-back must not persist a session"
-    );
-    // Bring back on a root is refused.
+
+    // Only a branch can be marked.
     assert!(matches!(
-        c.request(ClientMsg::BringBack {
-            thread: root.clone()
+        c.request(ClientMsg::SetMarked {
+            thread: root.clone(),
+            on: true
         })
         .await,
         ServerEvent::Error {
@@ -2027,6 +2014,166 @@ async fn bring_back_reroll_and_settings() {
             ..
         }
     ));
+    // Marking one without a conclusion asks for it, as a turn of its own.
+    assert!(matches!(
+        c.request(ClientMsg::SetMarked {
+            thread: child.clone(),
+            on: true
+        })
+        .await,
+        ServerEvent::Ack { .. }
+    ));
+    let t = c.wait_thread(&child, |t| t.conclusion.is_some()).await;
+    assert!(t.marked && t.concluding.is_none(), "{t:?}");
+    let conclusion = t.conclusion.unwrap();
+    assert!(!conclusion.stale);
+    let msgs = c.open(&child).await;
+    assert!(
+        msgs.iter()
+            .any(|m| m.role == Role::User && m.markdown == proto::CONCLUDE_PROMPT)
+    );
+    let last = msgs
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant && m.kind == MessageKind::Text)
+        .unwrap();
+    assert_eq!(last.uuid, conclusion.message_uuid);
+    assert_eq!(last.markdown, conclusion.text);
+
+    // The parent's next message carries it in full, once.
+    let send = |text: &str| ClientMsg::SendMessage {
+        thread: root.clone(),
+        text: text.into(),
+        attachments: vec![],
+        refine: false,
+    };
+    c.request(send("what now")).await;
+    c.wait_turn(&root).await;
+    let msgs = c.open(&root).await;
+    let asked = msgs
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .unwrap();
+    assert_eq!(asked.markdown, "what now");
+    let note = asked.note.clone().unwrap();
+    assert!(
+        note.contains(&child) && note.contains("Its conclusion:"),
+        "{note}"
+    );
+    assert!(note.contains(conclusion.text.trim()), "{note}");
+    c.request(send("and then")).await;
+    c.wait_turn(&root).await;
+    let msgs = c.open(&root).await;
+    let note = msgs
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .and_then(|m| m.note.clone())
+        .unwrap();
+    assert!(
+        note.contains("unchanged") && !note.contains("Its conclusion:"),
+        "{note}"
+    );
+
+    // An ordinary turn outdates the conclusion.
+    c.request(ClientMsg::SendMessage {
+        thread: child.clone(),
+        text: "one more thing".into(),
+        attachments: vec![],
+        refine: false,
+    })
+    .await;
+    c.wait_thread(&child, |t| t.conclusion.as_ref().is_some_and(|c| c.stale))
+        .await;
+    // Concluding during a turn waits for it, and so does the parent.
+    c.request(ClientMsg::SendMessage {
+        thread: child.clone(),
+        text: "slowly [[slow]]".into(),
+        attachments: vec![],
+        refine: false,
+    })
+    .await;
+    c.wait_thread(&child, |t| t.state == ThreadState::Running)
+        .await;
+    c.request(ClientMsg::Conclude {
+        thread: child.clone(),
+    })
+    .await;
+    c.wait_thread(&child, |t| t.concluding == Some(proto::Concluding::Waiting))
+        .await;
+    c.request(send("now with the new one")).await;
+    let t = c.wait_thread(&root, |t| !t.queued.is_empty()).await;
+    assert_eq!(t.state, ThreadState::Idle, "it waits, not for a turn");
+    c.wait_thread(&child, |t| {
+        t.conclusion.as_ref().is_some_and(|c| !c.stale) && t.concluding.is_none()
+    })
+    .await;
+    c.wait_thread(&root, |t| t.queued.is_empty()).await;
+    c.wait_turn(&root).await;
+    let msgs = c.open(&root).await;
+    let asked = msgs
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .unwrap();
+    assert_eq!(asked.markdown, "now with the new one");
+    assert!(asked.note.as_deref().unwrap().contains("Its conclusion:"));
+
+    // A message refining it makes its reply the conclusion.
+    let before = h.daemon.thread(&child).unwrap().conclusion.unwrap();
+    c.request(ClientMsg::SendMessage {
+        thread: child.clone(),
+        text: "shorter".into(),
+        attachments: vec![],
+        refine: true,
+    })
+    .await;
+    let after = c
+        .wait_thread(&child, |t| {
+            t.conclusion
+                .as_ref()
+                .is_some_and(|c| c.message_uuid != before.message_uuid)
+        })
+        .await
+        .conclusion
+        .unwrap();
+    assert!(!after.stale);
+    // Unmarked: the parent hears nothing.
+    c.request(ClientMsg::SetMarked {
+        thread: child.clone(),
+        on: false,
+    })
+    .await;
+    c.wait_thread(&child, |t| !t.marked).await;
+    c.request(send("quiet")).await;
+    c.wait_turn(&root).await;
+    let msgs = c.open(&root).await;
+    let asked = msgs
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .unwrap();
+    assert_eq!(asked.markdown, "quiet");
+    assert!(asked.note.is_none());
+}
+
+#[tokio::test]
+async fn reroll_and_settings() {
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "topic [[reply:Alpha beta gamma.]]", "auto").await;
+    c.wait_turn(&root).await;
+    let msgs = c.open(&root).await;
+    let reply = msgs
+        .iter()
+        .find(|m| m.role == Role::Assistant && m.kind == MessageKind::Text)
+        .unwrap()
+        .clone();
+    let child = c
+        .ack_thread(fork_msg(&root, &reply, "beta", "tell me about beta"))
+        .await;
+    c.wait_turn(&child).await;
 
     // Re-roll changes the colour.
     let before = h.daemon.thread(&child).unwrap().color;
@@ -2129,6 +2276,7 @@ async fn import_existing_session_and_branch() {
     assert!(!c.wait_turn(&child).await);
     // Continuing the imported root resumes the original session id.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: id.clone(),
         text: "continue it".into(),
@@ -2202,6 +2350,7 @@ async fn persistence_across_restart_and_idle_resume() {
 
     // Resume after restart (process was gone).
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "again".into(),
@@ -2325,6 +2474,7 @@ async fn mcp_tree_tools() {
             "burrow_sessions",
             "burrow_tree",
             "burrow_read_thread",
+            "burrow_read_conclusion",
             "burrow_topics",
             "burrow_topic"
         ]
@@ -2458,6 +2608,7 @@ async fn reported_settings(
 /// Asks `thread`'s process for the options it runs with now.
 async fn live_settings(c: &mut Client, thread: &str) -> std::collections::HashMap<String, String> {
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: thread.into(),
         text: "[[settings]]".into(),
@@ -2500,6 +2651,7 @@ async fn the_permission_mode_changes_the_live_process() {
     assert_eq!(s["mode"], "default");
     assert_eq!(s["pid"], first["pid"], "same process");
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "[[tool:touch x]]".into(),
@@ -2519,6 +2671,7 @@ async fn the_permission_mode_changes_the_live_process() {
     let s = live_settings(&mut c, &root).await;
     assert_eq!((s["mode"].as_str(), &s["pid"]), ("plan", &first["pid"]));
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "go [[leave-plan]]".into(),
@@ -2662,6 +2815,7 @@ async fn model_and_effort_change_the_live_process() {
     // Changed mid-turn: the running turn keeps its model; the process gets
     // the new one when the turn ends, before a message held meanwhile.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "long [[slow]]".into(),
@@ -2675,6 +2829,7 @@ async fn model_and_effort_change_the_live_process() {
     })
     .await;
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "[[settings]]".into(),
@@ -2784,6 +2939,7 @@ async fn refused_live_change_restarts_the_process() {
     // Refused when a turn ends: a message held during the turn still gets
     // the new model.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "long [[slow]]".into(),
@@ -2798,6 +2954,7 @@ async fn refused_live_change_restarts_the_process() {
     .await;
     for text in ["held [[settings]]", "held too [[settings]]"] {
         c.request(ClientMsg::SendMessage {
+            refine: false,
             attachments: Vec::new(),
             thread: root.clone(),
             text: text.into(),
@@ -2894,6 +3051,7 @@ async fn ultracode_per_thread() {
 
     // Turned off mid-turn: applied when the turn ends, before the held message.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "long [[slow]]".into(),
@@ -2907,6 +3065,7 @@ async fn ultracode_per_thread() {
     })
     .await;
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "[[settings]]".into(),
@@ -3071,6 +3230,7 @@ async fn images_go_to_the_model_and_come_back() {
     c.wait_for(|e| matches!(e, ServerEvent::Delta { thread, .. } if *thread == root))
         .await;
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: vec![image.clone()],
         thread: root.clone(),
         text: String::new(),
@@ -3859,6 +4019,7 @@ async fn transcript_updates_reach_only_connections_with_the_thread_open() {
     assert_eq!(h.daemon.open_transcripts(), 1);
 
     a.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "second [[reply:Two.]]".into(),
@@ -3886,6 +4047,7 @@ async fn transcript_updates_reach_only_connections_with_the_thread_open() {
     assert_eq!(h.daemon.open_transcripts(), 1);
     let closed_at = a.seen.len();
     b.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "third [[reply:Three.]]".into(),
@@ -3920,6 +4082,7 @@ async fn a_rewritten_end_sends_only_the_new_tail() {
     let root = new_root(&mut c, &h, "first [[reply:One.]]", "auto").await;
     c.wait_turn(&root).await;
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "second [[reply:Two.]]".into(),
@@ -4253,6 +4416,7 @@ async fn a_thread_opened_mid_reply_gets_the_block_so_far() {
     let root = new_root(&mut c, &h, "go [[reply:Ready.]]", "auto").await;
     c.wait_turn(&root).await;
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "[[slow]]".into(),
@@ -4350,6 +4514,7 @@ async fn a_lagging_connection_is_resynced_once_while_events_flow() {
     }
     // ...and y streams a reply meanwhile, and on after it reads again.
     let send = ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: y.clone(),
         text: "[[thinking]] [[slow]]".into(),
@@ -4465,6 +4630,7 @@ async fn real_claude_via_mock_api() {
         reply.markdown
     );
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "second question".into(),
@@ -4490,6 +4656,7 @@ async fn real_claude_via_mock_api() {
 
     // Tool call in auto mode: runs without a prompt.
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: "now TOOL:touch made.txt".into(),
@@ -4547,6 +4714,7 @@ async fn archived_threads_stay_archived_until_used() {
     c.request(archive(true)).await;
     c.wait_thread(&id, |t| t.archived).await;
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: id.clone(),
         text: "back in burrow".into(),
@@ -4581,6 +4749,7 @@ async fn a_turn_cut_off_by_a_restart_can_continue() {
     assert!(t.error.as_deref().unwrap().starts_with("Interrupted"));
     assert!(t.can_continue());
     c.request(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: root.clone(),
         text: burrow_protocol::CONTINUE_PROMPT.into(),

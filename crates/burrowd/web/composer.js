@@ -32,6 +32,9 @@ import {
   fullModelName,
   searchModels,
   sendNowButton,
+  conclusionPending,
+  markedKids,
+  refining,
   defaultBackendFor,
   offeredBackends,
   permissionLabel,
@@ -245,13 +248,21 @@ function cancelBranch() {
  * send") stops the turn so that one goes out next. */
 function renderQueue(t) {
   const list = (!S.newRoot && t?.queued) || [];
-  const now = sendNowButton(t);
+  // Held by marked branches' conclusions, not by a turn.
+  const waits =
+    t && !isBusy(t)
+      ? markedKids(t.id)
+          .filter(conclusionPending)
+          .map((k) => label(k, 5))
+          .join(", ")
+      : "";
+  const now = waits ? { label: "Send now", icon: "send" } : sendNowButton(t);
   $("cqueue").replaceChildren(
     ...list.map((q) =>
       h(
         "div.qchip",
         null,
-        h("small", { text: "Queued" }),
+        h("small", { text: waits ? `Waits for the conclusion of ${waits}` : "Queued" }),
         h("span", { text: words(q.text, 40) || filesNote(q.attachments), title: q.text }),
         q.text && q.attachments?.length && h("small", { text: filesNote(q.attachments) }),
         h("button.ib.sm", { type: "button", "aria-label": "Edit", onclick: () => takeBack(t.id, q, true) }, icon("pencil")),
@@ -311,9 +322,9 @@ const previews = new Map();
 /** "1 file", "3 files". */
 const filesNote = (paths) => (paths?.length ? `${paths.length} ${paths.length === 1 ? "file" : "files"}` : "");
 
-/** Bring-back summaries (SPEC §6.8) in this thread's composer: those
- * being written, then those waiting to be inserted, one card per branch;
- * a new session has none. */
+/** Marked branches (docs/CONCLUSIONS.md): what this thread will be told of
+ * each with the next message; and in a concluded branch, whether the next
+ * message refines its conclusion. A new session has none. */
 function renderChips() {
   const parent = !S.newRoot && S.focus;
   const card = (color, ...kids) => {
@@ -321,57 +332,58 @@ function renderChips() {
     n.style.setProperty("--hc", color ? `var(--c-${color})` : "var(--sep)");
     return n;
   };
-  const close = (onclick) => h("button.ib.sm", { type: "button", "aria-label": "Dismiss", onclick }, icon("close"));
-  const coming = [...S.bringing]
-    .filter(([, b]) => parent && b.parent === parent && !b.dismissed)
-    .map(([child, b]) => {
-      const t = S.threads.get(child);
-      return card(
-        t?.color,
-        h("span.coming", { text: `Summarizing ${t ? label(t, 8) : "the branch"}…` }),
-        close(() => {
-          b.dismissed = true;
-          render();
-        }),
-      );
-    });
-  const list = (parent && S.chips.get(parent)) || [];
-  $("cchips").replaceChildren(
-    ...coming,
-    ...list.map((c) => {
-      const text = chipText(c);
-      const drop = () => {
-        takeChip(parent, c.child_id);
-        render();
-      };
-      return card(
-        c.color,
-        h("span", { text: words(text, 24) }),
-        h("button.btn.ghost", { type: "button", onclick: () => (insertText(text, "\n\n"), drop()) }, "Insert"),
-        close(drop),
-      );
-    }),
-  );
-}
-
-const chipText = (c) => `From “${c.quote_excerpt}”: ${c.summary}`;
-
-/** Removes and returns the summary from `child` waiting in `parent`. */
-function takeChip(parent, child) {
-  const list = S.chips.get(parent) || [];
-  const c = list.find((x) => x.child_id === child);
-  if (c) S.chips.set(parent, list.filter((x) => x !== c));
-  return c;
-}
-
-/** A summary asked for from here is ready, and its parent is open: into the
- * composer it goes, editable; nothing is sent. */
-export function insertSummary(parent, child) {
-  const c = takeChip(parent, child);
-  if (!c) return;
-  const text = chipText(c);
-  input.value = input.value.trim() ? `${input.value.replace(/\s+$/, "")}\n\n${text}` : text;
-  render();
+  const chips = (parent ? markedKids(parent) : []).map((b) => {
+    const st = b.concluding?.state;
+    const [status, redo] =
+      st === "writing"
+        ? ["writing its conclusion…", false]
+        : st === "waiting"
+          ? ["concludes after its turn", false]
+          : st === "failed"
+            ? ["conclusion failed", true]
+            : b.conclusion?.stale
+              ? ["went on after its conclusion", true]
+              : b.conclusion
+                ? ["conclusion ready", false]
+                : ["no conclusion", true];
+    return card(
+      b.color,
+      h("span", { text: label(b, 6) }),
+      h(st === "writing" ? "small.coming" : st === "failed" ? "small.bad" : "small", { text: status }),
+      redo &&
+        h(
+          "button.btn.ghost",
+          { type: "button", onclick: () => request({ type: "conclude", thread: b.id }).catch((e) => toast(e.message)) },
+          st === "failed" ? "Retry" : "Conclude",
+        ),
+      h(
+        "button.ib.sm",
+        { type: "button", "aria-label": "Unmark", onclick: () => send({ type: "set_marked", thread: b.id, on: false }) },
+        icon("close"),
+      ),
+    );
+  });
+  const t = parent && S.threads.get(parent);
+  if (t && refining(t))
+    chips.push(
+      card(
+        t.color,
+        h("span.muted", { text: "Refines the conclusion: its reply replaces it" }),
+        h(
+          "button.ib.sm",
+          {
+            type: "button",
+            "aria-label": "Send an ordinary message instead",
+            onclick: () => {
+              S.noRefine.set(t.id, t.conclusion.message_uuid);
+              render();
+            },
+          },
+          icon("close"),
+        ),
+      ),
+    );
+  $("cchips").replaceChildren(...chips);
 }
 
 /** Comment: the selected text goes in as a quote, after the draft, with
@@ -492,7 +504,10 @@ export function submit() {
   } else if (S.branch) {
     msg = S.branch.checkpoint ? { type: "checkpoint", parent: S.branch.parent, at: S.branch.at, text } : forkMsg(S.branch, text);
     kind = "fork";
-  } else msg = { type: "send_message", thread: S.focus, text };
+  } else {
+    msg = { type: "send_message", thread: S.focus, text };
+    if (refining(S.threads.get(S.focus))) msg.refine = true;
+  }
   if (paths.length) msg.attachments = paths;
   // Put back if the daemon doesn't take it, so a retry sends the same.
   const kept = { text: input.value, attachments: S.attachments, branch: S.branch };

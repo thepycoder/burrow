@@ -21,7 +21,7 @@
 //!   gets one: an `OpenThread` being answered gets that fresh copy as its
 //!   answer, and a `Hello` or `ListTrees` the fresh Snapshot. Of the
 //!   events it missed, only those no Snapshot holds follow (`TurnComplete`,
-//!   `BringBackReady`, `Error`); thread and settings updates and the
+//!   `Error`); thread and settings updates and the
 //!   streaming of blocks (`Delta`, `MessageComplete`, `ToolEvent`) from
 //!   before it are left out, as for a new connection: a block still
 //!   streaming in a thread it has open comes whole with that thread's fresh
@@ -288,6 +288,58 @@ pub struct Thread {
     /// it through Burrow. Set when it starts, the same for a whole tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work: bool,
+    /// A branch the user marked for its parent (docs/CONCLUSIONS.md): the
+    /// thread above hears about it with each message the user sends there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked: bool,
+    /// The branch's conclusion: a reply of its own (Conclude, or "Use as
+    /// conclusion"), for the thread above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<Conclusion>,
+    /// The conclusion asked for and still to come, or failed. Not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concluding: Option<Concluding>,
+    /// The record of the conclusion last given to the parent in full, so
+    /// it is given once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion_sent: Option<RecordUuid>,
+}
+
+/// A branch's conclusion ([`Thread::conclusion`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conclusion {
+    /// The reply it is.
+    pub message_uuid: RecordUuid,
+    pub text: String,
+    /// Unix milliseconds.
+    pub at: i64,
+    /// The branch went on with an ordinary turn after it: outdated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+}
+
+/// Where a conclusion that was asked for stands ([`Thread::concluding`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Concluding {
+    /// Asked while a turn ran: it is written when that turn ends.
+    Waiting,
+    /// The branch is writing it.
+    Writing,
+    Failed {
+        error: String,
+    },
+}
+
+impl Thread {
+    /// Its conclusion is still to come: a message to the parent waits.
+    pub fn conclusion_pending(&self) -> bool {
+        self.marked
+            && matches!(
+                self.concluding,
+                Some(Concluding::Waiting | Concluding::Writing)
+            )
+    }
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -383,6 +435,13 @@ pub struct QueuedMessage {
     /// The message's files, as sent in [`ClientMsg::SendMessage`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
+    /// Sent with [`ClientMsg::SendMessage`]'s `refine`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refine: bool,
+    /// "Send now" on a message waiting for a marked branch's conclusion:
+    /// it goes out without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_wait: bool,
 }
 
 /// One step of [`Thread::plan`].
@@ -562,6 +621,11 @@ pub struct Message {
     /// `markdown` (the UI pins the quote above the conversation instead).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_fork_prompt: bool,
+    /// For a user message: the `<burrow>` note Burrow sent in front of it
+    /// (marked branches, or a branch's scope), taken out of `markdown`.
+    /// Clients fold it into a pill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// `markdown` rendered to HTML, for text messages on connections that
     /// asked for it in [`ClientMsg::Hello`] (the web client); `None`
     /// otherwise. Every text run
@@ -721,27 +785,6 @@ pub struct ImportableProject {
     pub sessions: Vec<ImportableSession>,
 }
 
-// ---------------------------------------------------------------- bring back
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BringBackChip {
-    pub child_id: ThreadId,
-    pub color: Option<String>,
-    /// A few words of the anchor quote.
-    pub quote_excerpt: String,
-    pub summary: String,
-}
-
-impl BringBackChip {
-    /// Plain-text form the composer can fall back to.
-    pub fn to_text(&self) -> String {
-        format!(
-            "From \u{201c}{}\u{201d}: {}",
-            self.quote_excerpt, self.summary
-        )
-    }
-}
-
 // ---------------------------------------------------------------- agent models
 
 /// The models an agent offers, listed by the agent itself at run time
@@ -790,6 +833,8 @@ impl AgentModel {
 
 pub mod features {
     //! Optional capabilities the daemon lists in `Snapshot::features`.
+    /// Branches are marked for their parent and conclude (docs/CONCLUSIONS.md).
+    pub const CONCLUSIONS: &str = "conclusions";
     /// Speech to text is configured: offer a dictation button.
     pub const DICTATION: &str = "dictation";
     /// The daemon accepts `Upload`.
@@ -1297,6 +1342,27 @@ pub fn strip_fork_prompt<'a>(text: &'a str, quote: &str) -> Option<&'a str> {
     text.strip_prefix(head.as_str())
 }
 
+const NOTE_OPEN: &str = "<burrow>\n";
+const NOTE_CLOSE: &str = "\n</burrow>\n\n";
+
+/// `text` with Burrow's `note` in front ([`Message::note`]).
+pub fn with_note(note: &str, text: &str) -> String {
+    format!("{NOTE_OPEN}{}{NOTE_CLOSE}{text}", note.trim())
+}
+
+/// Inverse of [`with_note`]: the note and the rest, or `None` when `text`
+/// has no note.
+pub fn split_note(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix(NOTE_OPEN)?;
+    let end = rest.find(NOTE_CLOSE)?;
+    Some((&rest[..end], &rest[end + NOTE_CLOSE.len()..]))
+}
+
+/// What Conclude asks a branch (docs/CONCLUSIONS.md).
+pub const CONCLUDE_PROMPT: &str = "Write the conclusion of this branch for the thread above it: \
+what was found or decided, what the thread above should do with it, and anything left open. \
+Leave out how you got there. A few sentences or a short list.";
+
 // ---------------------------------------------------------------- client → daemon
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1399,6 +1465,9 @@ pub enum ClientMsg {
         /// listed after the text for the agent to read with its tools.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<String>,
+        /// The reply refines the branch's conclusion: it becomes the new one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refine: bool,
     },
     /// Stops the running turn. Messages queued behind it are dropped (the
     /// client that asked may put them back in its composer).
@@ -1505,8 +1574,21 @@ pub enum ClientMsg {
     RerollColor {
         thread: ThreadId,
     },
-    BringBack {
+    /// Marks a branch for its parent, or unmarks it (docs/CONCLUSIONS.md).
+    /// Marking one without a conclusion asks for it.
+    SetMarked {
         thread: ThreadId,
+        on: bool,
+    },
+    /// Asks a branch for its conclusion, as a turn of its own (after the
+    /// running one).
+    Conclude {
+        thread: ThreadId,
+    },
+    /// Makes reply `message` the branch's conclusion.
+    SetConclusion {
+        thread: ThreadId,
+        message: RecordUuid,
     },
     ListImportable,
     Import {
@@ -1859,10 +1941,6 @@ pub enum ServerEvent {
         thread: ThreadId,
         is_error: bool,
     },
-    BringBackReady {
-        parent: ThreadId,
-        chip: BringBackChip,
-    },
     Importable {
         projects: Vec<ImportableProject>,
     },
@@ -2062,6 +2140,7 @@ mod tests {
             req: Some(7),
             msg: ClientMsg::SendMessage {
                 attachments: Vec::new(),
+                refine: false,
                 thread: "t1".into(),
                 text: "hi".into(),
             },
@@ -2119,6 +2198,7 @@ mod tests {
             unanchorable: Some(Unanchorable::NotText),
             timestamp: None,
             is_fork_prompt: false,
+            note: None,
             html: None,
         };
         let v = serde_json::to_value(&m).unwrap();
@@ -2201,6 +2281,10 @@ mod tests {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            marked: false,
+            conclusion: None,
+            concluding: None,
+            conclusion_sent: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,
@@ -2232,6 +2316,7 @@ mod tests {
             unanchorable: None,
             timestamp: None,
             is_fork_prompt: false,
+            note: None,
             html: None,
         };
         let s = serde_json::to_string(&m).unwrap();

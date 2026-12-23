@@ -1,7 +1,7 @@
 //! Burrow's client-side model, independent of any UI toolkit.
 //!
 //! * [`Model`] — apply every [`ServerMsg`] from the daemon; it keeps threads,
-//!   transcripts (with streaming blocks merged in), settings, bring-back chips.
+//!   transcripts (with streaming blocks merged in), settings.
 //! * [`view`] — pure derivations the UI draws: trees, Active rows, breadcrumb,
 //!   highlights per message, right-bar cards, window title, scroll sync.
 //! * [`selection`] — turn a text selection into a `Fork` request, refusing
@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use burrow_protocol::{
-    BringBackChip, ClientEnvelope, ClientMsg, DeltaKind, ErrorCode, ImportableProject, Message,
-    ServerEvent, ServerMsg, Thread, ThreadId, ThreadState, Topic, TopicId, TopicStatus, settings,
+    ClientEnvelope, ClientMsg, DeltaKind, ErrorCode, ImportableProject, Message, ServerEvent,
+    ServerMsg, Thread, ThreadId, ThreadState, Topic, TopicId, TopicStatus, settings,
 };
 
 /// Uuid prefix of a prompt shown before its record arrives
@@ -252,23 +252,6 @@ pub enum Cue {
     /// and stopped following the daemon: open the thread again if it is on
     /// screen.
     OutOfStep(ThreadId),
-    /// A bring-back summary this client asked for arrived: it waits in
-    /// `parent`'s chips, the one for `child`.
-    Summary {
-        parent: ThreadId,
-        child: ThreadId,
-    },
-}
-
-/// A bring-back summary asked for and not in yet (SPEC §6.8).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bringing {
-    pub child: ThreadId,
-    pub parent: ThreadId,
-    /// The BringBack request, to match its Ack or Error.
-    pub req: u64,
-    /// Its card was closed: the summary is dropped when it arrives.
-    pub dismissed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -300,10 +283,6 @@ pub struct Model {
     /// Changes whenever `gists` does.
     pub gists_rev: u64,
     pub transcripts: HashMap<ThreadId, Transcript>,
-    /// Bring-back chips waiting in a parent's composer.
-    pub chips: HashMap<ThreadId, Vec<BringBackChip>>,
-    /// Summaries asked for from this client and not in yet.
-    pub bringing: Vec<Bringing>,
     pub importable: Option<Vec<ImportableProject>>,
     pub last_error: Option<LastError>,
     /// Ack'd requests: req id → created thread (NewSession/Fork/Import).
@@ -527,9 +506,6 @@ impl Model {
                     t.live.clear();
                 }
                 self.transcripts.retain(|_, t| !t.messages.is_empty());
-                // A summary finished while disconnected is lost; one still
-                // being written arrives as a card, without being waited for.
-                self.bringing.clear();
             }
             ServerEvent::Topics { topics } => {
                 self.topics = topics.clone();
@@ -688,26 +664,6 @@ impl Model {
             | ServerEvent::Image { .. }
             | ServerEvent::LinkedImage { .. }
             | ServerEvent::Transcription { .. } => {}
-            ServerEvent::BringBackReady { parent, chip } => {
-                let asked = self
-                    .bringing
-                    .iter()
-                    .position(|b| b.child == chip.child_id)
-                    .map(|i| self.bringing.remove(i));
-                if asked.as_ref().is_some_and(|b| b.dismissed) {
-                    return cues;
-                }
-                // One card per branch: a newer summary replaces the older.
-                let chips = self.chips.entry(parent.clone()).or_default();
-                chips.retain(|c| c.child_id != chip.child_id);
-                chips.push(chip.clone());
-                if asked.is_some() {
-                    cues.push(Cue::Summary {
-                        parent: parent.clone(),
-                        child: chip.child_id.clone(),
-                    });
-                }
-            }
             ServerEvent::Importable { projects } => self.importable = Some(projects.clone()),
             ServerEvent::Settings { settings } => self.settings = settings.clone(),
             ServerEvent::Ack { req, thread } => {
@@ -726,12 +682,6 @@ impl Model {
                 {
                     cues.push(Cue::Flash(t.clone()));
                 }
-                // A refused BringBack, or its summary failing (that error
-                // names the branch, not the request).
-                self.bringing.retain(|b| {
-                    req.is_none_or(|r| r != b.req)
-                        && !(req.is_none() && thread.as_deref() == Some(b.child.as_str()))
-                });
                 self.last_error = Some(LastError {
                     code: *code,
                     message: message.clone(),
@@ -743,56 +693,19 @@ impl Model {
         cues
     }
 
-    /// Whether this client already waits for `child`'s bring-back summary
-    /// (its card shows again if it was closed): no need to ask again.
-    pub fn awaits_summary(&mut self, child: &str) -> bool {
-        match self.bringing.iter_mut().find(|b| b.child == child) {
-            Some(b) => {
-                b.dismissed = false;
-                true
-            }
-            None => false,
-        }
+    /// `parent`'s branches marked for it (docs/CONCLUSIONS.md), oldest first.
+    pub fn marked_children(&self, parent: &str) -> Vec<&Thread> {
+        let mut v: Vec<&Thread> = self.children(parent).filter(|t| t.marked).collect();
+        v.sort_by_key(|t| t.created_at);
+        v
     }
 
-    /// `child`'s bring-back summary was asked for with request `req`. A
-    /// summary of it still waiting in the parent is replaced by the new one.
-    pub fn bring_back(&mut self, child: &str, req: u64) {
-        let Some(parent) = self.thread(child).and_then(|t| t.parent_id.clone()) else {
-            return;
-        };
-        if let Some(c) = self.chips.get_mut(&parent) {
-            c.retain(|c| c.child_id != child);
-        }
-        self.bringing.retain(|b| b.child != child);
-        self.bringing.push(Bringing {
-            child: child.to_string(),
-            parent,
-            req,
-            dismissed: false,
-        });
-    }
-
-    /// Summaries `parent` waits for (not dismissed).
-    pub fn bringing_to<'a>(&'a self, parent: &'a str) -> impl Iterator<Item = &'a Bringing> + 'a {
-        self.bringing
-            .iter()
-            .filter(move |b| b.parent == parent && !b.dismissed)
-    }
-
-    /// Closes the card of a summary being written: it is dropped when it
-    /// arrives.
-    pub fn dismiss_bringing(&mut self, child: &str) {
-        for b in self.bringing.iter_mut().filter(|b| b.child == child) {
-            b.dismissed = true;
-        }
-    }
-
-    /// Removes the summary waiting from `child`; returns it.
-    pub fn take_chip(&mut self, parent: &str, child: &str) -> Option<BringBackChip> {
-        let v = self.chips.get_mut(parent)?;
-        let i = v.iter().position(|c| c.child_id == child)?;
-        Some(v.remove(i))
+    /// The marked branches whose conclusion a message to `parent` waits for.
+    pub fn awaited_conclusions(&self, parent: &str) -> Vec<&Thread> {
+        self.marked_children(parent)
+            .into_iter()
+            .filter(|t| t.conclusion_pending())
+            .collect()
     }
 
     /// Shows a prompt just sent in a new thread whose transcript hasn't
@@ -818,15 +731,11 @@ impl Model {
                 unanchorable: Some(burrow_protocol::Unanchorable::MidTurn),
                 timestamp: None,
                 is_fork_prompt: false,
+                note: None,
                 html: None,
                 images: Vec::new(),
             }],
         );
-    }
-
-    /// Removes and returns the bring-back chips for a parent's composer.
-    pub fn take_chips(&mut self, parent: &str) -> Vec<BringBackChip> {
-        self.chips.remove(parent).unwrap_or_default()
     }
 
     /// Call when the connection drops; the next Snapshot restores state.
@@ -893,6 +802,10 @@ pub(crate) mod fixtures {
             topic: None,
             topic_set: false,
             queued: Vec::new(),
+            marked: false,
+            conclusion: None,
+            concluding: None,
+            conclusion_sent: None,
             steerable: false,
             tasks: Vec::new(),
             workspace: None,
@@ -941,6 +854,7 @@ pub(crate) mod fixtures {
             unanchorable: None,
             timestamp: None,
             is_fork_prompt: false,
+            note: None,
             html: None,
         }
     }
@@ -1384,75 +1298,6 @@ mod tests {
             settings: vec![("theme".into(), "light".into())],
         }));
         assert!(!m.dark());
-    }
-
-    fn chip(child: &str, summary: &str) -> ServerMsg {
-        ev(ServerEvent::BringBackReady {
-            parent: "root".into(),
-            chip: BringBackChip {
-                child_id: child.into(),
-                color: None,
-                quote_excerpt: "q".into(),
-                summary: summary.into(),
-            },
-        })
-    }
-
-    #[test]
-    fn bring_back_waits_once_and_keeps_one_card_per_branch() {
-        let mut m = Model::new();
-        put(&mut m, thread("root", None));
-        put(&mut m, child("a", "root", "m", 0, 1, "q"));
-        assert!(!m.awaits_summary("a"));
-        m.bring_back("a", 7);
-        assert!(m.awaits_summary("a"), "a second click waits for the same");
-        assert_eq!(m.bringing_to("root").count(), 1);
-        let cues = m.apply(&chip("a", "one"));
-        assert_eq!(
-            cues,
-            vec![Cue::Summary {
-                parent: "root".into(),
-                child: "a".into()
-            }]
-        );
-        assert_eq!(m.bringing_to("root").count(), 0);
-        // Another client's summary of the same branch replaces it, unasked.
-        assert!(m.apply(&chip("a", "two")).is_empty());
-        let chips = &m.chips["root"];
-        assert_eq!((chips.len(), chips[0].summary.as_str()), (1, "two"));
-        // Asking again drops the old one until the new one is in.
-        m.bring_back("a", 8);
-        assert!(m.chips["root"].is_empty());
-        assert!(m.take_chip("root", "a").is_none());
-    }
-
-    #[test]
-    fn a_dismissed_or_failed_summary_leaves_nothing() {
-        let mut m = Model::new();
-        put(&mut m, thread("root", None));
-        put(&mut m, child("a", "root", "m", 0, 1, "q"));
-        put(&mut m, child("b", "root", "m", 2, 3, "r"));
-        m.bring_back("a", 1);
-        m.dismiss_bringing("a");
-        assert_eq!(m.bringing_to("root").count(), 0);
-        assert!(m.apply(&chip("a", "late")).is_empty());
-        assert!(m.chips.get("root").is_none_or(|c| c.is_empty()));
-        // Refused (by request) and failed (by branch, no request).
-        m.bring_back("a", 2);
-        m.bring_back("b", 3);
-        m.apply(&ev(ServerEvent::Error {
-            req: Some(2),
-            code: ErrorCode::Busy,
-            message: "x".into(),
-            thread: None,
-        }));
-        m.apply(&ev(ServerEvent::Error {
-            req: None,
-            code: ErrorCode::Backend,
-            message: "Bring back failed".into(),
-            thread: Some("b".into()),
-        }));
-        assert!(m.bringing.is_empty());
     }
 
     #[test]

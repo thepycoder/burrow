@@ -1,6 +1,6 @@
 //! The thread menu: a right-click on a thread wherever it shows (left bar
 //! row, highlight, checkpoint chip, right bar card) opens it, and so does
-//! the arrow beside Up and Bring back, whose menus offer "… and archive".
+//! the arrow beside Up and Mark for parent, whose menus offer "… and archive".
 
 use rune::{Cx, El, PointerPress, Tx};
 use rune_kit::{Menu, MenuItem};
@@ -33,7 +33,7 @@ pub fn open(s: &mut State, thread: &str, at: (f32, f32), kind: MenuKind) {
 pub fn arrow_key(kind: MenuKind) -> &'static str {
     match kind {
         MenuKind::Up => "up-more",
-        MenuKind::BringBack => "bring-back-more",
+        MenuKind::Mark => "mark-more",
         MenuKind::Editor => "editor-more",
         MenuKind::Thread
         | MenuKind::Text
@@ -123,7 +123,7 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
     if m.kind == MenuKind::ContinueOn {
         return continue_items(s, &id);
     }
-    let can_bring_back = th.parent_id.is_some() && !th.state.is_busy();
+    let branch = th.anchor.as_ref().is_some_and(|a| !a.handover);
     let mut v = Vec::new();
     match m.kind {
         MenuKind::Up => {
@@ -136,15 +136,8 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                     }),
             );
         }
-        MenuKind::BringBack => {
-            v.push(
-                item("Bring back and archive", "bring-back-archive")
-                    .icon(&icons::ARCHIVE)
-                    .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                        s.thread_menu = None;
-                        s.bring_back_and_archive(&id, tx);
-                    }),
-            );
+        MenuKind::Mark => {
+            v.extend(conclusion_items(th));
         }
         MenuKind::Thread => {
             let open_id = id.clone();
@@ -167,24 +160,24 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                         }
                     }),
             );
-            if can_bring_back && !th.archived {
-                let (a, b) = (id.clone(), id.clone());
+            if branch {
+                let a = id.clone();
                 v.push(
-                    item("Bring back", "bring-back")
-                        .icon(&icons::BRING_BACK)
-                        .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                            s.thread_menu = None;
-                            s.bring_back(&a, tx);
-                        }),
+                    item(
+                        if th.marked {
+                            "Unmark for parent"
+                        } else {
+                            "Mark for parent"
+                        },
+                        "mark",
+                    )
+                    .icon(&icons::MARK)
+                    .on_select(move |s: &mut State| {
+                        s.thread_menu = None;
+                        s.toggle_marked(&a);
+                    }),
                 );
-                v.push(
-                    item("Bring back and archive", "bring-back-archive")
-                        .icon(&icons::ARCHIVE)
-                        .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                            s.thread_menu = None;
-                            s.bring_back_and_archive(&b, tx);
-                        }),
-                );
+                v.extend(conclusion_items(th));
             }
             if !th.session_id.is_empty() {
                 let name_id = id.clone();
@@ -455,4 +448,42 @@ fn short_path(path: &str, max: usize) -> String {
     // From a whole folder name on.
     let tail = tail.find('/').map_or(tail.as_str(), |i| &tail[i..]);
     format!("\u{2026}{tail}")
+}
+
+/// A branch's Conclude, and "Mark and archive" (docs/CONCLUSIONS.md).
+fn conclusion_items(th: &burrow_protocol::Thread) -> Vec<MenuItem> {
+    use burrow_protocol::Concluding;
+    let mut v = Vec::new();
+    let asked = matches!(
+        th.concluding,
+        Some(Concluding::Waiting | Concluding::Writing)
+    );
+    if !asked {
+        let a = th.id.clone();
+        let label = if th.conclusion.is_some() {
+            "Conclude again"
+        } else {
+            "Conclude"
+        };
+        v.push(
+            item(label, "conclude")
+                .icon(&icons::CHECK)
+                .on_select(move |s: &mut State| {
+                    s.thread_menu = None;
+                    s.conclude(&a);
+                }),
+        );
+    }
+    if !th.archived {
+        let b = th.id.clone();
+        v.push(
+            item("Mark and archive", "mark-archive")
+                .icon(&icons::ARCHIVE)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.thread_menu = None;
+                    s.mark_and_archive(&b, tx);
+                }),
+        );
+    }
+    v
 }

@@ -996,6 +996,7 @@ impl ParsedSession {
                 unanchorable,
                 timestamp: r.timestamp,
                 is_fork_prompt: false,
+                note: None,
                 html: None,
                 images: r
                     .images

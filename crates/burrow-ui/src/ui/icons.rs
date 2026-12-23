@@ -169,8 +169,8 @@ outline!(
     r#"<path d="M7 3.8h6.8l4.7 4.7v11a.8.8 0 0 1-.8.8H7a1 1 0 0 1-1-1V4.8a1 1 0 0 1 1-1z"/><path d="M13.5 3.8v4.9h5"/>"#
 );
 outline!(
-    BRING_BACK,
-    "bring-back",
+    MARK,
+    "mark",
     r#"<path d="M7 4.5v6a4 4 0 0 0 4 4h8"/><path d="m15.5 11 3.5 3.5-3.5 3.5"/>"#
 );
 outline!(

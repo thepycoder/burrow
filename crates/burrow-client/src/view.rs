@@ -1682,9 +1682,14 @@ pub struct Card {
     pub style: HighlightStyle,
     /// The branch's name, else the start of its question.
     pub question: String,
+    /// The conclusion's first line once it has one, else the latest answer's.
     pub answer_line: Option<String>,
     /// A checkpoint branch (no highlight; shown at a branch point).
     pub checkpoint: bool,
+    /// Marked for this thread (docs/CONCLUSIONS.md).
+    pub marked: bool,
+    /// Has a conclusion (`Some(true)`: outdated).
+    pub concluded: Option<bool>,
 }
 
 /// Words a card's line keeps of a question with no name yet: a dictated
@@ -1733,7 +1738,14 @@ pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
                     style: HighlightStyle::in_model(model, c),
                     question: card_text(c, a),
                     checkpoint: a.checkpoint,
-                    answer_line: c.last_answer_line.clone(),
+                    answer_line: c
+                        .conclusion
+                        .as_ref()
+                        .and_then(|k| k.text.lines().find(|l| !l.trim().is_empty()))
+                        .map(|l| one_line(l, 160))
+                        .or_else(|| c.last_answer_line.clone()),
+                    marked: c.marked,
+                    concluded: c.conclusion.as_ref().map(|k| k.stale),
                 },
             ))
         })

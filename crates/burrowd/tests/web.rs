@@ -394,6 +394,7 @@ async fn html_only_for_connections_that_ask() {
 
     // Messages appended while the thread is open.
     web.send(ClientMsg::SendMessage {
+        refine: false,
         attachments: Vec::new(),
         thread: thread.clone(),
         text: "Again [[reply:Second *reply* & more]]".into(),

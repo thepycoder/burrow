@@ -713,6 +713,7 @@ fn reply_question_options_send_the_option() {
     assert_eq!(
         sent(&rt).last(),
         Some(&ClientMsg::SendMessage {
+            refine: false,
             attachments: Vec::new(),
             thread: "root".into(),
             text: "Both sides".into()
@@ -926,6 +927,7 @@ fn sending_a_message_shows_the_end_of_the_conversation() {
     assert_eq!(
         sent(&rt).last(),
         Some(&ClientMsg::SendMessage {
+            refine: false,
             attachments: Vec::new(),
             thread: "root".into(),
             text: "And the tests?".into()
@@ -1514,85 +1516,99 @@ fn a_branch_opens_at_once_without_return_to_parent() {
     assert_eq!(rt.state.focused(), Some("root"));
 }
 
-#[test]
-fn bring_back_opens_the_parent_and_fills_its_composer() {
-    let mut rt = runtime();
-    rt.update(|s, tx| s.open("c-done", tx));
-    rt.frame(1.0 / 60.0);
-    click(&mut rt, "bring-back");
-    assert_eq!(rt.state.focused(), Some("root"), "the parent opens at once");
-    assert!(
-        rt.find("bringing-c-done").is_some(),
-        "a card says it's coming"
-    );
-    let asked = sent(&rt)
-        .iter()
-        .filter(|m| matches!(m, ClientMsg::BringBack { .. }))
-        .count();
-    assert_eq!(asked, 1);
-    // Again, from the branch: the same request, the same card.
-    rt.update(|s, tx| s.open("c-done", tx));
-    rt.frame(1.0 / 60.0);
-    click(&mut rt, "bring-back");
-    let again = sent(&rt)
-        .iter()
-        .filter(|m| matches!(m, ClientMsg::BringBack { .. }))
-        .count();
-    assert_eq!(again, 1, "no second request");
-    assert_eq!(rt.state.model.bringing_to("root").count(), 1);
-    rt.update(|s, _| s.composer = rune::TextEdit::new("Thanks."));
-    reply(
-        &mut rt,
-        ServerEvent::BringBackReady {
-            parent: "root".into(),
-            chip: burrow_protocol::BringBackChip {
-                child_id: "c-done".into(),
-                color: None,
-                quote_excerpt: "parser".into(),
-                summary: "It is fine.".into(),
-            },
-        },
-    );
-    assert_eq!(
-        rt.state.composer.text,
-        "Thanks.\n\nFrom \u{201c}parser\u{201d}: It is fine."
-    );
-    assert!(rt.find("bringing-c-done").is_none());
-    assert!(rt.find("chip-c-done").is_none(), "inserted, so no card");
+/// Changes thread `id` as the daemon would (a `ThreadUpdated`).
+fn change(rt: &mut Runtime<State>, id: &str, f: impl FnOnce(&mut burrow_protocol::Thread)) {
+    let mut t = rt.state.model.thread(id).unwrap().clone();
+    f(&mut t);
+    reply(rt, ServerEvent::ThreadUpdated { thread: t });
 }
 
 #[test]
-fn a_summary_card_can_be_dismissed() {
+fn mark_for_parent_toggles_and_shows_in_the_parents_composer() {
     let mut rt = runtime();
     rt.update(|s, tx| s.open("c-done", tx));
     rt.frame(1.0 / 60.0);
-    click(&mut rt, "bring-back");
-    click(&mut rt, "bringing-close-c-done");
-    assert!(rt.find("bringing-c-done").is_none());
-    let chip = |summary: &str| ServerEvent::BringBackReady {
-        parent: "root".into(),
-        chip: burrow_protocol::BringBackChip {
-            child_id: "c-done".into(),
-            color: None,
-            quote_excerpt: "parser".into(),
-            summary: summary.into(),
-        },
-    };
-    reply(&mut rt, chip("dropped"));
-    assert!(rt.find("chip-c-done").is_none());
-    assert_eq!(rt.state.composer.text, "");
-    // Arriving while another thread is open, it waits as a card.
-    rt.update(|s, tx| s.open("c-done", tx));
-    rt.frame(1.0 / 60.0);
-    click(&mut rt, "bring-back");
-    rt.update(|s, tx| s.open("c-read", tx));
-    reply(&mut rt, chip("kept"));
+    click(&mut rt, "mark");
+    assert!(sent(&rt).contains(&ClientMsg::SetMarked {
+        thread: "c-done".into(),
+        on: true
+    }));
+    assert_eq!(rt.state.focused(), Some("c-done"), "marking stays");
+    change(&mut rt, "c-done", |t| {
+        t.marked = true;
+        t.concluding = Some(burrow_protocol::Concluding::Writing);
+    });
     rt.update(|s, tx| s.open("root", tx));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("chip-c-done").is_some());
-    click(&mut rt, "chip-close-c-done");
-    assert!(rt.find("chip-c-done").is_none());
-    assert_eq!(rt.state.composer.text, "");
+    assert!(rt.find("marked-c-done").is_some());
+    assert!(rt.find("marked-conclude-c-done").is_none(), "being written");
+    // A message now waits for it: the queue says so, and Send now sends it.
+    change(&mut rt, "root", |t| {
+        t.queued = vec![burrow_protocol::QueuedMessage {
+            id: "q1".into(),
+            text: "What now?".into(),
+            attachments: Vec::new(),
+            refine: false,
+            skip_wait: false,
+        }]
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("queued-q1").is_some());
+    click(&mut rt, "queued-now-q1");
+    assert!(sent(&rt).contains(&ClientMsg::SendQueuedNow {
+        thread: "root".into(),
+        id: "q1".into()
+    }));
+    // Failed: Retry concludes again; × unmarks.
+    change(&mut rt, "c-done", |t| {
+        t.concluding = Some(burrow_protocol::Concluding::Failed {
+            error: "quota".into(),
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "marked-conclude-c-done");
+    assert!(sent(&rt).contains(&ClientMsg::Conclude {
+        thread: "c-done".into()
+    }));
+    click(&mut rt, "marked-unmark-c-done");
+    assert!(sent(&rt).contains(&ClientMsg::SetMarked {
+        thread: "c-done".into(),
+        on: false
+    }));
+}
+
+#[test]
+fn a_concluded_branch_refines_its_conclusion_until_told_not_to() {
+    let mut rt = runtime();
+    change(&mut rt, "c-done", |t| {
+        t.conclusion = Some(burrow_protocol::Conclusion {
+            message_uuid: "x".into(),
+            text: "Fine.".into(),
+            at: 0,
+            stale: false,
+        })
+    });
+    rt.update(|s, tx| s.open("c-done", tx));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("refining").is_some());
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Shorter."));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    let last_send = |rt: &Runtime<State>| {
+        sent(rt).iter().rev().find_map(|m| match m {
+            ClientMsg::SendMessage { refine, .. } => Some(*refine),
+            _ => None,
+        })
+    };
+    assert_eq!(last_send(&rt), Some(true));
+    rt.update(|s, tx| s.open("c-done", tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "refining-off");
+    assert!(rt.find("refining").is_none());
+    rt.update(|s, _| s.composer = rune::TextEdit::new("Something else."));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "send");
+    assert_eq!(last_send(&rt), Some(false));
 }
 
 #[test]
@@ -1835,6 +1851,7 @@ fn dropped_files_become_attachments() {
             thread,
             text,
             attachments,
+            ..
         }) => {
             assert_eq!(thread, "root");
             // The daemon lists them (and sends images as images).
@@ -3812,6 +3829,8 @@ fn queue(rt: &mut Runtime<State>, entries: &[(&str, &str)]) {
             id: id.to_string(),
             text: text.to_string(),
             attachments: Vec::new(),
+            refine: false,
+            skip_wait: false,
         })
         .collect();
     rt.update(|s, _| {
@@ -3924,6 +3943,8 @@ fn queued_replies_keep_their_files() {
         id: id.into(),
         text: text.into(),
         attachments: files.iter().map(|f| f.to_string()).collect(),
+        refine: false,
+        skip_wait: false,
     };
     let queued = vec![
         q("q1", "", &["/tmp/shot.png"]),
@@ -4268,7 +4289,7 @@ fn right_click_archives_a_thread() {
 }
 
 #[test]
-fn up_and_bring_back_can_archive_the_branch() {
+fn up_and_mark_can_archive_the_branch() {
     let mut rt = runtime();
     rt.update(|s, tx| s.open("c-done", tx));
     rt.frame(1.0 / 60.0);
@@ -4286,17 +4307,14 @@ fn up_and_bring_back_can_archive_the_branch() {
 
     rt.update(|s, tx| s.open("c-read", tx));
     rt.frame(1.0 / 60.0);
-    click(&mut rt, "bring-back-more");
-    click(&mut rt, "menu-bring-back-archive");
+    click(&mut rt, "mark-more");
+    click(&mut rt, "menu-mark-archive");
     assert_eq!(rt.state.focused(), Some("root"));
     assert!(sent(&rt).contains(&archived("c-read")));
-    assert!(sent(&rt).contains(&ClientMsg::BringBack {
-        thread: "c-read".into()
+    assert!(sent(&rt).contains(&ClientMsg::SetMarked {
+        thread: "c-read".into(),
+        on: true
     }));
-    assert!(
-        rt.find("bringing-c-read").is_some(),
-        "the summary still comes"
-    );
 }
 
 /// The background tasks panel: above the composer while a thread has

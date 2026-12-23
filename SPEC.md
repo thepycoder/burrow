@@ -29,7 +29,7 @@ Why: one answer usually raises several follow-up questions that go in different 
 |---|---|---|
 | D1 | Primary use is thinking/research; code editing later. | Branches that write to the same dir conflict; worktrees solve that in v2. |
 | D2 | A fork is a **true fork**: full parent history up to and including the anchored message, plus the quote. | The model knows what "this" refers to; shared prefix hits the prompt cache. |
-| D3 | Branches are independent. **Bring back** is explicit: the child produces a summary that lands in the parent's composer as an editable chip. | No surprise context pollution. |
+| D3 | Branches are independent and stay on their passage. **Marking** a branch for its parent is explicit: the branch writes its own conclusion as a visible turn, and the parent is told it with the user's next message (docs/CONCLUSIONS.md). (Bring back's summary in the composer until 2026-12-23.) | No surprise context pollution; branches stay cheap. |
 | D4 | Navigation is by highlights (Google-Docs-comment style), not tabs. The map window (docs/CANVAS.md) is an extra on a second screen. | The text that spawned a thread is the best handle for it. |
 | D5 | Local Rust daemon + clients. Desktop is the primary host (it has the files, browser, `claude` login). Phone reaches it over Tailscale. | Agent capabilities live where the daemon runs. |
 | D6 | Transcripts are owned by each CLI's own store (`~/.claude/projects/...`). Burrow's DB only stores tree, anchors, colours, read state. | Two-way with Claude Code for free; backend-agnostic. |
@@ -332,9 +332,9 @@ Next steps are in `docs/TOPICS.md`.
 - Optional subtle sound when a thread finishes or needs input and is not the focused one. Never the only cue. Setting to disable.
 - No OS notifications in v1.
 
-### 6.8 Bring back
+### 6.8 Marking and conclusions
 
-Button in a child's header: "Bring back". Burrow asks the child (in a throwaway fork of it, so the child's own history isn't touched) for a concise summary of its findings. The parent opens at once (at the child's highlight), with a dismissible "Summarizing…" card above its composer. When the summary is ready it goes into the **parent's composer** as editable text ("From ⟨quote…⟩: summary") if the parent is still open; otherwise it waits there as a card (Insert, or dismiss). Nothing is sent automatically. Each branch has at most one card: asking again while a summary is being written waits for that one (the daemon runs one summary per branch at a time), and a newer summary replaces an older card. A dismissed card's summary is dropped when it arrives.
+Replaces Bring back (2026-12-23); the whole design is in `docs/CONCLUSIONS.md`. In short: every branch is told it is a side branch on its passage (or a checkpoint following one direction), so it leaves the parent's open tasks alone. "Mark for parent" in a branch's header is a toggle: while on, each message the user sends in the thread above carries a `<burrow>` note naming the branch, with its conclusion in full the first time it is new. The conclusion is a reply of the branch itself (Conclude, or "Use as conclusion"); marking a branch without one asks for it, and a message to the parent waits for a conclusion still to come. Both clients fold the note into a pill.
 
 ### 6.8b Background tasks
 
@@ -431,9 +431,9 @@ Show all Claude Code sessions (on, D14) · font (Noto Sans, else Inter) · reply
 
 ## 8. Protocol sketch (`burrow-protocol`)
 
-Client → daemon: `ListTrees`, `OpenThread{id}`, `NewSession{cwd}`, `SendMessage{thread, text, attachments?}` (files on the daemon's machine; images go to the model as image blocks, other files as paths after the text; `NewSession`, `Fork` and `Checkpoint` take them too), `Interrupt{thread}`, `Fork{parent, message_uuid, start, end, quote, prefix, suffix, text}`, `Checkpoint{parent, at?, text}` (D13; `at` = a message of the turn to fork after, default the latest), `EditMessage{thread, message, text}` (§6.2c), `AnswerPermission{thread, req, allow}`, `MarkRead{thread}`, `RerollColor{thread}`, `BringBack{thread}`, `ListImportable`, `Import{backend, session_id}`, `GetSettings`/`SetSetting`, `GetImage{thread, message, index, max_px?}` (a transcript image, or its thumbnail, answered with `Image{..}`), `GetLinkedImage{thread, src, max_px?}` (an image file a message shows with `![alt](src)`, read from the daemon's disk).
+Client → daemon: `ListTrees`, `OpenThread{id}`, `NewSession{cwd}`, `SendMessage{thread, text, attachments?}` (files on the daemon's machine; images go to the model as image blocks, other files as paths after the text; `NewSession`, `Fork` and `Checkpoint` take them too), `Interrupt{thread}`, `Fork{parent, message_uuid, start, end, quote, prefix, suffix, text}`, `Checkpoint{parent, at?, text}` (D13; `at` = a message of the turn to fork after, default the latest), `EditMessage{thread, message, text}` (§6.2c), `AnswerPermission{thread, req, allow}`, `MarkRead{thread}`, `RerollColor{thread}`, `SetMarked{thread, on}`, `Conclude{thread}`, `SetConclusion{thread, message}`, `ListImportable`, `Import{backend, session_id}`, `GetSettings`/`SetSetting`, `GetImage{thread, message, index, max_px?}` (a transcript image, or its thumbnail, answered with `Image{..}`), `GetLinkedImage{thread, src, max_px?}` (an image file a message shows with `![alt](src)`, read from the daemon's disk).
 
-Daemon → client: `Snapshot{trees, active}`, `ThreadUpdated{thread}`, `Transcript{thread, messages}`, `Delta{thread, message_uuid, text}`, `MessageComplete{..}`, `ToolEvent{..}`, `PermissionRequest{..}`, `BringBackReady{parent, chip}`, `Error{..}`. Events carry a monotonically increasing `seq`; on reconnect the client sends its last `seq` and gets a fresh `Snapshot` (no replay log needed in v1).
+Daemon → client: `Snapshot{trees, active}`, `ThreadUpdated{thread}`, `Transcript{thread, messages}`, `Delta{thread, message_uuid, text}`, `MessageComplete{..}`, `ToolEvent{..}`, `PermissionRequest{..}`, `Error{..}`. Events carry a monotonically increasing `seq`; on reconnect the client sends its last `seq` and gets a fresh `Snapshot` (no replay log needed in v1).
 
 ## 9. Testing
 
@@ -466,7 +466,7 @@ Workspace, protocol crate, SQLite store, Claude adapter (start/resume/fork/strea
 
 ### M2 — v1 UI
 
-Everything in §6 except mobile polish: conversation view, highlights + fork flow, split/full child, breadcrumb/up, both sidebars incl. Active, colours, cues, bring back, import browser, settings.
+Everything in §6 except mobile polish: conversation view, highlights + fork flow, split/full child, breadcrumb/up, both sidebars incl. Active, colours, cues, marking and conclusions, import browser, settings.
 
 ### M3 — Tree MCP + mobile web
 

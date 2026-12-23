@@ -22,6 +22,7 @@ import {
   highlights,
   hlKind,
   items,
+  isBranch,
   isBusy,
   label,
   liveOf,
@@ -206,6 +207,11 @@ export function render(id) {
   const lastTurn = tr.messages.at(-1)?.turn;
   // Only the last activity can be the running one.
   const lastAct = running ? list.findLastIndex((x) => x.steps) : -1;
+  // A branch's conclusion is badged; its latest reply offers "Use as
+  // conclusion" (docs/CONCLUSIONS.md).
+  const concl = isBranch(t) ? t.conclusion : null;
+  const lastReply =
+    isBranch(t) && !running ? tr.messages.findLast((m) => m.role === "assistant" && m.kind === "text")?.uuid : null;
   list.forEach((it, i) => {
     if (it.steps) {
       const live = i === lastAct;
@@ -225,7 +231,9 @@ export function render(id) {
     } else {
       const editable = m.role === "user" && (prev || !t?.anchor || !!t.anchor.checkpoint);
       const ed = editing === m.uuid;
-      want.push(["m" + m.uuid, m, `${editable}/${ed}`, () => (ed ? editor(id, m) : message(id, m, editable))]);
+      const cs =
+        concl?.message_uuid === m.uuid ? (concl.stale ? "outdated" : "is") : m.uuid === lastReply ? "offer" : "";
+      want.push(["m" + m.uuid, m, `${editable}/${ed}/${cs}`, () => (ed ? editor(id, m) : message(id, m, editable, cs))]);
       if (m.unanchorable == null) prev = true;
     }
     if (m.questions?.length && m.turn === lastTurn)
@@ -395,9 +403,10 @@ function liveNode(kind) {
   return n;
 }
 
-/** A prompt (in a bubble, with its images and Edit) or a reply, as the
- * daemon's HTML. */
-function message(thread, m, editable) {
+/** A prompt (in a bubble, with its images, Burrow's note and Edit) or a
+ * reply, as the daemon's HTML. `cs`: a branch reply's conclusion state
+ * ("is", "outdated", "offer" to use it, or ""). */
+function message(thread, m, editable, cs = "") {
   const md = h("div.md", { dataset: { uuid: m.uuid } });
   if (m.html != null) {
     md.innerHTML = m.html;
@@ -411,6 +420,7 @@ function message(thread, m, editable) {
           "div.msg.user",
           null,
           h("div.bubble", null, imageStrip(thread, m), m.markdown && md),
+          m.note && noteFold(m.note),
           h(
             "div.foot",
             null,
@@ -419,9 +429,30 @@ function message(thread, m, editable) {
               h("button.edit", { type: "button", dataset: { edit: m.uuid }, "aria-label": "Edit this message" }, icon("pencil"), "Edit"),
           ),
         )
-      : h("div.msg.asst", null, md);
+      : h(
+          "div.msg.asst",
+          null,
+          md,
+          (cs === "is" || cs === "outdated") &&
+            h("div.concl", { title: "What the thread above is told of this branch" }, icon("check"), cs === "is" ? "Conclusion" : "Conclusion · outdated"),
+          cs === "offer" &&
+            h(
+              "button.edit.use-concl",
+              { type: "button", onclick: () => A.useAsConclusion(thread, m.uuid) },
+              icon("check"),
+              "Use as conclusion",
+            ),
+        );
   n._md = md;
   return n;
+}
+
+/** Burrow's note in front of a prompt (docs/CONCLUSIONS.md), folded: what
+ * the agent was told of marked branches, or a branch's scope. */
+function noteFold(note) {
+  const n = (note.match(/\n- Branch /g) || []).length;
+  const what = n === 0 ? "Burrow's note" : n === 1 ? "1 marked branch" : `${n} marked branches`;
+  return h("details.note", null, h("summary", { text: what }), h("pre", { text: note }));
 }
 
 /** Editing a sent prompt: sending rewrites the thread from it on, or

@@ -44,6 +44,20 @@ use crate::access::Access;
 use crate::core::thread_view;
 use crate::store::Store;
 
+/// The server's instructions: how Burrow is built and which tool answers
+/// what (docs/CONCLUSIONS.md, the primer).
+const INSTRUCTIONS: &str = "Read-only access to the user's Burrow sessions, whichever agent ran them. \
+How Burrow is built: a session is a tree of threads. The user branches a thread by selecting a passage \
+of it (a passage branch, about that passage only) or at the end of a turn (a checkpoint branch, one \
+direction from there); branches nest. Sessions are filed under topics (a project, a repair, a purchase). \
+A branch may write a conclusion for the thread above it, and the user may mark it for that thread: \
+a note in front of the user's message then names the marked branches, with each new conclusion in \
+full. Which tool answers what: burrow_tree, the tree this conversation is in (with each branch's \
+state, and which are marked or concluded); burrow_read_conclusion, a branch's conclusion only; \
+burrow_read_thread, any thread's text; burrow_topic and burrow_topics, what else was done on a \
+subject; burrow_search and burrow_sessions, earlier work anywhere. To pick up earlier work, search \
+for it or list its topic's sessions, then read the relevant threads.";
+
 /// Who is asking.
 #[derive(Debug, Clone)]
 pub enum Caller {
@@ -714,6 +728,18 @@ impl McpServer {
                 } else if let Some(title) = &t.title {
                     out.push_str(&format!("{pad}title: {title:?}\n"));
                 }
+                let mut marks = Vec::new();
+                if t.marked {
+                    marks.push("marked for its parent");
+                }
+                match &t.conclusion {
+                    Some(c) if c.stale => marks.push("concluded, then went on"),
+                    Some(_) => marks.push("concluded"),
+                    None => {}
+                }
+                if !marks.is_empty() {
+                    out.push_str(&format!("{pad}{}\n", marks.join(", ")));
+                }
                 walk(out, all, Some(&t.id), depth + 1, me);
             }
         }
@@ -724,7 +750,7 @@ impl McpServer {
             0,
             v.this.as_deref().unwrap_or_default(),
         );
-        out.push_str("\nUse burrow_read_thread(id) to read a branch.\n");
+        out.push_str("\nUse burrow_read_conclusion(id) for a concluded branch's conclusion, burrow_read_thread(id) to read a branch.\n");
         Ok(out)
     }
 
@@ -779,6 +805,26 @@ impl McpServer {
         let text = self.render(t, tools).await?;
         Ok(page(&text, max_chars.max(1), offset))
     }
+    /// A branch's conclusion (docs/CONCLUSIONS.md).
+    pub fn tool_conclusion(&self, id: &str) -> Result<String> {
+        let v = self.view()?;
+        let t = v
+            .thread(id)
+            .context("no thread with that id (burrow_tree lists them)")?;
+        let Some(c) = &t.conclusion else {
+            anyhow::bail!("this thread has no conclusion; burrow_read_thread reads it all");
+        };
+        let mut out = format!("Conclusion of branch {}", t.id);
+        if let Some(title) = t.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            out.push_str(&format!(" ({title:?})"));
+        }
+        if c.stale {
+            out.push_str(", written before the branch's latest turns");
+        }
+        out.push_str(&format!(":\n\n{}\n", c.text.trim()));
+        Ok(out)
+    }
+
     /// The tools, as `tools/list` gives them. `profile` arguments only
     /// with work windows on.
     fn tools(&self) -> Value {
@@ -859,6 +905,18 @@ impl McpServer {
                 "annotations": { "readOnlyHint": true }
             },
             {
+                "name": "burrow_read_conclusion",
+                "description": "Read a Burrow branch's conclusion: what the branch found or decided, written by the branch itself for the thread above it. Cheaper than burrow_read_thread when that is all you need.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The branch's thread id (from burrow_tree, or a note about marked branches)" }
+                    },
+                    "required": ["id"]
+                },
+                "annotations": { "readOnlyHint": true }
+            },
+            {
                 "name": "burrow_topics",
                 "description": "List the user's topics: each groups their sessions about one subject (a project, a purchase, a repair). Gives each topic's id, name, number of sessions, when it was last active and a short status brief; marks this conversation's topic.",
                 "inputSchema": { "type": "object", "properties": with_profile(json!({})) },
@@ -891,7 +949,7 @@ impl McpServer {
                     "protocolVersion": pv,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "burrow", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Read-only access to the user's Burrow sessions, whichever agent ran them: the branch tree this conversation belongs to, the topics that group sessions by subject, a search over what was said, and the transcripts. To pick up earlier work, burrow_search for it or list a topic's sessions with burrow_topic, then read the relevant threads."
+                    "instructions": INSTRUCTIONS
                 }))
             }
             "ping" => Ok(json!({})),
@@ -910,6 +968,7 @@ impl McpServer {
                 let bool_arg = |k: &str, d: bool| args.get(k).and_then(Value::as_bool).unwrap_or(d);
                 let out = match name {
                     "burrow_tree" => self.tool_tree(str_arg("id")),
+                    "burrow_read_conclusion" => self.tool_conclusion(str_arg("id")),
                     "burrow_topics" => self.tool_topics(str_arg("profile")),
                     "burrow_topic" => self.tool_topic(str_arg("topic"), str_arg("profile")),
                     "burrow_sessions" => self.tool_sessions(&Filter::from_args(&args)),
