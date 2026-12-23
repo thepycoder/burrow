@@ -11,6 +11,7 @@ import {
   S,
   activeRows,
   archivedRows,
+  hobbyRows,
   todoRows,
   colorVar,
   doneUnread,
@@ -148,6 +149,7 @@ export function render() {
     }
     out.push(groups.filter((g) => g.kind === "imported").map(topicBlock));
     out.push(archived());
+    out.push(hobby());
   }
   list.replaceChildren(...out.flat(Infinity));
 }
@@ -186,6 +188,43 @@ function archived() {
           "button.ib.sm",
           { type: "button", "aria-label": "Restore", title: "Restore", onclick: () => send({ type: "set_archived", thread: r.t.id, archived: false }) },
           icon("unarchive"),
+        ),
+      ),
+    ),
+  ];
+}
+
+/** A work window's hobby sessions on agents cleared for work, collapsed by
+ * default, each with a button that moves it to work (docs/PROFILES.md). */
+function hobby() {
+  const rows = hobbyRows();
+  if (!rows.length) return [];
+  const open = S.hobbyOpen;
+  const head = h(
+    "button.row.archhead",
+    {
+      type: "button",
+      "aria-expanded": String(open),
+      onclick: () => {
+        S.hobbyOpen = !open;
+        render();
+      },
+    },
+    icon(open ? "down" : "right"),
+    h("span.grow", { text: `Hobby (${rows.length})` }),
+  );
+  if (!open) return [head];
+  return [
+    head,
+    ...rows.map((r) =>
+      h(
+        "div.trow",
+        null,
+        h("span.row", null, h("span.two", null, h("span", { text: label(r.t, 6) }), h("small", { text: r.context }))),
+        h(
+          "button.ib.sm",
+          { type: "button", "aria-label": "Move to work", title: "Move to work", onclick: () => send({ type: "set_work", thread: r.t.id, work: true }) },
+          icon("up"),
         ),
       ),
     ),

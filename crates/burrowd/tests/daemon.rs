@@ -246,6 +246,11 @@ impl Client {
             ServerEvent::ThreadUpdated { thread } => {
                 self.threads.insert(thread.id.clone(), thread.clone());
             }
+            ServerEvent::ThreadsRemoved { threads } => {
+                for id in threads {
+                    self.threads.remove(id);
+                }
+            }
             ServerEvent::Transcript { thread, messages } => {
                 self.transcripts.insert(thread.clone(), messages.clone());
             }
@@ -4679,10 +4684,18 @@ async fn work_windows_keep_to_their_side() {
         "the bus told the hobby window of work"
     );
     let (threads, topics, features) = snapshot_of(work.request_reply(ClientMsg::ListTrees).await);
-    assert_eq!(threads.iter().map(|t| &t.id).collect::<Vec<_>>(), [&w]);
+    let ids = |work: bool| {
+        threads
+            .iter()
+            .filter(|t| t.work == work)
+            .map(|t| t.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(true), [w.clone()]);
+    // Hobby sessions of agents cleared for work come along, to be moved.
+    assert_eq!(ids(false), [hb.clone()]);
     assert!(topics.iter().all(|t| t.work) && topics.len() == 1);
     assert!(features.iter().any(|f| f == "work_window"));
-    assert!(!work.threads.contains_key(&hb));
     // A checkpoint branch of a work session is work.
     let b = work
         .ack_thread(ClientMsg::Checkpoint {
@@ -4694,6 +4707,102 @@ async fn work_windows_keep_to_their_side() {
         .await;
     work.wait_turn(&b).await;
     assert!(h.daemon.thread(&b).unwrap().work);
+}
+
+/// A work window moves a whole tree to hobby and back (`SetWork`): it leaves
+/// its topic and the window it was in; a hobby window can't move one, and a
+/// tree with a branch on an agent not cleared for work can't go to work.
+#[tokio::test]
+async fn work_windows_move_sessions_between_sides() {
+    let h = Harness::with_config(|cfg| {
+        cfg.access = burrowd::access::Access::new(Some(vec!["claude".into()]), true);
+    })
+    .await;
+    let mut hobby = h.client().await;
+    let mut work = h.client_with("&profile=work").await;
+    let w = new_root(&mut work, &h, "Mostly a hobby", "default").await;
+    work.wait_turn(&w).await;
+    let b = work
+        .ack_thread(ClientMsg::Checkpoint {
+            parent: w.clone(),
+            at: None,
+            text: "More".into(),
+            attachments: vec![],
+        })
+        .await;
+    work.wait_turn(&b).await;
+    let ok = |ev: ServerEvent| assert!(matches!(ev, ServerEvent::Ack { .. }), "{ev:?}");
+    ok(work
+        .request(ClientMsg::CreateTopic {
+            name: "Garden".into(),
+            threads: vec![w.clone()],
+        })
+        .await);
+
+    // Only from a work window.
+    assert!(matches!(
+        hobby
+            .request(ClientMsg::SetWork {
+                thread: w.clone(),
+                work: false,
+            })
+            .await,
+        ServerEvent::Error { .. }
+    ));
+    ok(work
+        .request(ClientMsg::SetWork {
+            thread: b.clone(),
+            work: false,
+        })
+        .await);
+    for id in [&w, &b] {
+        let t = h.daemon.thread(id).unwrap();
+        assert!(!t.work && t.topic.is_none(), "{t:?}");
+    }
+    // What each window holds once the bus caught up.
+    while !(hobby.threads.contains_key(&w) && hobby.threads.contains_key(&b)) {
+        hobby.recv().await;
+    }
+    // The work window keeps it, as hobby, to move back.
+    while work.threads.get(&w).is_none_or(|t| t.work) || work.threads.get(&b).is_none_or(|t| t.work)
+    {
+        work.recv().await;
+    }
+
+    // Back to work: gone from the hobby window.
+    ok(work
+        .request(ClientMsg::SetWork {
+            thread: w.clone(),
+            work: true,
+        })
+        .await);
+    assert!(h.daemon.thread(&b).unwrap().work);
+    while hobby.threads.contains_key(&w) || hobby.threads.contains_key(&b) {
+        hobby.recv().await;
+    }
+    let (threads, _, _) = snapshot_of(hobby.request_reply(ClientMsg::ListTrees).await);
+    assert!(!threads.iter().any(|t| t.id == w || t.id == b));
+
+    // A hobby tree with a branch on an agent not cleared can't go to work.
+    let h = Harness::with_config(|cfg| {
+        cfg.access = burrowd::access::Access::new(Some(vec!["copilot".into()]), true);
+    })
+    .await;
+    let mut hobby = h.client().await;
+    let mut work = h.client_with("&profile=work").await;
+    let c = new_root(&mut hobby, &h, "On Claude", "default").await;
+    hobby.wait_turn(&c).await;
+    let ev = work
+        .request(ClientMsg::SetWork {
+            thread: c.clone(),
+            work: true,
+        })
+        .await;
+    assert!(
+        matches!(&ev, ServerEvent::Error { message, .. } if message.contains("isn't cleared for work")),
+        "{ev:?}"
+    );
+    assert!(!h.daemon.thread(&c).unwrap().work);
 }
 
 /// A work window offers only agents cleared for work: Claude isn't, by

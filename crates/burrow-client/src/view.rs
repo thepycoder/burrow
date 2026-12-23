@@ -1576,6 +1576,18 @@ pub fn archived_rows(model: &Model) -> Vec<ThreadRow> {
     v.into_iter().map(|t| thread_row(model, t)).collect()
 }
 
+/// A work window's hobby sessions ([`Model::hobby`]), roots only, newest
+/// first: what it can move to work.
+pub fn hobby_rows(model: &Model) -> Vec<ThreadRow> {
+    let mut v: Vec<&Thread> = model
+        .hobby
+        .values()
+        .filter(|t| t.parent_id.is_none() && !t.archived)
+        .collect();
+    v.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
+    v.into_iter().map(|t| thread_row(model, t)).collect()
+}
+
 /// How a thread is named in rows, crumbs and trees: by the name its agent
 /// or the user gave it (a checkpoint branch with the branch sign); else a
 /// branch by a few words of its quote (in quotes), a checkpoint branch by

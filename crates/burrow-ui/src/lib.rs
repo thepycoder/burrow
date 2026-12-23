@@ -235,6 +235,8 @@ pub struct State {
     pub quiet_open: bool,
     /// The left bar's Archived section is open.
     pub archived_open: bool,
+    /// A work window's Hobby block (sessions to move to work) is open.
+    pub hobby_open: bool,
     /// The thread menu that is open: a right-click on a thread, or the
     /// arrow beside Up or Bring back.
     pub thread_menu: Option<ThreadMenu>,
@@ -466,6 +468,7 @@ impl Default for State {
             watching: false,
             quiet_open: false,
             archived_open: false,
+            hobby_open: false,
             thread_menu: None,
             selected_text: None,
             selected_at: None,
@@ -1692,6 +1695,15 @@ impl State {
     }
 
     /// Archives a thread (with its branches, for a root) or restores it.
+    /// Moves a session's whole tree to work or hobby (from a work window,
+    /// docs/PROFILES.md).
+    pub fn set_work(&mut self, thread: &str, work: bool) {
+        self.send(ClientMsg::SetWork {
+            thread: thread.to_string(),
+            work,
+        });
+    }
+
     pub fn set_archived(&mut self, thread: &str, archived: bool) {
         self.send(ClientMsg::SetArchived {
             thread: thread.to_string(),

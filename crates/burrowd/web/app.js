@@ -693,42 +693,54 @@ function threadMenu(body) {
     dismiss();
     f();
   };
+  // Left out: the items that don't apply (`false`, `undefined`, "").
   body.append(
-    item("pencil", "Rename", () => A.sheet("Rename", rename)),
-    t.color && item("refresh", "New colour", close(() => send({ type: "reroll_color", thread: t.id }))),
-    t.session_id && item("refresh", "Regenerate name", close(() => send({ type: "regenerate_title", thread: t.id }))),
-    t.parent_id &&
-      item(
-        "back",
-        "Bring back a summary to the parent",
-        // Not `close`: its history step back would land after the parent
-        // opened, and show the branch again. Opening it closes the sheet.
-        () => A.bringBack(t.id),
-      ),
-    continueTargets(t).length > 0 &&
-      item("right", "Continue on another agent…", () => A.sheet("Continue on", (b) => continueMenu(b, t))),
-    t.session_id &&
-      item(
-        "terminal",
-        "Copy the command that resumes it in a terminal",
-        close(() => copy(`cd ${shellQuote(t.cwd)} && ${resumeCommand(t)}`)),
-      ),
-    !t.archived &&
-      item(
-        "pin",
-        t.todo ? "Unpin" : "Pin",
-        close(() => send({ type: "set_todo", thread: t.id, todo: !t.todo })),
-      ),
-    t.archived
-      ? item("unarchive", "Restore to the lists", close(() => send({ type: "set_archived", thread: t.id, archived: false })))
-      : item(
-          "archive",
-          t.parent_id ? "Archive this branch" : "Archive this session and its branches",
+    ...[
+      item("pencil", "Rename", () => A.sheet("Rename", rename)),
+      t.color && item("refresh", "New colour", close(() => send({ type: "reroll_color", thread: t.id }))),
+      t.session_id && item("refresh", "Regenerate name", close(() => send({ type: "regenerate_title", thread: t.id }))),
+      t.parent_id &&
+        item(
+          "back",
+          "Bring back a summary to the parent",
+          // Not `close`: its history step back would land after the parent
+          // opened, and show the branch again. Opening it closes the sheet.
+          () => A.bringBack(t.id),
+        ),
+      continueTargets(t).length > 0 &&
+        item("right", "Continue on another agent…", () => A.sheet("Continue on", (b) => continueMenu(b, t))),
+      t.session_id &&
+        item(
+          "terminal",
+          "Copy the command that resumes it in a terminal",
+          close(() => copy(`cd ${shellQuote(t.cwd)} && ${resumeCommand(t)}`)),
+        ),
+      !t.archived &&
+        item(
+          "pin",
+          t.todo ? "Unpin" : "Pin",
+          close(() => send({ type: "set_todo", thread: t.id, todo: !t.todo })),
+        ),
+      hasFeature("work_window") &&
+        item(
+          "back",
+          "Move to hobby",
           close(() => {
-            send({ type: "set_archived", thread: t.id, archived: true });
-            toast("Archived. Restore it from the bottom of the session list.");
+            send({ type: "set_work", thread: t.id, work: false });
+            toast("Moved to hobby. Move it back from Hobby at the bottom of the session list.");
           }),
         ),
+      t.archived
+        ? item("unarchive", "Restore to the lists", close(() => send({ type: "set_archived", thread: t.id, archived: false })))
+        : item(
+            "archive",
+            t.parent_id ? "Archive this branch" : "Archive this session and its branches",
+            close(() => {
+              send({ type: "set_archived", thread: t.id, archived: true });
+              toast("Archived. Restore it from the bottom of the session list.");
+            }),
+          ),
+    ].filter(Boolean),
   );
 }
 

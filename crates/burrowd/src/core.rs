@@ -578,7 +578,9 @@ impl Subscriptions {
         };
         match ev {
             ServerEvent::ThreadUpdated { thread } => {
-                (thread.work == w).then_some(Cow::Borrowed(ev))
+                let access = &self.daemon.0.cfg.access;
+                (thread.work == w || (w && access.cleared(&thread.backend)))
+                    .then_some(Cow::Borrowed(ev))
             }
             ServerEvent::PermissionRequest { thread, .. }
             | ServerEvent::TurnComplete { thread, .. }
@@ -1551,14 +1553,21 @@ impl Daemon {
     pub fn snapshot_for(&self, window: Option<bool>) -> ServerEvent {
         let st = self.0.st.lock().unwrap();
         let side = |work: bool| window.is_none_or(|w| w == work);
+        // A work window also gets the hobby threads of cleared agents, to
+        // offer moving them to work (`SetWork`); clients keep them apart.
+        let access = &self.0.cfg.access;
+        let movable = |t: &Thread| window == Some(true) && access.cleared(&t.backend);
         let mut threads: Vec<Thread> = st
             .threads
             .values()
-            .filter(|t| side(t.work))
+            .filter(|t| side(t.work) || movable(t))
             .cloned()
             .collect();
         threads.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-        let mut active: Vec<&Thread> = threads.iter().filter(|t| t.is_active()).collect();
+        let mut active: Vec<&Thread> = threads
+            .iter()
+            .filter(|t| side(t.work) && t.is_active())
+            .collect();
         active.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let active = active.into_iter().map(|t| t.id.clone()).collect();
         let settings = st.settings.clone();
@@ -1819,6 +1828,76 @@ impl Daemon {
             return Err(ApiError::not_found("topic"));
         }
         self.file(&root, topic, true);
+        Ok(())
+    }
+
+    /// Moves `thread`'s whole tree to work or hobby (`ClientMsg::SetWork`),
+    /// out of its topic. Only a work window may, and a tree goes to work
+    /// only when every thread in it runs on an agent cleared for work.
+    fn set_work(&self, thread: &str, work: bool, window: Option<bool>) -> ApiResult<()> {
+        if window != Some(true) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "sessions move between work and hobby from a work window",
+            ));
+        }
+        let access = &self.0.cfg.access;
+        let moved: Vec<Thread> = {
+            let mut st = self.0.st.lock().unwrap();
+            let tree = st
+                .threads
+                .get(thread)
+                .map(|t| t.tree_id.clone())
+                .ok_or_else(|| ApiError::not_found("thread"))?;
+            let ids: Vec<ThreadId> = st
+                .threads
+                .values()
+                .filter(|t| t.tree_id == tree && t.work != work)
+                .map(|t| t.id.clone())
+                .collect();
+            if work
+                && let Some(t) = st
+                    .threads
+                    .values()
+                    .find(|t| t.tree_id == tree && !access.cleared(&t.backend))
+            {
+                return Err(ApiError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "this session has a branch on {}, which isn't cleared for work",
+                        backends::label(&t.backend)
+                    ),
+                ));
+            }
+            ids.iter()
+                .filter_map(|id| {
+                    let t = st.threads.get_mut(id)?;
+                    t.work = work;
+                    // Topics are of one side: it leaves its old one.
+                    t.topic = None;
+                    t.topic_set = false;
+                    Some(t.clone())
+                })
+                .collect()
+        };
+        if moved.is_empty() {
+            return Ok(());
+        }
+        {
+            let store = self.0.store.lock().unwrap();
+            for t in &moved {
+                if let Err(e) = store.update_thread(t) {
+                    tracing::error!(thread = %t.id, "persist thread: {e:#}");
+                }
+            }
+        }
+        self.emit(ServerEvent::ThreadsRemoved {
+            threads: moved.iter().map(|t| t.id.clone()).collect(),
+        });
+        for t in moved {
+            self.emit(ServerEvent::ThreadUpdated { thread: t });
+        }
+        self.0.status_wake.notify_one();
         Ok(())
     }
 
@@ -2131,6 +2210,9 @@ impl Daemon {
                 .update(&thread, |t| t.archived = archived)
                 .map(|_| vec![ack(None)])
                 .ok_or_else(|| ApiError::not_found("thread")),
+            ClientMsg::SetWork { thread, work } => self
+                .set_work(&thread, work, subs.window())
+                .map(|_| vec![ack(None)]),
             ClientMsg::SetTodo { thread, todo } => self
                 .amend(&thread, |t| t.todo = todo)
                 .map(|_| vec![ack(None)])

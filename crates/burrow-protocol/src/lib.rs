@@ -813,7 +813,9 @@ pub mod features {
     /// The daemon accepts `GetLinkedImage`.
     pub const LINKED_IMAGES: &str = "linked_images";
     /// This connection is a work window (docs/PROFILES.md): it lists work
-    /// sessions only, and what it starts is work. Clients tint it.
+    /// sessions only, and what it starts is work. Clients tint it. It is
+    /// also sent the hobby threads of agents cleared for work (`work`
+    /// false), for clients to keep apart and offer `SetWork` on.
     pub const WORK_WINDOW: &str = "work_window";
     /// [`crate::ClientMsg::ContinueOn`] is understood.
     pub const CONTINUE_ON: &str = "continue_on";
@@ -1560,6 +1562,13 @@ pub enum ClientMsg {
         thread: ThreadId,
         todo: bool,
     },
+    /// Move a thread's whole tree to work or to hobby (docs/PROFILES.md).
+    /// Only from a work window; a tree goes to work only when every thread
+    /// in it runs on an agent cleared for work. It leaves its topic.
+    SetWork {
+        thread: ThreadId,
+        work: bool,
+    },
     /// Make a topic and file `threads` under it. A topic already called
     /// `name` (letter case aside) is used instead of a second one.
     CreateTopic {
@@ -1731,6 +1740,11 @@ pub enum ServerEvent {
     },
     ThreadUpdated {
         thread: Thread,
+    },
+    /// These threads left this window's side (`SetWork`): drop them. A
+    /// `ThreadUpdated` follows for the windows of the side they joined.
+    ThreadsRemoved {
+        threads: Vec<ThreadId>,
     },
     /// Full transcript of the thread *as shown*: for forks, only what comes
     /// after the fork point.

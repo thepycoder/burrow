@@ -4994,3 +4994,70 @@ fn a_task_stops_and_a_workflow_agent_opens_its_trace() {
     }
     assert!(rt.find("task-stop-b1").is_none());
 }
+
+/// A work window (docs/PROFILES.md): its hobby sessions on agents cleared
+/// for work sit apart in a collapsed Hobby block, each with "Move to work";
+/// the session menu moves a work session to hobby.
+#[test]
+fn a_work_window_moves_sessions_between_work_and_hobby() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::WORK_WINDOW.into());
+        edit_thread(s, "root", |t| t.work = true);
+        let mut h = s.model.thread("root").unwrap().clone();
+        h.id = "h1".into();
+        h.tree_id = "h1".into();
+        h.title = Some("Bean planting rota".into());
+        h.backend = "codex".into();
+        h.work = false;
+        put_thread(s, h);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-h1").is_none(), "hobby stays out of the lists");
+    assert!(rt.find("hobby-h1").is_none(), "Hobby starts collapsed");
+    click(&mut rt, "hobby-toggle");
+    let (x, y) = rt.find("hobby-h1").expect("listed under Hobby");
+    rt.pointer_move(x, y);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "to-work-h1");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetWork {
+            thread: "h1".into(),
+            work: true
+        })
+    );
+    // The daemon echoes it: a work session now.
+    rt.update(|s, _| {
+        let mut h = s.model.hobby["h1"].clone();
+        h.work = true;
+        put_thread(s, h);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("hobby-h1").is_none());
+    assert!(rt.find("tree-h1").is_some());
+
+    right_click(&mut rt, "tree-root");
+    click(&mut rt, "menu-move-to-hobby");
+    assert_eq!(
+        sent(&rt).last(),
+        Some(&ClientMsg::SetWork {
+            thread: "root".into(),
+            work: false
+        })
+    );
+    rt.update(|s, _| edit_thread(s, "root", |t| t.work = false));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-root").is_none());
+    assert!(rt.state.model.hobby.contains_key("root"));
+
+    // A hobby window has neither.
+    let mut rt = runtime();
+    assert!(rt.find("hobby-toggle").is_none());
+    right_click(&mut rt, "tree-root");
+    assert!(rt.find("menu-move-to-hobby").is_none());
+}

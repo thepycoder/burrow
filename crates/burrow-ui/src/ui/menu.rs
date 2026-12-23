@@ -6,7 +6,7 @@ use rune::{Cx, El, PointerPress, Tx};
 use rune_kit::{Menu, MenuItem};
 
 use super::{icons, theme};
-use burrow_protocol::ClientMsg;
+use burrow_protocol::{ClientMsg, features};
 
 use crate::{MenuKind, State, ThreadMenu, TopicForm, editor};
 
@@ -225,6 +225,17 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                         s.set_todo(&todo_id, !todo);
                     }),
             );
+            if s.model.has_feature(features::WORK_WINDOW) {
+                let hobby_id = id.clone();
+                v.push(
+                    item("Move to hobby", "move-to-hobby")
+                        .icon(&icons::ARROW_LEFT)
+                        .on_select(move |s: &mut State| {
+                            s.thread_menu = None;
+                            s.set_work(&hobby_id, false);
+                        }),
+                );
+            }
             v.push(if th.archived {
                 item("Restore", "restore")
                     .icon(&icons::UNARCHIVE)

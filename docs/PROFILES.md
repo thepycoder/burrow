@@ -37,7 +37,13 @@ agents = ["codex", "copilot"]   # optional: the agents cleared for work (default
 
 With the section, the window decides: everything started in a work window is work, everything started elsewhere hobby, whatever the agent. OpenCode stays uncleared even when it runs an OpenAI model.
 
-No profile controls are added anywhere: no "move to" items, no badges, no picker. A session's profile is set when it starts and assumed right.
+A session's profile is set when it starts. The only control is in a work window (added 2026-12-23, after the migration put every Codex and Copilot session on the work side, hobby projects too):
+
+- **Move to hobby** in a session's menu (desktop and phone) moves its whole tree to hobby. From then on Claude, Antigravity and OpenCode may read it.
+- A collapsed **Hobby** block at the bottom of the work window's session list holds the hobby sessions of cleared agents, each with **Move to work**. A tree with a branch on an uncleared agent can't move to work.
+- A moved tree leaves its topic (topics are of one side) and the window of its old side at once (`ThreadsRemoved`). `ClientMsg::SetWork` does it; the daemon refuses it from a hobby window.
+
+No badges and no picker; a hobby window has no profile controls at all.
 
 ## Step 1: profile on sessions and topics
 
