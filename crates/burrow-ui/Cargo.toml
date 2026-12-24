@@ -5,8 +5,9 @@
 #   cargo test           # headless runtime tests, no GPU needed
 # The root workspace excludes this crate.
 [workspace]
-# The map window, an optional part (feature `canvas`).
-members = [".", "../burrow-canvas"]
+# The map window and the navigator window, optional parts (features
+# `canvas`, `navigator`).
+members = [".", "../burrow-canvas", "../burrow-navigator"]
 
 [package]
 name = "burrow-ui"
@@ -23,16 +24,20 @@ name = "burrow-ui"
 path = "src/main.rs"
 
 [features]
-default = ["canvas"]
+default = ["navigator"]
 hot = ["rune/hot"]
 # The map window (docs/CANVAS.md). Build without it:
 # `cargo build --no-default-features`.
 canvas = ["dep:burrow-canvas"]
+# The navigator window (docs/NAVIGATOR.md), which took the map's place:
+# the map stays buildable with `--features canvas`.
+navigator = ["dep:burrow-navigator"]
 
 [dependencies]
 burrow-protocol = { path = "../burrow-protocol" }
 burrow-client = { path = "../burrow-client" }
 burrow-canvas = { path = "../burrow-canvas", optional = true }
+burrow-navigator = { path = "../burrow-navigator", optional = true }
 serde_json = "1"
 # Local time for when a prompt was sent.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

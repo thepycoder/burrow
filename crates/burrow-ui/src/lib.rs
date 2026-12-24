@@ -22,6 +22,8 @@ pub mod images;
 mod links;
 #[cfg(feature = "canvas")]
 pub mod map;
+#[cfg(feature = "navigator")]
+pub mod navigator;
 mod ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod uploads;
@@ -1938,6 +1940,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.watch_statuses();
     #[cfg(feature = "canvas")]
     burrow_canvas::sync(s, &map::HOOKS);
+    #[cfg(feature = "navigator")]
+    burrow_navigator::sync(s, &navigator::HOOKS);
     // Equations that finished rendering draw their messages again.
     changed |= s.math.changed();
     if let Some((_, at)) = &s.flash {

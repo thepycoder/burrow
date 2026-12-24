@@ -56,6 +56,9 @@ fn main() {
     // The map window, beside this one (docs/CANVAS.md).
     #[cfg(feature = "canvas")]
     let app = burrow_canvas::attach(app, handle.clone(), burrow_ui::map::HOOKS);
+    // The navigator window, beside this one (docs/NAVIGATOR.md).
+    #[cfg(feature = "navigator")]
+    let app = burrow_navigator::attach(app, handle.clone(), burrow_ui::navigator::HOOKS);
     let remote_host = arg("--remote").filter(|h| !h.is_empty());
     if let Some(host) = remote_host.filter(|_| !tooling && !demo) {
         burrow_ui::hosts::remember(&host);

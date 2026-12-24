@@ -1,5 +1,7 @@
 # The map
 
+**Off by default since 2026-12-24:** the navigator (docs/NAVIGATOR.md) took its place. Build it with `--features canvas`.
+
 A second window beside a Burrow window that shows every topic, session and branch on one zoomable canvas. It is meant for a second screen; with one screen, use the left bar. The map is read-only: you look and click there, and work in the Burrow window.
 
 Agreed in a grilling session on 2026-12-23. The earlier canvas idea of 2026-12-17 became topics and the overview instead.

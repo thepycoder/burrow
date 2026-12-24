@@ -114,6 +114,10 @@ CREATE TABLE IF NOT EXISTS session_summary (
   message_count INTEGER NOT NULL
 );
 
+-- The navigators' graphs, logs, scopes and days (docs/NAVIGATOR.md): one
+-- JSON document per side (work = 1), kept by crate::navigator.
+CREATE TABLE IF NOT EXISTS navigator (work INTEGER PRIMARY KEY, doc TEXT NOT NULL);
+
 -- The daemon's own bookkeeping (not user settings): summary_format.
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 "#;
@@ -706,6 +710,27 @@ impl Store {
                 r.get(0)
             })
             .optional()?)
+    }
+
+    /// A navigator's document (docs/NAVIGATOR.md), if it has one.
+    pub fn navigator(&self, work: bool) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT doc FROM navigator WHERE work = ?1",
+                [work as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn save_navigator(&self, work: bool, doc: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO navigator (work, doc) VALUES (?1, ?2)
+             ON CONFLICT(work) DO UPDATE SET doc = excluded.doc",
+            params![work as i64, doc],
+        )?;
+        Ok(())
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {

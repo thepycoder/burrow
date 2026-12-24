@@ -1,0 +1,23 @@
+# The navigator window (docs/NAVIGATOR.md): the graph of what the user is
+# trying to get done, kept by an agent, beside the Burrow window it opened
+# from. Optional: burrow-ui's `navigator` feature pulls it in. It is a member
+# of burrow-ui's workspace (same Rune pin and patches), so build and test it
+# from there: `cd crates/burrow-ui && cargo test -p burrow-navigator`.
+[package]
+name = "burrow-navigator"
+version = "0.1.0"
+edition = "2024"
+workspace = "../burrow-ui"
+license = "MIT"
+description = "Burrow's navigator window: goals, steps and blockers across sessions."
+
+[dependencies]
+burrow-protocol = { path = "../burrow-protocol" }
+burrow-client = { path = "../burrow-client" }
+# Where the day starts (04:00 local).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7515dc3932a810ffd8f5621b499ec7f6f3ba247c", features = ["markdown"] }
+
+[dev-dependencies]
+serde_json = "1"

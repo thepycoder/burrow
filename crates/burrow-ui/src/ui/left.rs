@@ -61,6 +61,21 @@ fn map_button(t: &th::Theme) -> Option<El> {
     None
 }
 
+/// Opens the navigator window beside this one (docs/NAVIGATOR.md), when
+/// built in.
+fn navigator_button(t: &th::Theme) -> Option<El> {
+    #[cfg(feature = "navigator")]
+    if burrow_navigator::available() {
+        return Some(
+            th::icon_button(&burrow_navigator::ICON, "Navigator", "navigator-open", t)
+                .help("What you are trying to get done, across sessions, in its own window")
+                .on_press(|_s: &mut State| burrow_navigator::toggle()),
+        );
+    }
+    let _ = t;
+    None
+}
+
 /// `touch`: the pointer can't hover (a phone, a tablet), so row actions
 /// show at rest.
 pub fn bar(s: &State, dark: bool, touch: bool) -> El {
@@ -96,6 +111,7 @@ pub fn bar(s: &State, dark: bool, touch: bool) -> El {
                 ),
             None => text("Burrow").font(ty::TITLE).color(t.text).grow(1.0),
         })
+        .children(navigator_button(&t))
         .children(map_button(&t))
         .child(
             th::icon_button(&icons::SIDEBAR, "Hide sidebar", "hide-left", &t).on_press(

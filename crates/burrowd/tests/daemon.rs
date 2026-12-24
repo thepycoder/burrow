@@ -5229,17 +5229,22 @@ async fn threads_that_wait_on_the_user_are_found() {
     let done = new_root(&mut c, &h, "Sand [[reply:Use compost.]]", "default").await;
     c.wait_turn(&done).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while h.daemon.thread(&asks).unwrap().waiting.is_none()
-        && std::time::Instant::now() < deadline
+    while h.daemon.thread(&asks).unwrap().waiting.is_none() && std::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(h.daemon.thread(&asks).unwrap().waiting.as_deref(), Some("pick a soil"));
+    assert_eq!(
+        h.daemon.thread(&asks).unwrap().waiting.as_deref(),
+        Some("pick a soil")
+    );
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(h.daemon.thread(&done).unwrap().waiting, None);
 
     h.restart().await;
-    assert_eq!(h.daemon.thread(&asks).unwrap().waiting.as_deref(), Some("pick a soil"));
+    assert_eq!(
+        h.daemon.thread(&asks).unwrap().waiting.as_deref(),
+        Some("pick a soil")
+    );
     let mut c = h.client().await;
     c.request(ClientMsg::DismissWaiting {
         thread: asks.clone(),
@@ -5248,4 +5253,96 @@ async fn threads_that_wait_on_the_user_are_found() {
     assert_eq!(h.daemon.thread(&asks).unwrap().waiting, None);
     h.restart().await;
     assert_eq!(h.daemon.thread(&asks).unwrap().waiting, None);
+}
+
+/// The navigator (docs/NAVIGATOR.md): its scope, a turn whose changes
+/// block builds the graph and files a session, undo, and its own thread
+/// kept out of every list.
+#[tokio::test]
+async fn the_navigator_keeps_a_graph_out_of_sight() {
+    use proto::navigator::{NavRequest, NodeKind, NodeState};
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "Fix the Rocky PC", "default").await;
+    c.wait_turn(&root).await;
+
+    c.request(ClientMsg::WatchNavigator { on: true }).await;
+    let ServerEvent::Navigator { state } = c
+        .wait_for(|ev| matches!(ev, ServerEvent::Navigator { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(state.scope.is_empty());
+    assert_eq!(state.candidates.len(), 1);
+    assert_eq!(state.candidates[0].thread, root);
+    // Nothing to look at yet.
+    let refused = c
+        .request(ClientMsg::Navigator {
+            request: NavRequest::Update,
+        })
+        .await;
+    assert!(matches!(refused, ServerEvent::Error { .. }), "{refused:?}");
+
+    c.request(ClientMsg::Navigator {
+        request: NavRequest::SetScope {
+            trees: vec![root.clone()],
+        },
+    })
+    .await;
+    let block = format!(
+        "{{\"nodes\": [{{\"id\": \"rocky\", \"title\": \"Rocky PC works again\", \"kind\": \"goal\", \"state\": \"active\", \"threads\": [\"{root}\", \"bogus\"]}}], \"file\": [{{\"session\": \"{root}\", \"topic\": \"Rocky PC\"}}], \"day_summary\": \"Rocky PC.\"}}"
+    );
+    let say = format!("Where am I? [[reply:Placed it. ```navigator {block} ```]]");
+    let ack = c
+        .request(ClientMsg::Navigator {
+            request: NavRequest::Say { text: say },
+        })
+        .await;
+    assert!(matches!(ack, ServerEvent::Ack { .. }), "{ack:?}");
+    let ServerEvent::Navigator { state } = c
+        .wait_for(|ev| {
+            matches!(ev, ServerEvent::Navigator { state }
+                if !state.busy && state.chat.iter().any(|m| m.from == "navigator"))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(state.error, None);
+    assert_eq!(state.nodes.len(), 1, "{:?}", state.chat);
+    let n = &state.nodes[0];
+    assert_eq!((n.kind, n.state), (NodeKind::Goal, NodeState::Active));
+    assert_eq!(n.threads, vec![root.clone()]);
+    assert_eq!(state.chat.last().unwrap().text, "Placed it.");
+    assert_eq!(state.chat[0].from, "user");
+    assert!(state.chat[0].text.starts_with("Where am I?"));
+    assert_eq!(state.changed, 0);
+    assert_eq!(state.log.len(), 1);
+    assert!(state.log[0].text.contains("Rocky PC"), "{:?}", state.log);
+    let filed = c.wait_thread(&root, |t| t.topic.is_some()).await;
+
+    // Its own thread is nowhere: not sent, not in a snapshot.
+    let (threads, active) = c.snapshot().await;
+    assert!(threads.iter().all(|t| !t.is_navigator()));
+    assert!(threads.iter().any(|t| t.id == root));
+    assert!(!active.iter().any(|id| !threads.iter().any(|t| &t.id == id)));
+    assert!(c.threads.values().all(|t| !t.is_navigator()));
+    assert!(h.daemon.snapshot_threads().iter().any(|t| t.is_navigator()));
+
+    c.request(ClientMsg::Navigator {
+        request: NavRequest::Undo {
+            entry: state.log[0].id,
+        },
+    })
+    .await;
+    c.wait_thread(&root, |t| t.topic.is_none()).await;
+    assert!(filed.topic.is_some());
+    let ServerEvent::Navigator { state } = c
+        .wait_for(|ev| matches!(ev, ServerEvent::Navigator { state } if state.log.first().is_some_and(|e| e.undone)))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(state.nodes.len(), 1);
 }

@@ -34,13 +34,13 @@ use tokio::sync::{broadcast, mpsc};
 use crate::dictation::{self, Dictation};
 use crate::filing;
 use crate::gist;
-use crate::waiting;
 use crate::handover;
 use crate::images::{self, ImageCache};
 use crate::status;
 use crate::store::Store;
 use crate::uploads::{self, UploadError};
 use crate::usage;
+use crate::waiting;
 
 /// Characters of context kept on each side of an anchor (text-quote selector).
 const CONTEXT_CHARS: usize = 32;
@@ -560,6 +560,8 @@ pub struct Subscriptions {
     statuses: bool,
     /// It shows threads' gists ([`ClientMsg::WatchGists`]).
     gists: bool,
+    /// It shows its side's navigator ([`ClientMsg::WatchNavigator`]).
+    navigator: bool,
     /// The side of its window when work windows are on (docs/PROFILES.md):
     /// it is sent that side's sessions and topics only, and what it starts
     /// is of that side. `None`: everything, as without profiles.
@@ -589,6 +591,14 @@ impl Subscriptions {
     pub fn shown<'a>(&self, ev: &'a ServerEvent) -> Option<Cow<'a, ServerEvent>> {
         // Only to those that show them.
         if matches!(ev, ServerEvent::Gists { .. }) && !self.gists {
+            return None;
+        }
+        // A navigator: to its window only; its threads: to nobody.
+        if let ServerEvent::Navigator { state } = ev {
+            let mine = self.navigator && Daemon::nav_key(self.window) == state.work;
+            return mine.then_some(Cow::Borrowed(ev));
+        }
+        if self.daemon.about_navigator(ev) {
             return None;
         }
         let Some(w) = self.window else {
@@ -655,6 +665,19 @@ impl Subscriptions {
             drop(st);
             d.status_wake.notify_one();
         }
+    }
+
+    /// Starts or stops showing the navigator of this connection's side.
+    /// Starting answers with its state.
+    fn watch_navigator(&mut self, on: bool) -> Option<ServerEvent> {
+        let work = Daemon::nav_key(self.window);
+        if self.navigator != on {
+            self.daemon.nav_watch(work, on);
+        }
+        self.navigator = on;
+        on.then(|| ServerEvent::Navigator {
+            state: self.daemon.navigator_state(work),
+        })
     }
 
     /// Starts or stops showing gists. Starting answers with all of them on
@@ -751,6 +774,7 @@ impl Drop for Subscriptions {
     fn drop(&mut self) {
         self.watch_statuses(false);
         self.watch_gists(false);
+        self.watch_navigator(false);
         for id in self.open.keys() {
             self.daemon.release_view(id);
         }
@@ -786,6 +810,8 @@ struct Inner {
     status_wake: tokio::sync::Notify,
     /// Connections that show threads' gists.
     gist_watchers: AtomicUsize,
+    /// The navigators, by side (docs/NAVIGATOR.md).
+    nav: Mutex<HashMap<bool, navigator::NavSide>>,
     /// Backend problems clients should see (e.g. `claude` not signed in).
     problems: Mutex<Vec<String>>,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
@@ -1071,6 +1097,7 @@ pub fn thread_view(t: &Thread, parsed: &burrow_adapter::ParsedSession) -> Vec<Me
 }
 
 mod conclusions;
+mod navigator;
 use conclusions::waits_for_branches;
 
 impl Daemon {
@@ -1186,6 +1213,7 @@ impl Daemon {
             status_watchers: AtomicUsize::new(0),
             status_wake: tokio::sync::Notify::new(),
             gist_watchers: AtomicUsize::new(0),
+            nav: Mutex::new(HashMap::new()),
             problems: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
             images: Mutex::new(ImageCache::default()),
@@ -1687,6 +1715,22 @@ impl Daemon {
         self.0.bus.subscribe()
     }
 
+    /// Whether `ev` is about a navigator's thread (which only its window
+    /// shows, through `Navigator`).
+    fn about_navigator(&self, ev: &ServerEvent) -> bool {
+        let id = match ev {
+            ServerEvent::ThreadUpdated { thread } => return thread.is_navigator(),
+            ServerEvent::PermissionRequest { thread, .. }
+            | ServerEvent::TurnComplete { thread, .. }
+            | ServerEvent::ToolEvent { thread, .. }
+            | ServerEvent::Delta { thread, .. }
+            | ServerEvent::MessageComplete { thread, .. } => thread,
+            _ => return false,
+        };
+        let st = self.0.st.lock().unwrap();
+        st.threads.get(id).is_some_and(Thread::is_navigator)
+    }
+
     /// A new connection's set of open threads (none yet).
     pub fn subscriptions(&self) -> Subscriptions {
         Subscriptions {
@@ -1694,6 +1738,7 @@ impl Daemon {
             open: HashMap::new(),
             statuses: false,
             gists: false,
+            navigator: false,
             window: None,
         }
     }
@@ -1757,7 +1802,7 @@ impl Daemon {
         let mut threads: Vec<Thread> = st
             .threads
             .values()
-            .filter(|t| side(t.work))
+            .filter(|t| side(t.work) && !t.is_navigator())
             .cloned()
             .collect();
         threads.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
@@ -1816,6 +1861,7 @@ impl Daemon {
             proto::features::TOPICS.to_string(),
             proto::features::TOPIC_STATUS.to_string(),
             proto::features::GISTS.to_string(),
+            proto::features::NAVIGATOR.to_string(),
             proto::features::WAITING.to_string(),
             proto::features::VISITS.to_string(),
             proto::features::TASK_TRACE.to_string(),
@@ -2496,6 +2542,14 @@ impl Daemon {
                 let all = subs.watch_gists(on);
                 Ok(std::iter::once(ack(None)).chain(all).collect())
             }
+            ClientMsg::WatchNavigator { on } => {
+                let state = subs.watch_navigator(on);
+                Ok(std::iter::once(ack(None)).chain(state).collect())
+            }
+            ClientMsg::Navigator { request } => self
+                .navigator_request(subs.window(), request)
+                .await
+                .map(|_| vec![ack(None)]),
             ClientMsg::DeleteTopic { topic } => self.delete_topic(&topic).map(|_| vec![ack(None)]),
             ClientMsg::SetTopic { thread, topic } => {
                 self.set_topic(&thread, topic).map(|_| vec![ack(None)])
@@ -4648,12 +4702,16 @@ impl Daemon {
                 });
             }
             AgentEvent::MessageComplete { .. } => self.schedule_refresh(id),
-            AgentEvent::ToolUse { name, input, .. } => self.emit(ServerEvent::ToolEvent {
-                thread: id.to_string(),
-                summary: burrow_adapter::tool_summary::summarize_tool_input(&name, &input),
-                name,
-                done: false,
-            }),
+            AgentEvent::ToolUse { name, input, .. } => {
+                let summary = burrow_adapter::tool_summary::summarize_tool_input(&name, &input);
+                self.navigator_activity(id, &format!("{name} {summary}"));
+                self.emit(ServerEvent::ToolEvent {
+                    thread: id.to_string(),
+                    summary,
+                    name,
+                    done: false,
+                })
+            }
             AgentEvent::ToolResult {
                 tool_use_id,
                 is_error,
@@ -4700,8 +4758,9 @@ impl Daemon {
                 });
                 self.emit(ServerEvent::PermissionRequest {
                     thread: id.to_string(),
-                    request: req,
+                    request: req.clone(),
                 });
+                self.navigator_permission(id, &req);
             }
             AgentEvent::PermissionCancelled { request_id } => {
                 self.resolve_ask(id, &request_id);
@@ -4927,6 +4986,7 @@ impl Daemon {
         self.usage_after_turn(id);
         self.0.status_wake.notify_one();
         self.conclusion_after_turn(id, failed || interrupted).await;
+        self.navigator_after_turn(id, failed).await;
         self.start_deferred_forks(id).await;
         self.deliver_held(id).await;
     }

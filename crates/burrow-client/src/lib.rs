@@ -282,6 +282,11 @@ pub struct Model {
     pub gists: HashMap<ThreadId, String>,
     /// Changes whenever `gists` does.
     pub gists_rev: u64,
+    /// The navigator of this side, while a window watches it
+    /// (`ClientMsg::WatchNavigator`, docs/NAVIGATOR.md).
+    pub navigator: Option<burrow_protocol::navigator::NavigatorState>,
+    /// Changes whenever `navigator` does.
+    pub navigator_rev: u64,
     pub transcripts: HashMap<ThreadId, Transcript>,
     pub importable: Option<Vec<ImportableProject>>,
     pub last_error: Option<LastError>,
@@ -527,6 +532,10 @@ impl Model {
                     self.gists.insert(g.thread.clone(), g.text.clone());
                 }
                 self.gists_rev = next_rev();
+            }
+            ServerEvent::Navigator { state } => {
+                self.navigator = Some(state.clone());
+                self.navigator_rev = next_rev();
             }
             ServerEvent::ThreadUpdated { thread } => {
                 let prev = self.put_thread(thread.clone());

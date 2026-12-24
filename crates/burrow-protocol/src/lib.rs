@@ -31,6 +31,7 @@
 //! This crate is dependency-light (serde only) so it compiles for wasm.
 
 pub mod file_link;
+pub mod navigator;
 pub mod palette;
 pub mod remote;
 pub mod tasks;
@@ -867,6 +868,8 @@ pub mod features {
     pub const TOPIC_STATUS: &str = "topic_status";
     /// The daemon writes threads' gists (`ClientMsg::WatchGists`).
     pub const GISTS: &str = "gists";
+    /// The daemon runs navigators (`ClientMsg::Navigator`, docs/NAVIGATOR.md).
+    pub const NAVIGATOR: &str = "navigator";
     /// The daemon judges which threads wait on the user
     /// (`Thread::waiting`, `ClientMsg::DismissWaiting`).
     pub const WAITING: &str = "waiting";
@@ -1711,6 +1714,15 @@ pub enum ClientMsg {
     WatchGists {
         on: bool,
     },
+    /// This connection shows the navigator of its side (docs/NAVIGATOR.md),
+    /// or no longer does. Turning it on answers with its state (`Navigator`).
+    WatchNavigator {
+        on: bool,
+    },
+    /// Asks the navigator of this connection's side something.
+    Navigator {
+        request: navigator::NavRequest,
+    },
     DeleteTopic {
         topic: TopicId,
     },
@@ -1865,6 +1877,10 @@ pub enum ServerEvent {
     /// Threads' gists: these were written (or, after `WatchGists`, all).
     Gists {
         gists: Vec<ThreadGist>,
+    },
+    /// A navigator's state, whole (to connections that `WatchNavigator`).
+    Navigator {
+        state: navigator::NavigatorState,
     },
     ThreadUpdated {
         thread: Thread,

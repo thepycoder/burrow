@@ -58,6 +58,7 @@ pub fn due<'a>(
         .values()
         .filter(|t| {
             !t.archived
+                && !t.is_navigator()
                 && !t.session_id.is_empty()
                 && !t.state.is_busy()
                 && t.last_answer_line.is_some()
@@ -151,7 +152,9 @@ pub fn read(reply: &str) -> Option<Verdict> {
         if upper.trim_end_matches('.') == "DONE" {
             return Some(Verdict::Done);
         }
-        let rest = l.get("WAITING".len()..).filter(|_| upper.starts_with("WAITING"))?;
+        let rest = l
+            .get("WAITING".len()..)
+            .filter(|_| upper.starts_with("WAITING"))?;
         let rest = rest.trim_start_matches([':', ' ', '-', '—']).trim();
         let words: Vec<&str> = rest.split_whitespace().take(WORDS).collect();
         let reason = words.join(" ").trim_end_matches('.').to_string();
@@ -205,7 +208,9 @@ mod tests {
         assert_eq!(read("**Done.**"), Some(Verdict::Done));
         assert_eq!(
             read("Thinking it over.\nWAITING: answer three questions about the layout."),
-            Some(Verdict::Waiting("answer three questions about the layout".into()))
+            Some(Verdict::Waiting(
+                "answer three questions about the layout".into()
+            ))
         );
         assert_eq!(
             read("- `waiting - pick a colour`"),
@@ -234,7 +239,10 @@ mod tests {
         all[7].archived = true;
         let map: HashMap<ThreadId, Thread> = all.into_iter().map(|t| (t.id.clone(), t)).collect();
         let seen = HashMap::from([("seen".to_string(), now - DAY)]);
-        let mut ids: Vec<&str> = due(&map, &seen, now, SETTLE_MS).iter().map(|t| t.id.as_str()).collect();
+        let mut ids: Vec<&str> = due(&map, &seen, now, SETTLE_MS)
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
         ids.sort();
         assert_eq!(ids, ["new", "older"]);
     }

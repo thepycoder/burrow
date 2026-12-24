@@ -198,7 +198,8 @@ impl McpServer {
         };
         let threads: Vec<Thread> = all
             .into_iter()
-            .filter(|t| self.access.may_see(&me, t))
+            // A navigator's own threads (docs/NAVIGATOR.md) are nobody's.
+            .filter(|t| self.access.may_see(&me, t) && !t.is_navigator())
             .collect();
         let topics: Vec<Topic> = store
             .topics()?

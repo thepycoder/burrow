@@ -15,6 +15,7 @@ pub mod handover;
 pub mod html;
 pub mod images;
 pub mod mcp;
+pub mod navigator;
 pub mod remote;
 pub mod server;
 pub mod status;

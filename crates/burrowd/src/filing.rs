@@ -36,6 +36,7 @@ const WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// hasn't filed (or left loose) themselves.
 pub fn can_file(t: &Thread) -> bool {
     t.is_root()
+        && !t.is_navigator()
         && t.topic.is_none()
         && !t.topic_set
         && !t.archived

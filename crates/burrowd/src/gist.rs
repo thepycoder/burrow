@@ -46,6 +46,7 @@ pub fn due<'a>(
         .values()
         .filter(|t| {
             !t.archived
+                && !t.is_navigator()
                 && !t.session_id.is_empty()
                 && t.state != ThreadState::Running
                 && t.last_answer_line.is_some()

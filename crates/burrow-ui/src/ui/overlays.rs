@@ -935,6 +935,69 @@ fn settings_page(s: &State, dark: bool) -> El {
         narrow,
     ));
 
+    // The navigator's agent and model (docs/NAVIGATOR.md), for each side
+    // when there are work windows. Empty settings: Claude, on Opus.
+    let mut navigator = Vec::new();
+    if m.has_feature(features::NAVIGATOR) {
+        use burrow_protocol::navigator as nav;
+        navigator.push(settings_section("Navigator", dark));
+        let sides: &[(&str, &'static str, &'static str)] = if m.has_feature(features::PROFILES) {
+            &[
+                ("hobby", nav::BACKEND_SETTING, nav::MODEL_SETTING),
+                ("work", nav::WORK_BACKEND_SETTING, nav::WORK_MODEL_SETTING),
+            ]
+        } else {
+            &[("", nav::BACKEND_SETTING, nav::MODEL_SETTING)]
+        };
+        let agents: Vec<(&str, &str)> = view::offered_backends(m)
+            .into_iter()
+            .map(|b| (b, backends::label(b)))
+            .collect();
+        for (side, backend_key, model_key) in sides {
+            let backend = Some(m.setting(backend_key))
+                .filter(|b| !b.is_empty())
+                .unwrap_or(backends::CLAUDE)
+                .to_string();
+            let for_side = |what: &str| match *side {
+                "" => format!("Navigator {what}"),
+                s => format!("Navigator {what} ({s})"),
+            };
+            if agents.len() > 1 {
+                navigator.push(setting_row(
+                    &for_side("agent"),
+                    "The agent that keeps the navigator's graph. It starts a new conversation each day; a change applies from the next one.",
+                    &agents,
+                    backend_key,
+                    &backend,
+                    dark,
+                    narrow,
+                ));
+            }
+            let current = Some(m.setting(model_key))
+                .filter(|v| !v.is_empty())
+                .unwrap_or(if view::is_claude(&backend) {
+                    nav::DEFAULT_MODEL
+                } else {
+                    ""
+                });
+            navigator.push(setting(
+                &for_side("model"),
+                "A strong model works out goals best. Unset, Claude runs on Opus.",
+                model_rows(
+                    s,
+                    Some(current),
+                    &format!("set-{model_key}-"),
+                    dark,
+                    &backend,
+                    false,
+                    pick_model(model_key),
+                ),
+                dark,
+                narrow,
+            ));
+        }
+    }
+
     // This computer's, unlike the rest: the editor runs where the window is.
     let mut editor_choices = rune::row().gap(6.0).flex_wrap();
     for (e, _) in &s.editors.found {
@@ -1004,6 +1067,7 @@ fn settings_page(s: &State, dark: bool) -> El {
         .children(appearance)
         .children(conversations)
         .children(new_sessions)
+        .children(navigator)
         .children(system);
     // Scrolls within the modal: the page is taller than a laptop screen.
     col()

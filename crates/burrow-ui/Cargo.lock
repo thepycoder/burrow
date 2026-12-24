@@ -524,6 +524,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "burrow-navigator"
+version = "0.1.0"
+dependencies = [
+ "burrow-client",
+ "burrow-protocol",
+ "chrono",
+ "rune",
+ "rune-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "burrow-protocol"
 version = "0.1.0"
 dependencies = [
@@ -538,6 +550,7 @@ dependencies = [
  "base64",
  "burrow-canvas",
  "burrow-client",
+ "burrow-navigator",
  "burrow-protocol",
  "chrono",
  "dirs",
