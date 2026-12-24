@@ -2,7 +2,7 @@
 //! when work windows are on), for looking at it and for screenshots:
 //!
 //!   cargo run --example live -- --addr 127.0.0.1:7878 --token T [--wait 30]
-//!       [--focus THREAD] [--group "Topic name"] [--scale 0.8]
+//!       [--focus THREAD] [--group "Topic name"] [--zoom 0.8]
 //!       [--snap out.png --size 1400x900 --settle]   # Rune's tooling
 //!
 //! `--wait` collects gists that long first (the daemon writes them while
@@ -79,13 +79,13 @@ fn main() {
             .find(|g| g.name == name)
             .map(|g| g.key.clone());
         if let Some(g) = key.and_then(|k| layout.group(&k).cloned()) {
-            let scale = arg("--scale").and_then(|s| s.parse().ok()).unwrap_or(0.8);
+            let scale = arg("--zoom").and_then(|s| s.parse().ok()).unwrap_or(0.8);
             places.camera = Some(Camera {
                 scale,
                 center: g.center,
             });
         }
-    } else if let Some(scale) = arg("--scale").and_then(|s| s.parse().ok()) {
+    } else if let Some(scale) = arg("--zoom").and_then(|s| s.parse().ok()) {
         places.camera = Some(Camera {
             scale,
             center: [0.0, 0.0],

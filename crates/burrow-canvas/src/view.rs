@@ -1,8 +1,8 @@
 //! Drawing the map, and what its controls do.
 //!
 //! Three levels of detail by zoom: far out, each group is a soft cloud with
-//! a dot per tree and its name, badges and age on top; nearer, its brief
-//! shows and the trees are plain cards; near, the cards say what they are
+//! a dot per tree and its name, badges and age on top; nearer, a few words
+//! per topic show and the trees are plain cards; near, the cards say what they are
 //! (a root's title, a branch's passage) and their gist, and a waiting one
 //! has Allow and Deny. Names and briefs keep their size on screen at every
 //! zoom; cards zoom with the map.
@@ -652,7 +652,7 @@ fn labels(
             let size = if g.shade == Shade::Hot { 17.0 } else { 14.0 };
             let w = (g.name.chars().count() as f32 + 5.0) * size * 0.56;
             let h = size * 1.5;
-            let y = label_y(c, place, scale, k);
+            let y = label_y(c, place, scale, k, 0);
             let at = [place.center[0] * scale - w / 2.0, y * scale, w, h];
             let covers = taken.iter().any(|t| {
                 at[0] < t[0] + t[2]
@@ -705,20 +705,25 @@ fn labels(
         );
         let width = 420.0 * k;
         let mut label = col().w(width).gap(3.0 * k).items_center().child(head);
-        let brief = scale >= FAR && matches!(g.shade, Shade::Hot | Shade::Earlier);
-        if brief {
-            for line in g.brief.iter().take(3) {
-                label = label.child(
-                    text(line.clone())
-                        .font(TextStyle::new(12.0 * k, 430.0))
-                        .color(p.text2.alpha(strong))
-                        .w(width)
-                        .max_lines(2)
-                        .align(rune::Align::Center),
-                );
-            }
+        // Only while cards are blocks: close up they say it themselves.
+        let lines = if (FAR..DETAIL).contains(&scale)
+            && matches!(g.shade, Shade::Hot | Shade::Earlier)
+        {
+            g.brief.len()
+        } else {
+            0
+        };
+        for line in g.brief.iter().take(lines) {
+            label = label.child(
+                text(format!("\u{2022} {line}"))
+                    .font(TextStyle::new(12.0 * k, 430.0))
+                    .color(p.text2.alpha(strong))
+                    .w(width)
+                    .max_lines(1)
+                    .align(rune::Align::Center),
+            );
         }
-        let y = label_y(c, place, scale, k);
+        let y = label_y(c, place, scale, k, lines);
         let key = g.key.clone();
         out.push(
             label
@@ -733,8 +738,9 @@ fn labels(
     out
 }
 
-/// Far out a group's name sits on its cloud; nearer, above its cards.
-fn label_y(c: &Canvas, place: &GroupPlace, scale: f32, k: f32) -> f32 {
+/// Far out a group's name sits on its cloud; nearer, above its cards, with
+/// its `lines` of brief between, so it grows upward and never covers them.
+fn label_y(c: &Canvas, place: &GroupPlace, scale: f32, k: f32, lines: usize) -> f32 {
     if scale < FAR {
         return place.center[1] - 14.0 * k;
     }
@@ -758,7 +764,7 @@ fn label_y(c: &Canvas, place: &GroupPlace, scale: f32, k: f32) -> f32 {
         .filter(|card| ids.contains(card.id.as_str()))
         .map(|card| card.at[1])
         .fold(place.center[1], f32::min);
-    top - 26.0 * k - if scale < DETAIL { 40.0 * k } else { 0.0 }
+    top - 30.0 * k - lines as f32 * 18.0 * k
 }
 
 /// A card's right-click menu: file its session under a topic.

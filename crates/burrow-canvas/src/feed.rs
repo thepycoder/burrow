@@ -40,11 +40,15 @@ pub struct Group {
     pub running: bool,
     pub needs_input: bool,
     pub unread: usize,
-    /// The topic's status, one sentence a line.
+    /// A few words a line: the gists of its liveliest threads (open before
+    /// done, newest first), at most [`BRIEF`].
     pub brief: Vec<String>,
     /// Most recently active first.
     pub trees: Vec<Node>,
 }
+
+/// The most lines in a group's brief.
+pub const BRIEF: usize = 3;
 
 /// The key of the loose sessions' group.
 pub const LOOSE: &str = "loose";
@@ -102,11 +106,8 @@ pub fn build(model: &Model, focus: Option<&str>, dark: Option<bool>, now: i64) -
             // folded away in the left bar.
             TopicKind::Imported => continue,
         };
-        let brief = model
-            .status(&key)
-            .map(|s| s.lines.iter().map(|l| l.text.clone()).collect())
-            .unwrap_or_default();
         let trees: Vec<Node> = g.trees.iter().filter_map(|t| node(model, t)).collect();
+        let brief = brief(&trees);
         if trees.is_empty() && !matches!(g.kind, TopicKind::Topic(_)) {
             continue;
         }
@@ -127,6 +128,32 @@ pub fn build(model: &Model, focus: Option<&str>, dark: Option<bool>, now: i64) -
         focus: focus.map(str::to_string),
         dark,
     }
+}
+
+/// The gists of a group's threads that say the most now: waiting or open
+/// before done, newest first.
+fn brief(trees: &[Node]) -> Vec<String> {
+    let mut all = Vec::new();
+    for t in trees {
+        t.walk(&mut all);
+    }
+    let mut with: Vec<(&Node, &str)> = all
+        .into_iter()
+        .filter_map(|n| Some((n, n.gist.as_deref()?.trim())))
+        .filter(|(_, g)| !g.is_empty())
+        .collect();
+    let done = |g: &str| g.rsplit('·').next().unwrap_or(g).trim_start().starts_with("done");
+    with.sort_by_key(|(n, g)| (n.state != ThreadState::NeedsInput, done(g), -n.latest));
+    let mut out: Vec<String> = Vec::new();
+    for (_, g) in with {
+        if !out.iter().any(|o| o == g) {
+            out.push(g.to_string());
+        }
+        if out.len() == BRIEF {
+            break;
+        }
+    }
+    out
 }
 
 /// A thread shows once it has had an answer (or waits on the user), so
