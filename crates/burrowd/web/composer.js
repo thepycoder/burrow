@@ -55,7 +55,9 @@ let uploads = Promise.resolve();
 /** The mic: state idle, starting (asking for the microphone), rec or busy
  * (transcribing); `gen` tells a cancelled or replaced recording's late
  * callbacks apart. */
-const dict = { state: "idle", rec: null, t0: 0, gen: 0 };
+/** `sink`: where the text goes instead of the composer, and `onState`
+ * who hears how it goes (the navigator's bar, navigator.js). */
+const dict = { state: "idle", rec: null, t0: 0, gen: 0, sink: null, onState: null };
 
 export function init() {
   input.addEventListener("keydown", (e) => {
@@ -881,6 +883,17 @@ export function dictate() {
   if (dict.state === "idle") mic();
 }
 
+/** The mic of another text box: dictates into `sink(text)` instead of the
+ * composer, telling `onState(state, label)` how it goes; a second tap
+ * stops and transcribes. */
+export function dictateInto(sink, onState) {
+  if (dict.state === "rec" && dict.sink === sink) return dict.rec.stop();
+  if (dict.state !== "idle") return;
+  dict.sink = sink;
+  dict.onState = onState;
+  mic();
+}
+
 /** One recording at a time: taps while the browser asks for the
  * microphone do nothing, and a recording cancelled meanwhile never starts. */
 async function record() {
@@ -958,7 +971,7 @@ async function transcribe(blob, gen) {
         if (!e.lost || !--tries) throw e;
       });
     }
-    if (gen === dict.gen) insertText(r.text);
+    if (gen === dict.gen) (dict.sink || insertText)(r.text);
   } catch (e) {
     if (gen === dict.gen) toast(e.message || "Transcription failed.");
   }
@@ -969,6 +982,7 @@ function idle() {
   dict.state = "idle";
   dict.rec = null;
   renderDictation();
+  dict.sink = dict.onState = null;
 }
 
 function cancelDictation() {
@@ -979,12 +993,12 @@ function cancelDictation() {
 
 function renderDictation() {
   const on = dict.state !== "idle";
-  $("dict").hidden = !on;
-  $("mic").classList.toggle("rec", dict.state === "rec");
+  // Dictating into another box (the navigator): that box shows it.
+  $("dict").hidden = !on || !!dict.sink;
+  $("mic").classList.toggle("rec", dict.state === "rec" && !dict.sink);
   $("mic").setAttribute("aria-label", dict.state === "rec" ? "Stop and transcribe" : "Dictate");
-  if (!on) return;
   const s = Math.floor((Date.now() - dict.t0) / 1000);
-  $("dict-label").textContent =
+  const label =
     dict.state === "rec"
       ? `Recording ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`
       : dict.state === "starting"
@@ -992,4 +1006,6 @@ function renderDictation() {
         : isOpen()
           ? "Transcribing…"
           : "Waiting for burrowd…";
+  dict.onState?.(dict.state, label);
+  if (on) $("dict-label").textContent = label;
 }

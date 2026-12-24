@@ -7,6 +7,7 @@ import * as composer from "./composer.js";
 import { connect, request, send, useToken } from "./conn.js";
 import * as conv from "./conv.js";
 import * as drawer from "./drawer.js";
+import * as nav from "./navigator.js";
 import { pendingPrompt } from "./images.js";
 import { rangeToPassage } from "./marks.js";
 import { closeTrace, followTrace, openTrace } from "./trace.js";
@@ -148,7 +149,11 @@ function onEvent(m, settled, first) {
         for (const tr of S.transcripts.values()) tr.opening = false;
         reopen();
       } else markRead();
+      nav.reconnected();
       invalidate(...ALL);
+      break;
+    case "navigator":
+      nav.changed();
       break;
     case "thread_updated": {
       const t = m.thread;
@@ -619,6 +624,8 @@ document.addEventListener("input", (e) => {
 // -- top bar
 
 function renderTop() {
+  $("navbtn").hidden = !nav.available();
+  nav.follow(S.focus);
   const n = unreadTotal();
   $("menu-badge").textContent = n ? String(n) : "";
   $("menu-badge").hidden = !n;
@@ -874,5 +881,6 @@ vv?.addEventListener("resize", () => {
 
 for (const el of document.querySelectorAll("[data-i]")) el.prepend(icon(el.dataset.i));
 composer.init();
+nav.init();
 invalidate(...ALL);
 connect({ event: onEvent, status });

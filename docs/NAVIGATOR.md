@@ -51,6 +51,10 @@ From top to bottom:
 4. **Reply strip**: its latest reply, which can be folded, with the whole day's conversation behind a toggle.
 5. **Input bar**: type to it (Enter sends). **Update** shows how many threads changed since the last update.
 
+## On the phone
+
+The phone client (crates/burrowd/web/navigator.js) has the same view, full screen over the conversation. It opens from the compass button in the top bar. It has the breadcrumb of the open thread, the outline with "you are here", the changes with Undo, the latest reply or the whole conversation, the scope picker under Sessions, and the input bar with Update, Send and the mic (the phone's own dictation, aimed at this box). Tapping a node closes the view and opens its thread.
+
 ## Protocol
 
 - `ClientMsg::WatchNavigator { on }`: answered with the state, then sent on every change.

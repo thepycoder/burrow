@@ -278,6 +278,8 @@ export const S = {
   /** User messages whose Burrow note is unfolded. */
   openNotes: new Set(),
   importable: null,
+  /** The navigator's state (docs/NAVIGATOR.md) while its view shows. */
+  navigator: null,
   /** Bumped on every thread change (memoises `kids`). */
   ver: 0,
   connected: false,
@@ -395,6 +397,9 @@ export function apply(ev) {
       break;
     case "topics":
       S.topics = ev.topics;
+      break;
+    case "navigator":
+      S.navigator = ev.state;
       break;
     case "threads_removed":
       for (const id of ev.threads) S.threads.delete(id);

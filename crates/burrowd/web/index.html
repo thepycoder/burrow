@@ -36,6 +36,7 @@
       <button id="menu" class="ib" type="button" aria-label="Sessions" data-i="menu"><span id="menu-badge" class="badge" hidden></span></button>
       <div id="crumbs"></div>
       <button id="up" class="btn" type="button" aria-label="Up to the parent" hidden data-i="up">Up<span id="up-count" class="count"></span></button>
+      <button id="navbtn" class="ib" type="button" aria-label="Navigator" title="Navigator: what you are trying to get done" hidden data-i="compass"></button>
       <button id="more" class="ib" type="button" aria-label="Thread actions" hidden data-i="more"></button>
     </header>
     <p id="conn" role="status" hidden>Connecting…</p>
@@ -82,6 +83,28 @@
     </footer>
   </main>
 </div>
+<section id="nav" aria-label="Navigator" hidden>
+  <header class="nav-head">
+    <button id="nav-close" class="ib" type="button" aria-label="Back to the conversation" data-i="close"></button>
+    <strong>Navigator</strong>
+    <span id="nav-agent"></span>
+    <span class="grow"></span>
+    <button id="nav-scope" class="btn ghost" type="button">Sessions</button>
+  </header>
+  <div id="nav-body"></div>
+  <footer class="nav-foot">
+    <p id="nav-dict" hidden></p>
+    <div class="nav-in">
+      <textarea id="nav-input" rows="1" aria-label="Tell the navigator" placeholder="Tell the navigator something…"></textarea>
+      <button id="nav-mic" class="ib" type="button" aria-label="Dictate" data-i="mic" hidden></button>
+    </div>
+    <div class="row end">
+      <button id="nav-update" class="btn" type="button">Update</button>
+      <button id="nav-stop" class="btn" type="button" data-i="stop" hidden>Stop</button>
+      <button id="nav-send" class="btn primary" type="button" disabled>Send</button>
+    </div>
+  </footer>
+</section>
 <div id="scrim" hidden></div>
 <div id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden>
   <div class="sheet-card">
