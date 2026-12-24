@@ -340,6 +340,16 @@ fn map(c: &Canvas, p: &Pal, pane: [f32; 2]) -> El {
         .max_scale(MAX_SCALE)
         .padding(40.0)
         .build(&c.zoom, pane)
+        // A plain wheel (or two-finger scroll) zooms about the pointer
+        // instead of panning; dragging, also with the middle button, pans.
+        .pointer_buttons([rune::PointerButton::Middle])
+        .on_wheel(|c: &mut Canvas, e: rune::WheelEvent, tx: &mut Tx| {
+            if e.dy != 0.0 {
+                let f = rune_kit::image_zoom::math::wheel_zoom_factor(-e.dy);
+                c.zoom.zoom_at(c.zoom.scale() * f, [e.x, e.y], tx);
+            }
+            true
+        })
 }
 
 /// The clouds, the lines between cards, and far out the trees as dots.

@@ -45,7 +45,7 @@ At most 8 words: a few keywords and where the thread stands ("done: …", "waiti
 - Far out: topic names, badges, ages and a dot per tree.
 - Nearer: under each topic's name, up to three bullets: the gists of its liveliest threads (waiting or open before done, newest first), one line each; the cards as blocks. The name and bullets sit above the cards and never cover them.
 - Close: the cards' text, and only the topic's name (the cards carry their own gists).
-- Clicking a topic name zooms in on it. Ctrl+wheel and the − / + buttons zoom; All shows everything. Pinch zoom only works on macOS in Rune.
+- Clicking a topic name zooms in on it. The wheel (or two-finger scroll) zooms about the pointer, as do the − / + buttons; All shows everything. Dragging pans, also with the middle button (which works over cards too). Pinch zoom only works on macOS in Rune.
 
 ## Controls
 
