@@ -49,6 +49,9 @@ pub struct Places {
     trees: HashMap<ThreadId, (String, u64)>,
     #[serde(default)]
     pub camera: Option<Camera>,
+    /// The old layout (a cloud per topic) instead of zones.
+    #[serde(default)]
+    pub clouds: bool,
     /// Where it is kept: only what [`Places::load`] read is saved.
     #[serde(skip)]
     file: Option<PathBuf>,
@@ -158,6 +161,9 @@ pub struct GroupPlace {
     pub radius: f32,
     /// Each tree's middle, with its root's id and thread count.
     pub trees: Vec<([f32; 2], ThreadId, usize)>,
+    /// Where its name goes, when not above its cards (zones: past its
+    /// outer end).
+    pub label: Option<[f32; 2]>,
 }
 
 /// Where everything is, in map points from the middle of everything.
@@ -167,6 +173,8 @@ pub struct Layout {
     pub cards: Vec<Card>,
     /// Every card is within this distance of the middle on both axes.
     pub extent: f32,
+    /// Zones: each group's outline, as closed-ish polylines.
+    pub outlines: Vec<(String, Vec<Vec<[f32; 2]>>)>,
 }
 
 impl Layout {
@@ -180,7 +188,7 @@ impl Layout {
 }
 
 /// A tree's cards relative to its top-left, depth first, and its size.
-fn stack(root: &Node) -> (Vec<Card>, [f32; 2]) {
+pub(crate) fn stack(root: &Node) -> (Vec<Card>, [f32; 2]) {
     fn walk(n: &Node, depth: usize, parent: Option<&str>, out: &mut Vec<Card>) {
         let y = out.len() as f32 * (CARD_H + ROW_GAP);
         out.push(Card {
@@ -206,16 +214,28 @@ fn dir(order: u64) -> [f32; 2] {
 }
 
 /// Rectangles `[x, y, w, h]` overlap (with `pad` kept between them).
-fn overlap(a: [f32; 4], b: [f32; 4], pad: f32) -> bool {
+pub(crate) fn overlap(a: [f32; 4], b: [f32; 4], pad: f32) -> bool {
     a[0] < b[0] + b[2] + pad
         && b[0] < a[0] + a[2] + pad
         && a[1] < b[1] + b[3] + pad
         && b[1] < a[1] + a[3] + pad
 }
 
-/// Lays out `feed` by the order in `places` (which should have
-/// [`Places::assign`]ed it).
+/// Lays out `feed`: zones, or (with [`Places::clouds`]) a cloud per group
+/// by the order in `places` (which should have [`Places::assign`]ed it).
 pub fn layout(feed: &Feed, places: &Places) -> Layout {
+    if places.clouds {
+        clouds(feed, places)
+    } else {
+        crate::zones::layout(feed, places)
+    }
+}
+
+pub(crate) fn group_order(places: &Places, key: &str) -> u64 {
+    places.group_order(key)
+}
+
+fn clouds(feed: &Feed, places: &Places) -> Layout {
     // Each group's trees around its own middle, newest first.
     // (group, order, cards, trees as (middle, root, cards), radius)
     type Cloud = (
@@ -305,6 +325,7 @@ pub fn layout(feed: &Feed, places: &Places) -> Layout {
                 .into_iter()
                 .map(|(m, id, n)| (shift(m), id, n))
                 .collect(),
+            label: None,
         });
     }
     // A margin to pan into. The middle stays the middle of the map, so a
@@ -336,6 +357,7 @@ mod tests {
             color: None,
             permission: None,
             latest,
+            created: latest,
             children,
         }
     }
@@ -383,7 +405,7 @@ mod tests {
         let mut p = Places::default();
         assert!(p.assign(&f));
         assert!(!p.assign(&f), "nothing new the second time");
-        let l = layout(&f, &p);
+        let l = clouds(&f, &p);
         let new = l.group("new").unwrap();
         assert_eq!(new.center, [0.0, 0.0]);
         for a in &l.groups {
@@ -418,11 +440,11 @@ mod tests {
         ]);
         let mut p = Places::default();
         p.assign(&before);
-        let l1 = layout(&before, &p);
+        let l1 = clouds(&before, &p);
         let mut after = before.clone();
         after.groups.insert(0, group("d", 40, many("d", 6, 40)));
         p.assign(&after);
-        let l2 = layout(&after, &p);
+        let l2 = clouds(&after, &p);
         assert_eq!(l2.group("d").unwrap().center, [0.0, 0.0]);
         for k in ["b", "c"] {
             let (g1, g2) = (l1.group(k).unwrap(), l2.group(k).unwrap());
@@ -449,7 +471,7 @@ mod tests {
         let x = f.groups[1].trees.pop().unwrap();
         f.groups[0].trees.push(x);
         assert!(p.assign(&f));
-        let l = layout(&f, &p);
+        let l = clouds(&f, &p);
         let a = l.group("a").unwrap();
         // The newest tree of its group goes first, at the middle.
         let x = l.card("x").unwrap();
@@ -474,7 +496,7 @@ mod tests {
         )]);
         let mut p = Places::default();
         p.assign(&f);
-        let l = layout(&f, &p);
+        let l = clouds(&f, &p);
         let r = l.card("r").unwrap().at;
         let b2 = l.card("b2").unwrap();
         assert_eq!(b2.depth, 2);

@@ -273,13 +273,22 @@ fn toolbar(c: &Canvas, p: &Pal) -> El {
         }
     }
     bar.child(
+        button("map-zones", "Zones", !c.places.clouds)
+            .help("Zones: active and newest in the middle, a line round each topic. Off: a cloud per topic")
+            .on_press_tx(|c: &mut Canvas, _tx: &mut Tx| {
+                c.places.clouds = !c.places.clouds;
+                c.places.save();
+                c.relayout();
+            }),
+    )
+    .child(
         button("map-zoom-out", "\u{2212}", false)
-            .help("Zoom out (Ctrl+wheel, -)")
+            .help("Zoom out (wheel, -)")
             .on_press_tx(|c: &mut Canvas, tx: &mut Tx| c.zoom.zoom_by(0.5, tx)),
     )
     .child(
         button("map-zoom-in", "+", false)
-            .help("Zoom in (Ctrl+wheel, +)")
+            .help("Zoom in (wheel, +)")
             .on_press_tx(|c: &mut Canvas, tx: &mut Tx| c.zoom.zoom_by(2.0, tx)),
     )
     .child(
@@ -372,8 +381,20 @@ fn backdrop(
     // and a faint halo round each tree that gives it its shape. Fainter
     // close up, where the cards matter.
     let near = if scale >= DETAIL { 0.45 } else { 1.0 };
+    // Zones: a drawn line round each group, in its colour.
+    for (key, lines) in &c.layout.outlines {
+        let Some(g) = c.feed.groups.iter().find(|g| &g.key == key) else {
+            continue;
+        };
+        let k = strength(g.shade).max(0.5) * if dimmed(g, matched) { 0.3 } else { 1.0 };
+        let hue = p.group(key);
+        let width = (2.2 / scale).clamp(1.5, 40.0);
+        for l in lines {
+            shape = shape.stroke(l.iter().map(|q| at(*q)).collect::<Vec<_>>(), width, hue.alpha(0.75 * k));
+        }
+    }
     for (g, place) in groups() {
-        if g.shade == Shade::Loose {
+        if g.shade == Shade::Loose || !c.places.clouds {
             continue;
         }
         let k = near * strength(g.shade) * if dimmed(g, matched) { 0.3 } else { 1.0 };
@@ -387,6 +408,18 @@ fn backdrop(
         for (mid, _, n) in &place.trees {
             let r = 120.0 + 40.0 * (*n as f32).sqrt();
             shape = shape.fill(circle(at(*mid), r), hue.alpha(0.025 * k));
+        }
+    }
+    // A glow behind every running or waiting card, so live work is found
+    // at any zoom.
+    for (_, _, n, card) in nodes(c) {
+        if matches!(n.state, ThreadState::Running | ThreadState::NeedsInput) {
+            let mid = at([card.at[0] + CARD_W / 2.0, card.at[1] + CARD_H / 2.0]);
+            let glow = if n.state == ThreadState::NeedsInput { p.text } else { p.accent };
+            let base = (CARD_W * 0.7).max(40.0 / scale);
+            for (ring, a) in [(1.0, 0.10), (0.7, 0.14), (0.45, 0.2)] {
+                shape = shape.fill(circle(mid, base * ring), glow.alpha(a));
+            }
         }
     }
     if scale < FAR {
@@ -491,7 +524,11 @@ fn cards(
         .filter(|(_, _, _, card)| seen(card))
         .map(|(g, tree, n, card)| {
             let on = matched.is_none_or(|m| tree_matches(tree, m));
-            let k = strength(g.shade).max(0.4) * if on { 1.0 } else { 0.25 };
+            // Running or waiting cards stand out at full strength, whatever
+            // their group's shade.
+            let live = matches!(n.state, ThreadState::Running | ThreadState::NeedsInput);
+            let k = if live { 1.0 } else { strength(g.shade).max(0.4) }
+                * if on { 1.0 } else { 0.25 };
             card_el(c, p, n, card, extent, detail).opacity(k)
         })
         .collect()
@@ -509,8 +546,17 @@ fn card_el(c: &Canvas, p: &Pal, n: &Node, card: &Card, extent: f32, detail: bool
         .radius(10.0)
         .fill(p.card)
         .border(
-            if focused { 2.0 } else { 1.0 },
-            if focused { p.accent } else { p.border },
+            match (focused, n.state) {
+                (true, _) => 2.0,
+                (_, ThreadState::Running | ThreadState::NeedsInput) => 2.5,
+                _ => 1.0,
+            },
+            match (focused, n.state) {
+                (true, _) => p.accent,
+                (_, ThreadState::NeedsInput) => p.text,
+                (_, ThreadState::Running) => color,
+                _ => p.border,
+            },
         )
         .clip_soft(10.0)
         .cursor(Cursor::Pointer)
@@ -658,22 +704,40 @@ fn labels(
         let Some(place) = c.layout.group(&g.key) else {
             continue;
         };
-        if scale < DETAIL {
+        // Only while cards are blocks: close up they say it themselves.
+        let mut lines = if (FAR..DETAIL).contains(&scale)
+            && matches!(g.shade, Shade::Hot | Shade::Earlier)
+        {
+            g.brief.len()
+        } else {
+            0
+        };
+        // A label that would cover one already placed drops its brief, then
+        // waits for a closer zoom. Zones put labels among the cards, so
+        // there it is checked at every zoom. Boxes in screen points, roughly.
+        if scale < DETAIL || place.label.is_some() {
             let size = if g.shade == Shade::Hot { 17.0 } else { 14.0 };
-            let w = (g.name.chars().count() as f32 + 5.0) * size * 0.56;
-            let h = size * 1.5;
-            let y = label_y(c, place, scale, k, 0);
-            let at = [place.center[0] * scale - w / 2.0, y * scale, w, h];
-            let covers = taken.iter().any(|t| {
-                at[0] < t[0] + t[2]
-                    && t[0] < at[0] + at[2]
-                    && at[1] < t[1] + t[3]
-                    && t[1] < at[1] + at[3]
-            });
-            if covers {
-                continue;
+            let name_w = (g.name.chars().count() as f32 + 5.0) * size * 0.56;
+            let fits = |n: usize, taken: &Vec<[f32; 4]>| {
+                let w = if n > 0 { name_w.max(420.0) } else { name_w };
+                let h = size * 1.5 + n as f32 * 18.0;
+                let y = label_y(c, place, scale, k, n);
+                let at = [anchor_x(place) * scale - w / 2.0, y * scale, w, h];
+                let covers = taken.iter().any(|t| {
+                    at[0] < t[0] + t[2]
+                        && t[0] < at[0] + at[2]
+                        && at[1] < t[1] + t[3]
+                        && t[1] < at[1] + at[3]
+                });
+                (!covers).then_some(at)
+            };
+            match fits(lines, &taken).or_else(|| {
+                lines = 0;
+                fits(0, &taken)
+            }) {
+                Some(at) => taken.push(at),
+                None => continue,
             }
-            taken.push(at);
         }
         let strong = strength(g.shade) * if dimmed(g, matched) { 0.35 } else { 1.0 };
         let name_size = if g.shade == Shade::Hot { 17.0 } else { 14.0 };
@@ -715,14 +779,6 @@ fn labels(
         );
         let width = 420.0 * k;
         let mut label = col().w(width).gap(3.0 * k).items_center().child(head);
-        // Only while cards are blocks: close up they say it themselves.
-        let lines = if (FAR..DETAIL).contains(&scale)
-            && matches!(g.shade, Shade::Hot | Shade::Earlier)
-        {
-            g.brief.len()
-        } else {
-            0
-        };
         for line in g.brief.iter().take(lines) {
             label = label.child(
                 text(format!("\u{2022} {line}"))
@@ -738,7 +794,7 @@ fn labels(
         out.push(
             label
                 .key(format!("group-{}", g.key))
-                .absolute(place.center[0] + extent - width / 2.0, y + extent)
+                .absolute(anchor_x(place) + extent - width / 2.0, y + extent)
                 .cursor(Cursor::Pointer)
                 .role("button")
                 .label(g.name.clone())
@@ -751,6 +807,9 @@ fn labels(
 /// Far out a group's name sits on its cloud; nearer, above its cards, with
 /// its `lines` of brief between, so it grows upward and never covers them.
 fn label_y(c: &Canvas, place: &GroupPlace, scale: f32, k: f32, lines: usize) -> f32 {
+    if let Some(l) = place.label {
+        return l[1] - lines as f32 * 18.0 * k;
+    }
     if scale < FAR {
         return place.center[1] - 14.0 * k;
     }
@@ -775,6 +834,10 @@ fn label_y(c: &Canvas, place: &GroupPlace, scale: f32, k: f32, lines: usize) -> 
         .map(|card| card.at[1])
         .fold(place.center[1], f32::min);
     top - 30.0 * k - lines as f32 * 18.0 * k
+}
+
+fn anchor_x(place: &GroupPlace) -> f32 {
+    place.label.map_or(place.center[0], |l| l[0])
 }
 
 /// A card's right-click menu: file its session under a topic.

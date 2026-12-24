@@ -69,6 +69,8 @@ pub struct Node {
     /// A permission it waits on, which the card answers: (request, what).
     pub permission: Option<(String, String)>,
     pub latest: i64,
+    /// When the thread was made (Unix milliseconds).
+    pub created: i64,
     pub children: Vec<Node>,
 }
 
@@ -76,6 +78,12 @@ impl Node {
     /// It and every branch below it.
     pub fn count(&self) -> usize {
         1 + self.children.iter().map(Node::count).sum::<usize>()
+    }
+
+    /// It or a branch below it is running or waits on the user.
+    pub fn active(&self) -> bool {
+        matches!(self.state, ThreadState::Running | ThreadState::NeedsInput)
+            || self.children.iter().any(Node::active)
     }
 
     pub fn walk<'a>(&'a self, out: &mut Vec<&'a Node>) {
@@ -195,6 +203,7 @@ fn node(model: &Model, n: &TreeNode) -> Option<Node> {
         color: t.color.clone(),
         permission,
         latest: n.latest,
+        created: t.created_at,
         children,
     })
 }

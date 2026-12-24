@@ -35,6 +35,16 @@ At most 8 words: a few keywords and where the thread stands ("done: …", "waiti
 
 ## Layout
 
+Zones (the default; the Zones button switches back to clouds):
+
+- Every tree on one plane. Running or waiting trees sit in the middle, then the rest outward by when they were made, newest nearest. New trees push older ones out.
+- Each topic owns a wedge of directions, as wide as its share of the threads, so a topic is a thin tip near the middle (its recent work) widening outward into its older bulk: a star.
+- A drawn line in the topic's colour goes round its cards; far-apart trees of a topic are joined by thin links so it stays one shape. The name sits past the topic's outer end.
+- Running and waiting cards glow and are drawn at full strength whatever their topic's shade.
+- Nothing is kept for zones in `canvas.json` but the choice itself.
+
+Clouds:
+
 - Topics are clouds without frames. Each topic has a fixed direction from the middle, chosen once (the golden angle times its number).
 - New topics appear in the middle and push older ones outward along their own direction, so a topic never changes direction. Trees inside a cloud follow the same rule; a branch sits below its parent.
 - Positions are not dragged and there are no physics. The numbers that fix them live in `canvas.json` in Burrow's data folder, not in the database. The zoom and view are kept there too.

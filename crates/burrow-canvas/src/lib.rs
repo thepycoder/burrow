@@ -14,6 +14,7 @@
 pub mod feed;
 pub mod layout;
 mod view;
+mod zones;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -146,6 +147,11 @@ impl Canvas {
             Request::Search(q) => *me.borrow_mut() = Some(search(&model, &q, now_ms())),
         });
         self
+    }
+
+    /// Lays the current feed out again (after a change of layout).
+    pub(crate) fn relayout(&mut self) {
+        self.layout = layout::layout(&self.feed, &self.places);
     }
 
     /// Takes what the Burrow window shows now.
