@@ -1,12 +1,12 @@
 //! The navigator window in a headless Rune runtime: what a click on a node,
-//! Place, Update, Enter in the box and the scope picker ask of Burrow.
+//! Place, Update and Enter in the box ask of Burrow.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use burrow_navigator::{Action, INPUT_KEY, NODE_KEY, Navigator, sample};
 use burrow_protocol::ClientMsg;
-use burrow_protocol::navigator::NavRequest;
+use burrow_protocol::navigator::{NavRequest, NodeState};
 use rune::{Env, Runtime};
 
 type Asked = Rc<RefCell<Vec<Action>>>;
@@ -124,21 +124,18 @@ fn update_and_talking_to_it() {
 }
 
 #[test]
-fn without_a_scope_it_asks_for_one() {
-    let (mut rt, asked, mut t) = runtime(None, |f| f.state.as_mut().unwrap().scope.clear());
-    assert!(
-        rt.find(&NODE_KEY("rocky")).is_none(),
-        "the picker, not the outline"
-    );
-    click(&mut rt, "scope-map-thread", &mut t);
-    click(&mut rt, "scope-rocky-root", &mut t);
-    click(&mut rt, "scope-save", &mut t);
-    assert_eq!(
-        requests(&asked),
-        [NavRequest::SetScope {
-            trees: vec!["map-thread".into(), "rocky-root".into()]
-        }]
-    );
+fn a_solved_blocker_loses_its_label() {
+    let labels = |ssh: NodeState| {
+        let (rt, _, _) = runtime(None, |f| {
+            let nodes = &mut f.state.as_mut().unwrap().nodes;
+            nodes.iter_mut().find(|n| n.id == "ssh").unwrap().state = ssh;
+        });
+        // The PSU cable, a blocker that is done, shows either way.
+        assert!(rt.find(&NODE_KEY("cable")).is_some());
+        texts(&rt).iter().filter(|s| *s == "BLOCKER").count()
+    };
+    assert_eq!(labels(NodeState::Active), 1);
+    assert_eq!(labels(NodeState::Done), 0);
 }
 
 #[test]

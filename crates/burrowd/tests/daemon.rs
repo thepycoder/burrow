@@ -5255,7 +5255,7 @@ async fn threads_that_wait_on_the_user_are_found() {
     assert_eq!(h.daemon.thread(&asks).unwrap().waiting, None);
 }
 
-/// The navigator (docs/NAVIGATOR.md): its scope, a turn whose changes
+/// The navigator (docs/NAVIGATOR.md): a turn whose changes
 /// block builds the graph and files a session, undo, and its own thread
 /// kept out of every list.
 #[tokio::test]
@@ -5273,23 +5273,8 @@ async fn the_navigator_keeps_a_graph_out_of_sight() {
     else {
         unreachable!()
     };
-    assert!(state.scope.is_empty());
-    assert_eq!(state.candidates.len(), 1);
-    assert_eq!(state.candidates[0].thread, root);
-    // Nothing to look at yet.
-    let refused = c
-        .request(ClientMsg::Navigator {
-            request: NavRequest::Update,
-        })
-        .await;
-    assert!(matches!(refused, ServerEvent::Error { .. }), "{refused:?}");
-
-    c.request(ClientMsg::Navigator {
-        request: NavRequest::SetScope {
-            trees: vec![root.clone()],
-        },
-    })
-    .await;
+    // Everything is looked at, without choosing.
+    assert_eq!((state.nodes.len(), state.changed), (0, 1));
     let block = format!(
         "{{\"nodes\": [{{\"id\": \"rocky\", \"title\": \"Rocky PC works again\", \"kind\": \"goal\", \"state\": \"active\", \"threads\": [\"{root}\", \"bogus\"]}}], \"file\": [{{\"session\": \"{root}\", \"topic\": \"Rocky PC\"}}], \"day_summary\": \"Rocky PC.\"}}"
     );
@@ -5345,4 +5330,55 @@ async fn the_navigator_keeps_a_graph_out_of_sight() {
         unreachable!()
     };
     assert_eq!(state.nodes.len(), 1);
+}
+
+/// An update goes on over as many turns as it takes, and what a turn that
+/// failed was told of is told again.
+#[tokio::test]
+async fn a_navigator_update_gets_to_every_thread() {
+    use proto::navigator::{NavRequest, NavigatorState};
+    async fn settled(c: &mut Client, f: impl Fn(&NavigatorState) -> bool) -> NavigatorState {
+        let ServerEvent::Navigator { state } = c
+            .wait_for(
+                |ev| matches!(ev, ServerEvent::Navigator { state } if !state.busy && f(state)),
+            )
+            .await
+        else {
+            unreachable!()
+        };
+        state
+    }
+    let ask = |request| ClientMsg::Navigator { request };
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let max = burrowd::navigator::DELTA_MAX as u32;
+    for i in 0..max + 2 {
+        let id = new_root(&mut c, &h, &format!("Task {i}"), "default").await;
+        c.wait_turn(&id).await;
+    }
+    c.request(ClientMsg::WatchNavigator { on: true }).await;
+    settled(&mut c, |s| s.changed == max + 2).await;
+
+    // A turn that fails: all of them are still to do.
+    c.request(ask(NavRequest::Say {
+        text: "Hello [[error]]".into(),
+    }))
+    .await;
+    let s = settled(&mut c, |s| s.error.is_some()).await;
+    assert_eq!(s.changed, max + 2);
+
+    // What the user says takes one turn; an update takes the rest.
+    c.request(ask(NavRequest::Update)).await;
+    let s = settled(&mut c, |s| s.changed == 0).await;
+    assert_eq!(s.error, None);
+    let mine: Vec<&str> = s
+        .chat
+        .iter()
+        .filter(|m| m.from == "user")
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(
+        mine,
+        ["Hello [[error]]", "Update (40 threads, 2 to go)", "Update"]
+    );
 }

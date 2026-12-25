@@ -15,6 +15,11 @@ pub(super) struct NavSide {
     /// What its turn is doing now ("burrow_read_thread …").
     pub activity: Option<String>,
     pub error: Option<String>,
+    /// What each turn under way (and each message queued behind it) was told
+    /// of: threads with their `updated_at`. Kept as seen once it went well.
+    pub told: VecDeque<HashMap<ThreadId, i64>>,
+    /// An update that goes on after this turn, with what had changed by then.
+    pub update: Option<i64>,
     /// Connections showing it.
     pub watchers: usize,
 }
@@ -78,33 +83,39 @@ impl Daemon {
         f(self.0.nav.lock().unwrap().entry(work).or_default());
     }
 
+    /// When navigator `work` last heard of each thread, the turns under way
+    /// included.
+    fn nav_seen(&self, work: bool, doc: &Doc) -> HashMap<ThreadId, i64> {
+        let mut seen = doc.seen.clone();
+        if let Some(s) = self.0.nav.lock().unwrap().get(&work) {
+            seen.extend(s.told.iter().flatten().map(|(id, at)| (id.clone(), *at)));
+        }
+        seen
+    }
+
     /// What navigator `work`'s window shows.
     pub(super) fn navigator_state(&self, work: bool) -> NavigatorState {
         let doc = self.nav_doc(work);
         let side = self.nav_side(work);
         let now = now_ms();
         let today = nav::day_of(now);
-        let (activity, error) = {
+        let (activity, error, updating) = {
             let navs = self.0.nav.lock().unwrap();
             let s = navs.get(&work);
             (
                 s.and_then(|s| s.activity.clone()),
                 s.and_then(|s| s.error.clone()),
+                s.is_some_and(|s| s.update.is_some()),
             )
         };
+        let seen = self.nav_seen(work, &doc);
         let st = self.0.st.lock().unwrap();
-        let topic_name = |id: &str| {
-            st.topics
-                .iter()
-                .find(|t| t.id == id)
-                .map(|t| t.name.clone())
-        };
-        let candidates = nav::candidates(&st.threads, topic_name, side, now);
-        let scoped = nav::in_scope(&st.threads, &doc.scope, side);
-        let changed = nav::changed(&scoped, &doc.seen).len() as u32;
+        let since = doc.since.unwrap_or(now - nav::BACKLOG_MS);
+        let changed = nav::changed(&st.threads, &seen, since, side).len() as u32;
         let day = doc.today(&today);
         let thread = day.and_then(|d| st.threads.get(&d.thread));
-        let busy = thread.is_some_and(|t| t.state.is_busy() || !t.queued.is_empty());
+        // Also between the turns of one update.
+        let busy = thread.is_some_and(|t| t.state.is_busy() || !t.queued.is_empty() || updating);
         let (backend, model) = match thread {
             Some(t) => (t.backend.clone(), t.model.clone().unwrap_or_default()),
             None => {
@@ -114,8 +125,6 @@ impl Daemon {
                     work,
                     nodes: doc.nodes.clone(),
                     log: doc.log_view(),
-                    scope: doc.scope.clone(),
-                    candidates,
                     chat: Vec::new(),
                     busy: false,
                     activity: None,
@@ -130,8 +139,6 @@ impl Daemon {
             work,
             nodes: doc.nodes.clone(),
             log: doc.log_view(),
-            scope: doc.scope.clone(),
-            candidates,
             chat: day.map(|d| d.chat.clone()).unwrap_or_default(),
             busy,
             activity: if busy { activity } else { None },
@@ -210,32 +217,23 @@ impl Daemon {
     ) -> ApiResult<()> {
         let work = Self::nav_key(window);
         match req {
-            NavRequest::SetScope { trees } => {
-                let roots: Vec<ThreadId> = {
-                    let st = self.0.st.lock().unwrap();
-                    let mut out: Vec<ThreadId> = Vec::new();
-                    for id in &trees {
-                        if let Some(t) = st.threads.get(id)
-                            && nav::visible(t, self.nav_side(work))
-                            && !out.contains(&t.tree_id)
-                        {
-                            out.push(t.tree_id.clone());
-                        }
-                    }
-                    out
-                };
-                self.nav_change(work, |d| d.scope = roots);
-                Ok(())
-            }
             NavRequest::Undo { entry } => self.nav_undo(work, entry),
             NavRequest::Stop => {
+                self.nav_set(work, |s| {
+                    s.update = None;
+                    // What is queued behind the running turn goes, too.
+                    s.told.truncate(1);
+                });
                 let id = self.nav_today_thread(work);
                 match id {
                     Some(id) => self.interrupt(&id),
                     None => Ok(()),
                 }
             }
-            NavRequest::Update => self.nav_send(work, None, None).await,
+            NavRequest::Update => {
+                self.nav_set(work, |s| s.update = Some(now_ms()));
+                self.nav_send(work, None, None).await
+            }
             NavRequest::Say { text } => {
                 if text.trim().is_empty() {
                     return Err(ApiError::new(ErrorCode::BadRequest, "empty message"));
@@ -253,8 +251,8 @@ impl Daemon {
         self.thread(&id).map(|_| id)
     }
 
-    /// Sends navigator `work` what changed in its scope, with what the user
-    /// says (`said`) or the thread to place (`place`); starts today's
+    /// Sends navigator `work` what changed, with what the user says (`said`),
+    /// or the thread to place (`place`, only that one); starts today's
     /// session first if there is none.
     async fn nav_send(
         &self,
@@ -263,47 +261,31 @@ impl Daemon {
         place: Option<ThreadId>,
     ) -> ApiResult<()> {
         let doc = self.nav_doc(work);
-        if doc.scope.is_empty() && place.is_none() && said.is_none() {
-            return Err(ApiError::new(
-                ErrorCode::BadRequest,
-                "choose the sessions the navigator looks at first",
-            ));
-        }
         let now = now_ms();
         let today = nav::day_of(now);
         let side = self.nav_side(work);
-        // What changed, and what the user last asked in each.
-        let (changed, scope_titles, seen) = {
+        let since = doc.since.unwrap_or(now - nav::BACKLOG_MS);
+        let seen = self.nav_seen(work, &doc);
+        let mut changed: Vec<Thread> = {
             let st = self.0.st.lock().unwrap();
-            let scoped = nav::in_scope(&st.threads, &doc.scope, side);
-            let mut changed: Vec<(Thread, bool)> = nav::changed(&scoped, &doc.seen)
-                .into_iter()
-                .map(|t| (t.clone(), !doc.seen.contains_key(&t.id)))
-                .collect();
-            if let Some(p) = &place
-                && let Some(t) = st.threads.get(p)
-                && nav::visible(t, side)
-                && !changed.iter().any(|(c, _)| c.id == t.id)
-            {
-                changed.push((t.clone(), !doc.seen.contains_key(&t.id)));
+            match &place {
+                Some(p) => st
+                    .threads
+                    .get(p)
+                    .filter(|t| nav::visible(t, side))
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                None => nav::changed(&st.threads, &seen, since, side)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
             }
-            changed.sort_by_key(|(t, _)| std::cmp::Reverse(t.updated_at));
-            let titles: Vec<String> = doc
-                .scope
-                .iter()
-                .filter_map(|id| st.threads.get(id))
-                .map(|t| format!("[{}] \"{}\"", t.id, nav::title_of(t)))
-                .collect();
-            let seen: Vec<(ThreadId, i64)> = scoped
-                .iter()
-                .map(|t| (t.id.clone(), t.updated_at))
-                .chain(changed.iter().map(|(t, _)| (t.id.clone(), t.updated_at)))
-                .collect();
-            (changed, titles, seen)
         };
-        let more = changed.len().saturating_sub(nav::DELTA_MAX);
+        let rest = changed.len().saturating_sub(nav::DELTA_MAX);
+        changed.truncate(nav::DELTA_MAX);
         let mut lines = Vec::new();
-        for (t, new) in changed.iter().take(nav::DELTA_MAX) {
+        for t in &changed {
             let ask = match self.read_view(t).await {
                 Ok(view) => view
                     .iter()
@@ -320,16 +302,24 @@ impl Daemon {
                         .find(|x| x.id == id)
                         .map(|x| x.name.clone())
                 };
-                nav::describe(t, &st.threads, topic_name, *new, ask.as_deref())
+                nav::describe(
+                    t,
+                    &st.threads,
+                    topic_name,
+                    !seen.contains_key(&t.id),
+                    ask.as_deref(),
+                )
             };
             lines.push(line);
         }
         let mut text = String::new();
         let existing = self.nav_today_thread(work);
-        if existing.is_none() {
+        // Also when Burrow was updated since and tells it something else.
+        let rules = nav::rules();
+        if existing.is_none() || doc.today(&today).is_some_and(|d| d.rules != rules) {
             text.push_str(&nav::primer(&doc, &today, now));
         }
-        text.push_str(&nav::update_block(&lines, more, &scope_titles));
+        text.push_str(&nav::update_block(&lines, rest));
         let shown = match (&said, &place) {
             (Some(s), _) => {
                 text.push('\n');
@@ -348,12 +338,22 @@ impl Daemon {
             }
             (None, None) => {
                 text.push_str("\nUpdate the graph with these changes.");
-                "Update".to_string()
+                if rest > 0 {
+                    text.push_str(" The rest follows right after this turn: keep this reply to one line, the user reads the last one.");
+                    format!("Update ({} threads, {rest} to go)", changed.len())
+                } else {
+                    "Update".to_string()
+                }
             }
         };
+        let told = changed
+            .iter()
+            .map(|t| (t.id.clone(), t.updated_at))
+            .collect();
         self.nav_set(work, |s| {
             s.error = None;
             s.activity = Some("starting…".into());
+            s.told.push_back(told);
         });
         let sent = match existing {
             Some(id) => self.send_message(&id, &text, &[], false).await.map(|_| id),
@@ -388,6 +388,8 @@ impl Daemon {
                 self.nav_set(work, |s| {
                     s.error = Some(e.message.clone());
                     s.activity = None;
+                    s.update = None;
+                    s.told.pop_back();
                 });
                 self.emit_navigator(work);
                 return Err(e);
@@ -395,10 +397,14 @@ impl Daemon {
         };
         self.nav_change(work, |d| {
             match d.today_mut(&today) {
-                Some(day) => day.thread = id.clone(),
+                Some(day) => {
+                    day.thread = id.clone();
+                    day.rules = rules;
+                }
                 None => d.days.push(nav::Day {
                     day: today.clone(),
                     thread: id.clone(),
+                    rules,
                     ..nav::Day::default()
                 }),
             }
@@ -410,9 +416,7 @@ impl Daemon {
                 });
             }
             d.updated_at = Some(now);
-            for (id, at) in seen {
-                d.seen.insert(id, at);
-            }
+            d.since = Some(since);
         });
         Ok(())
     }
@@ -468,20 +472,73 @@ impl Daemon {
     }
 
     /// A navigator's turn ended: its changes are applied and its reply
-    /// goes in the chat.
-    pub(super) async fn navigator_after_turn(&self, id: &str, failed: bool) {
+    /// goes in the chat, then the update goes on if there is more. When it
+    /// went wrong or was stopped, what it was told of counts as unseen again.
+    pub(super) async fn navigator_after_turn(&self, id: &str, failed: bool, stopped: bool) {
         let Some(work) = self.nav_of(id) else {
             return;
         };
         self.nav_set(work, |s| s.activity = None);
-        let Some(t) = self.thread(id) else {
+        let well = self.navigator_turn_done(work, id, failed).await && !stopped;
+        let told = {
+            let mut navs = self.0.nav.lock().unwrap();
+            let s = navs.entry(work).or_default();
+            if !well {
+                s.update = None;
+            }
+            s.told.pop_front().unwrap_or_default()
+        };
+        if well {
+            self.nav_change(work, |d| d.seen.extend(told));
+            self.nav_go_on(work, id).await;
+        } else {
+            self.emit_navigator(work);
+        }
+    }
+
+    /// Sends the next part of an update under way, unless the user's own
+    /// message is waiting to go out (the update goes on after that one).
+    async fn nav_go_on(&self, work: bool, id: &str) {
+        let Some(until) = self.0.nav.lock().unwrap().entry(work).or_default().update else {
             return;
+        };
+        if self.thread(id).is_some_and(|t| !t.queued.is_empty()) {
+            return;
+        }
+        let doc = self.nav_doc(work);
+        let seen = self.nav_seen(work, &doc);
+        // What changed while it ran waits for the next update.
+        let more = {
+            let st = self.0.st.lock().unwrap();
+            let since = doc.since.unwrap_or(until);
+            nav::changed(&st.threads, &seen, since, self.nav_side(work))
+                .iter()
+                .any(|t| t.updated_at <= until)
+        };
+        if !more {
+            self.nav_set(work, |s| s.update = None);
+            self.emit_navigator(work);
+        } else if let Err(e) = self.nav_send_next(work).await {
+            tracing::warn!("navigator: going on with the update: {}", e.message);
+        }
+    }
+
+    /// Boxed: it starts a turn from the end of one, which the compiler can't
+    /// type otherwise.
+    fn nav_send_next(&self, work: bool) -> futures::future::BoxFuture<'_, ApiResult<()>> {
+        Box::pin(self.nav_send(work, None, None))
+    }
+
+    /// Reads the reply of navigator `work`'s turn that ended in thread `id`
+    /// and carries it out; whether that went well.
+    async fn navigator_turn_done(&self, work: bool, id: &str, failed: bool) -> bool {
+        let Some(t) = self.thread(id) else {
+            return false;
         };
         if failed {
             let e = t.error.clone().unwrap_or_else(|| "The turn failed.".into());
             self.nav_set(work, |s| s.error = Some(e));
-            self.emit_navigator(work);
-            return;
+            return false;
         }
         let view = match self.read_view(&t).await {
             Ok(v) => v,
@@ -489,12 +546,11 @@ impl Daemon {
                 self.nav_set(work, |s| {
                     s.error = Some(format!("reading its reply: {e:#}"))
                 });
-                self.emit_navigator(work);
-                return;
+                return false;
             }
         };
         let Some(turn) = view.iter().map(|m| m.turn).max() else {
-            return;
+            return false;
         };
         let reply = view
             .iter()
@@ -512,12 +568,12 @@ impl Daemon {
             match changes {
                 Ok(c) => {
                     let side = self.nav_side(work);
-                    let known: HashSet<ThreadId> = {
+                    let active: HashMap<ThreadId, i64> = {
                         let st = self.0.st.lock().unwrap();
                         st.threads
                             .values()
                             .filter(|t| nav::visible(t, side))
-                            .map(|t| t.id.clone())
+                            .map(|t| (t.id.clone(), t.updated_at))
                             .collect()
                     };
                     self.nav_change(work, |d| {
@@ -525,7 +581,7 @@ impl Daemon {
                             &mut d.nodes,
                             &c.nodes,
                             &c.remove,
-                            |t| known.contains(t),
+                            |t| active.get(t).copied(),
                             now,
                         );
                         if let Some(s) = c.day_summary.as_ref().filter(|s| !s.trim().is_empty())
@@ -562,12 +618,13 @@ impl Daemon {
                 });
             }
         });
+        let ok = problem.is_none();
         self.nav_set(work, |s| s.error = problem);
-        self.emit_navigator(work);
+        ok
     }
 
     /// Files session `thread`'s tree under topic `name` (made if new), for
-    /// navigator `work`: only sessions it may look at.
+    /// navigator `work`.
     fn nav_file(&self, work: bool, thread: &str, name: &str) -> ApiResult<()> {
         let t = self
             .thread(thread)
@@ -576,10 +633,6 @@ impl Daemon {
         let root = self
             .thread(&t.tree_id)
             .ok_or_else(|| ApiError::not_found("thread"))?;
-        let doc = self.nav_doc(work);
-        if !doc.scope.contains(&root.id) {
-            return Err(ApiError::new(ErrorCode::BadRequest, "not in its scope"));
-        }
         let (backend, _) = self.nav_agent(work);
         let id = self.make_topic(name, Some(&backend), root.work)?;
         if root.topic.as_deref() == Some(id.as_str()) {
@@ -614,10 +667,6 @@ impl Daemon {
             .thread(thread)
             .filter(|t| nav::visible(t, self.nav_side(work)))
             .ok_or_else(|| ApiError::not_found("thread"))?;
-        let doc = self.nav_doc(work);
-        if !doc.scope.contains(&t.tree_id) {
-            return Err(ApiError::new(ErrorCode::BadRequest, "not in its scope"));
-        }
         if t.title.as_deref() == Some(title) {
             return Ok(());
         }

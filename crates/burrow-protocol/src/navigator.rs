@@ -97,6 +97,14 @@ pub enum NodeState {
     Dropped,
 }
 
+impl NodeState {
+    /// Solved or given up: a blocker blocks nothing any more, a question
+    /// needs no answer.
+    pub fn over(self) -> bool {
+        matches!(self, NodeState::Done | NodeState::Dropped)
+    }
+}
+
 /// Something the navigator changed outside its graph, which can be undone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavLogEntry {
@@ -121,17 +129,6 @@ pub struct NavChat {
     pub at: i64,
 }
 
-/// A recent session the user may put in the navigator's scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NavCandidate {
-    /// The tree's root.
-    pub thread: ThreadId,
-    pub title: String,
-    #[serde(default)]
-    pub topic: Option<String>,
-    pub updated_at: i64,
-}
-
 /// Everything a navigator window shows, for one side.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NavigatorState {
@@ -139,10 +136,6 @@ pub struct NavigatorState {
     pub nodes: Vec<NavNode>,
     /// Latest first.
     pub log: Vec<NavLogEntry>,
-    /// The trees (roots) it looks at; empty: not chosen yet.
-    pub scope: Vec<ThreadId>,
-    /// Sessions of the last 14 days to choose the scope from, latest first.
-    pub candidates: Vec<NavCandidate>,
     /// Today's conversation, oldest first.
     pub chat: Vec<NavChat>,
     /// A turn runs.
@@ -156,7 +149,7 @@ pub struct NavigatorState {
     /// When the last update was sent (Unix ms).
     #[serde(default)]
     pub updated_at: Option<i64>,
-    /// Threads in scope that changed since then.
+    /// Threads that changed since then, or that it hasn't looked at yet.
     pub changed: u32,
     /// The agent and model it runs on ("Claude · opus").
     #[serde(default)]
@@ -167,14 +160,13 @@ pub struct NavigatorState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum NavRequest {
-    /// Look at everything that changed since the last update.
+    /// Look at everything that changed since the last update, in as many
+    /// turns as that takes.
     Update,
     /// A message from the user (the changes since the last update go with it).
     Say { text: String },
     /// Place this one thread in the graph.
     Place { thread: ThreadId },
-    /// The trees (roots) it looks at.
-    SetScope { trees: Vec<ThreadId> },
     /// Undo one of its changes ([`NavLogEntry::id`]).
     Undo { entry: i64 },
     /// Stop the turn that runs.

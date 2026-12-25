@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use burrow_protocol::navigator::{
-    NavCandidate, NavChat, NavLogEntry, NavNode, NavigatorState, NodeKind, NodeState,
+    NavChat, NavLogEntry, NavNode, NavigatorState, NodeKind, NodeState,
 };
 
 use crate::Feed;
@@ -98,6 +98,15 @@ pub fn state(now: i64) -> NavigatorState {
         ),
         fix2,
         ssh,
+        node(
+            "cable",
+            Some("rocky"),
+            "The new PSU cable is in",
+            NodeKind::Blocker,
+            NodeState::Done,
+            &["rocky-root"],
+            now - 3 * h,
+        ),
         verify,
         node(
             "track",
@@ -164,12 +173,6 @@ pub fn state(now: i64) -> NavigatorState {
         log: vec![
             NavLogEntry { id: 2, at: now - 4 * 60_000, text: "Filed \u{201c}SSH access\u{201d} under Rocky PC".into(), undone: false },
             NavLogEntry { id: 1, at: now - 50 * 60_000, text: "Renamed \u{201c}hey can you\u{2026}\u{201d} to \u{201c}BIOS power setting\u{201d}".into(), undone: true },
-        ],
-        scope: vec!["rocky-root".into(), "map-thread".into()],
-        candidates: vec![
-            NavCandidate { thread: "rocky-root".into(), title: "Rocky PC won't boot".into(), topic: Some("Rocky PC".into()), updated_at: now - h },
-            NavCandidate { thread: "map-thread".into(), title: "Rethink the map".into(), topic: Some("Burrow".into()), updated_at: now - 5 * 60_000 },
-            NavCandidate { thread: "desk-thread".into(), title: "LINAK desk over BLE".into(), topic: None, updated_at: now - 6 * 24 * h },
         ],
         chat: vec![
             NavChat { from: "user".into(), text: "The SSH thing is for the Rocky PC, not the NAS.".into(), at: now - 6 * 60_000 },

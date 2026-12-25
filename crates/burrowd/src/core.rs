@@ -4986,7 +4986,7 @@ impl Daemon {
         self.usage_after_turn(id);
         self.0.status_wake.notify_one();
         self.conclusion_after_turn(id, failed || interrupted).await;
-        self.navigator_after_turn(id, failed).await;
+        self.navigator_after_turn(id, failed, interrupted).await;
         self.start_deferred_forks(id).await;
         self.deliver_held(id).await;
     }

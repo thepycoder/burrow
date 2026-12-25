@@ -4,8 +4,6 @@
 //! shows, the outline (today's goals, then the dormant ones folded), the
 //! navigator's changes with Undo, its last reply, and the box to talk to it.
 
-use std::collections::HashSet;
-
 use burrow_protocol::navigator::{NavNode, NavRequest, NodeKind, NodeState};
 use rune::{
     Color, Cursor, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text,
@@ -240,9 +238,6 @@ pub fn view(n: &Navigator, cx: &mut Cx<Navigator>) -> El {
             .center()
             .padding(24.0)
             .child(text(msg).font(UI).color(p.text3).wrap()),
-        None if n.scope.is_some() || n.feed.state.as_ref().is_some_and(|s| s.scope.is_empty()) => {
-            scope_picker(n, &p)
-        }
         None => outline(n, &p),
     };
     col()
@@ -271,7 +266,7 @@ fn notice(n: &Navigator) -> Option<String> {
 
 fn toolbar(n: &Navigator, p: &Pal) -> El {
     let state = n.feed.state.as_ref();
-    let mut bar = row()
+    let bar = row()
         .w_full()
         .gap(8.0)
         .padding(8.0)
@@ -286,24 +281,6 @@ fn toolbar(n: &Navigator, p: &Pal) -> El {
                 .map(|s| text(s.agent.clone()).font(SMALL).color(p.text3)),
         )
         .child(el().grow(1.0));
-    if state.is_some() {
-        bar = bar.child(
-            button(p, "nav-scope", "Sessions", n.scope.is_some())
-                .help("Choose the sessions the navigator looks at")
-                .on_press(|n: &mut Navigator| {
-                    n.scope = match n.scope {
-                        Some(_) => None,
-                        None => Some(
-                            n.feed
-                                .state
-                                .as_ref()
-                                .map(|s| s.scope.iter().cloned().collect())
-                                .unwrap_or_default(),
-                        ),
-                    };
-                }),
-        );
-    }
     bar.child(
         button(p, "nav-follow", "Follow", n.follow)
             .help("Show where the thread your Burrow window opens fits")
@@ -412,9 +389,9 @@ fn outline(n: &Navigator, p: &Pal) -> El {
     if state.nodes.is_empty() {
         list = list.child(
             text(if state.updated_at.is_none() {
-                "Nothing here yet. Press Update and the navigator reads the sessions you chose and lays out what you are trying to get done."
+                "Nothing here yet. Press Update and the navigator goes through your sessions of the last two weeks and lays out what you are trying to get done."
             } else {
-                "The navigator found nothing to track in these sessions."
+                "The navigator found nothing to track."
             })
             .font(UI)
             .color(p.text3)
@@ -553,6 +530,7 @@ fn node_row(
         el().w(16.0).pt(if goal { 3.0 } else { 2.0 }).child(chevron)
     };
     let tag = match node.kind {
+        _ if node.state.over() => None,
         NodeKind::Blocker => Some(("BLOCKER", p.danger)),
         NodeKind::Question => Some(("FOR YOU", p.wait)),
         _ => None,
@@ -717,136 +695,6 @@ fn log(n: &Navigator, p: &Pal) -> Option<El> {
         );
     }
     Some(out)
-}
-
-/// The sessions the navigator may look at: ticked ones, then Save.
-fn scope_picker(n: &Navigator, p: &Pal) -> El {
-    let state = n.feed.state.as_ref().expect("checked");
-    let picked: HashSet<String> = n
-        .scope
-        .clone()
-        .unwrap_or_else(|| state.scope.iter().cloned().collect());
-    let mut list = col().w_full().gap(2.0).padding(12.0).child(
-        text("Which sessions should the navigator look at? Tick a few you know well to try it.")
-            .font(UI)
-            .color(p.text2)
-            .wrap()
-            .pb(8.0),
-    );
-    if state.candidates.is_empty() {
-        list = list.child(
-            text("No sessions in the last 14 days.")
-                .font(UI)
-                .color(p.text3),
-        );
-    }
-    for c in &state.candidates {
-        let on = picked.contains(&c.thread);
-        let id = c.thread.clone();
-        list = list.child(
-            row()
-                .key(format!("scope-{}", c.thread))
-                .w_full()
-                .gap(8.0)
-                .padding(5.0)
-                .px(6.0)
-                .radius(6.0)
-                .center_y()
-                .hover_fill(p.hover)
-                .cursor(Cursor::Pointer)
-                .role("checkbox")
-                .label(c.title.clone())
-                .child(
-                    el().size(16.0, 16.0)
-                        .radius(4.0)
-                        .border(1.5, if on { p.accent } else { p.text3 })
-                        .fill(if on { p.accent } else { p.card })
-                        .center()
-                        .children(on.then(|| icon(&DONE, 13.0).color(p.on_accent))),
-                )
-                .child(
-                    text(c.title.clone())
-                        .font(UI)
-                        .color(p.text)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .children(c.topic.clone().map(|t| text(t).font(SMALL).color(p.text3)))
-                .child(
-                    text(age(n.feed.now - c.updated_at))
-                        .font(SMALL)
-                        .color(p.text3),
-                )
-                .on_press(move |n: &mut Navigator| {
-                    let base: HashSet<String> = n
-                        .feed
-                        .state
-                        .as_ref()
-                        .map(|s| s.scope.iter().cloned().collect())
-                        .unwrap_or_default();
-                    let set = n.scope.get_or_insert(base);
-                    if !set.remove(&id) {
-                        set.insert(id.clone());
-                    }
-                }),
-        );
-    }
-    let count = picked.len();
-    let save = row()
-        .w_full()
-        .gap(8.0)
-        .padding(10.0)
-        .px(12.0)
-        .center_y()
-        .fill(p.bar)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-        .child(
-            text(match count {
-                0 => "None ticked".to_string(),
-                1 => "1 session".to_string(),
-                n => format!("{n} sessions"),
-            })
-            .font(SMALL)
-            .color(p.text3),
-        )
-        .child(el().grow(1.0))
-        .children((!state.scope.is_empty()).then(|| {
-            button(p, "scope-cancel", "Cancel", false).on_press(|n: &mut Navigator| n.scope = None)
-        }))
-        .child(
-            primary(p, "scope-save", "Save").on_press(|n: &mut Navigator| {
-                let mut trees: Vec<String> = n
-                    .scope
-                    .clone()
-                    .unwrap_or_else(|| {
-                        n.feed
-                            .state
-                            .as_ref()
-                            .map(|s| s.scope.iter().cloned().collect())
-                            .unwrap_or_default()
-                    })
-                    .into_iter()
-                    .collect();
-                trees.sort();
-                n.ask(NavRequest::SetScope { trees });
-                n.scope = None;
-            }),
-        );
-    col()
-        .key("nav-scope-body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(
-            col()
-                .key("nav-scope-list")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
-        )
-        .child(save)
 }
 
 /// The navigator's last reply (or the whole conversation), and the box.

@@ -2,7 +2,7 @@
 //! screenshots:
 //!
 //!   cargo run -p burrow-navigator --example scene -- [--focus ssh-key]
-//!       [--light] [--scope] [--snap out.png --size 560x900 --settle]   # Rune's tooling
+//!       [--light] [--busy] [--snap out.png --size 560x900 --settle]   # Rune's tooling
 
 use burrow_navigator::{Navigator, sample, spec};
 
@@ -21,9 +21,6 @@ fn main() {
     let dark = !args.iter().any(|a| a == "--light");
     let focus = arg("--focus").unwrap_or_else(|| "ssh-key".into());
     let mut feed = sample::feed(now, Some(&focus), Some(dark));
-    if args.iter().any(|a| a == "--scope") {
-        feed.state.as_mut().unwrap().scope.clear();
-    }
     if args.iter().any(|a| a == "--busy") {
         let s = feed.state.as_mut().unwrap();
         s.busy = true;

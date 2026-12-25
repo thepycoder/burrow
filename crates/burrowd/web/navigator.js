@@ -20,10 +20,6 @@ function ago(ms) {
 }
 
 let shown = false;
-/** The scope picker shows (also when no scope is chosen yet). */
-let picking = false;
-/** Ticked in the picker, while it shows. */
-let ticked = null;
 /** Node id → folded (true) or open (false), where the user chose. */
 const folds = new Map();
 let dormantOpen = false;
@@ -33,6 +29,8 @@ let replyOpen = true;
 
 const GLYPH = { open: "○", active: "▶", blocked: "⛔", waiting: "?", done: "✓", parked: "⏸", dropped: "✕" };
 const LIVE = new Set(["active", "blocked", "waiting"]);
+/** Solved or given up: no label any more (NodeState::over). */
+const OVER = new Set(["done", "dropped"]);
 const REST = new Set(["done", "parked", "dropped"]);
 
 export const available = () => hasFeature("navigator");
@@ -145,8 +143,7 @@ function render() {
     return;
   }
   body.append(crumbs());
-  if (picking || !st.scope.length) body.append(picker(st));
-  else body.append(outline(), log(st));
+  body.append(outline(), log(st));
   body.append(reply(st));
   renderFoot();
   const mark = body.querySelector(".nn.here");
@@ -189,7 +186,7 @@ function outline() {
   const live = roots.filter((r) => !dormant(r) || (at && subtree(r).includes(at)));
   const asleep = roots.filter((r) => !live.includes(r));
   if (!roots.length)
-    box.append(h("p.nav-empty", { text: "No goals yet. Press Update to have the navigator read your sessions." }));
+    box.append(h("p.nav-empty", { text: "No goals yet. Press Update and the navigator goes through your sessions of the last two weeks." }));
   for (const r of live) box.append(...rows(r, 0, at));
   if (asleep.length) {
     box.append(section(`Dormant (${asleep.length})`, dormantOpen, () => (dormantOpen = !dormantOpen)));
@@ -226,8 +223,8 @@ function rows(n, depth, at) {
       { type: "button", onclick: () => openThread(n) },
       h("span.nline", null,
         h(`span.g.${n.state}`, { text: GLYPH[n.state] }),
-        n.kind === "blocker" && h("span.tag.blocker", { text: "BLOCKER" }),
-        n.kind === "question" && h("span.tag.question", { text: "FOR YOU" }),
+        n.kind === "blocker" && !OVER.has(n.state) && h("span.tag.blocker", { text: "BLOCKER" }),
+        n.kind === "question" && !OVER.has(n.state) && h("span.tag.question", { text: "FOR YOU" }),
         h(`span.nt${depth ? "" : ".root"}`, { text: n.title }),
         isHere && h("span.here-tag", { text: "you are here" }),
         h("span.age", { text: ago(n.updated_at) }),
@@ -273,51 +270,6 @@ function log(st) {
           !e.undone && h("button.btn.sm", { type: "button", onclick: () => ask({ do: "undo", entry: e.id }) }, "Undo"),
         ),
       );
-  return box;
-}
-
-function picker(st) {
-  ticked ??= new Set(st.scope);
-  const box = h(
-    "div.nav-pick",
-    null,
-    h("p.muted", { text: "Which sessions should the navigator look at? Tick a few you know well to try it." }),
-  );
-  if (!st.candidates.length) box.append(h("p.nav-empty", { text: "No sessions of the last two weeks." }));
-  for (const c of st.candidates)
-    box.append(
-      h(
-        "label.npick",
-        null,
-        h("input", {
-          type: "checkbox",
-          checked: ticked.has(c.thread),
-          onchange: (e) => (e.target.checked ? ticked.add(c.thread) : ticked.delete(c.thread)),
-        }),
-        h("span.nt", { text: c.title }),
-        h("span.age", { text: [c.topic, ago(c.updated_at)].filter(Boolean).join(" · ") }),
-      ),
-    );
-  box.append(
-    h(
-      "div.row.end",
-      null,
-      st.scope.length > 0 &&
-        h("button.btn.ghost", { type: "button", onclick: () => ((picking = false), (ticked = null), render()) }, "Cancel"),
-      h(
-        "button.btn.primary",
-        {
-          type: "button",
-          onclick: async () => {
-            await ask({ do: "set_scope", trees: [...ticked] });
-            picking = false;
-            ticked = null;
-          },
-        },
-        "Save",
-      ),
-    ),
-  );
   return box;
 }
 
@@ -388,11 +340,6 @@ function say() {
 export function init() {
   $("navbtn").onclick = () => toggle();
   $("nav-close").onclick = () => toggle(false);
-  $("nav-scope").onclick = () => {
-    picking = !picking;
-    ticked = null;
-    render();
-  };
   $("nav-update").onclick = () => ask({ do: "update" });
   $("nav-stop").onclick = () => ask({ do: "stop" });
   $("nav-send").onclick = say;

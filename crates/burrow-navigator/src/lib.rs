@@ -137,8 +137,6 @@ pub struct Navigator {
     pub(crate) reply_open: bool,
     /// The whole conversation shows instead of the last reply.
     pub(crate) chat_open: bool,
-    /// The scope picker shows, with what is ticked.
-    pub(crate) scope: Option<HashSet<ThreadId>>,
     pub(crate) input: TextEdit,
     /// The node to scroll to at the next frame.
     pub(crate) reveal: Option<String>,
@@ -156,7 +154,6 @@ impl Default for Navigator {
             log_open: false,
             reply_open: true,
             chat_open: false,
-            scope: None,
             input: TextEdit::new(""),
             reveal: None,
             dispatch: Rc::new(|_| {}),
