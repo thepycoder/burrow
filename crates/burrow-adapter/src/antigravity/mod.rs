@@ -8,8 +8,8 @@
 //! * New conversation: `session/new`; the id comes back from the CLI and
 //!   reaches the daemon as [`crate::AgentEvent::SessionIdAssigned`].
 //! * Resume: `session/load` (its replay of the history is skipped).
-//! * Branch: `session/fork` copies the whole conversation, so a branch can
-//!   start in the conversation's last turn only.
+//! * Branch: `session/fork` (1.5.23+), with `_meta.jetbrains.air.fork`
+//!   (`messageId: "step-<n>"`, 1.5.28+) to branch after any finished turn.
 //! * Model: the `model` config option, or `session/set_model`; effort: the
 //!   `thought_level` config option.
 //! * Permission mode: the session mode (`default`, `accept-edits`, `auto`,
@@ -39,8 +39,13 @@ use crate::{AgentAdapter, BackendStatus, Launch, LiveSession, RunOpts, SessionSu
 pub const BACKEND: &str = "antigravity";
 
 /// Oldest `agy` this works with: tools named in ACP updates (1.5.19).
-/// Tested on 1.5.21 and 1.5.25. Branching needs `session/fork` (1.5.23).
+/// Branching needs `session/fork` (1.5.23); branching from an earlier turn
+/// needs per-turn `session/fork` (1.5.28).
 pub const MIN_VERSION: (u32, u32, u32) = (1, 5, 19);
+
+/// Oldest `agy` that supports per-turn `session/fork` via
+/// `_meta.jetbrains.air.fork` (`messageId: "step-<n>"`).
+pub const PER_TURN_FORK_VERSION: (u32, u32, u32) = (1, 5, 28);
 
 /// The CLI's app data folder under the Gemini home.
 pub const APP_DIR: &str = "antigravity-cli";
@@ -590,21 +595,45 @@ pub fn mcp_servers(files: &[PathBuf]) -> Vec<Value> {
     out
 }
 
-/// Whether a branch at `at` can be made with `session/fork`, which copies
-/// the whole conversation: `at` must be in its last turn.
-pub fn forkable_at(parsed: &ParsedSession, at: &str) -> Result<(), String> {
+/// Maps a record uuid produced by [`transcript`] (`s<n>`, `s<n>:think`,
+/// `s<n>:t<k>`) to `agy acp`'s step-keyed `messageId` (`step-<n>`).
+pub fn step_message_id(uuid: &str) -> Option<String> {
+    let rest = uuid.strip_prefix('s')?;
+    let digits = rest.split_once(transcript::PART_SEP).map_or(rest, |(d, _)| d);
+    let idx: u64 = digits.parse().ok()?;
+    Some(format!("step-{idx}"))
+}
+
+/// Where `session/fork` should branch a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkTarget {
+    /// Step-keyed `messageId` (`step-<n>`) for per-turn forking (CLI 1.5.28+).
+    pub message_id: Option<String>,
+    /// Whether the target is before the conversation's last turn (refused on
+    /// CLI versions before 1.5.28, which fork whole conversations only).
+    pub earlier_turn: bool,
+}
+
+/// Resolves fork point `at` in `parsed` for `session/fork`.
+pub fn fork_target(parsed: &ParsedSession, at: &str) -> Result<ForkTarget, String> {
     let i = parsed
         .chain
         .iter()
         .position(|r| r.uuid == at)
         .ok_or_else(|| format!("message {at} is not in this conversation"))?;
-    if parsed.chain[i + 1..]
+    let earlier_turn = parsed.chain[i + 1..]
         .iter()
-        .any(|r| r.kind == RecKind::UserPrompt)
-    {
-        return Err("Antigravity can only branch from its conversation's last turn: its CLI forks whole conversations".into());
+        .any(|r| r.kind == RecKind::UserPrompt);
+    let message_id = step_message_id(at);
+    if earlier_turn && message_id.is_none() {
+        return Err(format!(
+            "cannot map fork point {at} to an Antigravity step"
+        ));
     }
-    Ok(())
+    Ok(ForkTarget {
+        message_id,
+        earlier_turn,
+    })
 }
 
 #[async_trait]
@@ -776,12 +805,21 @@ impl AgentAdapter for AntigravityAdapter {
                 parent_session_id,
                 at_uuid,
             } => {
-                if let Some(path) = self.locate(parent_session_id, Some(cwd)) {
+                let target = if let Some(path) = self.locate(parent_session_id, Some(cwd)) {
                     let parsed = tokio::task::spawn_blocking(move || transcript::parse_file(&path))
                         .await??;
-                    forkable_at(&parsed, at_uuid).map_err(|e| anyhow::anyhow!(e))?;
+                    fork_target(&parsed, at_uuid).map_err(|e| anyhow::anyhow!(e))?
+                } else {
+                    ForkTarget {
+                        message_id: step_message_id(at_uuid),
+                        earlier_turn: false,
+                    }
+                };
+                acp::Open::Fork {
+                    parent: parent_session_id.clone(),
+                    at_message_id: target.message_id,
+                    earlier_turn: target.earlier_turn,
                 }
-                acp::Open::Fork(parent_session_id.clone())
             }
         };
         let on_exit: Option<Box<dyn FnOnce(String) + Send>> = if opts.no_persist {
@@ -882,22 +920,56 @@ mod tests {
     }
 
     #[test]
-    fn branches_only_from_the_last_turn() {
+    fn fork_target_maps_steps_and_detects_earlier_turns() {
         let log = concat!(
             r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>a</USER_REQUEST>"}"#,
             "\n",
-            r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"A"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"t","content":"A","tool_calls":[{"name":"read_file","args":{"Path":"/x"}}]}"#,
             "\n",
-            r#"{"step_index":2,"type":"USER_INPUT","content":"<USER_REQUEST>b</USER_REQUEST>"}"#,
+            r#"{"step_index":2,"type":"GENERIC","content":"ok"}"#,
             "\n",
-            r#"{"step_index":3,"type":"PLANNER_RESPONSE","content":"B"}"#,
+            r#"{"step_index":3,"type":"USER_INPUT","content":"<USER_REQUEST>b</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","content":"B"}"#,
             "\n",
         );
         let p = transcript::parse(log);
-        assert!(forkable_at(&p, "s3").is_ok());
-        assert!(forkable_at(&p, "s2").is_ok());
-        assert!(forkable_at(&p, "s1").is_err());
-        assert!(forkable_at(&p, "s9").is_err());
+        assert_eq!(
+            fork_target(&p, "s4"),
+            Ok(ForkTarget {
+                message_id: Some("step-4".into()),
+                earlier_turn: false,
+            })
+        );
+        assert_eq!(
+            fork_target(&p, "s3"),
+            Ok(ForkTarget {
+                message_id: Some("step-3".into()),
+                earlier_turn: false,
+            })
+        );
+        assert_eq!(
+            fork_target(&p, "s2"),
+            Ok(ForkTarget {
+                message_id: Some("step-2".into()),
+                earlier_turn: true,
+            })
+        );
+        assert_eq!(
+            fork_target(&p, "s1"),
+            Ok(ForkTarget {
+                message_id: Some("step-1".into()),
+                earlier_turn: true,
+            })
+        );
+        assert_eq!(
+            fork_target(&p, "s1:t0"),
+            Ok(ForkTarget {
+                message_id: Some("step-1".into()),
+                earlier_turn: true,
+            })
+        );
+        assert!(fork_target(&p, "s9").is_err());
     }
 
     #[test]

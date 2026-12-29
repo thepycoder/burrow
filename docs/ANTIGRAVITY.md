@@ -2,7 +2,7 @@
 
 Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Claude Code. Each thread is a real Antigravity conversation, so it can also be continued with `agy --resume <id>`, and conversations you started in `agy` show up in Burrow.
 
-**Status: experimental, tested against Antigravity CLI 1.5.25** (new sessions, permission and question cards, transcript, live model and effort changes, resume, Burrow's MCP tools, branches, checkpoints, bring-back, mirroring, naming). Branching needs 1.5.23 or later, which adds ACP `session/fork`; on older versions it is refused with a message saying so.
+**Status: experimental, tested against Antigravity CLI 1.6.1** (new sessions, permission and question cards, transcript, live model and effort changes, resume, Burrow's MCP tools, branches from any turn, checkpoints, bring-back, mirroring, naming). Branching needs 1.5.23+ (ACP `session/fork`); branching from an earlier turn needs 1.5.28+ (`_meta.jetbrains.air.fork`). On older versions it is refused with a message saying so.
 
 ## Setup
 
@@ -39,7 +39,7 @@ Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Cla
 |---|---|
 | New session | `session/new`; the CLI picks the conversation id, which reaches the daemon as `SessionIdAssigned`. |
 | Resume | `session/load`. Its replay of the history is skipped. |
-| Branch, checkpoint, bring-back | `session/fork` (CLI 1.5.23+; 1.5.21 has none), which copies the whole conversation. A branch can therefore only start in the conversation's **last turn**; an earlier passage is refused with a message saying so. The fork's log holds only its own steps, numbered on from the parent's, so a branch shows its own turns (the fork point isn't in its log; Burrow falls back to the turns since the branch was made). Bring-back's throwaway fork is deleted when its process exits. |
+| Branch, checkpoint, bring-back | `session/fork` (CLI 1.5.23+; 1.5.21 has none). On CLI 1.5.28+, Burrow passes `_meta.jetbrains.air.fork` with the step-keyed `messageId` (`step-<n>`) so a branch or checkpoint can start after **any** finished turn (not just the last); on 1.5.23–1.5.27, earlier turns are refused with a message saying so. The fork's log holds only its own steps, numbered on from the fork point, so a branch shows its own turns (the fork point isn't in its log; Burrow falls back to the turns since the branch was made). Bring-back's throwaway fork is deleted when its process exits. |
 | Send / turn end | `session/prompt`; its response (`stopReason`) ends the turn. A turn agy fails itself (a used-up quota, HTTP 429) still ends with `end_turn`, after a reply chunk `\n⚠ <message>\n` the log doesn't keep: a turn ending on that notice is shown as an error with its message. Images go as ACP image blocks when the CLI says it takes them, else as paths. |
 | Streaming | `agent_message_chunk` and `agent_thought_chunk` where the CLI sends them; thinking shows from the log either way. They carry no ids the log keeps, so live blocks are `agy-live-N` and are cleared once the turn's records arrive. |
 | Interrupt | `session/cancel`; waiting permission requests and question forms are answered "cancelled". |
@@ -62,7 +62,7 @@ Burrow can run a thread on the **Google Antigravity CLI** (`agy`) instead of Cla
 
 ## Limits
 
-- **Branches from earlier turns** aren't possible (see above). Editing a sent prompt makes a branch, which hits the same limit except on the last prompt.
+- **Editing a sent prompt** makes a checkpoint branch at the turn before it (Antigravity has no ACP rewind), which requires CLI 1.5.28+ for prompts before the last turn.
 - **Deny messages and edited input** don't reach the agent: ACP answers a permission request with an option only.
 - **Ultracode** is Claude Code's; refused on Antigravity threads.
 - **Model list.** The pickers offer the base ids the `model` config option lists (1.5.21 to 1.5.25) (Gemini 4 Neon/Carbon/Hydrogen, the Gemini Pro orchestrators, Claude Opus/Sonnet 5.5; `view::ANTIGRAVITY_MODELS`, mirrored in `web/model.js`); "Antigravity's default" follows the account.

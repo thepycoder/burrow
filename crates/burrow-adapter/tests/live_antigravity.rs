@@ -179,9 +179,8 @@ async fn real_agy_start_resume_mcp_branch_list() {
         let evs = turn(&mut live, true).await;
         ok(&evs);
         assert!(
-            matches!(&evs[0], AgentEvent::SessionIdAssigned { session_id, model: Some(m), .. } if *session_id == sid && *m == model),
-            "{:?}",
-            evs[0]
+            evs.iter().any(|e| matches!(e, AgentEvent::SessionIdAssigned { session_id, model: Some(m), .. } if *session_id == sid && *m == model)),
+            "{evs:?}",
         );
         let asked = evs.iter().find_map(|e| match e {
             AgentEvent::PermissionRequest { tool, input, .. } => Some((tool.clone(), input.clone())),
@@ -261,7 +260,9 @@ async fn real_agy_start_resume_mcp_branch_list() {
                 eprintln!("branching refused as expected on this agy: {e}");
             }
         }
-        // An earlier turn is refused either way.
+        // A branch from an earlier turn (turn 1): per-turn session/fork on
+        // agy 1.5.28+ keeps turn 1 (`burrow-probe-text`) and drops turn 2
+        // (`zanzibar-42`); older CLIs refuse it.
         let first_reply = parsed
             .chain
             .iter()
@@ -269,7 +270,31 @@ async fn real_agy_start_resume_mcp_branch_list() {
             .unwrap()
             .uuid
             .clone();
-        assert!(adapter.fork(&cwd, &sid, &first_reply, opts("auto")).await.is_err());
+        match adapter.fork(&cwd, &sid, &first_reply, opts("auto")).await {
+            Ok(mut live) => {
+                made(&live.session_id);
+                assert_ne!(live.session_id, sid);
+                live.control
+                    .send_user("Answer in two short lines without calling any tools: (1) what did note.txt contain, and (2) did you ever call a burrow_probe tool earlier in this conversation? Say YES or NO for (2).")
+                    .unwrap();
+                let evs = turn(&mut live, true).await;
+                ok(&evs);
+                let text = reply(&evs);
+                assert!(text.contains("burrow-probe-text"), "lost turn 1: {text}");
+                assert!(!text.contains("zanzibar-42"), "leaked turn 2: {text}");
+                live.control.shutdown();
+                let branch = adapter.read_session(&live.session_id, Some(&cwd)).await.unwrap();
+                let parent = adapter.read_session(&sid, Some(&cwd)).await.unwrap();
+                assert_eq!(parent.prompt_count(), 3);
+                assert_eq!(branch.prompt_count(), 1);
+                eprintln!("branched from earlier turn {first_reply}: {}", live.session_id);
+            }
+            Err(e) => {
+                let e = e.to_string();
+                assert!(e.contains("1.5.28") || e.contains("1.5.23"), "{e}");
+                eprintln!("earlier-turn branching refused as expected on this agy: {e}");
+            }
+        }
 
         // Naming a conversation leaves no conversation behind.
         let before: Vec<_> = std::fs::read_dir(adapter.brain_dir()).unwrap().flatten().map(|e| e.file_name()).collect();

@@ -52,8 +52,14 @@ pub enum Open {
     New,
     /// A saved conversation.
     Load(String),
-    /// A new conversation copying this one's history (`session/fork`).
-    Fork(String),
+    /// A new conversation copying this one's history (`session/fork`),
+    /// optionally branched after the turn containing `at_message_id`
+    /// (`_meta.jetbrains.air.fork.messageId`, CLI 1.5.28+).
+    Fork {
+        parent: String,
+        at_message_id: Option<String>,
+        earlier_turn: bool,
+    },
 }
 
 /// Options applied once the conversation is open.
@@ -1080,6 +1086,35 @@ fn mode_ids(opened: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Builds `session/fork` params, attaching `_meta.jetbrains.air.fork` when
+/// the CLI supports per-turn forking (1.5.28+), or refusing earlier-turn
+/// forks on older CLIs that fork whole conversations only.
+fn fork_params(
+    mut base: Value,
+    parent: &str,
+    at_message_id: Option<&str>,
+    earlier_turn: bool,
+    can_fork: bool,
+    agent_version: Option<(u32, u32, u32)>,
+) -> anyhow::Result<Value> {
+    if !can_fork {
+        anyhow::bail!(
+            "this Antigravity CLI can't branch a conversation: branching needs agy 1.5.23 or later (its ACP session/fork)"
+        );
+    }
+    let per_turn_ok = agent_version.is_none_or(|v| v >= super::PER_TURN_FORK_VERSION);
+    if earlier_turn && !per_turn_ok {
+        anyhow::bail!(
+            "this Antigravity CLI can only branch from its conversation's last turn: branching from an earlier turn needs agy 1.5.28 or later (run `agy update`)"
+        );
+    }
+    base["sessionId"] = json!(parent);
+    if per_turn_ok && let Some(mid) = at_message_id {
+        base["_meta"] = json!({"jetbrains": {"air": {"fork": {"messageId": mid}}}});
+    }
+    Ok(base)
+}
+
 async fn handshake(
     shared: &Arc<Shared>,
     cwd: &std::path::Path,
@@ -1115,6 +1150,10 @@ async fn handshake(
     let can_fork = init
         .pointer("/agentCapabilities/sessionCapabilities/fork")
         .is_some_and(|f| !f.is_null() && f != &Value::Bool(false));
+    let agent_version = init
+        .pointer("/agentInfo/version")
+        .and_then(Value::as_str)
+        .and_then(super::parse_version);
     let cwd = cwd.to_string_lossy().into_owned();
     let dirs: Vec<String> = add_dirs
         .iter()
@@ -1138,13 +1177,19 @@ async fn handshake(
                 .map_err(|e| anyhow::anyhow!("Antigravity could not start a conversation: {e}"))?;
             (new_id(&r, "session/new")?, r)
         }
-        Open::Fork(parent) => {
-            if !can_fork {
-                anyhow::bail!(
-                    "this Antigravity CLI can't branch a conversation: branching needs agy 1.5.23 or later (its ACP session/fork)"
-                );
-            }
-            params["sessionId"] = json!(parent);
+        Open::Fork {
+            parent,
+            at_message_id,
+            earlier_turn,
+        } => {
+            let params = fork_params(
+                params,
+                &parent,
+                at_message_id.as_deref(),
+                earlier_turn,
+                can_fork,
+                agent_version,
+            )?;
             let r = shared.call("session/fork", params).await.map_err(|e| {
                 anyhow::anyhow!("Antigravity could not fork conversation {parent}: {e}")
             })?;
@@ -1721,5 +1766,41 @@ mod tests {
         assert!(ended(&drain(&mut ev)));
         // The turn is over: nothing to steer.
         assert!(c.steer(&p).await.is_err());
+    }
+
+    #[test]
+    fn fork_params_attach_per_turn_meta_when_supported() {
+        let base = || json!({"cwd": "/w", "mcpServers": []});
+
+        // Earlier turn on 1.5.28+ attaches _meta.jetbrains.air.fork.messageId.
+        let p = fork_params(base(), "p1", Some("step-3"), true, true, Some((1, 6, 1))).unwrap();
+        assert_eq!(p["sessionId"], "p1");
+        assert_eq!(
+            p["_meta"],
+            json!({"jetbrains": {"air": {"fork": {"messageId": "step-3"}}}})
+        );
+
+        // Last turn on 1.5.28+ also pins the step.
+        let p = fork_params(base(), "p1", Some("step-7"), false, true, Some((1, 5, 28))).unwrap();
+        assert_eq!(
+            p["_meta"],
+            json!({"jetbrains": {"air": {"fork": {"messageId": "step-7"}}}})
+        );
+
+        // Last turn on 1.5.25 omits _meta (whole-conversation fork).
+        let p = fork_params(base(), "p1", Some("step-7"), false, true, Some((1, 5, 25))).unwrap();
+        assert!(p.get("_meta").is_none());
+
+        // Earlier turn on 1.5.25 is refused with a 1.5.28 message.
+        let err = fork_params(base(), "p1", Some("step-3"), true, true, Some((1, 5, 25)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1.5.28"), "{err}");
+
+        // Without sessionCapabilities.fork, refused with a 1.5.23 message.
+        let err = fork_params(base(), "p1", Some("step-7"), false, false, Some((1, 5, 21)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1.5.23"), "{err}");
     }
 }
