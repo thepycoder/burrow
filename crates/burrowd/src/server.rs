@@ -429,20 +429,6 @@ async fn connection(
     if conn.out.feed(snapshot).await.is_err() || conn.out.flush().await.is_err() {
         return;
     }
-    for message in conn.daemon.problems().await {
-        let ev = ServerEvent::Error {
-            req: None,
-            code: ErrorCode::Backend,
-            message,
-            thread: None,
-        };
-        if conn.out.feed(Cow::Owned(ev)).await.is_err() {
-            return;
-        }
-    }
-    if conn.out.flush().await.is_err() {
-        return;
-    }
     loop {
         let sent = tokio::select! {
             incoming = rx.next() => match incoming {

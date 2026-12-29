@@ -5382,3 +5382,45 @@ async fn a_navigator_update_gets_to_every_thread() {
         ["Hello [[error]]", "Update (40 threads, 2 to go)", "Update"]
     );
 }
+
+#[tokio::test]
+async fn backend_problem_only_blocks_that_backend() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut cfg = DaemonConfig::new(tmp.path().join("data"));
+    cfg.claude.bin = PathBuf::from("/nonexistent-claude-cli");
+    cfg.mirror_sessions = false;
+    let daemon = Daemon::start(cfg).await.unwrap();
+    let st = daemon.check_backends().await;
+    assert!(!st.problems.is_empty(), "missing claude should record a problem");
+
+    // Starting a Claude session fails with ErrorCode::Backend and the check's message.
+    let err = daemon
+        .new_session(
+            &cwd.to_string_lossy(),
+            "hello",
+            &[],
+            burrowd::core::NewOptions {
+                backend: Some(burrow_protocol::backends::CLAUDE.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Backend);
+    assert!(
+        err.message.contains("not found") || err.message.contains("nonexistent-claude-cli"),
+        "unexpected message: {}",
+        err.message
+    );
+
+    // On a daemon with a healthy Claude backend, a recorded problem on another
+    // backend doesn't block Claude sessions.
+    let h = Harness::new().await;
+    h.daemon
+        .set_backend_problems(burrow_protocol::backends::CODEX, vec!["codex not signed in".into()]);
+    let mut c = h.client().await;
+    let id = new_root(&mut c, &h, "still works on claude", "default").await;
+    assert!(!c.wait_turn(&id).await);
+}

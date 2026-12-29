@@ -812,8 +812,9 @@ struct Inner {
     gist_watchers: AtomicUsize,
     /// The navigators, by side (docs/NAVIGATOR.md).
     nav: Mutex<HashMap<bool, navigator::NavSide>>,
-    /// Backend problems clients should see (e.g. `claude` not signed in).
-    problems: Mutex<Vec<String>>,
+    /// Backend problems by backend name (e.g. `claude` not signed in).
+    /// Reported when starting or replying on that backend, not on connect.
+    problems: Mutex<HashMap<String, Vec<String>>>,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
     /// Transcript images recently sent to clients.
     images: Mutex<ImageCache>,
@@ -1214,7 +1215,7 @@ impl Daemon {
             status_wake: tokio::sync::Notify::new(),
             gist_watchers: AtomicUsize::new(0),
             nav: Mutex::new(HashMap::new()),
-            problems: Mutex::new(Vec::new()),
+            problems: Mutex::new(HashMap::new()),
             watchers: Mutex::new(Vec::new()),
             images: Mutex::new(ImageCache::default()),
             usage: Mutex::new(HashMap::new()),
@@ -1685,29 +1686,36 @@ impl Daemon {
         }
     }
 
-    /// Checks the default backend's installation (version, sign-in) and
-    /// keeps its problems for clients that connect (see [`Self::problems`]).
-    ///
-    /// The other backends that are installed are checked too, and their
-    /// problems kept with the default's. One that isn't installed is simply
-    /// not offered (see [`Self::offers`]), and not a problem unless none is:
-    /// then the default's check says what's missing. The status returned is
-    /// the default backend's, with every problem.
+    /// Checks the default backend's installation (version, sign-in) and the
+    /// other installed backends, keeping each backend's problems under its
+    /// name (see [`Self::backend_problem`]). One that isn't installed is
+    /// simply not offered (see [`Self::offers`]), and not a problem unless
+    /// none is: then the default's check says what's missing. The status
+    /// returned is the default backend's, with every problem.
     pub async fn check_backends(&self) -> burrow_adapter::BackendStatus {
         let default = self.default_backend();
         let mut st = match self.agent(&default) {
             Ok(a) => a.check().await,
             Err(_) => self.0.adapter.check().await,
         };
-        let others = self
+        let mut by_backend: HashMap<String, Vec<String>> = HashMap::new();
+        if !st.problems.is_empty() {
+            by_backend.insert(default.clone(), st.problems.clone());
+        }
+        let others: Vec<(String, Arc<dyn AgentAdapter>)> = self
             .offered()
             .into_iter()
             .filter(|b| *b != default)
-            .filter_map(|b| self.agent(b).ok());
-        for a in others {
-            st.problems.extend(a.check().await.problems);
+            .filter_map(|b| self.agent(b).ok().map(|a| (b.to_string(), a)))
+            .collect();
+        for (name, a) in others {
+            let probs = a.check().await.problems;
+            if !probs.is_empty() {
+                st.problems.extend(probs.iter().cloned());
+                by_backend.insert(name, probs);
+            }
         }
-        self.set_problems(st.problems.clone());
+        *self.0.problems.lock().unwrap() = by_backend;
         st
     }
 
@@ -2826,6 +2834,9 @@ impl Daemon {
                 ),
             ));
         }
+        if let Some(problem) = self.backend_problem(&backend).await {
+            return Err(ApiError::new(ErrorCode::Backend, problem));
+        }
         let cwd_path = Path::new(cwd);
         if !cwd_path.is_absolute() || !cwd_path.is_dir() {
             return Err(ApiError::new(
@@ -2928,6 +2939,9 @@ impl Daemon {
             .thread(id)
             .ok_or_else(|| ApiError::not_found("thread"))?;
         check_message(text, attachments)?;
+        if let Some(problem) = self.backend_problem(&t.backend).await {
+            return Err(ApiError::new(ErrorCode::Backend, problem));
+        }
         let (has_live, held) = {
             let st = self.0.st.lock().unwrap();
             let live = st.live.get(id);
@@ -3193,6 +3207,9 @@ impl Daemon {
         if question.trim().is_empty() {
             return Err(ApiError::new(ErrorCode::BadRequest, "empty question"));
         }
+        if let Some(problem) = self.backend_problem(&parent.backend).await {
+            return Err(ApiError::new(ErrorCode::Backend, problem));
+        }
         check_attachments(attachments)?;
         let parsed = self
             .read_parsed(&parent)
@@ -3388,6 +3405,9 @@ impl Daemon {
                 ErrorCode::Backend,
                 format!("{} isn't available here", backends::label(backend)),
             ));
+        }
+        if let Some(problem) = self.backend_problem(backend).await {
+            return Err(ApiError::new(ErrorCode::Backend, problem));
         }
         if turn_pending(&self.0.st.lock().unwrap(), parent_id) {
             return Err(ApiError::new(
@@ -4489,18 +4509,36 @@ impl Daemon {
         self.deliver_held(id).await;
     }
 
-    /// Records backend problems found by the adapter's `check` at startup.
-    pub fn set_problems(&self, problems: Vec<String>) {
-        *self.0.problems.lock().unwrap() = problems;
+    /// Records problems for a specific backend (used in tests and on auth
+    /// failures).
+    pub fn set_backend_problems(&self, backend: &str, problems: Vec<String>) {
+        let mut map = self.0.problems.lock().unwrap();
+        if problems.is_empty() {
+            map.remove(backend);
+        } else {
+            map.insert(backend.to_string(), problems);
+        }
     }
 
-    /// Backend problems to show a client that connects. When there were
-    /// any, checks again first, so signing in clears them without a restart.
-    pub async fn problems(&self) -> Vec<String> {
-        if self.0.problems.lock().unwrap().is_empty() {
-            return Vec::new();
+    /// Problem message for `backend`, if any. Re-checks that backend when a
+    /// problem was recorded, so signing in clears it without a restart.
+    pub async fn backend_problem(&self, backend: &str) -> Option<String> {
+        let had = self
+            .0
+            .problems
+            .lock()
+            .unwrap()
+            .get(backend)
+            .is_some_and(|p| !p.is_empty());
+        if !had {
+            return None;
         }
-        self.check_backends().await.problems
+        let fresh = match self.agent(backend) {
+            Ok(a) => a.check().await.problems,
+            Err(_) => Vec::new(),
+        };
+        self.set_backend_problems(backend, fresh.clone());
+        (!fresh.is_empty()).then(|| fresh.join(" "))
     }
 
     /// A failed turn's message, with what to do about it when we know.
@@ -4508,18 +4546,23 @@ impl Daemon {
         if !is_auth_failure(message) {
             return message.to_string();
         }
-        let hint = match self.thread(id).map(|t| t.backend).as_deref() {
-            Some(backends::COPILOT) => burrow_adapter::copilot::SIGN_IN_PROBLEM,
-            Some(backends::CODEX) => burrow_adapter::codex::SIGN_IN_PROBLEM,
-            Some(backends::ANTIGRAVITY) => burrow_adapter::antigravity::SIGN_IN_PROBLEM,
-            Some(backends::OPENCODE) => burrow_adapter::opencode::SIGN_IN_PROBLEM,
+        let backend = self
+            .thread(id)
+            .map(|t| t.backend)
+            .unwrap_or_else(|| backends::CLAUDE.to_string());
+        let hint = match backend.as_str() {
+            backends::COPILOT => burrow_adapter::copilot::SIGN_IN_PROBLEM,
+            backends::CODEX => burrow_adapter::codex::SIGN_IN_PROBLEM,
+            backends::ANTIGRAVITY => burrow_adapter::antigravity::SIGN_IN_PROBLEM,
+            backends::OPENCODE => burrow_adapter::opencode::SIGN_IN_PROBLEM,
             _ => burrow_adapter::claude::SIGN_IN_PROBLEM,
         }
         .to_string();
         {
-            let mut p = self.0.problems.lock().unwrap();
-            if !p.contains(&hint) {
-                p.push(hint.clone());
+            let mut map = self.0.problems.lock().unwrap();
+            let entry = map.entry(backend).or_default();
+            if !entry.contains(&hint) {
+                entry.push(hint.clone());
             }
         }
         format!("{message}\n\n{hint}")
