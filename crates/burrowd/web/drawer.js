@@ -18,6 +18,7 @@ import {
   hasFeature,
   hlKind,
   rootContext,
+  navigatorSides,
   offeredBackends,
   label,
   shownTrees,
@@ -355,8 +356,15 @@ function listed(names) {
 
 export function settingsSheet(body) {
   resetModelSearch();
-  // OpenCode's models arriving while it is open redraw it.
-  const update = memo(() => JSON.stringify([...S.settings, ...S.features, (S.agentModels.opencode ?? []).length]), () => {
+  // Live model lists arriving while it is open redraw it.
+  const update = memo(
+    () =>
+      JSON.stringify([
+        ...S.settings,
+        ...S.features,
+        ...Object.entries(S.agentModels).map(([k, v]) => [k, v?.length ?? 0]),
+      ]),
+    () => {
     const pick = (key) => (v) => A.setSetting(key, v ?? "");
     const copilot = hasFeature("copilot");
     const codex = hasFeature("codex");
@@ -479,9 +487,10 @@ export function settingsSheet(body) {
           "div.set",
           null,
           h("span", { text: "OpenCode model" }),
-          ...modelRows(setting("opencode_default_model"), pick("opencode_default_model"), "opencode"),
+          ...modelRows(setting("opencode_default_model"), pick("opencode_default_model"), "opencode", "opencode_default_model"),
         ),
       h("div.set", null, h("span", { text: "Effort" }), effortRow(setting("default_effort"), pick("default_effort"))),
+      ...navigatorSettings(pick),
       section("System"),
       choices(`Show all ${listed(["Claude Code", copilot && "Copilot", codex && "Codex", antigravity && "Antigravity", opencode && "OpenCode"])} sessions`, "mirror_sessions", ON_OFF),
       choices("Stop idle Claude processes after", "idle_timeout_secs", IDLE_TIMEOUTS, "They resume on the next message."),
@@ -500,4 +509,52 @@ export function settingsSheet(body) {
   });
   update();
   return update;
+}
+
+/** The Navigator settings section: agent and model per side, matching desktop. */
+function navigatorSettings(pick) {
+  const sides = navigatorSides();
+  if (!sides.length) return [];
+  const rows = [section("Navigator")];
+  for (const { side, backendKey, modelKey, agents, backend, model } of sides) {
+    const forSide = (what) => (side ? `Navigator ${what} (${side})` : `Navigator ${what}`);
+    if (agents.length > 1) {
+      rows.push(
+        h(
+          "div.set",
+          null,
+          h(
+            "div.two",
+            null,
+            h("span", { text: forSide("agent") }),
+            h("small", { text: "The agent that keeps the navigator's graph. A change applies from the next turn." }),
+          ),
+          h(
+            "div.chs",
+            null,
+            agents.map((b) =>
+              choice(backendLabel(b), backend === b, () => {
+                if (b !== backend) S.settings.set(modelKey, "");
+                A.setSetting(backendKey, b);
+              }),
+            ),
+          ),
+        ),
+      );
+    }
+    rows.push(
+      h(
+        "div.set",
+        null,
+        h(
+          "div.two",
+          null,
+          h("span", { text: forSide("model") }),
+          h("small", { text: "A strong model works out goals best. Unset, Claude runs on Opus." }),
+        ),
+        ...modelRows(model, pick(modelKey), backend, modelKey),
+      ),
+    );
+  }
+  return rows;
 }

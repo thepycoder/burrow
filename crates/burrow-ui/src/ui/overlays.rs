@@ -941,7 +941,10 @@ fn settings_page(s: &State, dark: bool) -> El {
     if m.has_feature(features::NAVIGATOR) {
         use burrow_protocol::navigator as nav;
         navigator.push(settings_section("Navigator", dark));
-        let sides: &[(&str, &'static str, &'static str)] = if m.has_feature(features::PROFILES) {
+        let work_window = m.has_feature(features::WORK_WINDOW);
+        let sides: &[(&str, &'static str, &'static str)] = if work_window {
+            &[("work", nav::WORK_BACKEND_SETTING, nav::WORK_MODEL_SETTING)]
+        } else if m.has_feature(features::PROFILES) {
             &[
                 ("hobby", nav::BACKEND_SETTING, nav::MODEL_SETTING),
                 ("work", nav::WORK_BACKEND_SETTING, nav::WORK_MODEL_SETTING),
@@ -949,26 +952,65 @@ fn settings_page(s: &State, dark: bool) -> El {
         } else {
             &[("", nav::BACKEND_SETTING, nav::MODEL_SETTING)]
         };
-        let agents: Vec<(&str, &str)> = view::offered_backends(m)
-            .into_iter()
-            .map(|b| (b, backends::label(b)))
-            .collect();
+        let all_agents = view::offered_backends(m);
         for (side, backend_key, model_key) in sides {
-            let backend = Some(m.setting(backend_key))
-                .filter(|b| !b.is_empty())
+            let side_agents: Vec<&'static str> = if *side == "work" && !work_window {
+                let cleared: Vec<&'static str> = all_agents
+                    .iter()
+                    .copied()
+                    .filter(|b| m.has_feature(&features::cleared(b)))
+                    .collect();
+                if cleared.is_empty() {
+                    all_agents.clone()
+                } else {
+                    cleared
+                }
+            } else {
+                all_agents.clone()
+            };
+            let want = m.setting(backend_key);
+            let backend = side_agents
+                .iter()
+                .copied()
+                .find(|b| *b == want)
+                .or_else(|| {
+                    side_agents
+                        .iter()
+                        .copied()
+                        .find(|b| *b == backends::CLAUDE)
+                })
+                .or_else(|| side_agents.first().copied())
                 .unwrap_or(backends::CLAUDE)
                 .to_string();
             let for_side = |what: &str| match *side {
                 "" => format!("Navigator {what}"),
                 s => format!("Navigator {what} ({s})"),
             };
-            if agents.len() > 1 {
-                navigator.push(setting_row(
+            if side_agents.len() > 1 {
+                let mut opts = rune::row().gap(6.0).flex_wrap();
+                for b in &side_agents {
+                    let v = (*b).to_string();
+                    let changed = v != backend;
+                    let bk = *backend_key;
+                    let mk = *model_key;
+                    opts = opts.child(
+                        choice(backends::label(b), format!("set-{bk}-{b}"), !changed, dark)
+                            .on_press(move |s: &mut State| {
+                                if changed {
+                                    if let Some(e) =
+                                        s.model.settings.iter_mut().find(|(k, _)| k == mk)
+                                    {
+                                        e.1.clear();
+                                    }
+                                }
+                                set_setting(s, bk, &v);
+                            }),
+                    );
+                }
+                navigator.push(setting(
                     &for_side("agent"),
-                    "The agent that keeps the navigator's graph. It starts a new conversation each day; a change applies from the next one.",
-                    &agents,
-                    backend_key,
-                    &backend,
+                    "The agent that keeps the navigator's graph. A change applies from the next turn.",
+                    vec![opts],
                     dark,
                     narrow,
                 ));

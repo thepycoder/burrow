@@ -2636,11 +2636,37 @@ impl Daemon {
                 // at once reach the daemon's copy, and clients, in the order
                 // they were stored. (Nothing takes the store lock while
                 // holding `st`.)
+                use proto::navigator as nav;
+                let clear_nav_model = if key == nav::BACKEND_SETTING {
+                    Some(nav::MODEL_SETTING)
+                } else if key == nav::WORK_BACKEND_SETTING {
+                    Some(nav::WORK_MODEL_SETTING)
+                } else {
+                    None
+                };
+                let prev_eff = clear_nav_model.map(|_| {
+                    let cur = self.setting(&key);
+                    if cur.is_empty() {
+                        backends::CLAUDE.to_string()
+                    } else {
+                        cur
+                    }
+                });
+                let next_eff = if value.is_empty() {
+                    backends::CLAUDE
+                } else {
+                    value.as_str()
+                };
                 let store = self.0.store.lock().unwrap();
-                match store
-                    .set_setting(&key, &value)
-                    .and_then(|()| store.settings())
-                {
+                let res = store.set_setting(&key, &value).and_then(|()| {
+                    if let (Some(mk), Some(prev)) = (clear_nav_model, prev_eff.as_deref())
+                        && prev != next_eff
+                    {
+                        store.set_setting(mk, "")?;
+                    }
+                    store.settings()
+                });
+                match res {
                     Ok(all) => {
                         self.0.st.lock().unwrap().settings = all.clone();
                         self.emit(ServerEvent::Settings { settings: all });
@@ -2654,6 +2680,17 @@ impl Daemon {
                             tokio::spawn(async move {
                                 d.check_backends().await;
                             });
+                        }
+                        if matches!(
+                            key.as_str(),
+                            nav::BACKEND_SETTING | nav::MODEL_SETTING
+                        ) {
+                            self.navigator_setting_changed(false);
+                        } else if matches!(
+                            key.as_str(),
+                            nav::WORK_BACKEND_SETTING | nav::WORK_MODEL_SETTING
+                        ) {
+                            self.navigator_setting_changed(true);
                         }
                         Ok(vec![ack(None)])
                     }

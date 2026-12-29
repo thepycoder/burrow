@@ -565,3 +565,66 @@ test("pickers follow the models an agent listed itself", async () => {
   assert.equal(m.agentModelList("copilot"), m.COPILOT_MODELS);
   m.S.agentModels = saved;
 });
+
+test("navigatorSides picks allowed agents, defaults, and work clearance", async () => {
+  const { navigatorSides } = await import("../model.js");
+  apply({ type: "snapshot", threads: [], settings: [], features: [] });
+  assert.deepEqual(navigatorSides(), []);
+
+  apply({ type: "snapshot", threads: [], settings: [], features: ["navigator", "codex"] });
+  assert.deepEqual(navigatorSides(), [
+    {
+      side: "",
+      backendKey: "navigator_backend",
+      modelKey: "navigator_model",
+      agents: ["claude", "codex"],
+      backend: "claude",
+      model: "opus",
+    },
+  ]);
+
+  apply({
+    type: "snapshot",
+    threads: [],
+    settings: [
+      ["navigator_backend", "codex"],
+      ["navigator_model", "gpt-5.4"],
+    ],
+    features: ["navigator", "codex", "profiles", "cleared:codex"],
+  });
+  assert.deepEqual(navigatorSides(), [
+    {
+      side: "hobby",
+      backendKey: "navigator_backend",
+      modelKey: "navigator_model",
+      agents: ["claude", "codex"],
+      backend: "codex",
+      model: "gpt-5.4",
+    },
+    {
+      side: "work",
+      backendKey: "navigator_work_backend",
+      modelKey: "navigator_work_model",
+      agents: ["codex"],
+      backend: "codex",
+      model: "",
+    },
+  ]);
+
+  apply({
+    type: "snapshot",
+    threads: [],
+    settings: [["navigator_work_model", "gpt-5.4"]],
+    features: ["navigator", "codex", "no_claude", "profiles", "work_window"],
+  });
+  assert.deepEqual(navigatorSides(), [
+    {
+      side: "work",
+      backendKey: "navigator_work_backend",
+      modelKey: "navigator_work_model",
+      agents: ["codex"],
+      backend: "codex",
+      model: "gpt-5.4",
+    },
+  ]);
+});

@@ -1017,6 +1017,32 @@ export const defaultBackend = () => {
   const all = offeredBackends();
   return all.includes(want) ? want : all[0];
 };
+/** The navigator sides Settings lets the user configure, with each side's
+ * allowed agents, effective backend and effective model. */
+export function navigatorSides() {
+  if (!hasFeature("navigator")) return [];
+  const workWindow = hasFeature("work_window");
+  const defs = workWindow
+    ? [["work", "navigator_work_backend", "navigator_work_model"]]
+    : hasFeature("profiles")
+      ? [
+          ["hobby", "navigator_backend", "navigator_model"],
+          ["work", "navigator_work_backend", "navigator_work_model"],
+        ]
+      : [["", "navigator_backend", "navigator_model"]];
+  const all = offeredBackends();
+  return defs.map(([side, backendKey, modelKey]) => {
+    let agents = all;
+    if (side === "work" && !workWindow) {
+      const cleared = all.filter((b) => hasFeature(`cleared:${b}`));
+      if (cleared.length) agents = cleared;
+    }
+    const want = setting(backendKey);
+    const backend = agents.includes(want) ? want : agents.includes("claude") ? "claude" : agents[0] || "claude";
+    const model = setting(modelKey) || (backend === "claude" ? "opus" : "");
+    return { side, backendKey, modelKey, agents, backend, model };
+  });
+}
 /** A length of time in words: "under a minute", "45 min", "3 h 20 min",
  * "2 d 4 h" (view::span_words). */
 const spanWords = (ms) => {

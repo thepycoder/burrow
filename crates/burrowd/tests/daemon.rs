@@ -5424,3 +5424,81 @@ async fn backend_problem_only_blocks_that_backend() {
     let id = new_root(&mut c, &h, "still works on claude", "default").await;
     assert!(!c.wait_turn(&id).await);
 }
+
+#[tokio::test]
+async fn navigator_settings_switch_model_and_clear_on_agent_change() {
+    use proto::navigator::{BACKEND_SETTING, MODEL_SETTING, NavRequest};
+    let h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "Fix widget", "default").await;
+    c.wait_turn(&root).await;
+
+    c.request(ClientMsg::WatchNavigator { on: true }).await;
+    let ServerEvent::Navigator { state } = c
+        .wait_for(|ev| matches!(ev, ServerEvent::Navigator { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(state.agent, "Claude Code · opus");
+
+    // Start today's navigator session.
+    c.request(ClientMsg::Navigator {
+        request: NavRequest::Say {
+            text: "Status? [[reply:All good.]]".into(),
+        },
+    })
+    .await;
+    c.wait_for(|ev| {
+        matches!(ev, ServerEvent::Navigator { state }
+            if !state.busy && state.chat.iter().any(|m| m.from == "navigator"))
+    })
+    .await;
+
+    // Changing navigator_model updates the open navigator state and today's
+    // thread immediately.
+    c.request(ClientMsg::SetSetting {
+        key: MODEL_SETTING.into(),
+        value: "sonnet".into(),
+    })
+    .await;
+    let ServerEvent::Navigator { state } = c
+        .wait_for(|ev| {
+            matches!(ev, ServerEvent::Navigator { state } if state.agent == "Claude Code · sonnet")
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(state.agent, "Claude Code · sonnet");
+    let nav_thread = h
+        .daemon
+        .snapshot_threads()
+        .into_iter()
+        .find(|t| t.is_navigator())
+        .expect("navigator thread");
+    assert_eq!(nav_thread.model.as_deref(), Some("sonnet"));
+
+    // Switching navigator_backend clears the previous backend's saved model.
+    c.request(ClientMsg::SetSetting {
+        key: BACKEND_SETTING.into(),
+        value: "codex".into(),
+    })
+    .await;
+    let ServerEvent::Settings { settings } = c
+        .wait_for(|ev| {
+            matches!(ev, ServerEvent::Settings { settings }
+                if settings.iter().any(|(k, v)| k == BACKEND_SETTING && v == "codex"))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        settings
+            .iter()
+            .find(|(k, _)| k == MODEL_SETTING)
+            .map(|(_, v)| v.as_str()),
+        Some("")
+    );
+}

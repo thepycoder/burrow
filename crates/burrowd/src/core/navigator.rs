@@ -117,15 +117,15 @@ impl Daemon {
         // Also between the turns of one update.
         let busy = thread.is_some_and(|t| t.state.is_busy() || !t.queued.is_empty() || updating);
         let (backend, model) = match thread {
-            Some(t) => (t.backend.clone(), t.model.clone().unwrap_or_default()),
-            None => {
+            Some(t) if busy => (t.backend.clone(), t.model.clone().unwrap_or_default()),
+            _ => {
                 drop(st);
                 let (b, m) = self.nav_agent(work);
                 return NavigatorState {
                     work,
                     nodes: doc.nodes.clone(),
                     log: doc.log_view(),
-                    chat: Vec::new(),
+                    chat: day.map(|d| d.chat.clone()).unwrap_or_default(),
                     busy: false,
                     activity: None,
                     error,
@@ -172,6 +172,23 @@ impl Daemon {
                 s.watchers.saturating_sub(1)
             }
         });
+    }
+
+    /// The navigator's agent or model setting changed: apply a model change
+    /// to today's thread right away when it runs on the same agent, and
+    /// refresh open navigator windows.
+    pub(super) fn navigator_setting_changed(&self, work: bool) {
+        let (backend, model) = self.nav_agent(work);
+        if let Some(id) = self.nav_today_thread(work)
+            && let Some(t) = self.thread(&id)
+            && t.backend == backend
+        {
+            let want = (!model.is_empty()).then_some(model);
+            if t.model != want {
+                let _ = self.set_model(&id, want);
+            }
+        }
+        self.emit_navigator(work);
     }
 
     /// The agent and model a new navigator session of `work` runs on: the
@@ -312,8 +329,15 @@ impl Daemon {
             };
             lines.push(line);
         }
+        let (want_backend, want_model) = self.nav_agent(work);
         let mut text = String::new();
-        let existing = self.nav_today_thread(work);
+        let existing = self.nav_today_thread(work).filter(|id| {
+            self.thread(id).is_some_and(|t| {
+                // Switching agent starts a fresh session on the new one once
+                // idle, with the primer carrying the graph and recent days.
+                t.backend == want_backend || t.state.is_busy() || !t.queued.is_empty()
+            })
+        });
         // Also when Burrow was updated since and tells it something else.
         let rules = nav::rules();
         if existing.is_none() || doc.today(&today).is_some_and(|d| d.rules != rules) {
@@ -356,17 +380,27 @@ impl Daemon {
             s.told.push_back(told);
         });
         let sent = match existing {
-            Some(id) => self.send_message(&id, &text, &[], false).await.map(|_| id),
+            Some(id) => {
+                if let Some(t) = self.thread(&id)
+                    && t.backend == want_backend
+                {
+                    let want = (!want_model.is_empty()).then_some(want_model.clone());
+                    if t.model != want {
+                        let _ = self.set_model(&id, want);
+                    }
+                }
+                self.send_message(&id, &text, &[], false).await.map(|_| id)
+            }
             None => {
                 let dir = self.0.cfg.data_dir.join(proto::navigator::CWD_NAME);
                 std::fs::create_dir_all(&dir).map_err(|e| {
                     ApiError::new(ErrorCode::Internal, format!("navigator folder: {e}"))
                 })?;
-                let (backend, model) = self.nav_agent(work);
                 let opts = NewOptions {
-                    permission_mode: (backend == backends::CLAUDE).then(|| "default".to_string()),
-                    backend: Some(backend),
-                    model: Some(model),
+                    permission_mode: (want_backend == backends::CLAUDE)
+                        .then(|| "default".to_string()),
+                    backend: Some(want_backend),
+                    model: Some(want_model),
                     effort: None,
                     ultracode: false,
                     topic: None,

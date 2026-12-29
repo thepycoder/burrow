@@ -2489,6 +2489,67 @@ fn settings_offer_codexs_rows() {
 }
 
 #[test]
+fn settings_offer_navigator_agent_and_model() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    click(&mut rt, "settings");
+    assert!(
+        rt.find("settings-section-navigator").is_none(),
+        "no Navigator section without the feature"
+    );
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::NAVIGATOR.into());
+        s.model
+            .features
+            .push(burrow_protocol::features::CODEX.into());
+    });
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("settings-section-navigator").is_some());
+    assert!(chosen(&rt, "set-navigator_backend-claude"));
+    assert!(chosen(&rt, "set-navigator_model-opus"));
+
+    scroll_to(&mut rt, "set-navigator_model-sonnet");
+    click(&mut rt, "set-navigator_model-sonnet");
+    assert!(sent(&rt).contains(&ClientMsg::SetSetting {
+        key: "navigator_model".into(),
+        value: "sonnet".into(),
+    }));
+
+    // Switching the navigator agent clears the saved Claude model and shows
+    // the new agent's models.
+    scroll_to(&mut rt, "set-navigator_backend-codex");
+    click(&mut rt, "set-navigator_backend-codex");
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(sent(&rt).contains(&ClientMsg::SetSetting {
+        key: "navigator_backend".into(),
+        value: "codex".into(),
+    }));
+    assert!(chosen(&rt, "set-navigator_backend-codex"));
+    assert!(chosen(&rt, "set-navigator_model-default"));
+    assert!(rt.find("set-navigator_model-gpt-6-luna").is_some());
+
+    // With profiles on, the work side only offers cleared agents.
+    rt.update(|s, _| {
+        s.model
+            .features
+            .push(burrow_protocol::features::PROFILES.into());
+        s.model
+            .features
+            .push(burrow_protocol::features::cleared("codex"));
+    });
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("set-navigator_work_backend-claude").is_none());
+    assert!(rt.find("set-navigator_work_model-gpt-6-luna").is_some());
+}
+
+#[test]
 fn settings_offer_each_agents_permission_modes() {
     let mut rt = runtime_sized((1280.0, 1000.0));
     click(&mut rt, "settings");

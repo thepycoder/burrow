@@ -696,9 +696,9 @@ export const choice = (label, on, onclick, aria) =>
 /** Claude Code's default, then per family "Latest" (its alias) and the
  * exact versions (view::MODELS); for Copilot or Codex, the agent's default
  * and its models (by maker, for Copilot). `pick(id | null)`. */
-export function modelRows(cur, pick, backend = "claude") {
+export function modelRows(cur, pick, backend = "claude", searchId = backend) {
   cur = cur || "";
-  if (backend === "opencode") return [listedModels(cur, pick, backend)];
+  if (backend === "opencode") return [listedModels(cur, pick, backend, searchId)];
   if (backend !== "claude") {
     const dflt = () => choice(`${backendShortLabel(backend)}'s default`, !cur, () => pick(null));
     let placed = false;
@@ -731,19 +731,23 @@ export function modelRows(cur, pick, backend = "claude") {
   return rows;
 }
 
-/** The search and the open provider of a listed-models picker; kept
+/** The search and the open provider of each listed-models picker; kept
  * across the sheet's rebuilds (a pick rebuilds it), reset when one opens. */
-const modelSearch = { query: "", open: null };
+const modelSearches = new Map();
+const modelSearchFor = (id) => {
+  if (!modelSearches.has(id)) modelSearches.set(id, { query: "", open: null });
+  return modelSearches.get(id);
+};
 export function resetModelSearch() {
-  modelSearch.query = "";
-  modelSearch.open = null;
+  modelSearches.clear();
 }
 
 /** The picker for an agent listing hundreds of models (OpenCode): its
  * default, the current model, then a search box over them all, and one
  * row per provider that opens to its models, one at a time, so only the
  * open provider's models are drawn. `pick(id | null)`. */
-function listedModels(cur, pick, backend) {
+function listedModels(cur, pick, backend, searchId = backend) {
+  const modelSearch = modelSearchFor(searchId);
   const models = agentModels(backend);
   const name = backendShortLabel(backend);
   const results = h("div.lm");

@@ -10,7 +10,7 @@ Work goes deep: a goal needs a fix, the fix is blocked by something, and solving
 
 ## The agent
 
-- The navigator is an agent with a strong model: Claude on `opus` unless the settings say otherwise (`navigator_backend` / `navigator_model`, and `navigator_work_*` for the work side).
+- The navigator is an agent with a strong model: Claude on `opus` unless Settings says otherwise (`navigator_backend` / `navigator_model`, and `navigator_work_*` for the work side), configurable on both desktop and phone. Changing the model applies on the next turn (and changing the agent starts a fresh session on the new one with the graph primer once idle, clearing any model saved for the previous agent).
 - It runs as a Burrow thread whose working folder is `.burrow-navigator` in Burrow's data folder. That thread is hidden everywhere else: snapshots, thread events, the left bar, the waiting judge, gists, filing and the MCP tools all skip it. Only its window shows it, through `ServerEvent::Navigator`.
 - There is one navigator per side (work and hobby), and a new session each day. A day starts at 04:00. The first message of a day, and the first after an update of Burrow that changed the instructions, carries the instructions (`navigator::INSTRUCTIONS`), the whole graph, and the last 7 days' summaries. Older days can be read with `burrow_read_thread`.
 - It reads with the Burrow MCP tools. Its permission requests are answered by the daemon: reading and Burrow's own tools are allowed, everything else is refused. It organizes but never acts: it doesn't send anything into your threads.
