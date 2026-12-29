@@ -345,13 +345,13 @@ export function renderLive(id) {
     // Not the block it was drawn from: its text was replaced (a Streaming
     // event brought the start it lacked), so it is drawn again.
     if (n && n._l !== l) {
-      const again = liveNode(l.kind);
+      const again = liveNode(id, l.kind);
       n.replaceWith(again);
       n = again;
       p.lives.set(l.id, n);
     }
     if (!n) {
-      n = liveNode(l.kind);
+      n = liveNode(id, l.kind);
       p.lives.set(l.id, n);
       p.live.append(n);
     }
@@ -362,7 +362,7 @@ export function renderLive(id) {
   p.tail.querySelector(".typing")?.toggleAttribute("hidden", !!live.length || t?.state !== "running");
 }
 
-function liveNode(kind) {
+function liveNode(thread, kind) {
   if (kind === "thinking") {
     const out = h("div.th-tail");
     const n = h("div.thinking", null, h("div.th-head", null, icon("spark"), h("span.pulse", { text: "Thinking…" })), out);
@@ -386,6 +386,7 @@ function liveNode(kind) {
     const text = l.text;
     if (l.html != null && l.html !== html) {
       done.innerHTML = html = l.html;
+      linkedImages(thread, l.id, done);
       from = l.htmlLen;
       md.replaceChildren();
       line();

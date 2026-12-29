@@ -8,7 +8,7 @@ import { connect, request, send, useToken } from "./conn.js";
 import * as conv from "./conv.js";
 import * as drawer from "./drawer.js";
 import * as nav from "./navigator.js";
-import { pendingPrompt } from "./images.js";
+import { pendingPrompt, retryImages } from "./images.js";
 import { rangeToPassage } from "./marks.js";
 import { closeTrace, followTrace, openTrace } from "./trace.js";
 import {
@@ -28,6 +28,7 @@ import {
   offeredBackends,
   resumeCommand,
   setting,
+  topicFolder,
   transcript,
   unreadBelow,
   unreadTotal,
@@ -120,7 +121,7 @@ function empty() {
     h("h2", { text: "Burrow" }),
     h("p", { text: S.connected ? "Start a session, or pick one from the list." : "Connecting to burrowd…" }),
     S.connected &&
-      h("button.btn.primary", { type: "button", onclick: () => A.sheet("New session", drawer.newSessionSheet) }, icon("plus"), "New session"),
+      h("button.btn.primary", { type: "button", onclick: () => A.newSession() }, icon("plus"), "New session"),
   );
 }
 
@@ -150,6 +151,7 @@ function onEvent(m, settled, first) {
         reopen();
       } else markRead();
       nav.reconnected();
+      retryImages();
       invalidate(...ALL);
       break;
     case "navigator":
@@ -354,6 +356,40 @@ A.up = () => {
   if (t?.parent_id) show(t.parent_id, { hl: t.id });
 };
 
+/** "New session", or a topic's "+": composes it in the topic's latest
+ * folder or the usual default_folder, falling back to the folder sheet
+ * only when neither is set (matches desktop `begin_new_session`). */
+A.newSession = (topic = null) => {
+  const cwd = topic ? topicFolder(topic) : setting("default_folder") || null;
+  if (cwd) A.newRoot(cwd, "push", topic);
+  else A.sheet("New session", (body) => drawer.newSessionSheet(body, topic));
+};
+
+function newRootEmpty(cwd, topic) {
+  return h(
+    "div.empty",
+    null,
+    h("img", { src: "icon.svg", alt: "", width: 56, height: 56 }),
+    h("h2", { text: newSessionTitle(cwd, topic) }),
+    h("p", { text: cwd }),
+    h("p.note", { text: "The agent runs in this folder with your usual settings, instructions, skills and MCP servers." }),
+  );
+}
+
+/** The folder picker's choice: moves the session being composed there as
+ * it is, or starts a new one (matches desktop `pick_folder`). */
+A.pickFolder = (cwd, topic = null) => {
+  cwd = cwd.trim();
+  if (!cwd) return;
+  if (S.newRoot == null) return A.newRoot(cwd, "push", topic);
+  go({ t: S.focus, nr: cwd, tp: S.newOpts.topic }, "replace");
+  composer.moveDraft(`new:${cwd}`);
+  S.newRoot = cwd;
+  conv.clear(newRootEmpty(cwd, S.newOpts.topic));
+  invalidate(...ALL);
+  composer.focus();
+};
+
 /** Writing the first message of a new session in `cwd`, filed under
  * `topic` when given; `mode` as for `show`. */
 A.newRoot = (cwd, mode = "push", topic = null) => {
@@ -364,16 +400,7 @@ A.newRoot = (cwd, mode = "push", topic = null) => {
   S.newOpts = { model: null, effort: null, ultracode: false, backend: null, topic };
   S.branch = null;
   setSelection(null);
-  conv.clear(
-    h(
-      "div.empty",
-      null,
-      h("img", { src: "icon.svg", alt: "", width: 56, height: 56 }),
-      h("h2", { text: newSessionTitle(cwd, topic) }),
-      h("p", { text: cwd }),
-      h("p.note", { text: "The agent runs in this folder with your usual settings, instructions, skills and MCP servers." }),
-    ),
-  );
+  conv.clear(newRootEmpty(cwd, topic));
   invalidate(...ALL);
   composer.focus();
 };
@@ -635,7 +662,17 @@ function renderTop() {
   if (S.opening) return crumbs.replaceChildren(h("span.title", { text: S.opening.title }));
   if (S.newRoot) {
     crumbs.replaceChildren(
-      h("span.title", { text: newSessionTitle(S.newRoot, S.newOpts.topic) }),
+      h("span.title", null, h("span", { text: newSessionTitle(S.newRoot, S.newOpts.topic) })),
+      h(
+        "button.btn.ghost.folder-btn",
+        {
+          type: "button",
+          title: `Runs in ${S.newRoot}. Tap to pick another folder.`,
+          onclick: () => A.sheet("Folder", (body) => drawer.newSessionSheet(body, S.newOpts.topic)),
+        },
+        icon("folder"),
+        h("span", { text: folderName(S.newRoot) }),
+      ),
       h("button.btn.ghost", { type: "button", onclick: () => history.back() }, "Cancel"),
     );
     return;
@@ -826,7 +863,7 @@ $("scrim").onclick = dismiss;
 $("sheet-close").onclick = dismiss;
 $("sheet").addEventListener("click", (e) => e.target === $("sheet") && dismiss());
 $("drawer-close").onclick = dismiss;
-$("new").onclick = () => A.sheet("New session", drawer.newSessionSheet);
+$("new").onclick = () => A.newSession();
 $("settings").onclick = () => A.sheet("Settings", drawer.settingsSheet);
 function filter() {
   S.filter = $("filter").value;

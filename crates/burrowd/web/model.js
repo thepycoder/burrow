@@ -869,9 +869,11 @@ export function topicGroups(now = Date.now()) {
   return [...out, ...[loose, imported].filter((g) => g.trees.length)];
 }
 
-/** The header of a session being started in `cwd`, filed under `topic`. */
-export const newSessionTitle = (cwd, topic) =>
-  `New session in ${S.topics.find((t) => t.id === topic)?.name ?? folderName(cwd)}`;
+/** The header of a session being started, filed under `topic` when given. */
+export const newSessionTitle = (cwd, topic) => {
+  const name = S.topics.find((t) => t.id === topic)?.name;
+  return name ? `New session in ${name}` : "New session";
+};
 
 /** The folder a new session in topic `id` starts in: that of its latest
  * session, else the default folder. */

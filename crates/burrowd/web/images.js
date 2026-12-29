@@ -7,7 +7,7 @@
 // disk (`get_linked_image`) and is drawn in the text.
 // A prompt not yet written shows its local copies (object URLs).
 
-import { request } from "./conn.js";
+import { request, whenOpen } from "./conn.js";
 import { h } from "./util.js";
 
 /** Thumbnail edge asked of the daemon, in CSS pixels. */
@@ -16,8 +16,15 @@ const THUMB_PX = 160;
 const PREVIEW_PX = 360;
 /** Images kept as data URLs, at most (the oldest go first). */
 const KEEP = 120;
+/** How long an image load waits for a dropped socket to come back. */
+const RECONNECT_WAIT_MS = 15000;
+/** Attempts for an image request when the connection drops mid-flight. */
+const RETRIES = 3;
 
 const cache = new Map();
+/** Elements whose image load failed due to a dropped connection, to retry
+ * once the socket comes back. */
+const pendingRetries = new Map();
 
 /** A data URL of image `index` of message `uuid` (`px`: scaled to fit). */
 const load = (thread, uuid, index, px) =>
@@ -28,16 +35,53 @@ const load = (thread, uuid, index, px) =>
 const loadLinked = (thread, uuid, src, px) =>
   fetched(`${thread}\n${uuid}\n${src}\n${px ?? ""}`, { type: "get_linked_image", thread, src, max_px: px });
 
+/** Sends an image request, waiting for a dropped socket and retrying on
+ * connection loss. */
+async function fetchImage(msg) {
+  for (let tries = RETRIES; ; ) {
+    if (!(await whenOpen(RECONNECT_WAIT_MS))) throw { message: "Not connected to burrowd.", lost: true };
+    try {
+      const ev = await request(msg);
+      return `data:${ev.media_type};base64,${ev.data}`;
+    } catch (e) {
+      if (!e?.lost || !--tries) throw e;
+    }
+  }
+}
+
 /** The answer to `msg` as a data URL, asked once per `key`. */
 function fetched(key, msg) {
   let p = cache.get(key);
   if (!p) {
-    p = request(msg).then((ev) => `data:${ev.media_type};base64,${ev.data}`);
+    p = fetchImage(msg);
     p.catch(() => cache.delete(key));
     cache.set(key, p);
     if (cache.size > KEEP) cache.delete(cache.keys().next().value);
   }
   return p;
+}
+
+/** Re-tries any still-mounted images whose load failed when the connection
+ * dropped; called after a reconnect. */
+export function retryImages() {
+  const entries = [...pendingRetries.entries()];
+  pendingRetries.clear();
+  for (const [el, run] of entries) if (el.isConnected) run();
+}
+
+/** Runs `loadFn` for `el`: on success calls `onOk(url)`; on failure marks
+ * `.err` and, when the failure was a dropped connection, remembers `el` so
+ * `retryImages()` tries again after reconnect. */
+function bindImage(el, loadFn, onOk) {
+  const run = () => {
+    el.classList.remove("err");
+    pendingRetries.delete(el);
+    loadFn().then(onOk, (e) => {
+      el.classList.add("err");
+      if (e?.lost) pendingRetries.set(el, run);
+    });
+  };
+  run();
 }
 
 /** The images of message `m` of `thread`, as a row of thumbnails; a tap
@@ -51,10 +95,7 @@ export function imageStrip(thread, m) {
     m.images.map((_, i) => {
       const img = h("img", { alt: `Image ${i + 1}`, decoding: "async" });
       const b = h("button.thumb", { type: "button", "aria-label": `Show image ${i + 1}`, onclick: () => show(load(thread, m.uuid, i)) }, img);
-      load(thread, m.uuid, i, px).then(
-        (src) => (img.src = src),
-        () => b.classList.add("err"),
-      );
+      bindImage(b, () => load(thread, m.uuid, i, px), (src) => (img.src = src));
       return b;
     }),
   );
@@ -71,10 +112,7 @@ export function toolImages(thread, msgs) {
       m.images.map((_, i) => {
         const img = h("img", { alt: `Image ${i + 1}`, decoding: "async" });
         const b = h("button.preview", { type: "button", "aria-label": `Show image ${i + 1}`, onclick: () => show(load(thread, m.uuid, i)) }, img);
-        load(thread, m.uuid, i, px).then(
-          (src) => (img.src = src),
-          () => b.classList.add("err"),
-        );
+        bindImage(b, () => load(thread, m.uuid, i, px), (src) => (img.src = src));
         return b;
       }),
     ),
@@ -87,9 +125,14 @@ export function toolImages(thread, msgs) {
 export function linkedImages(thread, uuid, md) {
   const px = Math.round(Math.min(window.innerWidth, 720) * Math.min(window.devicePixelRatio || 1, 2));
   for (const a of md.querySelectorAll("a.image[data-src]")) {
+    if (a.classList.contains("shown") || a.dataset.imgBound) continue;
+    a.dataset.imgBound = "1";
     const src = a.dataset.src;
-    loadLinked(thread, uuid, src, px).then(
+    bindImage(
+      a,
+      () => loadLinked(thread, uuid, src, px),
       (url) => {
+        if (a.classList.contains("shown")) return;
         const alt = a.textContent;
         const img = h("img", { src: url, alt, decoding: "async" });
         const open = (e) => {
@@ -99,7 +142,6 @@ export function linkedImages(thread, uuid, md) {
         a.prepend(h("button.linked", { type: "button", "aria-label": `Show ${alt}`, onclick: open }, img));
         a.classList.add("shown");
       },
-      () => a.classList.add("err"),
     );
   }
 }

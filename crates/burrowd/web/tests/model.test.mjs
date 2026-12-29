@@ -501,7 +501,7 @@ test("the drawer lists topics as the desktop's left bar does (view::topics)", as
   assert.equal(topicFolder("a"), "/w/a1");
   assert.equal(topicFolder("empty"), "/home");
   assert.equal(newSessionTitle("/w/x", "a"), "New session in A");
-  assert.equal(newSessionTitle("/w/x", null), "New session in x");
+  assert.equal(newSessionTitle("/w/x", null), "New session");
   S.threads.clear();
   S.topics = [];
 });

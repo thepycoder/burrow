@@ -21,7 +21,6 @@ import {
   offeredBackends,
   label,
   shownTrees,
-  topicFolder,
   topicGroups,
   recentRows,
   searchGroups,
@@ -226,11 +225,7 @@ function topicBlock(g) {
         {
           type: "button",
           "aria-label": `New session in ${g.name}`,
-          onclick: () => {
-            const cwd = topicFolder(g.key);
-            if (cwd) A.newRoot(cwd, "push", g.key);
-            else A.sheet("New session", (body) => newSessionSheet(body, g.key));
-          },
+          onclick: () => A.newSession(g.key),
         },
         icon("plus"),
       ),
@@ -290,13 +285,20 @@ function tree(n, depth, sub) {
  * under `topic` when given. */
 export function newSessionSheet(body, topic = null) {
   send({ type: "list_importable" });
-  const path = h("input.field", { type: "text", placeholder: "/path/to/project", "aria-label": "Working directory", autocapitalize: "off", spellcheck: "false" });
-  const go = () => path.value.trim() && A.newRoot(path.value.trim(), "push", topic);
+  const path = h("input.field", {
+    type: "text",
+    value: S.newRoot || "",
+    placeholder: "/path/to/project",
+    "aria-label": "Working directory",
+    autocapitalize: "off",
+    spellcheck: "false",
+  });
+  const go = () => path.value.trim() && A.pickFolder(path.value.trim(), topic);
   path.addEventListener("keydown", (e) => e.key === "Enter" && go());
   const recent = h("div.dirs");
   body.append(
     h("p.note", { text: "The agent runs there with your settings, instructions, skills and MCP servers." }),
-    h("div.row", null, path, h("button.btn.primary", { type: "button", onclick: go }, "Start")),
+    h("div.row", null, path, h("button.btn.primary", { type: "button", onclick: go }, S.newRoot ? "Use" : "Start")),
     h("h3", { text: "Recent folders" }),
     recent,
   );
@@ -307,7 +309,7 @@ export function newSessionSheet(body, topic = null) {
       ...dirs.map((p) =>
         h(
           "button.row.dir",
-          { type: "button", onclick: () => A.newRoot(p.cwd, "push", topic) },
+          { type: "button", onclick: () => A.pickFolder(p.cwd, topic) },
           icon("folder"),
           h("span.two", null, h("span.b", { text: folderName(p.cwd) }), h("small", { text: p.cwd })),
           h("small", { text: ago(p.updated_at) }),

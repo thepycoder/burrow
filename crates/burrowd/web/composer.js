@@ -124,6 +124,13 @@ export function switchDraft(key) {
   S.branch = d?.branch ?? null;
 }
 
+/** Keeps the current draft (text and files) under a new key: picking
+ * another folder for a new session doesn't drop what is written. */
+export function moveDraft(key) {
+  draftAt = key;
+  drafts.delete(key);
+}
+
 export function focus() {
   input.focus({ preventScroll: true });
 }
@@ -434,6 +441,9 @@ function renderFiles() {
         a.url && a.state !== "err" ? h("img.fthumb", { src: a.url, alt: "" }) : icon(a.state === "err" ? "warning" : "file"),
         h("span", { text: a.name }),
         state && h("small", { text: state }),
+        a.state === "err" &&
+          a.file &&
+          h("button.ib.sm", { type: "button", "aria-label": `Retry ${a.name}`, onclick: () => retryUpload(a) }, icon("refresh")),
         h("button.ib.sm", { type: "button", "aria-label": `Remove ${a.name}`, onclick: () => removeFile(a) }, icon("close")),
       );
     }),
@@ -442,7 +452,15 @@ function renderFiles() {
 
 function removeFile(a) {
   a.removed = true;
+  a.file = null;
   S.attachments = S.attachments.filter((x) => x !== a);
+  render();
+}
+
+function retryUpload(a) {
+  if (!a.file || a.removed) return;
+  Object.assign(a, { state: "up", progress: 0, error: "" });
+  uploads = uploads.then(() => upload(a, a.file));
   render();
 }
 
@@ -459,33 +477,51 @@ const IMAGE_TYPE = /^image\/(png|jpeg|gif|webp|bmp|tiff)$/;
 function addFiles(list) {
   for (const f of list) {
     const url = IMAGE_TYPE.test(f.type) ? URL.createObjectURL(f) : null;
-    const a = { name: f.name, state: "up", progress: 0, path: null, error: "", url };
-    if (f.size > MAX_UPLOAD_BYTES) Object.assign(a, { state: "err", error: "over 32 MB" });
+    const a = { name: f.name, state: "up", progress: 0, path: null, error: "", url, file: f };
+    if (f.size > MAX_UPLOAD_BYTES) Object.assign(a, { state: "err", error: "over 32 MB", file: null });
     else uploads = uploads.then(() => upload(a, f));
     S.attachments.push(a);
   }
   render();
 }
 
-/** Sends one file as Upload; progress is what has left the socket. */
+/** Sends one file as Upload; progress is what has left the socket. Waits
+ * for a dropped socket (e.g. Android backgrounding the tab while in the
+ * file picker) and retries on connection loss. */
 async function upload(a, f) {
   if (a.removed) return;
   let tick = 0;
   try {
     const data = await base64(f);
-    const answer = request({ type: "upload", name: f.name, data });
-    const total = buffered();
-    tick = setInterval(() => {
-      a.progress = total ? 1 - buffered() / total : 1;
+    let r;
+    for (let tries = 3; !r; ) {
+      if (a.removed) return;
+      if (!(await whenOpen(RECONNECT_WAIT_MS))) throw { message: "Not connected to burrowd." };
+      if (a.removed) return;
+      a.progress = 0;
       renderFiles();
-    }, 200);
-    a.path = (await answer).path;
+      const answer = request({ type: "upload", name: f.name, data });
+      const total = buffered();
+      clearInterval(tick);
+      tick = setInterval(() => {
+        a.progress = total ? 1 - buffered() / total : 1;
+        renderFiles();
+      }, 200);
+      r = await answer.catch((e) => {
+        clearInterval(tick);
+        if (!e?.lost || !--tries) throw e;
+      });
+    }
+    if (a.removed) return;
+    a.path = r.path;
     a.state = "done";
+    a.file = null;
     if (a.url) previews.set(a.path, a.url);
   } catch (e) {
-    Object.assign(a, { state: "err", error: e.message || "failed" });
+    if (!a.removed) Object.assign(a, { state: "err", error: e.message || "failed" });
+  } finally {
+    clearInterval(tick);
   }
-  clearInterval(tick);
   render();
 }
 
