@@ -266,6 +266,10 @@ fn notice(n: &Navigator) -> Option<String> {
 
 fn toolbar(n: &Navigator, p: &Pal) -> El {
     let state = n.feed.state.as_ref();
+    let fold_all = state.and_then(|s| {
+        let g = Graph::new(&s.nodes);
+        n.has_collapsible(&g).then(|| n.any_open(&g))
+    });
     let bar = row()
         .w_full()
         .gap(8.0)
@@ -280,7 +284,22 @@ fn toolbar(n: &Navigator, p: &Pal) -> El {
                 .filter(|s| !s.agent.is_empty())
                 .map(|s| text(s.agent.clone()).font(SMALL).color(p.text3)),
         )
-        .child(el().grow(1.0));
+        .child(el().grow(1.0))
+        .children(fold_all.map(|any_open| {
+            let label = if any_open {
+                "Collapse all"
+            } else {
+                "Expand all"
+            };
+            let tip = if any_open {
+                "Collapse all open items"
+            } else {
+                "Expand all items"
+            };
+            button(p, "nav-collapse-all", label, false)
+                .help(tip)
+                .on_press(move |n: &mut Navigator| n.set_all_open(!any_open))
+        }));
     bar.child(
         button(p, "nav-follow", "Follow", n.follow)
             .help("Show where the thread your Burrow window opens fits")

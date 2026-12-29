@@ -147,3 +147,20 @@ fn undo_a_change() {
     click(&mut rt, "undo-2", &mut t);
     assert_eq!(requests(&asked), [NavRequest::Undo { entry: 2 }]);
 }
+
+#[test]
+fn collapse_all_and_expand_all() {
+    let (mut rt, _, mut t) = runtime(Some("ssh-key"), |_| {});
+    assert!(rt.find(&NODE_KEY("cause")).is_some(), "children start open");
+    assert!(texts(&rt).iter().any(|s| s == "Collapse all"));
+
+    click(&mut rt, "nav-collapse-all", &mut t);
+    assert!(rt.find(&NODE_KEY("cause")).is_none(), "children collapsed");
+    assert!(rt.find(&NODE_KEY("ssh")).is_none(), "nested children collapsed");
+    assert!(texts(&rt).iter().any(|s| s == "Expand all"));
+
+    click(&mut rt, "nav-collapse-all", &mut t);
+    assert!(rt.find(&NODE_KEY("cause")).is_some(), "children expanded again");
+    assert!(rt.find(&NODE_KEY("ssh")).is_some(), "nested children expanded again");
+    assert!(texts(&rt).iter().any(|s| s == "Collapse all"));
+}

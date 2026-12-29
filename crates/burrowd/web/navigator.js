@@ -102,6 +102,27 @@ function folded(n) {
   return below.length > 0 && below.every((x) => REST.has(x.state)) && REST.has(n.state);
 }
 
+function isShut(n, at) {
+  if (!childrenOf(n.id).length) return false;
+  if (folds.has(n.id)) return folds.get(n.id);
+  const onPath = at && path(at).some((p) => p.id === n.id) && at.id !== n.id;
+  return folded(n) && !onPath;
+}
+
+function visibleRoots(at) {
+  const roots = childrenOf(null);
+  const live = roots.filter((r) => !dormant(r) || (at && subtree(r).includes(at)));
+  const asleep = roots.filter((r) => !live.includes(r));
+  return dormantOpen ? [...live, ...asleep] : live;
+}
+
+function setAllFolded(shut) {
+  for (const n of nodes()) {
+    if (childrenOf(n.id).length) folds.set(n.id, shut);
+  }
+  render();
+}
+
 /** The node of the thread open in Burrow: the deepest naming it, else the
  * nearest thread above it that one names. */
 function here() {
@@ -137,10 +158,22 @@ function render() {
   $("nav-agent").textContent = st?.agent || "";
   const body = $("nav-body");
   body.replaceChildren();
+  const foldAll = $("nav-fold-all");
   if (!st) {
+    foldAll.hidden = true;
     body.append(h("p.nav-empty", { text: "Loading…" }));
     renderFoot();
     return;
+  }
+  const at = here();
+  const collapsible = visibleRoots(at).filter((r) => childrenOf(r.id).length);
+  if (collapsible.length) {
+    const anyOpen = collapsible.some((r) => !isShut(r, at));
+    foldAll.hidden = false;
+    foldAll.textContent = anyOpen ? "Collapse all" : "Expand all";
+    foldAll.onclick = () => setAllFolded(anyOpen);
+  } else {
+    foldAll.hidden = true;
   }
   body.append(crumbs());
   body.append(outline(), log(st));
@@ -197,8 +230,7 @@ function outline() {
 
 function rows(n, depth, at) {
   const kids = childrenOf(n.id);
-  const onPath = at && path(at).some((p) => p.id === n.id) && at.id !== n.id;
-  const shut = kids.length && folded(n) && !onPath;
+  const shut = isShut(n, at);
   const isHere = at?.id === n.id;
   const row = h(
     `div.nn.k-${n.kind}.s-${n.state}${isHere ? ".here" : ""}`,

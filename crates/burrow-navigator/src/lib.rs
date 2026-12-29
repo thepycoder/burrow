@@ -219,6 +219,41 @@ impl Navigator {
             .unwrap_or_else(|| Self::open_by_default(g, id))
     }
 
+    /// Whether the visible outline has any root with children to collapse or expand.
+    pub(crate) fn has_collapsible(&self, g: &Graph) -> bool {
+        let day = graph::day_start(self.feed.now);
+        g.roots.iter().any(|r| {
+            (self.dormant_open || !g.dormant(&r.id, day)) && !g.children(&r.id).is_empty()
+        })
+    }
+
+    /// Whether any currently visible collapsible root is open.
+    pub(crate) fn any_open(&self, g: &Graph) -> bool {
+        let day = graph::day_start(self.feed.now);
+        g.roots.iter().any(|r| {
+            (self.dormant_open || !g.dormant(&r.id, day))
+                && !g.children(&r.id).is_empty()
+                && self.is_open(g, &r.id)
+        })
+    }
+
+    /// Collapses or expands every node that has children.
+    pub(crate) fn set_all_open(&mut self, open: bool) {
+        let Some(state) = &self.feed.state else {
+            return;
+        };
+        let g = Graph::new(&state.nodes);
+        let ids: Vec<String> = state
+            .nodes
+            .iter()
+            .filter(|n| !g.children(&n.id).is_empty())
+            .map(|n| n.id.clone())
+            .collect();
+        for id in ids {
+            self.folds.insert(id, open);
+        }
+    }
+
     /// What the message box holds.
     pub fn input_text(&self) -> &str {
         &self.input.text
