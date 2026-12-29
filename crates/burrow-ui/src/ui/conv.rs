@@ -362,7 +362,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                 permission_card(
                     thread,
                     p,
-                    th.backend == burrow_protocol::backends::COPILOT,
+                    &th.backend,
                     s.open_permission.as_deref() == Some(&p.id),
                     dark,
                 )
@@ -1694,7 +1694,7 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
 fn permission_card(
     thread: &str,
     p: &PermissionRequest,
-    copilot: bool,
+    backend: &str,
     open: bool,
     dark: bool,
 ) -> El {
@@ -1714,11 +1714,10 @@ fn permission_card(
                 .center_y()
                 .child(icon(&icons::TOOL, 16.0).color(t.accent))
                 .child(
-                    text(if copilot {
-                        "Copilot wants to run a tool"
-                    } else {
-                        "Claude wants to run a tool"
-                    })
+                    text(format!(
+                        "{} wants to run a tool",
+                        burrow_protocol::backends::short_label(backend)
+                    ))
                     .font(ty::UI_STRONG)
                     .color(t.text),
                 ),

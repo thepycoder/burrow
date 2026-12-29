@@ -761,11 +761,20 @@ fn permission_card_shows_the_review_and_unfolds_the_command() {
     ] {
         assert!(has(&rt, needle), "card shows {needle:?}");
     }
+    assert!(has(&rt, "Claude wants to run a tool"));
     assert!(!has(&rt, "rm -rf /opt/x"), "folded to the summary");
     click(&mut rt, "perm-call");
     assert!(has(&rt, "rm -rf /opt/x"), "unfolded to the whole command");
     click(&mut rt, "perm-call");
     assert!(!has(&rt, "rm -rf /opt/x"));
+    rt.update(|s, _| {
+        let mut t = s.model.thread("root").unwrap().clone();
+        t.backend = burrow_protocol::backends::CODEX.into();
+        put_thread(s, t);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(has(&rt, "Codex wants to run a tool"));
+    assert!(!has(&rt, "Claude wants to run a tool"));
 }
 
 #[test]

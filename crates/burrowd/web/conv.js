@@ -13,6 +13,7 @@ import {
   CONTINUE_PROMPT,
   S,
   activitySummary,
+  backendShortLabel,
   canContinue,
   checkpoints,
   colorVar,
@@ -673,15 +674,15 @@ function pin(p, t) {
 function tail(p, id, t, tr, endCps) {
   const pend = t?.pending;
   const err = t?.state === "error" ? t.error || "The turn failed." : null;
-  const sig = `${endCps ? cpSig(endCps) : ""}|${pend?.id}|${err}|${t?.state}`;
+  const sig = `${endCps ? cpSig(endCps) : ""}|${pend?.id}|${err}|${t?.state}|${t?.backend}`;
   if (p.tailSig === sig) return;
   p.tailSig = sig;
   if (!pend) p.card = null;
   else if (p.card?._id !== pend.id) {
-    p.card = pend.is_question ? question(id, pend) : permission(id, pend, t.backend === "copilot" ? "Copilot" : "Claude");
+    p.card = pend.is_question ? question(id, pend) : permission(id, pend, backendShortLabel(t.backend));
     p.card._id = pend.id;
   }
-  const typing = h("div.typing", { "aria-label": "Claude is working", hidden: t?.state !== "running" || !!liveOf(id).length }, h("i"), h("i"), h("i"));
+  const typing = h("div.typing", { "aria-label": `${backendShortLabel(t?.backend)} is working`, hidden: t?.state !== "running" || !!liveOf(id).length }, h("i"), h("i"), h("i"));
   p.tail.replaceChildren(
     ...[endCps && cpRow(endCps), p.card, err && errBlock(id, t, err), typing].filter(Boolean),
   );
