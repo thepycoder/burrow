@@ -87,6 +87,9 @@ pub struct Images {
     local: HashMap<String, Option<rune::Image>>,
     /// The images in the text of each message (by uuid) that has any.
     linked: HashMap<String, Vec<Key>>,
+    /// Other local image files referenced by each message (links, inline code,
+    /// bare paths) — shown in a preview strip below the message once loaded.
+    referenced: HashMap<String, Vec<Key>>,
     /// Drawn for one on its way; there from the start (`set_waker`).
     pub blank: Option<rune::Image>,
     /// The image shown whole over everything.
@@ -130,17 +133,51 @@ impl Images {
                 .into_iter()
                 .map(|src| (thread.to_string(), m.uuid.clone(), Pic::Linked(src), false))
                 .collect();
-            if keys.is_empty() {
-                continue;
+            if !keys.is_empty() {
+                for key in &keys {
+                    if !self.slots.contains_key(key) {
+                        out.push((key.clone(), request(key, Some(LINKED_PX))));
+                    }
+                }
+                self.linked.insert(m.uuid.clone(), keys);
             }
-            for key in &keys {
-                if !self.slots.contains_key(key) {
-                    out.push((key.clone(), request(key, Some(LINKED_PX))));
+            if m.role == burrow_protocol::Role::Assistant || m.images.is_empty() {
+                let rkeys: Vec<Key> = burrow_client::locate::referenced_images(&m.markdown)
+                    .into_iter()
+                    .map(|src| (thread.to_string(), m.uuid.clone(), Pic::Linked(src), false))
+                    .collect();
+                if !rkeys.is_empty() {
+                    for key in &rkeys {
+                        if !self.slots.contains_key(key) {
+                            out.push((key.clone(), request(key, Some(PREVIEW_PX))));
+                        }
+                    }
+                    self.referenced.insert(m.uuid.clone(), rkeys);
                 }
             }
-            self.linked.insert(m.uuid.clone(), keys);
         }
         out
+    }
+
+    /// Decoded referenced images of message `uuid`, in order. Missing or
+    /// still-loading paths are omitted so prose paths never show broken frames.
+    pub fn referenced_ready(&self, uuid: &str) -> Vec<(String, &rune::Image)> {
+        let Some(keys) = self.referenced.get(uuid) else {
+            return Vec::new();
+        };
+        keys.iter()
+            .filter_map(|key| {
+                let Pic::Linked(src) = &key.2 else {
+                    return None;
+                };
+                match self.slots.get(key) {
+                    Some(Slot::Ready(i)) if i.error().is_none() && i.size().is_some() => {
+                        Some((src.clone(), i))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// The pictures for the images in the text of message `uuid`, by path:
@@ -165,14 +202,15 @@ impl Images {
             .collect()
     }
 
-    /// What [`Self::linked`] draws, for a memo's version: whether each
-    /// image is there and its size, which is known only once it is decoded,
-    /// after its bytes came.
+    /// What [`Self::linked`] and [`Self::referenced_ready`] draw, for a memo's
+    /// version: whether each image is there and its size, which is known only
+    /// once it is decoded, after its bytes came.
     pub fn linked_version(&self, uuid: &str) -> Vec<(bool, Option<[u32; 2]>)> {
-        let Some(keys) = self.linked.get(uuid) else {
-            return Vec::new();
-        };
-        keys.iter()
+        let linked = self.linked.get(uuid).map(Vec::as_slice).unwrap_or(&[]);
+        let referenced = self.referenced.get(uuid).map(Vec::as_slice).unwrap_or(&[]);
+        linked
+            .iter()
+            .chain(referenced)
             .map(|k| match self.slots.get(k) {
                 Some(Slot::Ready(i)) => (i.error().is_some(), i.size()),
                 Some(Slot::Failed) => (true, None),

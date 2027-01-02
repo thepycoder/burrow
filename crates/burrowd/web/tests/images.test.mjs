@@ -60,12 +60,30 @@ class FakeEl {
   setAttribute(k, v) {
     this.attrs[k] = String(v);
   }
+  get hidden() {
+    return "hidden" in this.attrs;
+  }
+  set hidden(v) {
+    if (v) this.attrs.hidden = "";
+    else delete this.attrs.hidden;
+  }
   addEventListener() {}
   append(...kids) {
-    this.children.push(...kids);
+    for (const k of kids) {
+      if (k && typeof k === "object") k.parent = this;
+      this.children.push(k);
+    }
   }
   prepend(...kids) {
+    for (const k of kids) if (k && typeof k === "object") k.parent = this;
     this.children.unshift(...kids);
+  }
+  remove() {
+    if (this.parent) {
+      this.parent.children = this.parent.children.filter((c) => c !== this);
+      this.parent = null;
+    }
+    this.isConnected = false;
   }
 }
 
@@ -88,7 +106,7 @@ const setInterval0 = setInterval;
 globalThis.setInterval = (f, ms) => setInterval0(f, ms).unref();
 
 const { connect, forgetToken } = await import("../conn.js");
-const { linkedImages } = await import("../images.js");
+const { linkedImages, referencedImages } = await import("../images.js");
 
 connect({ event() {}, status() {} });
 
@@ -151,5 +169,44 @@ test("linkedImages does not retry on a non-lost daemon error", async () => {
   await waitFor(() => a.classList.contains("err"));
   assert.equal(a.classList.contains("shown"), false);
   assert.equal(s.sent.filter((m) => m.src === "file:///missing.png").length, 1);
+});
+
+test("referencedImages strips markers, shows loaded previews, and hides missing files silently", async () => {
+  const s = sockets.at(-1);
+  const md = new FakeEl("div");
+  const m1 = new FakeEl("a");
+  m1.className = "ref-img";
+  m1.dataset.src = "file:///w/ok.png";
+  const m2 = new FakeEl("a");
+  m2.className = "ref-img";
+  m2.dataset.src = "file:///w/missing2.png";
+  md.append(m1, m2);
+  md.querySelectorAll = (sel) => (sel.includes("ref-img") ? [m1, m2] : []);
+
+  const strip = referencedImages("t1", "u3", md);
+  assert.equal(md.children.length, 0, "markers removed from md DOM");
+  assert.equal(strip.hidden, true, "hidden until an image loads");
+  assert.equal(strip.children.length, 2);
+
+  await waitFor(
+    () =>
+      s.sent.some((m) => m.src === "file:///w/ok.png") &&
+      s.sent.some((m) => m.src === "file:///w/missing2.png"),
+  );
+  const okReq = s.sent.find((m) => m.src === "file:///w/ok.png").req;
+  const missReq = s.sent.find((m) => m.src === "file:///w/missing2.png").req;
+  await task(() =>
+    s.frame({ seq: 4, type: "error", req: missReq, code: "not_found", message: "not found" }),
+  );
+  await waitFor(() => strip.children.length === 1);
+  assert.equal(strip.hidden, true, "still hidden after only a missing file");
+
+  await task(() =>
+    s.frame({ seq: 5, type: "linked_image", req: okReq, media_type: "image/png", data: "BBBB" }),
+  );
+  await waitFor(() => strip.hidden === false);
+  assert.equal(strip.children.length, 1);
+  assert.equal(strip.children[0].hidden, false);
+  assert.equal(strip.children[0].children[0].src, "data:image/png;base64,BBBB");
   forgetToken();
 });

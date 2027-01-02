@@ -511,6 +511,7 @@ pub fn opening(s: &State, o: &crate::Opening, dark: bool) -> El {
                 ),
                 &o.prompt,
                 |md| md.render(&th::markdown(&t, false)),
+                None,
                 &t,
             )
             .key("opening-prompt"),
@@ -540,6 +541,7 @@ fn sending(s: &State, m: &crate::Sending, md: &MarkdownStyle, t: &th::Theme) -> 
         ),
         &m.text,
         |text| text.render(md),
+        None,
         t,
     )
     .key(format!("sending-{}", m.req))
@@ -557,6 +559,7 @@ fn prompt_bubble(
     images: Option<El>,
     markdown: &str,
     render: impl FnOnce(Markdown) -> El,
+    referenced: Option<El>,
     t: &th::Theme,
 ) -> El {
     row().w_full().justify_end().child(
@@ -570,7 +573,8 @@ fn prompt_bubble(
             .min_w(0.0)
             .gap(8.0)
             .children(images)
-            .children((!markdown.is_empty()).then(|| render(message_markdown(markdown)))),
+            .children((!markdown.is_empty()).then(|| render(message_markdown(markdown))))
+            .children(referenced),
     )
 }
 
@@ -662,6 +666,47 @@ fn tool_images(s: &State, thread: &str, messages: &[Message], t: &th::Theme) -> 
             cell.on_press(move |s: &mut State| s.show_image(&thr, &uuid, Pic::Index(i)))
         });
     row().gap(8.0).flex_wrap().px(10.0).children(cells)
+}
+
+/// Local image files referenced in a message outside `![alt](path)` (links,
+/// inline code, bare paths), shown as compact previews under the message once
+/// loaded; a click shows one whole. None until at least one image decoded.
+fn referenced_images(
+    s: &State,
+    thread: &str,
+    m: &Message,
+    align_end: bool,
+    t: &th::Theme,
+) -> Option<El> {
+    use crate::images::{PREVIEW_MAX_W, PREVIEW_PT};
+    let ready = s.images.referenced_ready(&m.uuid);
+    if ready.is_empty() {
+        return None;
+    }
+    let cells = ready.into_iter().enumerate().map(|(i, (src, img))| {
+        let (w, h) = match img.size() {
+            Some([w, h]) if w > 0 && h > 0 => {
+                let (w, h) = (w as f32, h as f32);
+                let k = (PREVIEW_PT / h).min(PREVIEW_MAX_W / w).min(1.0);
+                ((w * k).max(48.0), (h * k).max(48.0))
+            }
+            _ => (PREVIEW_PT * 4.0 / 3.0, PREVIEW_PT),
+        };
+        let (thr, uuid) = (thread.to_string(), m.uuid.clone());
+        el()
+            .key(format!("rimg-{}-{i}", m.uuid))
+            .size(w, h)
+            .radius(10.0)
+            .fill(t.card)
+            .border(1.0, t.separator)
+            .pixels_fit(img.pixels(), rune::SurfaceFit::Fit)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label("Show the image")
+            .on_press(move |s: &mut State| s.show_image(&thr, &uuid, Pic::Linked(src.clone())))
+    });
+    let r = row().gap(8.0).flex_wrap().children(cells);
+    Some(if align_end { r.justify_end() } else { r })
 }
 
 /// Draws the image files a message's text shows (`![alt](path)`) in their
@@ -781,10 +826,12 @@ fn message(
             };
             let bubble = if m.role == Role::User {
                 let images = prompt_images(s, thread, m, t);
+                let referenced = referenced_images(s, thread, m, true, t);
                 let c = col().w_full().gap(4.0).items_end().child(prompt_bubble(
                     images,
                     &m.markdown,
                     render,
+                    referenced,
                     t,
                 ));
                 // Under the bubble: when it was sent, faint, and Edit.
@@ -821,7 +868,12 @@ fn message(
                 };
                 c.child(foot)
             } else {
-                conclusion_frame(s, thread, m, render(message_markdown(&m.markdown)), t)
+                let body = render(message_markdown(&m.markdown));
+                let body = match referenced_images(s, thread, m, false, t) {
+                    Some(strip) => col().w_full().gap(8.0).child(body).child(strip),
+                    None => body,
+                };
+                conclusion_frame(s, thread, m, body, t)
             };
             let (uuid, thr) = (m.uuid.clone(), thread.to_string());
             let (uuid2, thr2) = (m.uuid.clone(), thread.to_string());

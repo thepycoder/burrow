@@ -69,15 +69,16 @@ export function retryImages() {
   for (const [el, run] of entries) if (el.isConnected) run();
 }
 
-/** Runs `loadFn` for `el`: on success calls `onOk(url)`; on failure marks
- * `.err` and, when the failure was a dropped connection, remembers `el` so
- * `retryImages()` tries again after reconnect. */
-function bindImage(el, loadFn, onOk) {
+/** Runs `loadFn` for `el`: on success calls `onOk(url)`; on failure calls
+ * `onErr(e)` (default: marks `.err`) and, when the failure was a dropped
+ * connection, remembers `el` so `retryImages()` tries again after reconnect. */
+function bindImage(el, loadFn, onOk, onErr) {
   const run = () => {
     el.classList.remove("err");
     pendingRetries.delete(el);
     loadFn().then(onOk, (e) => {
-      el.classList.add("err");
+      if (onErr) onErr(e);
+      else el.classList.add("err");
       if (e?.lost) pendingRetries.set(el, run);
     });
   };
@@ -144,6 +145,55 @@ export function linkedImages(thread, uuid, md) {
       },
     );
   }
+}
+
+/** Strips `<a class="ref-img" data-src="…">` markers emitted by burrowd::html
+ * from `md` and loads each local image into a compact preview strip below the
+ * message. Missing files fail silently without placeholders; a tap shows one
+ * whole. When `strip` and `seen` are passed (streaming live HTML), appends any
+ * newly seen references to `strip` in place. */
+export function referencedImages(thread, uuid, md, skip = false, strip = null, seen = null) {
+  const markers = [...md.querySelectorAll("a.ref-img[data-src]")];
+  const srcs = markers.map((a) => a.dataset.src);
+  for (const a of markers) a.remove();
+  if (skip || !srcs.length) return strip;
+  const px = Math.round(PREVIEW_PX * Math.min(window.devicePixelRatio || 1, 2));
+  const out = strip ?? h("div.imgs.tool.ref", { hidden: true });
+  for (const src of srcs) {
+    if (seen) {
+      if (seen.has(src)) continue;
+      seen.add(src);
+    }
+    const name = src.split("/").pop() || "image";
+    const img = h("img", { alt: name, decoding: "async" });
+    const b = h(
+      "button.preview",
+      {
+        type: "button",
+        hidden: true,
+        "aria-label": `Show ${name}`,
+        onclick: () => show(loadLinked(thread, uuid, src)),
+      },
+      img,
+    );
+    out.append(b);
+    bindImage(
+      b,
+      () => loadLinked(thread, uuid, src, px),
+      (url) => {
+        img.src = url;
+        b.hidden = false;
+        out.hidden = false;
+      },
+      (e) => {
+        if (!e?.lost) {
+          b.remove();
+          if (!strip && !out.children.length) out.remove();
+        }
+      },
+    );
+  }
+  return out;
 }
 
 /** A prompt on its way: `text` and the local thumbnails `urls`. */

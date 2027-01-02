@@ -4,6 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
+/// Maximum referenced images extracted per message (guards against huge
+/// directory listings firing hundreds of reads).
+pub const MAX_REFERENCED_IMAGES: usize = 24;
+
 /// Whether a Markdown image's source is an image file on the agent's
 /// machine, of a type Burrow reads. Not web images: loading one tells its
 /// server something, which an agent could be tricked into using.
@@ -11,6 +15,153 @@ pub fn is_local_image(src: &str) -> bool {
     scheme(src).is_none()
         && !src.starts_with("//")
         && local_part(src).is_some_and(|(p, _)| crate::image_type_of(&p).is_some())
+}
+
+/// Fast pre-check before scanning a message for local image references.
+pub fn may_have_image(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'.' {
+            continue;
+        }
+        let rest = &bytes[i + 1..];
+        let hit = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif"]
+            .iter()
+            .any(|ext| {
+                rest.len() >= ext.len() && rest[..ext.len()].eq_ignore_ascii_case(ext.as_bytes())
+            });
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Canonical deduplication key for a local image path (`file:///tmp/a%20b.png`
+/// and `/tmp/a b.png` map to the same key).
+pub fn local_image_key(src: &str) -> Option<String> {
+    local_part(src).map(|(p, _)| p)
+}
+
+/// Stricter check for greedily extracted image references (links, inline code,
+/// bare paths): rejects bare extensions (`.png`), globs (`*.png`), web host
+/// shorthand (`www.…`), and shell/control characters.
+pub fn is_local_image_ref(src: &str) -> bool {
+    if src.is_empty()
+        || src.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www."))
+        || src
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'<' | b'>' | b'|' | b'\n' | b'\r' | 0))
+    {
+        return false;
+    }
+    if !is_local_image(src) {
+        return false;
+    }
+    let Some((path, _)) = local_part(src) else {
+        return false;
+    };
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+    let Some((stem, _)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && !stem.bytes().all(|b| b == b'.')
+}
+
+/// Extracts bare local image paths from normal prose text (outside code blocks,
+/// links, and images). Strips surrounding quotes and prose punctuation while
+/// keeping balanced parentheses inside filenames like `shot(1).png`.
+pub fn image_paths_in_text(text: &str) -> Vec<String> {
+    if !may_have_image(text) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw in text.split_whitespace() {
+        let cand = trim_prose_token(raw);
+        if is_local_image_ref(cand) {
+            out.push(cand.to_string());
+        }
+    }
+    out
+}
+
+/// Extracts local image paths from an inline code span (`` `...` ``).
+/// Handles both single paths with spaces (`` `renders/front view.png` ``) and
+/// commands mentioning image paths (`` `python plot.py -o out/chart.png` ``).
+pub fn image_paths_in_code(code: &str) -> Vec<String> {
+    if code.contains(['\n', '\r']) || !may_have_image(code) {
+        return Vec::new();
+    }
+    let s = strip_outer_delims(code.trim());
+    if s.is_empty() {
+        return Vec::new();
+    }
+    if !s.contains(char::is_whitespace) {
+        return if is_local_image_ref(s) {
+            vec![s.to_string()]
+        } else {
+            Vec::new()
+        };
+    }
+    // Check if the whole code span is a single path containing spaces
+    // (no shell operators, no flags, and no separate path tokens).
+    let has_shell_op = s
+        .bytes()
+        .any(|b| matches!(b, b';' | b'|' | b'&' | b'=' | b'$' | b'`' | b'\t'))
+        || s.contains(" -");
+    let tokens: Vec<String> = image_paths_in_text(s);
+    if !has_shell_op && is_local_image_ref(s) {
+        let starts_like_path = s.starts_with('/')
+            || s.starts_with("~/")
+            || s.starts_with("./")
+            || s.starts_with("../")
+            || s.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+            || s.split_whitespace().next().is_some_and(|w| w.contains('/'));
+        let later_has_slash = s.split_whitespace().skip(1).any(|w| w.contains('/'));
+        if starts_like_path || (tokens.len() <= 1 && !later_has_slash) {
+            return vec![s.to_string()];
+        }
+    }
+    tokens
+}
+
+fn strip_outer_delims(mut s: &str) -> &str {
+    loop {
+        let next = if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+            || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+            || (s.starts_with('<') && s.ends_with('>') && s.len() >= 2)
+        {
+            &s[1..s.len() - 1]
+        } else {
+            break;
+        };
+        s = next.trim();
+    }
+    s
+}
+
+fn trim_prose_token(raw: &str) -> &str {
+    let mut s = raw.trim_start_matches(['"', '\'', '`', '<', '(', '[', '{']);
+    loop {
+        let before = s;
+        s = s.trim_end_matches(['"', '\'', '`', '.', ',', ';', ':', '!', '?']);
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')] {
+            while s.ends_with(close) {
+                let opens = s.bytes().filter(|&b| b == open as u8).count();
+                let closes = s.bytes().filter(|&b| b == close as u8).count();
+                if closes > opens {
+                    s = &s[..s.len() - 1];
+                } else {
+                    break;
+                }
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
 }
 
 /// The link's scheme, if it has one other than `file`. A single letter is a
@@ -259,5 +410,59 @@ mod tests {
         ] {
             assert!(!is_local_image(src), "{src}");
         }
+    }
+
+    #[test]
+    fn local_image_refs_and_paths() {
+        for bad in [
+            ".png",
+            "..png",
+            "/tmp/.png",
+            "*.png",
+            "out/*.jpg",
+            "www.example.com/a.png",
+            "https://example.com/a.png",
+            "a.rs",
+        ] {
+            assert!(!is_local_image_ref(bad), "{bad}");
+        }
+        assert_eq!(
+            image_paths_in_text("Saved to /tmp/chart.png. Also see (out/top(1).webp), ~/a.JPG!"),
+            ["/tmp/chart.png", "out/top(1).webp", "~/a.JPG"]
+        );
+        assert_eq!(
+            image_paths_in_text("Use .png or *.png or https://x.org/a.png"),
+            Vec::<String>::new()
+        );
+        assert_eq!(image_paths_in_code("out/plot.png"), ["out/plot.png"]);
+        assert_eq!(
+            image_paths_in_code("/home/me/My Pics/shot 1.png"),
+            ["/home/me/My Pics/shot 1.png"]
+        );
+        assert_eq!(
+            image_paths_in_code("renders/front view.png"),
+            ["renders/front view.png"]
+        );
+        assert_eq!(
+            image_paths_in_code("front view.png"),
+            ["front view.png"]
+        );
+        assert_eq!(
+            image_paths_in_code("open /tmp/shot.png"),
+            ["/tmp/shot.png"]
+        );
+        assert_eq!(
+            image_paths_in_code("python plot.py -o out/chart.png"),
+            ["out/chart.png"]
+        );
+        assert_eq!(
+            image_paths_in_code("cp a.png b.png"),
+            ["a.png", "b.png"]
+        );
+        assert_eq!(image_paths_in_code("*.png"), Vec::<String>::new());
+        assert_eq!(
+            local_image_key("file:///tmp/a%20b.png").as_deref(),
+            Some("/tmp/a b.png")
+        );
     }
 }

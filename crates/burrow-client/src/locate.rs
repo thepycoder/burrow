@@ -259,6 +259,77 @@ pub fn local_images(src: &str) -> Vec<String> {
     out
 }
 
+/// Local image files referenced in `src` outside inline Markdown images
+/// (`![alt](source)`): Markdown links `[label](path.png)`, inline code
+/// `` `path.png` ``, and bare paths in normal text (outside code blocks).
+/// Each unique path once, in order, excluding paths already shown inline.
+pub fn referenced_images(src: &str) -> Vec<String> {
+    use burrow_protocol::file_link::{
+        MAX_REFERENCED_IMAGES, image_paths_in_code, image_paths_in_text, is_local_image,
+        is_local_image_ref, local_image_key, may_have_image,
+    };
+
+    if !may_have_image(src) {
+        return Vec::new();
+    }
+    let mut inline_keys: Vec<String> = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut code_block = 0usize;
+    let mut in_image = 0usize;
+    let mut in_link = 0usize;
+    let push = |out: &mut Vec<(String, String)>, candidate: &str| {
+        if out.len() >= MAX_REFERENCED_IMAGES || !is_local_image_ref(candidate) {
+            return;
+        }
+        let Some(key) = local_image_key(candidate) else {
+            return;
+        };
+        if !out.iter().any(|(k, _)| k == &key) {
+            out.push((key, candidate.to_string()));
+        }
+    };
+    for ev in Parser::new_ext(src, options()) {
+        match ev {
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => code_block += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::HtmlBlock) => {
+                code_block = code_block.saturating_sub(1);
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                in_image += 1;
+                if is_local_image(&dest_url)
+                    && let Some(key) = local_image_key(&dest_url)
+                    && !inline_keys.contains(&key)
+                {
+                    inline_keys.push(key);
+                }
+            }
+            Event::End(TagEnd::Image) => in_image = in_image.saturating_sub(1),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if code_block == 0 && in_image == 0 {
+                    push(&mut out, &dest_url);
+                }
+                in_link += 1;
+            }
+            Event::End(TagEnd::Link) => in_link = in_link.saturating_sub(1),
+            Event::Code(t) if code_block == 0 && in_image == 0 && in_link == 0 => {
+                for p in image_paths_in_code(&t) {
+                    push(&mut out, &p);
+                }
+            }
+            Event::Text(t) if code_block == 0 && in_image == 0 && in_link == 0 => {
+                for p in image_paths_in_text(&t) {
+                    push(&mut out, &p);
+                }
+            }
+            _ => {}
+        }
+    }
+    out.into_iter()
+        .filter(|(k, _)| !inline_keys.contains(k))
+        .map(|(_, src)| src)
+        .collect()
+}
+
 /// Source ranges of the top-level blocks (Rune keys them `b0`, `b1`, ...).
 pub fn top_level_blocks(src: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
@@ -314,6 +385,27 @@ mod tests {
                   ![again](/w/a.png) `![no](n.png)`\n\n[r]: <out/c d.jpg>";
         assert_eq!(local_images(md), ["/w/a.png", "out/c d.jpg"]);
         assert!(local_images("no pictures").is_empty());
+    }
+
+    #[test]
+    fn referenced_images_of_a_message() {
+        let md = "See [plot](file:///tmp/plot.png), `out/render.webp`, and /tmp/bare.jpg.\n\n\
+                  Already inline: ![inline](/tmp/in.png) and [dup](file:///tmp/in.png).\n\n\
+                  Ignored: [web](https://x.org/a.png), [fake.png](https://x.org/page), \
+                  `*.png`, `.png`, `code.rs`.\n\n\
+                  ```sh\ncp /tmp/in-code-block.png /tmp/other.png\n```";
+        assert_eq!(
+            referenced_images(md),
+            ["file:///tmp/plot.png", "out/render.webp", "/tmp/bare.jpg"]
+        );
+        // Same path via file:// and bare path deduplicates.
+        assert_eq!(
+            referenced_images("[a](file:///tmp/a%20b.png) and `/tmp/a b.png`"),
+            ["file:///tmp/a%20b.png"]
+        );
+        // Linked image inside a web link is excluded (same as html.rs).
+        assert!(referenced_images("[![a](b.png)](https://l)").is_empty());
+        assert!(referenced_images("no pictures here").is_empty());
     }
 
     #[test]

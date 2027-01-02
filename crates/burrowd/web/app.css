@@ -304,6 +304,7 @@ small { font-size: 12px; color: var(--text3); }
 .md li > input { margin: 0 0.45em 0 0; vertical-align: -0.1em; }
 .md a { color: var(--accent); text-underline-offset: 2px; }
 .md a.image::before { content: "▣ "; }
+.md a.ref-img { display: none; }
 /* An image file, once here: the picture over its alt text. */
 .md a.image.shown::before { content: none; }
 .md a.image.shown > :not(.linked) { display: none; }
@@ -338,6 +339,10 @@ small { font-size: 12px; color: var(--text3); }
 .thumb.err { outline: 1px solid var(--danger); }
 /* A tool result's images, under its folded steps: previews at their shape. */
 .imgs.tool { justify-content: flex-start; gap: 8px; padding: 0 10px; }
+/* Image files referenced in a reply's text (links, inline code, bare paths). */
+.imgs.tool.ref { padding: 0; margin-top: 8px; }
+.msg.user .imgs.tool.ref { justify-content: flex-end; }
+.imgs.tool.ref[hidden], .imgs.tool.ref .preview[hidden] { display: none; }
 .preview {
   display: block; padding: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
   background: var(--card); min-width: 60px; min-height: 60px; max-width: min(360px, 100%);

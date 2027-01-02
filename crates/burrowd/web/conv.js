@@ -6,7 +6,7 @@
 // painted onto the daemon's HTML without re-rendering it.
 
 import { request, send } from "./conn.js";
-import { imageStrip, linkedImages, pendingPrompt, toolImages } from "./images.js";
+import { imageStrip, linkedImages, pendingPrompt, referencedImages, toolImages } from "./images.js";
 import { paint } from "./marks.js";
 import {
   A,
@@ -377,17 +377,20 @@ function liveNode(thread, kind) {
   // so new words lay out only the last line again.
   const done = h("div");
   const md = h("div.stream");
+  const refs = h("div.imgs.tool.ref", { hidden: true });
+  const seenRefs = new Set();
   let t;
   const line = () => md.append(h("p", null, (t = document.createTextNode(""))));
   let len = 0; // characters of the text shown
   let html = null; // the HTML shown, and the characters it stands for
   let from = 0;
-  const n = h("div.msg.asst", null, h("div.md", null, done, md));
+  const n = h("div.msg.asst", null, h("div.md", null, done, md), refs);
   n._set = (l) => {
     const text = l.text;
     if (l.html != null && l.html !== html) {
       done.innerHTML = html = l.html;
       linkedImages(thread, l.id, done);
+      referencedImages(thread, l.id, done, false, refs, seenRefs);
       from = l.htmlLen;
       md.replaceChildren();
       line();
@@ -410,9 +413,11 @@ function liveNode(thread, kind) {
  * ("is", "outdated", "offer" to use it, or ""). */
 function message(thread, m, editable, cs = "") {
   const md = h("div.md", { dataset: { uuid: m.uuid } });
+  let refs = null;
   if (m.html != null) {
     md.innerHTML = m.html;
     linkedImages(thread, m.uuid, md);
+    refs = referencedImages(thread, m.uuid, md, m.role === "user" && !!m.images?.length);
   }
   // Without HTML the text is its own source: one span from offset 0.
   else md.append(h("p.plain", null, h("span", { dataset: { s: 0 }, text: m.markdown })));
@@ -421,7 +426,7 @@ function message(thread, m, editable, cs = "") {
       ? h(
           "div.msg.user",
           null,
-          h("div.bubble", null, imageStrip(thread, m), m.markdown && md),
+          h("div.bubble", null, imageStrip(thread, m), m.markdown && md, refs),
           m.note && noteFold(m.note),
           h(
             "div.foot",
@@ -435,6 +440,7 @@ function message(thread, m, editable, cs = "") {
           "div.msg.asst",
           null,
           md,
+          refs,
           (cs === "is" || cs === "outdated") &&
             h("div.concl", { title: "What the thread above is told of this branch" }, icon("check"), cs === "is" ? "Conclusion" : "Conclusion · outdated"),
           cs === "offer" &&

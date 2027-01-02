@@ -29,7 +29,10 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::ops::Range;
 
-use burrow_protocol::file_link::is_local_image;
+use burrow_protocol::file_link::{
+    MAX_REFERENCED_IMAGES, image_paths_in_code, image_paths_in_text, is_local_image,
+    is_local_image_ref, local_image_key,
+};
 use burrow_protocol::{DeltaKind, MessageKind, ServerEvent};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
@@ -73,6 +76,7 @@ pub fn render(markdown: &str) -> String {
         w.event(ev, range);
     }
     w.close();
+    w.emit_referenced_images();
     w.out
 }
 
@@ -191,6 +195,13 @@ struct Writer<'a> {
     aligns: Vec<Alignment>,
     col: usize,
     head: bool,
+    /// Nesting counters for collecting referenced local image paths outside
+    /// code blocks, links, and inline images.
+    code_block: usize,
+    in_link: usize,
+    in_image: usize,
+    inline_image_keys: Vec<String>,
+    ref_images: Vec<(String, String)>,
 }
 
 impl<'a> Writer<'a> {
@@ -204,6 +215,34 @@ impl<'a> Writer<'a> {
             aligns: Vec::new(),
             col: 0,
             head: false,
+            code_block: 0,
+            in_link: 0,
+            in_image: 0,
+            inline_image_keys: Vec::new(),
+            ref_images: Vec::new(),
+        }
+    }
+
+    fn push_ref_image(&mut self, candidate: &str) {
+        if self.ref_images.len() >= MAX_REFERENCED_IMAGES || !is_local_image_ref(candidate) {
+            return;
+        }
+        let Some(key) = local_image_key(candidate) else {
+            return;
+        };
+        if !self.ref_images.iter().any(|(k, _)| k == &key) {
+            self.ref_images.push((key, candidate.to_string()));
+        }
+    }
+
+    fn emit_referenced_images(&mut self) {
+        for (key, src) in &self.ref_images {
+            if self.inline_image_keys.contains(key) {
+                continue;
+            }
+            self.out.push_str("<a class=\"ref-img\" data-src=\"");
+            escape(&mut self.out, src, true);
+            self.out.push_str("\"></a>");
         }
     }
 
@@ -211,9 +250,22 @@ impl<'a> Writer<'a> {
         match ev {
             Event::Start(tag) => self.start(tag, range),
             Event::End(tag) => self.end(tag),
+            Event::Text(t) => {
+                if self.code_block == 0 && self.in_image == 0 && self.in_link == 0 {
+                    for p in image_paths_in_text(&t) {
+                        self.push_ref_image(&p);
+                    }
+                }
+                self.text(range, &t);
+            }
             // Raw HTML too: shown as the text it is.
-            Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => self.text(range, &t),
+            Event::Html(t) | Event::InlineHtml(t) => self.text(range, &t),
             Event::Code(t) => {
+                if self.code_block == 0 && self.in_image == 0 && self.in_link == 0 {
+                    for p in image_paths_in_code(&t) {
+                        self.push_ref_image(&p);
+                    }
+                }
                 self.tag("<code>");
                 self.code_span(range, &t);
                 self.tag("</code>");
@@ -244,6 +296,7 @@ impl<'a> Writer<'a> {
             }
             Tag::BlockQuote(_) => self.tag("<blockquote>"),
             Tag::CodeBlock(CodeBlockKind::Fenced(info)) => {
+                self.code_block += 1;
                 self.tag("<pre><code");
                 if let Some(lang) = info.split_whitespace().next() {
                     self.out.push_str(" class=\"language-");
@@ -252,8 +305,14 @@ impl<'a> Writer<'a> {
                 }
                 self.out.push('>');
             }
-            Tag::CodeBlock(CodeBlockKind::Indented) => self.tag("<pre><code>"),
-            Tag::HtmlBlock => self.tag("<pre class=\"raw-html\"><code>"),
+            Tag::CodeBlock(CodeBlockKind::Indented) => {
+                self.code_block += 1;
+                self.tag("<pre><code>");
+            }
+            Tag::HtmlBlock => {
+                self.code_block += 1;
+                self.tag("<pre class=\"raw-html\"><code>");
+            }
             Tag::List(Some(1)) => self.tag("<ol>"),
             Tag::List(Some(n)) => {
                 self.close();
@@ -290,13 +349,26 @@ impl<'a> Writer<'a> {
                 dest_url,
                 title,
                 ..
-            } => self.link("", link_type, &dest_url, &title),
+            } => {
+                if self.code_block == 0 && self.in_image == 0 {
+                    self.push_ref_image(&dest_url);
+                }
+                self.in_link += 1;
+                self.link("", link_type, &dest_url, &title);
+            }
             Tag::Image {
                 link_type,
                 dest_url,
                 title,
                 ..
             } => {
+                self.in_image += 1;
+                if is_local_image(&dest_url)
+                    && let Some(key) = local_image_key(&dest_url)
+                    && !self.inline_image_keys.contains(&key)
+                {
+                    self.inline_image_keys.push(key);
+                }
                 if !self.links.contains(&true) && is_local_image(&dest_url) {
                     self.links.push(true);
                     self.tag("<a class=\"image\" data-src=\"");
@@ -322,7 +394,10 @@ impl<'a> Writer<'a> {
                 let _ = write!(self.out, "</h{}>", level as u8);
             }
             TagEnd::BlockQuote(_) => self.tag("</blockquote>"),
-            TagEnd::CodeBlock | TagEnd::HtmlBlock => self.tag("</code></pre>"),
+            TagEnd::CodeBlock | TagEnd::HtmlBlock => {
+                self.code_block = self.code_block.saturating_sub(1);
+                self.tag("</code></pre>");
+            }
             TagEnd::List(true) => self.tag("</ol>"),
             TagEnd::List(false) => self.tag("</ul>"),
             TagEnd::Item => self.tag("</li>"),
@@ -339,8 +414,12 @@ impl<'a> Writer<'a> {
             TagEnd::Emphasis => self.tag("</em>"),
             TagEnd::Strong => self.tag("</strong>"),
             TagEnd::Strikethrough => self.tag("</del>"),
-            TagEnd::Link => self.end_link(),
+            TagEnd::Link => {
+                self.in_link = self.in_link.saturating_sub(1);
+                self.end_link();
+            }
             TagEnd::Image => {
+                self.in_image = self.in_image.saturating_sub(1);
                 if let Some((mark, range, url)) = self.images.pop()
                     && self.out.len() == mark
                 {
@@ -864,6 +943,36 @@ mod tests {
             "![a](b.rs)",
         ] {
             assert!(!render(md).contains("data-src"), "{md}");
+        }
+    }
+
+    #[test]
+    fn referenced_images_emit_markers_without_breaking_offsets() {
+        let md = "See [plot](file:///w/plot.png), `out/a.webp` and /tmp/b.jpg.\n\n\
+                  Already inline: ![i](/w/i.png) and [dup](file:///w/i.png).\n\n\
+                  ```sh\ncp /tmp/skip.png /tmp/skip2.png\n```";
+        let html = render(md);
+        assert!(
+            html.contains("<a class=\"ref-img\" data-src=\"file:///w/plot.png\"></a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"ref-img\" data-src=\"out/a.webp\"></a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"ref-img\" data-src=\"/tmp/b.jpg\"></a>"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("<a class=\"ref-img\" data-src=\"file:///w/i.png\"></a>"),
+            "already inline: {html}"
+        );
+        assert!(!html.contains("skip.png\"></a>"), "in code block: {html}");
+        // Offset contract holds across the whole document and every prefix.
+        check(md);
+        for (i, _) in md.char_indices() {
+            check(&md[..i]);
         }
     }
 

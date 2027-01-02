@@ -4328,6 +4328,76 @@ fn image_files_in_a_reply_show_in_its_text() {
     assert!(rt.find("image-viewer").is_some());
 }
 
+/// Image files referenced via links, inline code, or bare paths show as a
+/// preview strip under the reply once decoded; missing files fail silently
+/// without a placeholder or error banner; clicking opens the viewer.
+#[test]
+fn referenced_image_files_show_in_preview_strip() {
+    use base64::Engine;
+    let mut rt = runtime();
+    let mut m = demo::messages()[1].clone();
+    m.uuid = "m-ref".into();
+    m.markdown = "Saved [chart](file:///w/chart.png), `out/gone.png`, and /w/bare.png.\n\n\
+                  ```sh\ncp /w/codeblock.png /w/x.png\n```"
+        .into();
+    server(
+        &mut rt,
+        ServerEvent::MessagesAppended {
+            thread: "root".into(),
+            messages: vec![m],
+        },
+    );
+    let asked: Vec<String> = sent(&rt)
+        .into_iter()
+        .filter_map(|m| match m {
+            ClientMsg::GetLinkedImage {
+                src,
+                max_px: Some(_),
+                ..
+            } => Some(src),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, ["file:///w/chart.png", "out/gone.png", "/w/bare.png"]);
+    // Nothing rendered before decoding (no placeholder boxes).
+    assert!(rt.find("rimg-m-ref-0").is_none());
+    let last = last_req(&rt);
+    // out/gone.png fails silently.
+    server(
+        &mut rt,
+        ServerEvent::Error {
+            req: Some(last - 1),
+            code: burrow_protocol::ErrorCode::NotFound,
+            message: "image file not found".into(),
+            thread: None,
+        },
+    );
+    assert_eq!(rt.state.error, None);
+    let png = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wide.png")).unwrap();
+    let answer = |req| ServerEvent::LinkedImage {
+        req: Some(req),
+        media_type: "image/png".into(),
+        data: base64::engine::general_purpose::STANDARD.encode(&png),
+    };
+    assert!(server(&mut rt, answer(last - 2)));
+    for _ in 0..200 {
+        if rt.find("rimg-m-ref-0").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("rimg-m-ref-0").is_some(), "preview strip rendered");
+    assert!(rt.find("rimg-m-ref-1").is_none(), "missing/pending omitted");
+    click(&mut rt, "rimg-m-ref-0");
+    assert!(matches!(
+        sent(&rt).last(),
+        Some(ClientMsg::GetLinkedImage { src, max_px: None, .. }) if src == "file:///w/chart.png"
+    ));
+    assert!(rt.find("image-viewer").is_some());
+}
+
 fn right_click(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key:?}"));
     rt.secondary_down(x, y);
