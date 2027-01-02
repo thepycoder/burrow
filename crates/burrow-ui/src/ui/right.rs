@@ -50,6 +50,13 @@ pub fn bar(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .color(t.text_secondary),
             );
         }
+        if let Some(b) = &card.backend {
+            meta = meta.child(
+                text(burrow_protocol::backends::short_label(b))
+                    .font(ty::SMALL)
+                    .color(t.text_secondary),
+            );
+        }
         let marks = match (card.marked, card.concluded) {
             (true, Some(false)) => "marked \u{00b7} concluded",
             (true, Some(true)) => "marked \u{00b7} went on after its conclusion",

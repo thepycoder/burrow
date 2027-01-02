@@ -91,7 +91,7 @@ export function init() {
     A.sheet("Model and effort", modelSheet);
   };
   $("ultra").onclick = toggleUltracode;
-  $("backendpill").onclick = () => (S.newRoot || switchChoices(S.threads.get(S.focus)).length) && A.sheet("Agent", agentSheet);
+  $("backendpill").onclick = () => (S.newRoot || switchChoices(optionsThread()).length) && A.sheet("Agent", agentSheet);
   $("mic").onclick = mic;
   $("dict-cancel").onclick = cancelDictation;
   audio.onchange = () => {
@@ -156,6 +156,18 @@ function options() {
       ultracode: o.ultracode && backend === "claude",
     };
   }
+  const sw = switchTarget();
+  if (sw) {
+    const model = sw.model ?? setting(modelSetting(sw.backend));
+    return {
+      backend: sw.backend,
+      model,
+      effort: sw.effort ?? setting("default_effort"),
+      efforts: offeredEfforts(sw.backend, [], model),
+      permission_mode: sw.permission_mode ?? defaultPermissionMode(sw.backend),
+      ultracode: !!sw.ultracode && sw.backend === "claude",
+    };
+  }
   const t = optionsThread();
   return {
     backend: t?.backend ?? "claude",
@@ -167,23 +179,24 @@ function options() {
   };
 }
 
-/** The agents `t`'s next message may go to, its own first: those offered
- * here, and for a work session only those cleared for work. None while a
- * turn runs, before it has a session, or while branching (a branch runs on
- * its parent's agent). */
+/** The agents `t`'s next message (or pending branch) may go to, its own
+ * first: those offered here, and for a work session only those cleared
+ * for work. None before it has a session, or while a turn runs unless
+ * branching (a branch waits for the turn to end). */
 function switchChoices(t) {
-  if (!t || S.branch || !hasFeature("continue_on") || !t.session_id || isBusy(t)) return [];
+  const branching = !!S.branch && S.branch.parent === t?.id;
+  if (!t || !hasFeature("continue_on") || !t.session_id || (!branching && isBusy(t))) return [];
   const all = offeredBackends();
   const v = [...all.filter((b) => b === t.backend), ...all.filter((b) => b !== t.backend && (!t.work || hasFeature(`cleared:${b}`)))];
   return v.length > 1 ? v : [];
 }
 
-/** The other agent the focused thread's next message goes to, with the
- * conversation so far (`continue_on`), if one is picked. */
+/** The pending switch ({thread, backend, model, effort, permission_mode,
+ * ultracode}) for the composer's thread, if one is picked and allowed. */
 function switchTarget() {
   const w = S.switchTo;
-  const t = S.threads.get(S.focus);
-  return !S.newRoot && w && t && w.thread === t.id && switchChoices(t).includes(w.backend) ? w.backend : null;
+  const t = optionsThread();
+  return !S.newRoot && w && t && w.thread === t.id && switchChoices(t).includes(w.backend) ? w : null;
 }
 
 /** The reply a checkpoint branch starts after, on one line. */
@@ -231,22 +244,26 @@ export function render() {
   // Only a level on offer: an OpenCode model without it runs on its default.
   const eff = o.efforts.find(([v]) => v === o.effort)?.[1] ?? null;
   const perm = permissionLabel(o.backend, o.permission_mode);
+  const sw = switchTarget();
   $("modelpill-label").textContent = modelLabel(o.model) + (eff ? ` · ${eff}` : "") + (perm ? ` · ${perm}` : "");
-  // Another agent picked: it starts on its default model.
-  const to = switchTarget();
-  $("modelpill").hidden = !!to;
-  // How full the thread's context window is (not for a new session).
-  renderContext($("ctxmeter"), !S.newRoot && !to && optionsThread());
+  $("modelpill").hidden = false;
+  $("modelpill").classList.toggle("on", !!sw);
+  // How full the thread's context window is (not for a new session or switch).
+  renderContext($("ctxmeter"), !S.newRoot && !sw && optionsThread());
   $("ultra").setAttribute("aria-checked", String(o.ultracode));
   // Ultracode is a Claude Code mode.
-  $("ultra").hidden = o.backend !== "claude" || !!to;
-  // A new session picks its agent; a thread's next message may go to another.
-  $("backendpill").hidden = !(S.newRoot ? offeredBackends().length > 1 : switchChoices(t).length);
-  $("backendpill").classList.toggle("on", !!to);
-  $("backendpill-label").textContent = backendShortLabel(to ?? o.backend);
-  $("backendpill").title = to
-    ? `Your next message goes to ${backendLabel(to)} with this whole conversation; tap to pick another agent`
-    : `Runs on ${backendLabel(o.backend)}; tap to pick another agent`;
+  $("ultra").hidden = o.backend !== "claude";
+  // A new session, thread or pending branch picks its agent.
+  $("backendpill").hidden = !(S.newRoot ? offeredBackends().length > 1 : switchChoices(optionsThread()).length);
+  $("backendpill").classList.toggle("on", !!sw);
+  $("backendpill-label").textContent = backendShortLabel(o.backend);
+  $("backendpill").title = sw
+    ? b
+      ? `This branch runs on ${backendLabel(sw.backend)} with the conversation up to here; tap to pick another agent`
+      : `Your next message goes to ${backendLabel(sw.backend)} with this whole conversation; tap to pick another agent`
+    : b
+      ? `This branch runs on ${backendLabel(o.backend)}; tap to pick another agent`
+      : `Runs on ${backendLabel(o.backend)}; tap to pick another agent`;
   const tr = S.transcripts.get(S.focus);
   $("cpbtn").hidden = !!(b || S.newRoot || !tr?.messages.length);
   $("stop").hidden = !!S.newRoot || !isBusy(t);
@@ -272,6 +289,7 @@ export function grow(ta) {
 
 function cancelBranch() {
   S.branch = null;
+  S.switchTo = null;
   render();
 }
 
@@ -547,6 +565,7 @@ export function submit() {
   const urls = sent.filter((a) => a.url).map((a) => a.url);
   if (!text && !paths.length) return;
   if (!isOpen()) return toast("Not connected — your message is kept.");
+  const sw = switchTarget();
   let msg;
   let kind = null;
   if (S.newRoot) {
@@ -564,21 +583,38 @@ export function submit() {
       backend,
     };
     kind = "root";
-  } else if (switchTarget()) {
-    // Opens in the old thread's place once the daemon names it.
-    msg = { type: "continue_on", thread: S.focus, backend: switchTarget(), text };
-    S.switchTo = null;
-    kind = "root";
   } else if (S.branch) {
     msg = S.branch.checkpoint ? { type: "checkpoint", parent: S.branch.parent, at: S.branch.at, text } : forkMsg(S.branch, text);
+    if (sw) {
+      msg.backend = sw.backend;
+      if (sw.model != null) msg.model = sw.model;
+      if (sw.effort != null) msg.effort = sw.effort;
+      if (sw.permission_mode != null) msg.permission_mode = sw.permission_mode;
+      if (sw.ultracode && sw.backend === "claude") msg.ultracode = true;
+      S.switchTo = null;
+    }
     kind = "fork";
+  } else if (sw) {
+    // Opens in the old thread's place once the daemon names it.
+    msg = {
+      type: "continue_on",
+      thread: sw.thread,
+      backend: sw.backend,
+      text,
+      model: sw.model ?? undefined,
+      effort: sw.effort ?? undefined,
+      permission_mode: sw.permission_mode ?? undefined,
+      ultracode: (sw.ultracode && sw.backend === "claude") || undefined,
+    };
+    S.switchTo = null;
+    kind = "root";
   } else {
     msg = { type: "send_message", thread: S.focus, text };
     if (refining(S.threads.get(S.focus))) msg.refine = true;
   }
   if (paths.length) msg.attachments = paths;
   // Put back if the daemon doesn't take it, so a retry sends the same.
-  const kept = { text: input.value, attachments: S.attachments, branch: S.branch };
+  const kept = { text: input.value, attachments: S.attachments, branch: S.branch, switchTo: sw };
   // Shown at the end until its record arrives; one sent mid-turn shows
   // in the queue above the composer instead, once the daemon lists it.
   const tr = !kind && S.transcripts.get(S.focus);
@@ -589,7 +625,7 @@ export function submit() {
   }
   // A new session, or a branch that opens on its own, shows at once.
   let opening = null;
-  if (kind === "root") {
+  if (kind === "root" && S.newRoot) {
     const [cwd, opts] = [S.newRoot, { ...S.newOpts }];
     opening = { title: newSessionTitle(cwd, opts.topic), restore: () => (A.newRoot(cwd, "none", opts.topic), (S.newOpts = opts)) };
   } else if (kind === "fork" && A.opensBranch()) {
@@ -606,6 +642,7 @@ export function submit() {
       input.value = kept.text;
       if (!S.attachments.length) S.attachments = kept.attachments;
       if (!S.branch && S.focus === kept.branch?.parent) S.branch = kept.branch;
+      if (!S.switchTo && kept.switchTo) S.switchTo = kept.switchTo;
     }
     A.invalidate("live", "composer");
   }, opening);
@@ -650,14 +687,18 @@ function usageNote(b, tag, full = false) {
   return h(`${tag}.usage${hot}`, { text: full ? u.detail : u.line, title: full ? null : u.detail });
 }
 
-/** The agents the daemon offers for the new session, the current one
- * marked: a list rather than a pill that cycles, as there can be five. */
+/** The agents the daemon offers for the new session, thread or branch,
+ * the current one marked: a list rather than a pill that cycles, as there
+ * can be five. */
 function agentSheet(body) {
-  const t = !S.newRoot && S.threads.get(S.focus);
-  const cur = (t && switchTarget()) ?? options().backend;
+  const t = !S.newRoot && optionsThread();
+  const cur = options().backend;
   const pick = (b) => {
-    if (t) S.switchTo = b === t.backend ? null : { thread: t.id, backend: b };
-    else pickBackend(b);
+    if (t) {
+      if (b === t.backend) S.switchTo = null;
+      else if (S.switchTo?.thread !== t.id || S.switchTo?.backend !== b)
+        S.switchTo = { thread: t.id, backend: b, model: null, effort: null, permission_mode: null, ultracode: false };
+    } else pickBackend(b);
     render();
   };
   body.replaceChildren(
@@ -670,15 +711,18 @@ function agentSheet(body) {
       ),
     ),
     h("p.note", {
-      text: t
-        ? "Another agent gets this whole conversation with your next message, and takes over this thread."
-        : "Branches always run on their parent's agent.",
+      text: S.branch
+        ? "Another agent gets the conversation up to here and runs this branch, leaving the original thread as it is."
+        : t
+          ? "Another agent gets this whole conversation with your next message, and takes over this thread."
+          : "Pick which agent runs this new session.",
     }),
   );
 }
 
 function toggleUltracode() {
   if (S.newRoot) S.newOpts.ultracode = !S.newOpts.ultracode;
+  else if (switchTarget()) S.switchTo.ultracode = !S.switchTo.ultracode;
   else {
     const t = optionsThread();
     if (!t) return;
@@ -861,10 +905,12 @@ export function effortRow(cur, pick, levels = EFFORTS) {
  * next turn (branches inherit it), or to the new session. */
 function modelSheet(body) {
   // A listed agent's models arriving while it is open redraw it.
-  const update = memo(() => JSON.stringify([options(), S.newRoot, agentModels(options().backend).length, S.usage[options().backend]]), () => {
+  const update = memo(() => JSON.stringify([options(), S.newRoot, !!switchTarget(), !!S.branch, agentModels(options().backend).length, S.usage[options().backend]]), () => {
     const o = options();
+    const sw = switchTarget();
     const set = (key, type) => (v) => {
       if (S.newRoot) S.newOpts[key] = v ?? "";
+      else if (sw) sw[key] = v ?? "";
       else {
         const t = optionsThread();
         if (!t) return;
@@ -876,6 +922,7 @@ function modelSheet(body) {
     };
     const setMode = (v) => {
       if (S.newRoot) S.newOpts.permission_mode = v;
+      else if (sw) sw.permission_mode = v;
       else {
         const t = optionsThread();
         if (!t) return;
@@ -893,7 +940,11 @@ function modelSheet(body) {
       h("p.note", {
         text: S.newRoot
           ? "For this new session. Permissions decide what the agent may do without asking you."
-          : "Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage. Permissions decide what the agent may do without asking you.",
+          : sw
+            ? S.branch
+              ? "For this branch on the new agent; the parent thread stays as it is. Permissions decide what the agent may do without asking you."
+              : "For the new session on this agent. Permissions decide what the agent may do without asking you."
+            : "Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage. Permissions decide what the agent may do without asking you.",
       }),
     );
   });

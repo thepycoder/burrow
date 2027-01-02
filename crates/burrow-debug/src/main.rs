@@ -515,6 +515,11 @@ async fn main() -> Result<()> {
                     parent: thread,
                     at,
                     text: question,
+                    backend: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    ultracode: false,
                 })
                 .await?
                 .context("no thread id")?;

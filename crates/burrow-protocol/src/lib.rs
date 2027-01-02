@@ -1529,6 +1529,24 @@ pub enum ClientMsg {
         /// listed after the text for the agent to read with its tools.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<String>,
+        /// Run the branch on another agent instead of the parent's, starting
+        /// it with a handover of the conversation up to the branch point.
+        /// Work sessions require an agent cleared for work.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+        /// Model for a branch started with `backend` (same semantics as
+        /// [`ClientMsg::NewSession::model`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Effort for a branch started with `backend`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        /// Permission mode for a branch started with `backend`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+        /// Ultracode for a branch started with `backend` (Claude Code only).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ultracode: bool,
     },
     /// Checkpoint branch: fork `parent` at the end of a turn without
     /// highlighting anything, leaving the parent as it is. `at` is any text
@@ -1547,6 +1565,23 @@ pub enum ClientMsg {
         /// listed after the text for the agent to read with its tools.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<String>,
+        /// Run the checkpoint branch on another agent instead of the parent's,
+        /// using a handover of the conversation up to that turn while leaving
+        /// the parent untouched. Work sessions require a cleared agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+        /// Model for a branch started with `backend`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Effort for a branch started with `backend`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        /// Permission mode for a branch started with `backend`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+        /// Ultracode for a branch started with `backend` (Claude Code only).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ultracode: bool,
     },
     /// Carry `thread` on with another agent (`backend`), e.g. when its own
     /// is out of credits: a new session in the same folder, a branch after
@@ -1562,6 +1597,18 @@ pub enum ClientMsg {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<String>,
+        /// Missing: the agent's default model setting; empty: the agent's own
+        /// default, whatever the setting says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Like `model`, with the `default_effort` setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+        /// Run the new session in ultracode (Claude Code only).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ultracode: bool,
     },
     /// Edit a sent prompt in place: `thread` is rewound to just before user
     /// message `message` and `text` is sent in its place, in the same
@@ -2401,7 +2448,12 @@ mod tests {
                 attachments: Vec::new(),
                 parent: "p".into(),
                 at: None,
-                text: "next?".into()
+                text: "next?".into(),
+                backend: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                ultracode: false,
             }
         );
     }

@@ -158,6 +158,17 @@ pub struct NewOptions {
     pub window: Option<bool>,
 }
 
+/// Agent and session options chosen when switching agents (continuing on
+/// another agent, or branching onto one). Same semantics as [`NewOptions`].
+#[derive(Debug, Clone, Default)]
+pub struct SwitchOptions {
+    pub backend: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub ultracode: bool,
+}
+
 struct Live {
     generation: u64,
     control: Arc<dyn SessionControl>,
@@ -408,6 +419,24 @@ fn latest_text(view: &[Message]) -> Option<&Message> {
     view.iter()
         .rev()
         .find(|m| m.kind == MessageKind::Text && m.is_anchorable())
+}
+
+/// The prefix of `view` up through the turn of `message_uuid` (so a branch
+/// taken from an earlier turn only hands over the conversation up to that
+/// turn, not replies that came later).
+fn view_up_to_turn<'a>(view: &'a [Message], message_uuid: &str) -> &'a [Message] {
+    let Some(turn) = view
+        .iter()
+        .find(|m| m.uuid == message_uuid)
+        .map(|m| m.turn)
+    else {
+        return view;
+    };
+    let end = view
+        .iter()
+        .rposition(|m| m.turn <= turn)
+        .map_or(0, |i| i + 1);
+    &view[..end]
 }
 
 /// A transcript that connections have open.
@@ -1070,11 +1099,31 @@ pub fn thread_view(t: &Thread, parsed: &burrow_adapter::ParsedSession) -> Vec<Me
         }
         Some(a) => match &a.fork_at_uuid {
             None => vec![],
-            Some(at) => parsed
-                .messages_after(Some(at))
-                .unwrap_or_else(|| parsed.messages_since(t.created_at - 5_000)),
+            Some(at) => parsed.messages_after(Some(at)).unwrap_or_else(|| {
+                // A cross-agent branch starts as a new session whose
+                // first message carries a handover: `at` is in its
+                // parent's session, not this one.
+                let all = parsed.messages_after(None).unwrap_or_default();
+                let is_handover = all
+                    .iter()
+                    .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+                    .is_some_and(|m| proto::strip_handover(&m.markdown).is_some());
+                if is_handover {
+                    all
+                } else {
+                    parsed.messages_since(t.created_at - 5_000)
+                }
+            }),
         },
     };
+    if t.anchor.is_some()
+        && let Some(first) = msgs
+            .iter_mut()
+            .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        && let Some(q) = proto::strip_handover(&first.markdown)
+    {
+        first.markdown = q.to_string();
+    }
     for m in msgs
         .iter_mut()
         .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
@@ -2461,6 +2510,11 @@ impl Daemon {
                 quote,
                 text,
                 attachments,
+                backend,
+                model,
+                effort,
+                permission_mode,
+                ultracode,
                 ..
             } => {
                 let parent = self.owner_of(&parent, &message_uuid).await;
@@ -2470,6 +2524,13 @@ impl Daemon {
                     (start, end, &quote),
                     &text,
                     &attachments,
+                    SwitchOptions {
+                        backend,
+                        model,
+                        effort,
+                        permission_mode,
+                        ultracode,
+                    },
                 )
                 .await
                 .inspect(|_| self.unarchive(&parent))
@@ -2480,23 +2541,56 @@ impl Daemon {
                 at,
                 text,
                 attachments,
+                backend,
+                model,
+                effort,
+                permission_mode,
+                ultracode,
             } => {
                 let parent = match at.as_deref() {
                     Some(u) => self.owner_of(&parent, u).await,
                     None => parent,
                 };
-                self.checkpoint(&parent, at.as_deref(), &text, &attachments)
-                    .await
-                    .inspect(|_| self.unarchive(&parent))
-                    .map(|id| vec![ack(Some(id))])
+                self.checkpoint(
+                    &parent,
+                    at.as_deref(),
+                    &text,
+                    &attachments,
+                    SwitchOptions {
+                        backend,
+                        model,
+                        effort,
+                        permission_mode,
+                        ultracode,
+                    },
+                )
+                .await
+                .inspect(|_| self.unarchive(&parent))
+                .map(|id| vec![ack(Some(id))])
             }
             ClientMsg::ContinueOn {
                 thread,
                 backend,
                 text,
                 attachments,
+                model,
+                effort,
+                permission_mode,
+                ultracode,
             } => self
-                .continue_on(&thread, &backend, &text, &attachments)
+                .continue_on(
+                    &thread,
+                    &backend,
+                    &text,
+                    &attachments,
+                    SwitchOptions {
+                        backend: None,
+                        model,
+                        effort,
+                        permission_mode,
+                        ultracode,
+                    },
+                )
                 .await
                 .inspect(|_| self.unarchive(&thread))
                 .map(|id| vec![ack(Some(id))]),
@@ -3256,8 +3350,42 @@ impl Daemon {
         self.deliver_held(id).await;
     }
 
+    /// Validates `backend` as a target for continuing or branching onto
+    /// another agent: known, cleared for `work`, offered here, and healthy.
+    async fn check_target_backend(&self, backend: &str, work: bool) -> ApiResult<()> {
+        if !backends::ALL.contains(&backend) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!("unknown backend {backend}"),
+            ));
+        }
+        if !self.0.cfg.access.may_run(backend, work) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "{} isn't cleared for work sessions: this one can go on with {}",
+                    backends::label(backend),
+                    self.work_agents_label()
+                ),
+            ));
+        }
+        if !self.offers(backend) {
+            return Err(ApiError::new(
+                ErrorCode::Backend,
+                format!("{} isn't available here", backends::label(backend)),
+            ));
+        }
+        if let Some(problem) = self.backend_problem(backend).await {
+            return Err(ApiError::new(ErrorCode::Backend, problem));
+        }
+        Ok(())
+    }
+
     /// Branches from passage `start..end` (`quote`) of message
-    /// `message_uuid` with `question` and its `attachments`.
+    /// `message_uuid` with `question` and its `attachments`. When
+    /// `opts.backend` names a different agent from the parent's, starts a
+    /// new session on that agent with a handover of the conversation up to
+    /// that turn, keeping the parent untouched.
     pub async fn fork(
         &self,
         parent_id: &str,
@@ -3265,6 +3393,7 @@ impl Daemon {
         (start, end, quote): (usize, usize, &str),
         question: &str,
         attachments: &[String],
+        opts: SwitchOptions,
     ) -> ApiResult<ThreadId> {
         let parent = self
             .thread(parent_id)
@@ -3275,7 +3404,17 @@ impl Daemon {
         if question.trim().is_empty() {
             return Err(ApiError::new(ErrorCode::BadRequest, "empty question"));
         }
-        if let Some(problem) = self.backend_problem(&parent.backend).await {
+        let target_backend = opts
+            .backend
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .unwrap_or(&parent.backend);
+        let cross_agent = target_backend != parent.backend;
+        let custom_opts = opts.backend.as_deref().is_some_and(|b| !b.is_empty());
+        if custom_opts {
+            self.check_target_backend(target_backend, parent.work)
+                .await?;
+        } else if let Some(problem) = self.backend_problem(&parent.backend).await {
             return Err(ApiError::new(ErrorCode::Backend, problem));
         }
         check_attachments(attachments)?;
@@ -3347,8 +3486,12 @@ impl Daemon {
         let now = now_ms();
         let child = Thread {
             id: id.clone(),
-            backend: parent.backend.clone(),
-            session_id: uuid::Uuid::new_v4().to_string(),
+            backend: target_backend.to_string(),
+            session_id: if cross_agent && backends::assigns_session_ids(target_backend) {
+                String::new()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            },
             cwd: parent.cwd.clone(),
             workspace: parent.workspace.clone(),
             plan: Vec::new(),
@@ -3361,10 +3504,23 @@ impl Daemon {
             color: None,
             state: ThreadState::Running,
             unread: false,
-            model: parent.model.clone(),
-            effort: parent.effort.clone(),
-            // Forks inherit the parent's permission mode (D10).
-            permission_mode: parent.permission_mode.clone(),
+            model: if custom_opts {
+                self.option_or_setting(opts.model, backends::model_setting(target_backend))
+            } else {
+                parent.model.clone()
+            },
+            effort: if custom_opts {
+                self.option_or_setting(opts.effort, settings::DEFAULT_EFFORT)
+            } else {
+                parent.effort.clone()
+            },
+            // Same-agent forks inherit the parent's permission mode (D10);
+            // a switched agent uses the chosen mode or its own default.
+            permission_mode: if custom_opts {
+                self.default_permission_mode(opts.permission_mode, target_backend)
+            } else {
+                parent.permission_mode.clone()
+            },
             imported: false,
             created_at: now,
             updated_at: now,
@@ -3384,7 +3540,11 @@ impl Daemon {
             last_answer_line: None,
             pending: None,
             error: None,
-            ultracode: parent.ultracode,
+            ultracode: if custom_opts {
+                opts.ultracode && target_backend == backends::CLAUDE
+            } else {
+                parent.ultracode
+            },
             work: parent.work,
             archived: false,
             todo: false,
@@ -3409,14 +3569,19 @@ impl Daemon {
         match fork_at {
             Some(at) => {
                 self.insert_thread(child)?;
-                self.launch_fork(
-                    &id,
-                    &parent.session_id,
-                    &at,
-                    &child_session,
-                    (&prompt, attachments),
-                )
-                .await
+                if cross_agent {
+                    self.launch_handover(&id, &parent, message_uuid, &prompt, attachments)
+                        .await;
+                } else {
+                    self.launch_fork(
+                        &id,
+                        &parent.session_id,
+                        &at,
+                        &child_session,
+                        (&prompt, attachments),
+                    )
+                    .await;
+                }
             }
             None => {
                 let wait = Deferred {
@@ -3430,15 +3595,6 @@ impl Daemon {
         Ok(id)
     }
 
-    /// Checkpoint branch: forks `parent_id` at the end of a turn (the turn
-    /// of message `at`, or the latest one) with no highlighted passage; the
-    /// parent is left as it is. Any number of checkpoints may share a turn.
-    ///
-    /// The latest turn of a parent with a turn running or about to run (a
-    /// message was just sent) is that turn: the branch waits for it to end
-    /// and is anchored in it then. Until `claude` has recorded the turn's
-    /// prompt, the parent's transcript ends with the turn before, which is
-    /// not where the user asked to branch.
     /// Carries thread `parent_id` on with `backend` (SPEC: docs/PROFILES.md
     /// step 4): a new session of that agent in the parent's folder, a branch
     /// after the parent's latest reply, whose first message says where
@@ -3449,35 +3605,12 @@ impl Daemon {
         backend: &str,
         text: &str,
         attachments: &[String],
+        opts: SwitchOptions,
     ) -> ApiResult<ThreadId> {
         let parent = self
             .thread(parent_id)
             .ok_or_else(|| ApiError::not_found("thread"))?;
-        if !backends::ALL.contains(&backend) {
-            return Err(ApiError::new(
-                ErrorCode::BadRequest,
-                format!("unknown backend {backend}"),
-            ));
-        }
-        if !self.0.cfg.access.may_run(backend, parent.work) {
-            return Err(ApiError::new(
-                ErrorCode::BadRequest,
-                format!(
-                    "{} isn't cleared for work sessions: this one can go on with {}",
-                    backends::label(backend),
-                    self.work_agents_label()
-                ),
-            ));
-        }
-        if !self.offers(backend) {
-            return Err(ApiError::new(
-                ErrorCode::Backend,
-                format!("{} isn't available here", backends::label(backend)),
-            ));
-        }
-        if let Some(problem) = self.backend_problem(backend).await {
-            return Err(ApiError::new(ErrorCode::Backend, problem));
-        }
+        self.check_target_backend(backend, parent.work).await?;
         if turn_pending(&self.0.st.lock().unwrap(), parent_id) {
             return Err(ApiError::new(
                 ErrorCode::Busy,
@@ -3524,9 +3657,9 @@ impl Daemon {
             color: None,
             state: ThreadState::Running,
             unread: false,
-            model: self.option_or_setting(None, backends::model_setting(backend)),
-            effort: self.option_or_setting(None, settings::DEFAULT_EFFORT),
-            permission_mode: self.default_permission_mode(None, backend),
+            model: self.option_or_setting(opts.model, backends::model_setting(backend)),
+            effort: self.option_or_setting(opts.effort, settings::DEFAULT_EFFORT),
+            permission_mode: self.default_permission_mode(opts.permission_mode, backend),
             imported: false,
             created_at: now,
             updated_at: now,
@@ -3546,7 +3679,7 @@ impl Daemon {
             last_answer_line: None,
             pending: None,
             error: None,
-            ultracode: parent.ultracode && backend == backends::CLAUDE,
+            ultracode: opts.ultracode && backend == backends::CLAUDE,
             work: parent.work,
             archived: false,
             todo: false,
@@ -3576,12 +3709,20 @@ impl Daemon {
         Ok(id)
     }
 
+    /// Checkpoint branch: forks `parent_id` at the end of a turn (the turn
+    /// of message `at`, or the latest one) with no highlighted passage; the
+    /// parent is left as it is. Any number of checkpoints may share a turn.
+    ///
+    /// When `opts.backend` names a different agent from the parent's, starts
+    /// a new session on that agent with a handover of the conversation up to
+    /// that turn, keeping the parent untouched.
     pub async fn checkpoint(
         &self,
         parent_id: &str,
         at: Option<&str>,
         question: &str,
         attachments: &[String],
+        opts: SwitchOptions,
     ) -> ApiResult<ThreadId> {
         let parent = self
             .thread(parent_id)
@@ -3590,6 +3731,17 @@ impl Daemon {
             return Err(ApiError::new(ErrorCode::Busy, "parent has no session yet"));
         }
         check_message(question, attachments)?;
+        let target_backend = opts
+            .backend
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .unwrap_or(&parent.backend);
+        let cross_agent = target_backend != parent.backend;
+        let custom_opts = opts.backend.as_deref().is_some_and(|b| !b.is_empty());
+        if custom_opts {
+            self.check_target_backend(target_backend, parent.work)
+                .await?;
+        }
         let latest = at.is_none() && turn_pending(&self.0.st.lock().unwrap(), parent_id);
         let (message_uuid, fork_at) = if latest {
             (String::new(), None)
@@ -3629,8 +3781,12 @@ impl Daemon {
         let now = now_ms();
         let child = Thread {
             id: id.clone(),
-            backend: parent.backend.clone(),
-            session_id: uuid::Uuid::new_v4().to_string(),
+            backend: target_backend.to_string(),
+            session_id: if cross_agent && backends::assigns_session_ids(target_backend) {
+                String::new()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            },
             cwd: parent.cwd.clone(),
             workspace: parent.workspace.clone(),
             plan: Vec::new(),
@@ -3643,15 +3799,27 @@ impl Daemon {
             color: None,
             state: ThreadState::Running,
             unread: false,
-            model: parent.model.clone(),
-            effort: parent.effort.clone(),
-            permission_mode: parent.permission_mode.clone(),
+            model: if custom_opts {
+                self.option_or_setting(opts.model, backends::model_setting(target_backend))
+            } else {
+                parent.model.clone()
+            },
+            effort: if custom_opts {
+                self.option_or_setting(opts.effort, settings::DEFAULT_EFFORT)
+            } else {
+                parent.effort.clone()
+            },
+            permission_mode: if custom_opts {
+                self.default_permission_mode(opts.permission_mode, target_backend)
+            } else {
+                parent.permission_mode.clone()
+            },
             imported: false,
             created_at: now,
             updated_at: now,
             anchor: Some(Anchor {
                 parent_id: parent_id.to_string(),
-                message_uuid,
+                message_uuid: message_uuid.clone(),
                 fork_at_uuid: fork_at.clone(),
                 start: 0,
                 end: 0,
@@ -3665,7 +3833,11 @@ impl Daemon {
             last_answer_line: None,
             pending: None,
             error: None,
-            ultracode: parent.ultracode,
+            ultracode: if custom_opts {
+                opts.ultracode && target_backend == backends::CLAUDE
+            } else {
+                parent.ultracode
+            },
             work: parent.work,
             archived: false,
             todo: false,
@@ -3687,14 +3859,19 @@ impl Daemon {
         match fork_at {
             Some(at) => {
                 self.insert_thread(child)?;
-                self.launch_fork(
-                    &id,
-                    &parent.session_id,
-                    &at,
-                    &child_session,
-                    (&prompt, attachments),
-                )
-                .await
+                if cross_agent {
+                    self.launch_handover(&id, &parent, &message_uuid, &prompt, attachments)
+                        .await;
+                } else {
+                    self.launch_fork(
+                        &id,
+                        &parent.session_id,
+                        &at,
+                        &child_session,
+                        (&prompt, attachments),
+                    )
+                    .await;
+                }
             }
             None => {
                 let wait = Deferred {
@@ -3746,6 +3923,48 @@ impl Daemon {
                 .spawn(child, launch, Some(child_session.to_string()))
                 .await
             {
+                Ok(()) => {
+                    if let Err(e) = self.start_turn(child, &prompt) {
+                        self.fail(child, e.message);
+                    }
+                }
+                Err(e) => self.fail(child, format!("{e:#}")),
+            }
+        })
+    }
+
+    /// Launches a cross-agent branch: a new session on `child`'s backend,
+    /// seeded with a handover of `parent`'s shown conversation up through
+    /// `message_uuid`'s turn followed by `body` (the branch rule and user's
+    /// question/quote). Boxed like [`Self::launch_fork`] to break async
+    /// recursion through deferred forks.
+    fn launch_handover<'a>(
+        &'a self,
+        child: &'a str,
+        parent: &'a Thread,
+        message_uuid: &'a str,
+        body: &'a str,
+        attachments: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let full_view = match self.shown_view(parent).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return self.fail(child, format!("could not read the parent transcript: {e:#}"));
+                }
+            };
+            let sliced = view_up_to_turn(&full_view, message_uuid);
+            let ctx = handover::branch_context(parent, sliced, self.0.cfg.mcp_command.is_some());
+            let prompt = match build_prompt(&proto::handover_prompt(&ctx, body), attachments).await
+            {
+                Ok(p) => p,
+                Err(e) => return self.fail(child, e.message),
+            };
+            let session_id = self
+                .thread(child)
+                .map(|t| t.session_id)
+                .filter(|s| !s.is_empty());
+            match self.spawn(child, Launch::New, session_id).await {
                 Ok(()) => {
                     if let Err(e) = self.start_turn(child, &prompt) {
                         self.fail(child, e.message);
@@ -3830,14 +4049,25 @@ impl Daemon {
                             a.fork_at_uuid = Some(at.clone());
                         }
                     });
-                    self.launch_fork(
-                        &child_id,
-                        &parent.session_id,
-                        &at,
-                        &child.session_id,
-                        (&wait.prompt, &wait.attachments),
-                    )
-                    .await;
+                    if child.backend != parent.backend {
+                        self.launch_handover(
+                            &child_id,
+                            &parent,
+                            &message_uuid,
+                            &wait.prompt,
+                            &wait.attachments,
+                        )
+                        .await;
+                    } else {
+                        self.launch_fork(
+                            &child_id,
+                            &parent.session_id,
+                            &at,
+                            &child.session_id,
+                            (&wait.prompt, &wait.attachments),
+                        )
+                        .await;
+                    }
                 }
                 Ok(ForkPoint::AfterRunningTurn) => {
                     unreachable!("asked with last_turn_running = false")
@@ -7573,7 +7803,10 @@ mod tests {
         parent.state = ThreadState::Running;
         d.insert_thread(parent).unwrap();
         let mut bus = d.subscribe();
-        let child = d.checkpoint("p", None, "next?", &[]).await.unwrap();
+        let child = d
+            .checkpoint("p", None, "next?", &[], SwitchOptions::default())
+            .await
+            .unwrap();
         let waiting = d.thread(&child).unwrap().anchor.unwrap();
         assert_eq!(waiting.fork_at_uuid, None, "it waits");
         assert_eq!(waiting.message_uuid, "", "anchored once the turn ends");

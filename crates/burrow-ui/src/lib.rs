@@ -72,6 +72,20 @@ impl PendingBranch {
     }
 }
 
+/// Another agent picked in a thread's composer — for the next message
+/// (`ContinueOn`) or for a pending branch (`Fork` / `Checkpoint`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchTo {
+    pub thread: ThreadId,
+    pub backend: String,
+    /// None: Settings default; Some(""): agent's own default.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// None: Settings default; Some("inherit"): agent's own default.
+    pub permission: Option<String>,
+    pub ultracode: bool,
+}
+
 /// Modal pages over the main layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlay {
@@ -206,13 +220,14 @@ pub struct State {
     pub model_menu: bool,
     /// The agent list of the composer's agent pill is open.
     pub agent_menu: bool,
-    /// (thread, agent): another agent picked in that thread's composer.
-    /// The next message goes to it, with the conversation so far
-    /// (`ClientMsg::ContinueOn`).
-    pub switch_to: Option<(ThreadId, String)>,
-    /// A message sent that way, until the daemon answers: (request, text,
-    /// files), put back in the composer if it refuses.
-    pub switching: Option<(u64, String, Vec<String>)>,
+    /// Another agent picked in a thread's composer, with its model, effort,
+    /// permissions and ultracode. The next message goes to it — as
+    /// `ClientMsg::ContinueOn`, or as a cross-agent `Fork` / `Checkpoint`
+    /// while a branch is pending.
+    pub switch_to: Option<SwitchTo>,
+    /// A message sent via `ContinueOn`, until the daemon answers: (request,
+    /// text, files, switch), put back in the composer if it refuses.
+    pub switching: Option<(u64, String, Vec<String>, SwitchTo)>,
     /// The search in a picker of listed models (OpenCode's), and the
     /// provider opened there ("" for models without one).
     pub model_filter: TextEdit,
@@ -393,7 +408,7 @@ pub enum Retry {
         ultracode: bool,
         backend: Option<String>,
     },
-    Branch(PendingBranch),
+    Branch(PendingBranch, Option<SwitchTo>),
     /// An edited message: (thread, message uuid).
     Edit(ThreadId, String),
 }
@@ -954,7 +969,7 @@ impl State {
                 if let Some(r) = req {
                     self.pending_nav.retain(|(q, _)| q != r);
                     self.queued_edits.retain(|(q, _)| q != r);
-                    if let Some((_, text, files)) = self.switching.take_if(|(q, ..)| q == r) {
+                    if let Some((_, text, files, sw)) = self.switching.take_if(|(q, ..)| q == r) {
                         let draft = self.composer.text.trim().to_string();
                         self.composer = TextEdit::new(if draft.is_empty() {
                             text
@@ -962,6 +977,9 @@ impl State {
                             format!("{text}\n\n{draft}")
                         });
                         self.add_attachments(files);
+                        if self.switch_to.is_none() {
+                            self.switch_to = Some(sw);
+                        }
                     }
                     if let Some(pos) = self.sending.iter().position(|m| m.req == *r) {
                         let m = self.sending.remove(pos);
@@ -1226,7 +1244,16 @@ impl State {
                     backend: picked,
                 },
             });
-        } else if let Some(b) = self.branch.take() {
+        } else if self.branch.is_some() {
+            let sw = self
+                .branch
+                .as_ref()
+                .and_then(|b| self.switch_to_for(b.parent()))
+                .cloned();
+            let b = self.branch.take().unwrap();
+            if sw.is_some() {
+                self.switch_to = None;
+            }
             let mut req = match &b {
                 PendingBranch::Passage(sel) => {
                     selection::fork_request(&self.model, sel, Some(&text))
@@ -1236,29 +1263,61 @@ impl State {
                     parent: parent.clone(),
                     at: at.clone(),
                     text: text.clone(),
+                    backend: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    ultracode: false,
                 },
             };
-            if let ClientMsg::Fork { attachments: a, .. }
-            | ClientMsg::Checkpoint { attachments: a, .. } = &mut req
+            if let ClientMsg::Fork {
+                attachments: a,
+                backend,
+                model,
+                effort,
+                permission_mode,
+                ultracode,
+                ..
+            }
+            | ClientMsg::Checkpoint {
+                attachments: a,
+                backend,
+                model,
+                effort,
+                permission_mode,
+                ultracode,
+                ..
+            } = &mut req
             {
                 *a = attachments.clone();
+                if let Some(sw) = &sw {
+                    *backend = Some(sw.backend.clone());
+                    *model = sw.model.clone();
+                    *effort = sw.effort.clone();
+                    *permission_mode = sw.permission.clone();
+                    *ultracode = sw.ultracode && sw.backend == burrow_protocol::backends::CLAUDE;
+                }
             }
             let r = self.send(req);
             self.pending_nav.push((r, AfterAck::ForkSent));
-            self.open_branch(r, b, text, attachments);
-        } else if let Some((f, backend)) = self.focused().and_then(|f| {
-            self.switch_target(f)
-                .map(|b| (f.to_string(), b.to_string()))
-        }) {
+            self.open_branch(r, b, sw, text, attachments);
+        } else if let Some(sw) = self
+            .focused()
+            .and_then(|f| self.switch_to_for(f).cloned())
+        {
             self.switch_to = None;
             let r = self.send(ClientMsg::ContinueOn {
-                thread: f,
-                backend,
+                thread: sw.thread.clone(),
+                backend: sw.backend.clone(),
                 text: text.clone(),
                 attachments: attachments.clone(),
+                model: sw.model.clone(),
+                effort: sw.effort.clone(),
+                permission_mode: sw.permission.clone(),
+                ultracode: sw.ultracode && sw.backend == burrow_protocol::backends::CLAUDE,
             });
             self.pending_nav.push((r, AfterAck::Switched));
-            self.switching = Some((r, text, attachments));
+            self.switching = Some((r, text, attachments, sw));
         } else if let Some(f) = self.focused().map(str::to_string) {
             // The prompt and its reply come at the end: the view goes there,
             // wherever it was (a highlight "Up" centred, say).
@@ -1440,6 +1499,11 @@ impl State {
                     parent,
                     at: Some(at),
                     text: text.clone(),
+                    backend: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    ultracode: false,
                 }
             }
             Some(burrow_client::view::EditTarget::NewRoot { cwd }) => {
@@ -1481,6 +1545,7 @@ impl State {
         &mut self,
         req: u64,
         b: PendingBranch,
+        sw: Option<SwitchTo>,
         prompt: String,
         attachments: Vec<String>,
     ) {
@@ -1497,7 +1562,7 @@ impl State {
             prompt,
             attachments,
             quote,
-            retry: Retry::Branch(b),
+            retry: Retry::Branch(b, sw),
         });
     }
 
@@ -1537,8 +1602,9 @@ impl State {
                 self.new_backend = backend;
                 self.composer = TextEdit::new(o.prompt);
             }
-            Retry::Branch(b) => {
+            Retry::Branch(b, sw) => {
                 self.branch = Some(b);
+                self.switch_to = sw;
                 // "Explain this" had no prompt of its own.
                 if o.prompt != burrow_protocol::EXPLAIN_THIS {
                     self.composer = TextEdit::new(o.prompt);
@@ -1755,9 +1821,10 @@ impl State {
         let Some(th) = self.model.thread(thread) else {
             return Vec::new();
         };
+        let branching = self.branch.as_ref().is_some_and(|b| b.parent() == thread);
         if !self.model.has_feature(features::CONTINUE_ON)
             || th.session_id.is_empty()
-            || th.state.is_busy()
+            || (!branching && th.state.is_busy())
         {
             return Vec::new();
         }
@@ -1772,22 +1839,46 @@ impl State {
         if v.len() > 1 { v } else { Vec::new() }
     }
 
+    /// The pending switch for `thread`, if one is picked and still allowed.
+    pub fn switch_to_for(&self, thread: &str) -> Option<&SwitchTo> {
+        let sw = self.switch_to.as_ref()?;
+        (sw.thread == thread && self.switch_choices(thread).contains(&sw.backend.as_str()))
+            .then_some(sw)
+    }
+
     /// The other agent `thread`'s next message goes to, if one is picked
     /// and still allowed.
     pub fn switch_target(&self, thread: &str) -> Option<&str> {
-        let (t, b) = self.switch_to.as_ref()?;
-        (t == thread && self.switch_choices(thread).contains(&b.as_str())).then_some(b.as_str())
+        self.switch_to_for(thread).map(|sw| sw.backend.as_str())
     }
 
-    /// Picks the agent for `thread`'s next message from its composer's
-    /// agent list; its own agent drops the switch.
+    /// Picks the agent for `thread`'s next message (or pending branch) from
+    /// its composer's agent list; its own agent drops the switch.
     pub fn pick_switch(&mut self, thread: &str, backend: &str) {
         self.agent_menu = false;
         let own = self
             .model
             .thread(thread)
             .is_some_and(|t| t.backend == backend);
-        self.switch_to = (!own).then(|| (thread.to_string(), backend.to_string()));
+        if own {
+            self.switch_to = None;
+            return;
+        }
+        if self
+            .switch_to
+            .as_ref()
+            .is_some_and(|sw| sw.thread == thread && sw.backend == backend)
+        {
+            return;
+        }
+        self.switch_to = Some(SwitchTo {
+            thread: thread.to_string(),
+            backend: backend.to_string(),
+            model: None,
+            effort: None,
+            permission: None,
+            ultracode: false,
+        });
     }
 
     /// The agent picked from a new session's agent list. Their models
@@ -1880,16 +1971,23 @@ impl State {
     }
 
     /// Ultracode pill: flips the mode of the composer's thread (the daemon
-    /// echoes `ThreadUpdated`), or of the new session being composed.
+    /// echoes `ThreadUpdated`), of a pending agent switch, or of the new
+    /// session being composed.
     pub fn toggle_ultracode(&mut self) {
         if self.new_root.is_some() {
             self.new_ultracode = !self.new_ultracode;
-        } else if let Some(t) = self.options_thread().and_then(|f| self.model.thread(f)) {
-            let msg = ClientMsg::SetUltracode {
-                thread: t.id.clone(),
-                on: !t.ultracode,
-            };
-            self.send(msg);
+        } else if let Some(f) = self.options_thread().map(str::to_string) {
+            if self.switch_to_for(&f).is_some() {
+                if let Some(sw) = self.switch_to.as_mut() {
+                    sw.ultracode = !sw.ultracode;
+                }
+            } else if let Some(t) = self.model.thread(&f) {
+                let msg = ClientMsg::SetUltracode {
+                    thread: t.id.clone(),
+                    on: !t.ultracode,
+                };
+                self.send(msg);
+            }
         }
     }
 
@@ -2262,10 +2360,13 @@ fn demo_opening_scene(s: &mut State) {
         prompt: "Why does the parser keep the old buffer around?".into(),
         attachments: Vec::new(),
         quote: Some("the parser keeps its buffer between calls".into()),
-        retry: Retry::Branch(PendingBranch::Checkpoint {
-            parent: "root".into(),
-            at: None,
-        }),
+        retry: Retry::Branch(
+            PendingBranch::Checkpoint {
+                parent: "root".into(),
+                at: None,
+            },
+            None,
+        ),
     });
 }
 

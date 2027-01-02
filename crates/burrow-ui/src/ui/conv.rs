@@ -146,12 +146,9 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         && let Some(a) = th.anchor.as_ref().filter(|a| !a.handover)
     {
         let bar = view::thread_rgb(th, dark).map(rgb).unwrap_or(t.separator);
+        let parent_th = s.model.thread(&a.parent_id);
         let pinned = if a.checkpoint {
-            let parent = s
-                .model
-                .thread(&a.parent_id)
-                .map(|p| view::label(p, 8))
-                .unwrap_or_default();
+            let parent = parent_th.map(|p| view::label(p, 8)).unwrap_or_default();
             text(format!(
                 "Checkpoint branch \u{2014} continues from the end of {parent}"
             ))
@@ -163,6 +160,13 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                 .font(TextStyle::new(14.5, 400.0).lh(22.0).italic())
                 .color(t.text_secondary)
                 .wrap()
+        };
+        let header = match parent_th {
+            Some(p) if p.backend != th.backend => format!(
+                "Branched from \u{00b7} {}",
+                burrow_protocol::backends::short_label(&th.backend)
+            ),
+            _ => "Branched from".into(),
         };
         let mut pinned_row = row()
             .key("pinned-quote")
@@ -182,7 +186,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                             .gap(6.0)
                             .center_y()
                             .child(icon(&icons::BRANCH, 13.0).color(t.text3))
-                            .child(text("Branched from").font(ty::SMALL).color(t.text3)),
+                            .child(text(header).font(ty::SMALL).color(t.text3)),
                     )
                     .child(pinned),
             );
@@ -1841,6 +1845,11 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], original: Option<El>,
         }
         let id = k.id.clone();
         let flash = flashing(s, &k.id);
+        let parent_backend = k
+            .parent_id
+            .as_deref()
+            .and_then(|p| s.model.thread(p))
+            .map(|p| p.backend.as_str());
         let mut chip = row()
             .key(highlight_key(&k.id))
             .gap(6.0)
@@ -1864,6 +1873,13 @@ fn checkpoint_row(s: &State, after: &str, kids: &[Thread], original: Option<El>,
                     .color(if archived { t.text3 } else { t.text })
                     .truncate(),
             );
+        if parent_backend.is_some_and(|p| p != k.backend) {
+            chip = chip.child(
+                text(burrow_protocol::backends::short_label(&k.backend))
+                    .font(ty::SMALL)
+                    .color(t.text3),
+            );
+        }
         if style.kind == HighlightKind::NeedsInput {
             chip = chip.child(text("needs input").font(ty::SMALL).color(t.text_secondary));
         }

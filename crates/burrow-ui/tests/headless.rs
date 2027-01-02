@@ -574,7 +574,12 @@ fn checkpoint_branch_from_the_composer() {
             attachments: Vec::new(),
             parent: "root".into(),
             at: None,
-            text: "Now the migration plan".into()
+            text: "Now the migration plan".into(),
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
     );
     assert!(rt.state.branch.is_none());
@@ -611,7 +616,12 @@ fn branch_from_an_earlier_reply() {
             attachments: Vec::new(),
             parent: "root".into(),
             at: Some("m-reply".into()),
-            text: "Another way".into()
+            text: "Another way".into(),
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
     );
 }
@@ -5295,8 +5305,8 @@ fn sessions_and_topics_move_to_the_other_side() {
 }
 
 /// The agent pill of a thread's composer: another agent picked there gets
-/// the next message with the conversation so far (`ContinueOn`), and the
-/// thread it starts opens in the old one's place.
+/// the full model/effort/permissions picker and sends the next message with
+/// the conversation so far (`ContinueOn`) without mutating the old thread.
 #[test]
 fn the_next_message_can_go_to_another_agent() {
     let mut rt = runtime_sized((1280.0, 1000.0));
@@ -5305,7 +5315,7 @@ fn the_next_message_can_go_to_another_agent() {
     assert!(rt.find("backend").is_none(), "nothing to switch to");
     rt.update(|s, _| {
         for f in [
-            burrow_protocol::features::COPILOT,
+            burrow_protocol::features::CODEX,
             burrow_protocol::features::CONTINUE_ON,
         ] {
             s.model.features.push(f.into());
@@ -5314,15 +5324,40 @@ fn the_next_message_can_go_to_another_agent() {
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
-    pick_agent(&mut rt, "copilot");
-    assert_eq!(
-        rt.state.switch_to,
-        Some(("root".to_string(), "copilot".to_string()))
-    );
+    pick_agent(&mut rt, "codex");
+    assert_eq!(rt.state.switch_target("root"), Some("codex"));
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.find("model").is_none(), "it starts on its default model");
+    // The full model/effort/permissions picker stays available for the new agent.
+    assert!(rt.find("model").is_some(), "full picker stays visible");
+    let before = rt.state.outbox.len();
+    click(&mut rt, "model");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("model-menu").is_some());
+    // Pick a Codex model, effort and permission mode: updates switch_to,
+    // does NOT send SetModel/SetEffort/SetPermissionMode to the old thread.
+    let codex_model = burrow_client::view::model_groups(&rt.state.model, "codex")[0].1[0]
+        .0
+        .clone();
+    click(&mut rt, &format!("model-{codex_model}"));
+    click(&mut rt, "effort-high");
+    click(&mut rt, "permission-read-only");
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.state.outbox.len(),
+        before,
+        "editing switch options must not mutate the original thread"
+    );
+    let sw = rt.state.switch_to.as_ref().unwrap();
+    assert_eq!(sw.model.as_deref(), Some(codex_model.as_str()));
+    assert_eq!(sw.effort.as_deref(), Some("high"));
+    assert_eq!(sw.permission.as_deref(), Some("read-only"));
+
     rt.update(|s, tx| {
         s.composer = rune::TextEdit::new("Carry on with the tests");
         s.submit(tx);
@@ -5336,30 +5371,172 @@ fn the_next_message_can_go_to_another_agent() {
             thread,
             backend,
             text,
+            model,
+            effort,
+            permission_mode,
+            ultracode,
             ..
         } => {
             assert_eq!(thread, "root");
-            assert_eq!(backend, "copilot");
+            assert_eq!(backend, "codex");
             assert_eq!(text, "Carry on with the tests");
+            assert_eq!(model.as_deref(), Some(codex_model.as_str()));
+            assert_eq!(effort.as_deref(), Some("high"));
+            assert_eq!(permission_mode.as_deref(), Some("read-only"));
+            assert!(!ultracode);
         }
         other => panic!("{other:?}"),
     }
     assert!(rt.state.switch_to.is_none(), "one message only");
-    // Refused: the message comes back.
+    // Refused: the message and the chosen switch come back.
     let req = last_req(&rt);
     reply(
         &mut rt,
         ServerEvent::Error {
             req: Some(req),
             code: burrow_protocol::ErrorCode::Backend,
-            message: "Copilot isn't available here".into(),
+            message: "Codex isn't available here".into(),
             thread: None,
         },
     );
     assert_eq!(rt.state.composer.text, "Carry on with the tests");
+    assert_eq!(rt.state.switch_target("root"), Some("codex"));
 
     // Back to its own agent: a plain reply.
-    pick_agent(&mut rt, "copilot");
     pick_agent(&mut rt, "claude");
+    assert!(rt.state.switch_to.is_none());
+}
+
+/// While composing a checkpoint or passage branch, the user can pick another
+/// agent and its model/effort/permissions (even while the parent is running),
+/// sending them on `Checkpoint` / `Fork` while leaving the parent untouched.
+#[test]
+fn branching_can_switch_agent_and_model() {
+    let mut rt = runtime_sized((1280.0, 1000.0));
+    open(&mut rt, "root");
+    rt.update(|s, _| {
+        for f in [
+            burrow_protocol::features::CODEX,
+            burrow_protocol::features::CONTINUE_ON,
+        ] {
+            s.model.features.push(f.into());
+        }
+    });
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // 1. Checkpoint branch onto Codex with explicit model and effort.
+    rt.update(|s, tx| s.start_checkpoint(tx));
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.find("backend").is_some(),
+        "agent pill stays available while branching"
+    );
+    pick_agent(&mut rt, "codex");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "model");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let codex_model = burrow_client::view::model_groups(&rt.state.model, "codex")[0].1[0]
+        .0
+        .clone();
+    click(&mut rt, &format!("model-{codex_model}"));
+    click(&mut rt, "effort-medium");
+    rt.update(|s, tx| {
+        s.composer = rune::TextEdit::new("Review this approach");
+        s.submit(tx);
+    });
+    match serde_json::from_str::<burrow_protocol::ClientEnvelope>(rt.state.outbox.last().unwrap())
+        .unwrap()
+        .msg
+    {
+        ClientMsg::Checkpoint {
+            parent,
+            text,
+            backend,
+            model,
+            effort,
+            ..
+        } => {
+            assert_eq!(parent, "root");
+            assert_eq!(text, "Review this approach");
+            assert_eq!(backend.as_deref(), Some("codex"));
+            assert_eq!(model.as_deref(), Some(codex_model.as_str()));
+            assert_eq!(effort.as_deref(), Some("medium"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(rt.state.switch_to.is_none());
+
+    // 2. Passage branch onto Codex even while the parent is running.
+    let mut running = rt.state.model.thread("root").unwrap().clone();
+    running.state = burrow_protocol::ThreadState::Running;
+    reply(&mut rt, ServerEvent::ThreadUpdated { thread: running });
+    rt.update(|s, _| {
+        let msg = s
+            .model
+            .transcript("root")
+            .unwrap()
+            .messages()
+            .iter()
+            .find(|m| m.role == burrow_protocol::Role::Assistant)
+            .unwrap();
+        let end = msg.markdown.len().min(6);
+        let quote = msg.markdown[..end].to_string();
+        s.branch = Some(burrow_ui::PendingBranch::Passage(
+            burrow_client::selection::Selection {
+                thread: "root".into(),
+                message_uuid: msg.uuid.clone(),
+                start: 0,
+                end,
+                quote,
+            },
+        ));
+    });
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    pick_agent(&mut rt, "codex");
+    assert_eq!(
+        rt.state.switch_target("root"),
+        Some("codex"),
+        "branching onto another agent is allowed while parent runs"
+    );
+    rt.update(|s, tx| {
+        s.composer = rune::TextEdit::new("Check this claim");
+        s.submit(tx);
+    });
+    match serde_json::from_str::<burrow_protocol::ClientEnvelope>(rt.state.outbox.last().unwrap())
+        .unwrap()
+        .msg
+    {
+        ClientMsg::Fork {
+            parent,
+            text,
+            backend,
+            ..
+        } => {
+            assert_eq!(parent, "root");
+            assert_eq!(text, "Check this claim");
+            assert_eq!(backend.as_deref(), Some("codex"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // 3. Cancelling a branch clears its pending agent switch.
+    rt.update(|s, tx| s.start_checkpoint(tx));
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    pick_agent(&mut rt, "codex");
+    assert!(rt.state.switch_to.is_some());
+    click(&mut rt, "branch-cancel");
+    assert!(rt.state.branch.is_none());
     assert!(rt.state.switch_to.is_none());
 }

@@ -142,6 +142,11 @@ pub fn fork_request(model: &Model, sel: &Selection, question: Option<&str>) -> C
             .filter(|q| !q.trim().is_empty())
             .unwrap_or(EXPLAIN_THIS)
             .to_string(),
+        backend: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        ultracode: false,
     }
 }
 

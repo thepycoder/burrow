@@ -371,6 +371,11 @@ fn fork_msg(parent: &str, m: &Message, needle: &str, question: &str) -> ClientMs
         prefix: String::new(),
         suffix: String::new(),
         text: question.into(),
+        backend: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        ultracode: false,
     }
 }
 
@@ -1246,6 +1251,11 @@ async fn checkpoint_branches_keep_the_parent() {
                 parent: root.clone(),
                 at: None,
                 text: q.into(),
+                backend: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                ultracode: false,
             })
             .await,
         );
@@ -1297,6 +1307,11 @@ async fn checkpoint_branches_keep_the_parent() {
             parent: root.clone(),
             at: Some(first_reply),
             text: "back to one".into(),
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     assert!(!c.wait_turn(&early).await);
@@ -1336,6 +1351,11 @@ async fn checkpoint_branches_keep_the_parent() {
             parent: root.clone(),
             at: None,
             text: "after three".into(),
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     let waiting = h.daemon.thread(&late).unwrap().anchor.unwrap();
@@ -1374,6 +1394,11 @@ async fn a_checkpoint_branch_can_be_made_main() {
             parent: root.clone(),
             at: None,
             text: "the other way".into(),
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     assert!(!c.wait_turn(&kid).await);
@@ -1626,6 +1651,11 @@ async fn a_checkpoint_right_after_a_message_follows_its_turn() {
             parent: root.clone(),
             at: None,
             text: "after three".into(),
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     let recorded = c.open(&root).await;
@@ -3138,6 +3168,11 @@ async fn ultracode_per_thread() {
             parent: root.clone(),
             at: None,
             text: "next [[settings]]".into(),
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     for b in [&child, &checkpoint] {
@@ -4998,6 +5033,11 @@ async fn work_windows_keep_to_their_side() {
             at: None,
             text: "And the tax side?".into(),
             attachments: vec![],
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     work.wait_turn(&b).await;
@@ -5026,6 +5066,11 @@ async fn sessions_and_topics_move_between_work_and_hobby() {
             at: None,
             text: "More".into(),
             attachments: vec![],
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     hobby.wait_turn(&b).await;
@@ -5185,6 +5230,10 @@ async fn a_session_continues_on_another_agent() {
             backend: "claude".into(),
             text: "Go on with the lexer".into(),
             attachments: vec![],
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     c.wait_turn(&id).await;
@@ -5230,6 +5279,11 @@ async fn a_session_continues_on_another_agent() {
             at: Some(old_reply),
             text: "Another way".into(),
             attachments: vec![],
+            backend: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     c.wait_turn(&b).await;
@@ -5263,6 +5317,10 @@ async fn a_session_continues_on_another_agent() {
             backend: "antigravity".into(),
             text: String::new(),
             attachments: vec![],
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
         })
         .await;
     assert!(
@@ -5273,6 +5331,257 @@ async fn a_session_continues_on_another_agent() {
     assert!(features.iter().any(|f| f == "continue_on"));
     assert!(features.iter().any(|f| f == "cleared:claude"));
     assert!(!features.iter().any(|f| f == "cleared:codex"));
+}
+
+/// Continuing or branching onto another agent carries the chosen model,
+/// effort, permissions and ultracode; cross-agent passage and checkpoint
+/// branches hand over the parent's conversation up to the branch point
+/// (leaving the parent untouched, even when its own CLI isn't available),
+/// strip the handover in the transcript view, and support marking and
+/// concluding back to the parent.
+#[tokio::test]
+async fn cross_agent_switch_options_and_forking() {
+    use burrow_adapter::codex::{CodexAdapter, CodexConfig};
+    let codex_home = tempfile::tempdir().unwrap();
+    let codex_home_path = codex_home.path().to_path_buf();
+    let h = Harness::with_config(|cfg| {
+        cfg.mirror_sessions = true;
+        cfg.codex = Some(CodexConfig {
+            home: Some(codex_home_path.clone()),
+            ..Default::default()
+        });
+        cfg.access = burrowd::access::Access::new(Some(vec!["codex".into()]), true);
+    })
+    .await;
+    let mut c = h.client().await;
+
+    // 1. ContinueOn preserves explicit model, effort, permission_mode, ultracode.
+    let root = new_root(&mut c, &h, "Initial task", "default").await;
+    c.wait_turn(&root).await;
+    let cont = c
+        .ack_thread(ClientMsg::ContinueOn {
+            thread: root.clone(),
+            backend: "claude".into(),
+            text: "Finish it [[settings]]".into(),
+            attachments: vec![],
+            model: Some("sonnet".into()),
+            effort: Some("high".into()),
+            permission_mode: Some("plan".into()),
+            ultracode: true,
+        })
+        .await;
+    c.wait_turn(&cont).await;
+    let ct = h.daemon.thread(&cont).unwrap();
+    assert_eq!(ct.model.as_deref(), Some("sonnet"));
+    assert_eq!(ct.effort.as_deref(), Some("high"));
+    assert_eq!(ct.permission_mode.as_deref(), Some("plan"));
+    assert!(ct.ultracode);
+    assert_eq!(reported_settings(&mut c, &cont).await["ultracode"], "true");
+
+    // 2. Seed a two-turn Codex session on disk (no codex CLI needed!) and
+    //    mirror it into Burrow.
+    let sid = "11111111-2222-3333-4444-555555555555";
+    let cwd = h.cwd();
+    let codex = CodexAdapter::new(CodexConfig {
+        home: Some(codex_home_path.clone()),
+        ..Default::default()
+    });
+    let day = codex.sessions_dir().join("2026/12/24");
+    std::fs::create_dir_all(&day).unwrap();
+    let rollout = format!(
+        "{{\"timestamp\":\"2026-12-24T10:00:00.000Z\",\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid}\",\"cwd\":\"{cwd}\",\"history_mode\":\"paginated\"}}}}\n\
+         {{\"timestamp\":\"2026-12-24T10:00:01.000Z\",\"ordinal\":1,\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t1\"}}}}\n\
+         {{\"timestamp\":\"2026-12-24T10:00:02.000Z\",\"ordinal\":2,\"type\":\"event_msg\",\"payload\":{{\"type\":\"item_completed\",\"turn_id\":\"t1\",\"item\":{{\"type\":\"UserMessage\",\"id\":\"u1\",\"content\":[{{\"type\":\"text\",\"text\":\"Design the cache\"}}]}}}}}}\n\
+         {{\"timestamp\":\"2026-12-24T10:00:03.000Z\",\"ordinal\":3,\"type\":\"event_msg\",\"payload\":{{\"type\":\"item_completed\",\"turn_id\":\"t1\",\"item\":{{\"type\":\"AgentMessage\",\"id\":\"a1\",\"content\":[{{\"type\":\"text\",\"text\":\"Use an LRU cache with TTL.\"}}]}}}}}}\n\
+         {{\"timestamp\":\"2026-12-24T10:00:04.000Z\",\"ordinal\":4,\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t1\"}}}}\n\
+         {{\"timestamp\":\"2026-12-24T10:01:01.000Z\",\"ordinal\":5,\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t2\"}}}}\n\
+         {{\"timestamp\":\"2026-12-24T10:01:02.000Z\",\"ordinal\":6,\"type\":\"event_msg\",\"payload\":{{\"type\":\"item_completed\",\"turn_id\":\"t2\",\"item\":{{\"type\":\"UserMessage\",\"id\":\"u2\",\"content\":[{{\"type\":\"text\",\"text\":\"Now write benchmarks\"}}]}}}}}}\n\
+         {{\"timestamp\":\"2026-12-24T10:01:03.000Z\",\"ordinal\":7,\"type\":\"event_msg\",\"payload\":{{\"type\":\"item_completed\",\"turn_id\":\"t2\",\"item\":{{\"type\":\"AgentMessage\",\"id\":\"a2\",\"content\":[{{\"type\":\"text\",\"text\":\"Benchmarks added for later turn.\"}}]}}}}}}\n\
+         {{\"timestamp\":\"2026-12-24T10:01:04.000Z\",\"ordinal\":8,\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t2\"}}}}\n"
+    );
+    std::fs::write(
+        day.join(format!("rollout-2026-12-24T10-00-00-{sid}.jsonl")),
+        &rollout,
+    )
+    .unwrap();
+    h.daemon.sync_sessions().await.unwrap();
+    let codex_thread = h
+        .daemon
+        .snapshot_threads()
+        .into_iter()
+        .find(|t| t.backend == proto::backends::CODEX && t.session_id == sid)
+        .expect("mirrored codex thread");
+    // Mirrored codex sessions start as work when codex is a work agent;
+    // move it to hobby first so branching onto claude is allowed.
+    c.request(ClientMsg::SetWork {
+        thread: codex_thread.id.clone(),
+        work: false,
+    })
+    .await;
+    let codex_view = c.open(&codex_thread.id).await;
+    let first_reply = codex_view
+        .iter()
+        .find(|m| m.markdown.contains("LRU cache"))
+        .unwrap()
+        .clone();
+
+    // 3. Cross-agent passage fork from turn 1 onto Claude with explicit model/effort.
+    let needle = "LRU cache";
+    let start = first_reply.markdown.find(needle).unwrap();
+    let pfork = c
+        .ack_thread(ClientMsg::Fork {
+            parent: codex_thread.id.clone(),
+            message_uuid: first_reply.uuid.clone(),
+            start,
+            end: start + needle.len(),
+            quote: needle.into(),
+            prefix: String::new(),
+            suffix: String::new(),
+            text: "Review this choice".into(),
+            attachments: vec![],
+            backend: Some("claude".into()),
+            model: Some("haiku".into()),
+            effort: Some("low".into()),
+            permission_mode: Some("plan".into()),
+            ultracode: false,
+        })
+        .await;
+    assert!(!c.wait_turn(&pfork).await);
+    let pt = h.daemon.thread(&pfork).unwrap();
+    assert_eq!(pt.backend, "claude");
+    assert_eq!(pt.model.as_deref(), Some("haiku"));
+    assert_eq!(pt.effort.as_deref(), Some("low"));
+    assert_eq!(pt.permission_mode.as_deref(), Some("plan"));
+    let pa = pt.anchor.as_ref().unwrap();
+    assert!(!pa.checkpoint && !pa.handover, "a real passage branch: {pa:?}");
+
+    // The Claude session file got the handover up to turn 1 ONLY (not turn 2!).
+    let pfile = std::fs::read_to_string(
+        burrow_adapter::claude::ClaudeAdapter::new(burrow_adapter::claude::ClaudeConfig {
+            config_dir: Some(h.claude_dir.clone()),
+            ..Default::default()
+        })
+        .session_path(std::path::Path::new(&cwd), &pt.session_id),
+    )
+    .unwrap();
+    assert!(pfile.contains(proto::HANDOVER_HEAD), "{pfile}");
+    assert!(pfile.contains("Design the cache"), "{pfile}");
+    assert!(pfile.contains("Use an LRU cache with TTL."), "{pfile}");
+    assert!(
+        !pfile.contains("Benchmarks added for later turn."),
+        "must not leak later turns into an earlier-turn branch: {pfile}"
+    );
+    assert!(
+        pfile.contains(&format!("burrow_read_thread(\\\"{}\\\")", codex_thread.id)),
+        "{pfile}"
+    );
+
+    // The transcript view strips handover, note and quote cleanly.
+    let pview = c.open(&pfork).await;
+    let first_user = pview
+        .iter()
+        .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .unwrap();
+    assert_eq!(first_user.markdown, "Review this choice");
+    assert!(first_user.is_fork_prompt);
+    assert!(
+        first_user
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("side branch"))
+    );
+
+    // Real branch powers: it can be concluded and marked for its parent.
+    let ev = c
+        .request(ClientMsg::SetMarked {
+            thread: pfork.clone(),
+            on: true,
+        })
+        .await;
+    assert!(matches!(ev, ServerEvent::Ack { .. }), "{ev:?}");
+    assert!(!c.wait_turn(&pfork).await);
+    assert!(h.daemon.thread(&pfork).unwrap().conclusion.is_some());
+
+    // 4. Cross-agent checkpoint branch at latest turn onto Claude (leaving
+    //    the Codex parent completely untouched).
+    let cp = c
+        .ack_thread(ClientMsg::Checkpoint {
+            parent: codex_thread.id.clone(),
+            at: None,
+            text: "Take over implementation while Codex is offline".into(),
+            attachments: vec![],
+            backend: Some("claude".into()),
+            model: Some("opus".into()),
+            effort: Some("medium".into()),
+            permission_mode: Some("default".into()),
+            ultracode: false,
+        })
+        .await;
+    assert!(!c.wait_turn(&cp).await);
+    let cpt = h.daemon.thread(&cp).unwrap();
+    assert_eq!(cpt.backend, "claude");
+    assert_eq!(cpt.model.as_deref(), Some("opus"));
+    assert_eq!(cpt.effort.as_deref(), Some("medium"));
+    let cpa = cpt.anchor.as_ref().unwrap();
+    assert!(cpa.checkpoint && !cpa.handover, "a real checkpoint branch: {cpa:?}");
+    let cpview = c.open(&cp).await;
+    let cp_user = cpview
+        .iter()
+        .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .unwrap();
+    assert_eq!(
+        cp_user.markdown,
+        "Take over implementation while Codex is offline"
+    );
+    assert!(!cp_user.is_fork_prompt);
+    assert!(
+        cp_user
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("one direction"))
+    );
+    // The latest-turn checkpoint handover saw turn 2 too.
+    let cpfile = std::fs::read_to_string(
+        burrow_adapter::claude::ClaudeAdapter::new(burrow_adapter::claude::ClaudeConfig {
+            config_dir: Some(h.claude_dir.clone()),
+            ..Default::default()
+        })
+        .session_path(std::path::Path::new(&cwd), &cpt.session_id),
+    )
+    .unwrap();
+    assert!(cpfile.contains("Benchmarks added for later turn."), "{cpfile}");
+
+    // The Codex parent stayed completely untouched.
+    assert_eq!(
+        c.open(&codex_thread.id).await.len(),
+        codex_view.len(),
+        "parent transcript untouched"
+    );
+
+    // 5. Work clearance is enforced on cross-agent Checkpoint/Fork too:
+    //    `claude` is not cleared in this harness's work config (only `codex`).
+    c.request(ClientMsg::SetWork {
+        thread: codex_thread.id.clone(),
+        work: true,
+    })
+    .await;
+    let refused = c
+        .request(ClientMsg::Checkpoint {
+            parent: codex_thread.id.clone(),
+            at: None,
+            text: "Should be refused".into(),
+            attachments: vec![],
+            backend: Some("claude".into()),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            ultracode: false,
+        })
+        .await;
+    assert!(
+        matches!(&refused, ServerEvent::Error { message, .. } if message.contains("isn't cleared")),
+        "{refused:?}"
+    );
 }
 
 /// A thread whose last reply asks something waits on the user until they

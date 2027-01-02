@@ -172,8 +172,10 @@ pub fn composer(
                     .min_w(0.0),
             )
             .child(
-                th::ghost("Cancel", None, "branch-cancel", &t)
-                    .on_press(|s: &mut State| s.branch = None),
+                th::ghost("Cancel", None, "branch-cancel", &t).on_press(|s: &mut State| {
+                    s.branch = None;
+                    s.switch_to = None;
+                }),
             )
     };
     match &s.branch {
@@ -474,26 +476,49 @@ pub fn composer(
     }
     card = card.child(input_row);
 
-    // Model, effort and ultracode: those of the composer's thread (a
-    // pending branch's parent: see `State::options_thread`), or for a new
-    // session the defaults.
+    // Model, effort, permissions and ultracode: those of the composer's
+    // thread (a pending branch's parent: see `State::options_thread`), of
+    // another agent picked in the composer, or for a new session the defaults.
     let options = focus.and(s.options_thread());
     let options_thread = options.and_then(|f| s.model.thread(f));
-    let backend = match options_thread {
-        Some(th_) => th_.backend.clone(),
-        None => s.new_session_backend(),
+    let switch_thread = options_thread.map(|th_| th_.id.as_str());
+    let choices = match switch_thread {
+        Some(id) => s.switch_choices(id),
+        None if view::offered_backends(&s.model).len() > 1 => view::offered_backends(&s.model),
+        None => Vec::new(),
     };
-    let permission = match options_thread {
-        Some(th_) => th_.permission_mode.clone(),
-        None => Some(
+    let switching = switch_thread.and_then(|id| s.switch_to_for(id));
+    let backend = match (switching, options_thread) {
+        (Some(sw), _) => sw.backend.clone(),
+        (None, Some(th_)) => th_.backend.clone(),
+        (None, None) => s.new_session_backend(),
+    };
+    let permission = match (switching, options_thread) {
+        (Some(sw), _) => Some(
+            sw.permission
+                .clone()
+                .unwrap_or_else(|| view::default_permission_mode(&s.model, &backend)),
+        ),
+        (None, Some(th_)) => th_.permission_mode.clone(),
+        (None, None) => Some(
             s.new_permission
                 .clone()
                 .unwrap_or_else(|| view::default_permission_mode(&s.model, &backend)),
         ),
     };
-    let (model, effort) = match options_thread {
-        Some(th_) => (th_.model.clone(), th_.effort.clone()),
-        None => (
+    let (model, effort) = match (switching, options_thread) {
+        (Some(sw), _) => (
+            sw.model.clone().or_else(|| {
+                let m = s.model.setting(backends::model_setting(&backend));
+                (!m.is_empty()).then(|| m.to_string())
+            }),
+            sw.effort.clone().or_else(|| {
+                let e = s.model.setting(settings::DEFAULT_EFFORT);
+                (!e.is_empty()).then(|| e.to_string())
+            }),
+        ),
+        (None, Some(th_)) => (th_.model.clone(), th_.effort.clone()),
+        (None, None) => (
             s.new_model.clone().or_else(|| {
                 let m = s.model.setting(backends::model_setting(&backend));
                 (!m.is_empty()).then(|| m.to_string())
@@ -509,30 +534,23 @@ pub fn composer(
     let levels = view::offered_efforts(
         &s.model,
         &backend,
-        options_thread.map(|t| t.efforts.as_slice()).unwrap_or(&[]),
+        if switching.is_some() {
+            &[]
+        } else {
+            options_thread.map(|t| t.efforts.as_slice()).unwrap_or(&[])
+        },
         model.as_deref(),
     );
-    // An existing thread's next message may go to another agent, with the
-    // conversation so far (not while branching: a branch keeps its
-    // parent's agent).
-    let switch_thread = options_thread
-        .filter(|_| s.branch.is_none())
-        .map(|th_| th_.id.as_str());
-    let choices = match switch_thread {
-        Some(id) => s.switch_choices(id),
-        None if view::offered_backends(&s.model).len() > 1 => view::offered_backends(&s.model),
-        None => Vec::new(),
-    };
-    let switching = switch_thread.and_then(|id| s.switch_target(id));
-    let shown_backend = switching.unwrap_or(&backend).to_string();
     let picks_agent = !choices.is_empty();
     if s.agent_menu && picks_agent {
-        card = card.child(agent_menu(s, switch_thread, &choices, &shown_backend, dark));
+        card = card.child(agent_menu(s, switch_thread, &choices, &backend, dark));
     }
-    if s.model_menu && switching.is_none() {
+    if s.model_menu {
         card = card.child(model_menu(
             s,
-            options,
+            if switching.is_some() { None } else { options },
+            switching.is_some(),
+            s.branch.is_some(),
             model.as_deref(),
             effort.as_deref(),
             &levels,
@@ -544,16 +562,24 @@ pub fn composer(
     }
 
     let mut controls = row().w_full().gap(4.0).center_y();
-    // A new session picks its agent when the daemon offers more than one:
-    // the pill opens their list.
+    // A new session, existing thread or pending branch picks its agent when
+    // the daemon offers more than one: the pill opens their list.
     if picks_agent {
-        let label = backends::short_label(&shown_backend);
-        let help = match switching {
-            Some(b) => format!(
-                "Your next message goes to {} with this whole conversation; click to pick another agent",
-                backends::label(b)
+        let label = backends::short_label(&backend);
+        let help = match (switching, s.branch.is_some()) {
+            (Some(sw), true) => format!(
+                "This branch runs on {} with the conversation up to here; click to pick another agent",
+                backends::label(&sw.backend)
             ),
-            None => format!(
+            (Some(sw), false) => format!(
+                "Your next message goes to {} with this whole conversation; click to pick another agent",
+                backends::label(&sw.backend)
+            ),
+            (None, true) => format!(
+                "This branch runs on {}; click to pick another agent",
+                backends::label(&backend)
+            ),
+            (None, false) => format!(
                 "Runs on {}; click to pick another agent",
                 backends::label(&backend)
             ),
@@ -594,34 +620,35 @@ pub fn composer(
         pill_label.push_str(" \u{00b7} ");
         pill_label.push_str(&p);
     }
-    // A switch starts on the new agent's default model.
-    if switching.is_none() {
-        controls = controls.child(
-            th::pill(&pill_label, Some(&icons::SPARK), "model", &t)
-                .shrink()
-                .min_w(0.0)
-                .child(
-                    icon(
-                        if s.model_menu {
-                            &icons::CHEVRON_DOWN
-                        } else {
-                            &icons::CHEVRON_RIGHT
-                        },
-                        12.0,
-                    )
-                    .color(t.text3),
-                )
-                .on_press(|s: &mut State| {
-                    s.model_menu = !s.model_menu;
-                    s.agent_menu = false;
-                    // A fresh search each time the picker opens.
-                    if s.model_menu {
-                        s.model_filter.clear();
-                        s.model_provider = None;
-                    }
-                }),
-        );
+    let mut model_pill = th::pill(&pill_label, Some(&icons::SPARK), "model", &t);
+    if switching.is_some() {
+        model_pill = model_pill.fill(t.accent_soft());
     }
+    controls = controls.child(
+        model_pill
+            .shrink()
+            .min_w(0.0)
+            .child(
+                icon(
+                    if s.model_menu {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(t.text3),
+            )
+            .on_press(|s: &mut State| {
+                s.model_menu = !s.model_menu;
+                s.agent_menu = false;
+                // A fresh search each time the picker opens.
+                if s.model_menu {
+                    s.model_filter.clear();
+                    s.model_provider = None;
+                }
+            }),
+    );
     // How full the thread's context window is.
     if let Some(m) = options_thread
         .filter(|_| switching.is_none())
@@ -629,22 +656,30 @@ pub fn composer(
     {
         controls = controls.child(m);
     }
-    let (ultracode, help) = match (options_thread, &s.branch) {
-        (None, _) => (
+    let (ultracode, help) = match (switching, options_thread, &s.branch) {
+        (Some(sw), _, Some(_)) => (
+            sw.ultracode,
+            "Ultracode: Claude orchestrates multi-agent workflows in this branch",
+        ),
+        (Some(sw), _, None) => (
+            sw.ultracode,
+            "Ultracode: Claude orchestrates multi-agent workflows in the new session",
+        ),
+        (None, None, _) => (
             s.new_ultracode,
             "Ultracode: Claude orchestrates multi-agent workflows in this session",
         ),
-        (Some(o), Some(_)) => (
+        (None, Some(o), Some(_)) => (
             o.ultracode,
             "Ultracode: Claude orchestrates multi-agent workflows for the thread you branch from, so for the branch too",
         ),
-        (Some(o), None) => (
+        (None, Some(o), None) => (
             o.ultracode,
             "Ultracode: Claude orchestrates multi-agent workflows for this thread's next turns",
         ),
     };
     // Ultracode is a Claude Code mode.
-    if view::is_claude(&backend) && switching.is_none() {
+    if view::is_claude(&backend) {
         controls = controls.child(ultracode_pill(ultracode, help, narrow, &t));
     }
     controls = controls.child(el().grow(1.0));
@@ -977,6 +1012,8 @@ fn agent_menu(
 fn model_menu(
     s: &State,
     focus: Option<&str>,
+    switching: bool,
+    branching: bool,
     model: Option<&str>,
     effort: Option<&str>,
     levels: &[(String, String)],
@@ -997,6 +1034,11 @@ fn model_menu(
                         model,
                     });
                 }
+                None if switching => {
+                    if let Some(sw) = s.switch_to.as_mut() {
+                        sw.model = Some(model.unwrap_or_default());
+                    }
+                }
                 None => s.new_model = Some(model.unwrap_or_default()),
             }
         }
@@ -1012,6 +1054,11 @@ fn model_menu(
                         effort,
                     });
                 }
+                None if switching => {
+                    if let Some(sw) = s.switch_to.as_mut() {
+                        sw.effort = Some(effort.unwrap_or_default());
+                    }
+                }
                 None => s.new_effort = Some(effort.unwrap_or_default()),
             }
         }
@@ -1024,6 +1071,11 @@ fn model_menu(
                     thread: thread.clone(),
                     mode: Some(value.clone()),
                 });
+            }
+            None if switching => {
+                if let Some(sw) = s.switch_to.as_mut() {
+                    sw.permission = Some(value.clone());
+                }
             }
             None => s.new_permission = Some(value.clone()),
         }
@@ -1084,7 +1136,13 @@ fn model_menu(
             set_permission,
         ))
         .child(
-            text(if levels.is_empty() {
+            text(if switching {
+                if branching {
+                    "For this branch on the new agent; the parent thread stays as it is. Permissions decide what the agent may do without asking you."
+                } else {
+                    "For the new session on this agent. Permissions decide what the agent may do without asking you."
+                }
+            } else if levels.is_empty() {
                 "Takes effect from the next turn; branches started here inherit it. Permissions decide what the agent may do without asking you."
             } else {
                 "Takes effect from the next turn; branches started here inherit it. Higher effort thinks longer and uses more of your usage. Permissions decide what the agent may do without asking you."

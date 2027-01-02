@@ -642,11 +642,13 @@ const cpSig = (list) => list.map((k) => `${k.id}${k.state}${k.color}${k.unread}$
 function cpRow(list, original = null) {
   const chips = list.map((k) => {
     const kind = hlKind(k);
+    const parent = k.parent_id && S.threads.get(k.parent_id);
     const b = h(
       `button.chip.${kind}`,
       { type: "button", dataset: { child: k.id }, "aria-label": `Open branch: ${ask(k)}` },
       h("i.dot"),
       h("span", { text: words(ask(k), 7) }),
+      parent && parent.backend !== k.backend && h("small", { text: backendShortLabel(k.backend) }),
       k.state === "needs_input" && h("small", { text: "needs input" }),
       kind === "done" && k.unread && h("i.udot"),
     );
@@ -715,7 +717,8 @@ function pin(p, t, earlier) {
   const main = t && mainBranch(t.id);
   const canMain = !!a?.checkpoint && !a.handover && hasFeature("main_branch");
   const on = canMain && isMain(t.id);
-  const sig = `${a ? `${a.quote}|${colorVar(t)}|${label(parent, 8)}` : ""}|${earlier}|${canMain}/${on}|${main ? main.id + ask(main) : ""}`;
+  const cross = parent && parent.backend !== t.backend ? backendShortLabel(t.backend) : "";
+  const sig = `${a ? `${a.quote}|${colorVar(t)}|${label(parent, 8)}|${cross}` : ""}|${earlier}|${canMain}/${on}|${main ? main.id + ask(main) : ""}`;
   if (p.pinSig === sig) return;
   p.pinSig = sig;
   const parts = [];
@@ -732,10 +735,11 @@ function pin(p, t, earlier) {
   }
   // A thread continued on another agent shows the earlier part instead.
   if (a && !a.handover && !earlier) {
+    const kind = a.checkpoint ? "Checkpoint branch" : "Branched from";
     const b = h(
       "button.pin",
       { type: "button", "aria-label": "Back to the passage in the parent" },
-      h("small", null, icon("branch"), a.checkpoint ? "Checkpoint branch" : "Branched from"),
+      h("small", null, icon("branch"), cross ? `${kind} · ${cross}` : kind),
       h("span.q", { text: a.checkpoint ? `Continues from the end of ${label(parent, 8)}` : a.quote }),
     );
     b.style.setProperty("--hc", colorVar(t));

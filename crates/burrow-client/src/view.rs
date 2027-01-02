@@ -1858,6 +1858,8 @@ pub struct Card {
     pub marked: bool,
     /// Has a conclusion (`Some(true)`: outdated).
     pub concluded: Option<bool>,
+    /// Set when the branch runs on a different agent than its parent.
+    pub backend: Option<String>,
 }
 
 /// Words a card's line keeps of a question with no name yet: a dictated
@@ -1879,6 +1881,7 @@ fn card_text(c: &Thread, a: &Anchor) -> String {
 /// Cards for the children of `thread`, in document order of their highlights.
 /// Highlights whose message isn't in the loaded transcript sort last.
 pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
+    let parent_backend = model.thread(thread).map(|t| t.backend.as_str());
     let tr = model.transcript(thread);
     let mut v: Vec<((usize, usize, i64, String), Card)> = model
         .children(thread)
@@ -1914,6 +1917,9 @@ pub fn right_bar_cards(model: &Model, thread: &str) -> Vec<Card> {
                         .or_else(|| c.last_answer_line.clone()),
                     marked: c.marked,
                     concluded: c.conclusion.as_ref().map(|k| k.stale),
+                    backend: parent_backend
+                        .filter(|p| *p != c.backend)
+                        .map(|_| c.backend.clone()),
                 },
             ))
         })

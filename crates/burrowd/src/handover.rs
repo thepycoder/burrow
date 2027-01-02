@@ -40,12 +40,30 @@ pub fn transcript_text(msgs: &[Message], tools: bool) -> String {
 /// whose session it was, where, why it stopped, how to read all of it, and
 /// its last turns.
 pub fn context(parent: &Thread, view: &[Message], mcp: bool) -> String {
+    build_context(parent, view, mcp, false)
+}
+
+/// What an agent opened as a branch from `parent` (a different backend than
+/// `parent`) is told, with `view` sliced up through the branch point's turn.
+pub fn branch_context(parent: &Thread, view: &[Message], mcp: bool) -> String {
+    build_context(parent, view, mcp, true)
+}
+
+fn build_context(parent: &Thread, view: &[Message], mcp: bool, branch: bool) -> String {
     let from = backends::label(&parent.backend);
-    let mut out = format!(
-        "The user worked on this with {from} in Burrow, and now continues with you. \
-         It ran in {} (your working folder too).",
-        parent.cwd
-    );
+    let mut out = if branch {
+        format!(
+            "The user worked on this with {from} in Burrow, and opened a branch with you \
+             from this point of the conversation. It ran in {} (your working folder too).",
+            parent.cwd
+        )
+    } else {
+        format!(
+            "The user worked on this with {from} in Burrow, and now continues with you. \
+             It ran in {} (your working folder too).",
+            parent.cwd
+        )
+    };
     if let Some(title) = parent.title.as_deref().filter(|t| !t.trim().is_empty()) {
         out.push_str(&format!(" Its title: {:?}.", excerpt(title, 120)));
     }
@@ -74,20 +92,27 @@ pub fn context(parent: &Thread, view: &[Message], mcp: bool) -> String {
         out.push_str("\n\nIt had no messages yet.");
     } else {
         out.push_str(&format!(
-            "\n\nThe conversation so far{}:\n\n<previous-session agent=\"{}\">\n{}\n</previous-session>",
-            if total > TAIL_CHARS {
-                " (its last part, without tool calls; read the rest as above)"
-            } else {
-                ""
+            "\n\nThe conversation{}:\n\n<previous-session agent=\"{}\">\n{}\n</previous-session>",
+            match (branch, total > TAIL_CHARS) {
+                (true, true) => {
+                    " up to the branch point (its last part, without tool calls; read the rest as above)"
+                }
+                (true, false) => " up to the branch point",
+                (false, true) => {
+                    " so far (its last part, without tool calls; read the rest as above)"
+                }
+                (false, false) => " so far",
             },
             parent.backend,
             tail.trim()
         ));
     }
-    out.push_str(
+    out.push_str(if branch {
+        "\n\nThe files may have changed since: look at them rather than trusting the transcript."
+    } else {
         "\n\nPick the work up from there. The files may have changed since: look at them \
-         rather than trusting the transcript.",
-    );
+         rather than trusting the transcript."
+    });
     out
 }
 
