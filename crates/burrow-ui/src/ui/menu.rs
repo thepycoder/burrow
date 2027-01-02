@@ -133,6 +133,7 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
             );
         }
         MenuKind::Mark => {
+            v.extend(main_item(s, th));
             v.extend(conclusion_items(th));
         }
         MenuKind::Thread => {
@@ -173,6 +174,7 @@ fn items(s: &State, m: &ThreadMenu) -> Vec<MenuItem> {
                         s.toggle_marked(&a);
                     }),
                 );
+                v.extend(main_item(s, th));
                 v.extend(conclusion_items(th));
             }
             if !th.session_id.is_empty() {
@@ -409,6 +411,28 @@ fn short_path(path: &str, max: usize) -> String {
     // From a whole folder name on.
     let tail = tail.find('/').map_or(tail.as_str(), |i| &tail[i..]);
     format!("\u{2026}{tail}")
+}
+
+/// A checkpoint branch's "Make main" (SPEC §6.2d), ticked while it is.
+fn main_item(s: &State, th: &burrow_protocol::Thread) -> Option<MenuItem> {
+    let checkpoint = th
+        .anchor
+        .as_ref()
+        .is_some_and(|a| a.checkpoint && !a.handover);
+    if !checkpoint || !s.model.has_feature(features::MAIN_BRANCH) {
+        return None;
+    }
+    let on = burrow_client::view::is_main(&s.model, &th.id);
+    let id = th.id.clone();
+    Some(
+        item("Main line", "main")
+            .icon(&icons::BRANCH)
+            .checked(on)
+            .on_select(move |s: &mut State| {
+                s.thread_menu = None;
+                s.set_main(&id, !on);
+            }),
+    )
 }
 
 /// A branch's Conclude, and "Mark and archive" (docs/CONCLUSIONS.md).

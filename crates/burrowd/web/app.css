@@ -804,3 +804,12 @@ mark.hl.unread.end::after {
 .nav-in { display: flex; align-items: flex-end; gap: 4px; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 4px 4px 4px 12px; }
 #nav-input { flex: 1; min-width: 0; resize: none; border: 0; outline: none; background: none; color: var(--text); font: inherit; font-size: 16px; padding: 8px 0; max-height: 40vh; }
 #nav-mic.rec { color: var(--danger); }
+
+/* A main line (SPEC §6.2d): the original line's chip and banner. */
+.chip small { color: var(--text3); }
+.orig-banner {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 12px;
+  background: var(--raised); color: var(--text2); font-size: 14px;
+}
+.orig-banner span { flex: 1 1 100%; }
+.make-main { align-self: flex-start; margin-top: 6px; }

@@ -17,16 +17,20 @@ import {
   canContinue,
   checkpoints,
   colorVar,
-  editCutsBranches,
   editTarget,
   firstLine,
+  hasFeature,
   highlights,
   hlKind,
   items,
   isBranch,
   isBusy,
+  isMain,
   label,
   liveOf,
+  mainBranch,
+  mainEarlier,
+  promptAfter,
   relativeTo,
   replyChoice,
   replyForkPoints,
@@ -160,6 +164,7 @@ export function redraws(was, t) {
     was.title !== t.title ||
     was.question !== t.question ||
     was.pending?.id !== t.pending?.id ||
+    was.main_branch !== t.main_branch ||
     JSON.stringify(was.anchor) !== JSON.stringify(t.anchor)
   );
 }
@@ -192,7 +197,10 @@ export function render(id) {
   const tr = S.transcripts.get(id);
   if (!p) return;
   const t = S.threads.get(id);
-  pin(p, t);
+  // A main line (SPEC §6.2d) shows the turns it goes on from above its
+  // own, in place of the pin.
+  const earlier = mainEarlier(id);
+  pin(p, t, earlier.length > 0);
   if (!tr) return;
   const err = t?.state === "error" ? t.error || "" : null;
   const cps = checkpoints(id);
@@ -200,6 +208,7 @@ export function render(id) {
   const running = t?.state === "running";
   const editing = S.editing?.[0] === id ? S.editing[1] : null;
   const want = [];
+  for (const e of earlier) earlierItems(want, e);
   // Whether an anchorable text precedes: then a prompt can be edited
   // (view::edit_target, without its rescans).
   let prev = false;
@@ -249,7 +258,7 @@ export function render(id) {
     want.push(["note", note, "", () => h("p.note", { text: note })]);
   }
   reconcile(p.list, p.nodes, want);
-  const hl = highlights(id);
+  const hl = new Map([...earlier.flatMap((e) => [...highlights(e.thread)]), ...highlights(id)]);
   for (const [key, n] of p.nodes) {
     if (!n._md) continue;
     const spans = hl.get(key.slice(1)) || [];
@@ -264,6 +273,49 @@ export function render(id) {
   }
   renderLive(id);
   tail(p, id, t, tr, cps.get(""));
+}
+
+/** The earlier turns of a main line, read-only: `e.thread`'s messages up
+ * to the fork, where its own line is a chip beside the other branches
+ * from there. Message nodes are keyed by uuid as the branch's own are:
+ * the fork's records come after its point. */
+function earlierItems(want, e) {
+  const tr = S.transcripts.get(e.thread);
+  if (!tr || e.upto == null) return;
+  const cwd = S.threads.get(e.thread)?.cwd;
+  const cps = checkpoints(e.thread);
+  for (const it of items(tr.messages.slice(0, e.upto))) {
+    if (it.steps) {
+      const sig = `${it.steps.length}/${it.steps.filter((s) => s.result).length}/false`;
+      want.push(["a" + it.key, sig, "", () => activity(it, false, cwd)]);
+      continue;
+    }
+    const m = it.m;
+    if (m.kind === "notice") want.push(["n" + m.uuid, m, "", () => notice(m)]);
+    else want.push(["m" + m.uuid, m, "earlier", () => message(e.thread, m, false)]);
+    const c = cps.get(m.uuid) || [];
+    if (m.uuid === e.after) {
+      const others = c.filter((k) => k.id !== e.next);
+      const words7 = words(promptAfter(e.thread, m.uuid) || "nothing after this", 7);
+      want.push(["c" + m.uuid, `orig|${words7}|${cpSig(others)}`, "", () => cpRow(others, originalChip(e.thread, words7))]);
+    } else if (c.length) want.push(["c" + m.uuid, cpSig(c), "", () => cpRow(c)]);
+  }
+}
+
+/** The chip of `thread`'s own line from the fork on: opens the thread
+ * itself, not its main line. */
+function originalChip(thread, text) {
+  const t = S.threads.get(thread);
+  const b = h(
+    "button.chip.done",
+    { type: "button", "aria-label": `Open the original line: ${text}`, title: "The line this thread had before a branch was made main" },
+    h("i.dot"),
+    h("small", { text: "Original" }),
+    h("span", { text }),
+  );
+  b.style.setProperty("--hc", colorVar(t));
+  b.onclick = () => A.openExact(thread);
+  return b;
 }
 
 /** A subagent's trace (`messages`): its prompt, replies and folded
@@ -463,18 +515,17 @@ function noteFold(note) {
   return h("details.note", null, h("summary", { text: what }), h("pre", { text: note }));
 }
 
-/** Editing a sent prompt: sending rewrites the thread from it on, or
- * (where that can't be done) makes a new branch from the turn before it, or
- * a new session for a first prompt; the original then stays. */
+/** Editing a sent prompt: sending makes a new branch from the turn before
+ * it, or a new session for a first prompt; the original stays (SPEC
+ * §6.2c). */
 function editor(id, m) {
   const tgt = editTarget(id, m.uuid);
-  const cuts = !tgt?.inPlace && editCutsBranches(id, m.uuid);
-  const why = cuts ? "Branches start further down, so this " : "";
-  const [note, label, ic] = tgt?.inPlace
-    ? ["Replaces this message and everything after it.", "Send", "send"]
-    : tgt?.cwd
-      ? [`${why ? why + "starts" : "Starts"} a new session in the same folder; this one stays as it is.`, "Send as new session", "branch"]
-      : [`${why ? why + "branches" : "Branches"} from the reply before this message; this thread stays as it is.`, "Send as new branch", "branch"];
+  const [note, label] = tgt?.cwd
+    ? ["Starts a new session in the same folder; this one stays as it is.", "Send as new session"]
+    : [
+        "Branches from the reply before this message; this thread stays as it is. Make the branch main to open it in this thread's place.",
+        "Send as new branch",
+      ];
   const ta = h("textarea.grow", { "aria-label": "Edit message", rows: 2, value: S.editing?.[2] ?? m.markdown });
   const send = () => A.editSend(ta.value);
   ta.addEventListener("keydown", (e) => {
@@ -500,7 +551,7 @@ function editor(id, m) {
         "div.row.end",
         null,
         h("button.btn.ghost", { type: "button", onclick: () => A.editCancel() }, "Cancel"),
-        h("button.btn.primary", { type: "button", onclick: send }, icon(ic), label),
+        h("button.btn.primary", { type: "button", onclick: send }, icon("branch"), label),
       ),
     ),
   );
@@ -586,8 +637,9 @@ function toolStep(s, key, cwd) {
 const ask = (k) => k.question || k.title || "branch";
 const cpSig = (list) => list.map((k) => `${k.id}${k.state}${k.color}${k.unread}${ask(k)}`).join("|");
 
-/** A branch point after a turn: one chip per checkpoint branch (§6.2b). */
-function cpRow(list) {
+/** A branch point after a turn: one chip per checkpoint branch (§6.2b),
+ * after `original` (a main line's chip of the line it left, §6.2d). */
+function cpRow(list, original = null) {
   const chips = list.map((k) => {
     const kind = hlKind(k);
     const b = h(
@@ -601,7 +653,7 @@ function cpRow(list) {
     b.style.setProperty("--hc", colorVar(k));
     return b;
   });
-  return h("div.cps", null, icon("branch"), h("div.chips", null, chips));
+  return h("div.cps", null, icon("branch"), h("div.chips", null, original, chips));
 }
 
 /** The options of the questions a reply asks without waiting (Codex's
@@ -653,25 +705,53 @@ function forkRow(uuid) {
   );
 }
 
-/** What a branch came from, pinned above its conversation; tapping it goes
- * back to the passage. */
-function pin(p, t) {
+/** What a branch came from, pinned above its conversation (tapping it
+ * goes back to the passage), unless its earlier turns show (`earlier`, a
+ * main line). A checkpoint branch can be made main; a thread whose main
+ * line is a branch says so (SPEC §6.2d). */
+function pin(p, t, earlier) {
   const a = t?.anchor;
   const parent = a && S.threads.get(a.parent_id);
-  const sig = a ? `${a.quote}|${colorVar(t)}|${label(parent, 8)}` : "";
+  const main = t && mainBranch(t.id);
+  const canMain = !!a?.checkpoint && !a.handover && hasFeature("main_branch");
+  const on = canMain && isMain(t.id);
+  const sig = `${a ? `${a.quote}|${colorVar(t)}|${label(parent, 8)}` : ""}|${earlier}|${canMain}/${on}|${main ? main.id + ask(main) : ""}`;
   if (p.pinSig === sig) return;
   p.pinSig = sig;
+  const parts = [];
+  if (main) {
+    parts.push(
+      h(
+        "div.orig-banner",
+        null,
+        h("span", { text: `The original line. Opening this thread shows the main branch “${words(ask(main), 7)}”.` }),
+        h("button.btn.ghost", { type: "button", onclick: () => A.openChild(main.id) }, "Open main"),
+        h("button.btn.ghost", { type: "button", onclick: () => A.setMain(main.id, false) }, "Make this main"),
+      ),
+    );
+  }
   // A thread continued on another agent shows the earlier part instead.
-  if (!a || a.handover) return p.pin.replaceChildren();
-  const b = h(
-    "button.pin",
-    { type: "button", "aria-label": "Back to the passage in the parent" },
-    h("small", null, icon("branch"), a.checkpoint ? "Checkpoint branch" : "Branched from"),
-    h("span.q", { text: a.checkpoint ? `Continues from the end of ${label(parent, 8)}` : a.quote }),
-  );
-  b.style.setProperty("--hc", colorVar(t));
-  b.onclick = () => A.up();
-  p.pin.replaceChildren(b);
+  if (a && !a.handover && !earlier) {
+    const b = h(
+      "button.pin",
+      { type: "button", "aria-label": "Back to the passage in the parent" },
+      h("small", null, icon("branch"), a.checkpoint ? "Checkpoint branch" : "Branched from"),
+      h("span.q", { text: a.checkpoint ? `Continues from the end of ${label(parent, 8)}` : a.quote }),
+    );
+    b.style.setProperty("--hc", colorVar(t));
+    b.onclick = () => A.up();
+    parts.push(b);
+    if (canMain)
+      parts.push(
+        h(
+          "button.btn.ghost.make-main",
+          { type: "button", onclick: () => A.setMain(t.id, !on) },
+          icon("branch"),
+          on ? "Stop being main" : "Make main",
+        ),
+      );
+  }
+  p.pin.replaceChildren(...parts);
 }
 
 /** After the conversation: checkpoints of an unloaded turn, the pending

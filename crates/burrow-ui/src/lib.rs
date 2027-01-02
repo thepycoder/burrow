@@ -135,8 +135,11 @@ pub struct State {
     pub status: String,
     /// Split layout: the parent shown left of the focused child (SPEC §6.1).
     pub split_parent: Option<ThreadId>,
+    /// The threads whose earlier turns show above the focused main line
+    /// (SPEC §6.2d), top first: open with it.
+    pub earlier: Vec<ThreadId>,
     /// Threads open on the daemon (OpenThread sent, no CloseThread since):
-    /// the focused thread and the split layout's parent.
+    /// the focused thread, the split layout's parent and `earlier`.
     pub opened: Vec<ThreadId>,
     /// Threads closed lately whose transcripts are kept, most recent first,
     /// so going back to one shows it at once (it is reloaded too).
@@ -441,6 +444,7 @@ impl Default for State {
             left_open: true,
             status: "connecting…".into(),
             split_parent: None,
+            earlier: Vec::new(),
             opened: Vec::new(),
             recent: VecDeque::new(),
             expanded: BTreeSet::new(),
@@ -622,11 +626,7 @@ impl State {
         {
             self.send(ClientMsg::OpenThread { thread: p.clone() });
         }
-        self.keep_open(
-            std::iter::once(t.focus.clone())
-                .chain(t.split_parent.clone())
-                .collect(),
-        );
+        self.sync_earlier(true);
         if let Some(child) = &t.scroll_to_highlight {
             self.flash = Some((child.clone(), rune::time::now()));
         }
@@ -641,6 +641,39 @@ impl State {
         if t.focus_composer {
             tx.focus("composer-input", false);
         }
+    }
+
+    /// The earlier turns the focused main line `thread` shows above its own
+    /// (SPEC §6.2d). None beside its parent in the split layout: the
+    /// parent shows there.
+    pub(crate) fn earlier_parts(&self, thread: &str) -> Vec<burrow_client::view::Earlier> {
+        if self.split_parent.is_some() {
+            return Vec::new();
+        }
+        burrow_client::view::main_earlier(&self.model, thread)
+    }
+
+    /// Opens what the focused main line shows above it (`earlier`), and
+    /// keeps open only what is on screen: on every `go` (`all`), else when
+    /// the main lines changed.
+    fn sync_earlier(&mut self, all: bool) {
+        let want: Vec<ThreadId> = self
+            .focused()
+            .map(|f| self.earlier_parts(f))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.thread)
+            .collect();
+        if !all && want == self.earlier {
+            return;
+        }
+        for id in &want {
+            if self.needs_open(id) {
+                self.send(ClientMsg::OpenThread { thread: id.clone() });
+            }
+        }
+        self.earlier = want;
+        self.keep_open(self.visible().map(str::to_string).collect());
     }
 
     /// Leaves the New session page for the thread behind it.
@@ -815,6 +848,13 @@ impl State {
         self.go(t, tx);
     }
 
+    /// Opens the thread itself, not the main line it goes on in (the
+    /// original line's chip in a main branch, SPEC §6.2d).
+    pub fn open_exact(&mut self, thread: &str, tx: &mut Tx) {
+        let t = self.nav.open_exact(&self.model, thread);
+        self.go(t, tx);
+    }
+
     /// Applies one daemon message (called from the connection). Returns
     /// whether the screen may need redrawing: false for a message that
     /// changes nothing the view draws (see [`State::unseen`]), so the
@@ -945,6 +985,9 @@ impl State {
                         if let Some(p) = self.split_parent.clone() {
                             self.send(ClientMsg::OpenThread { thread: p });
                         }
+                        for e in self.earlier.clone() {
+                            self.send(ClientMsg::OpenThread { thread: e });
+                        }
                     }
                     self.opened = self.visible().map(str::to_string).collect();
                 }
@@ -953,6 +996,13 @@ impl State {
             _ => {}
         }
         self.follow_trace(&msg.event);
+        // A main line made or given back while on screen.
+        if matches!(
+            msg.event,
+            ServerEvent::ThreadUpdated { .. } | ServerEvent::ThreadsRemoved { .. }
+        ) {
+            self.sync_earlier(false);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.dictation_reply(&msg.event, tx);
         self.upload_reply(&msg.event);
@@ -1367,9 +1417,8 @@ impl State {
         tx.focus("edit-input", false);
     }
 
-    /// Sends an edited message: in place, rewriting the thread from that
-    /// message on, or else as a new branch from the turn before it (or a new
-    /// session for a first prompt), the original staying as it was.
+    /// Sends an edited message as a new branch from the turn before it (or
+    /// a new session for a first prompt), the original staying as it was.
     pub fn submit_edit(&mut self, tx: &mut Tx) {
         let Some((thread, uuid)) = self.editing.take() else {
             return;
@@ -1385,16 +1434,6 @@ impl State {
             _ => "New branch".to_string(),
         };
         let req = match burrow_client::view::edit_target(&self.model, &thread, &uuid) {
-            Some(burrow_client::view::EditTarget::InPlace) => {
-                // The thread stays open; its transcript follows.
-                self.send(ClientMsg::EditMessage {
-                    thread,
-                    message: uuid,
-                    text,
-                });
-                self.edit_text.clear();
-                return;
-            }
             Some(burrow_client::view::EditTarget::Checkpoint { parent, at }) => {
                 ClientMsg::Checkpoint {
                     attachments: Vec::new(),
@@ -1513,6 +1552,15 @@ impl State {
     }
 
     /// Marks a branch for its parent, or unmarks it.
+    /// Makes checkpoint branch `child` its parent's main line, or gives the
+    /// line back to the parent (SPEC §6.2d).
+    pub fn set_main(&mut self, child: &str, on: bool) {
+        self.send(ClientMsg::SetMain {
+            thread: child.to_string(),
+            on,
+        });
+    }
+
     pub fn toggle_marked(&mut self, child: &str) {
         let on = !self.model.thread(child).is_some_and(|t| t.marked);
         self.send(ClientMsg::SetMarked {
@@ -1887,6 +1935,7 @@ impl State {
         self.focused()
             .into_iter()
             .chain(self.split_parent.as_deref())
+            .chain(self.earlier.iter().map(String::as_str))
     }
 }
 

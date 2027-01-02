@@ -259,12 +259,17 @@ Opening a child: **split** (parent left, child right of it) or **full screen**, 
 
 ### 6.2c Editing a sent message
 
-Hovering your own message shows **Edit**. As in Claude's apps, an edit rewrites the thread in place: the thread is rewound to just before that message and the edited text is sent in its place, in the same session. The message and everything after it leave the thread. (Revised 2026-12-02; before, every edit made a new branch.)
+Hovering your own message shows **Edit**. An edit is a new branch from the end of the turn before the message: a checkpoint (§6.2b) that appears as a chip just above the original and opens at once, both versions staying. For a session's first prompt it is a new session in the same folder. A checkpoint branch's first prompt branches again from its parent. A passage branch's question stays tied to its highlight and isn't editable. (Revised 2027-01-02: from 2026-12-02 an edit rewrote the thread in place where the agent could rewind; the daemon still takes `EditMessage`, but the clients no longer send it.) To carry on in the edited version as if it were the thread, make it main (§6.2d).
 
-- How: Claude Code's `rewind_conversation` control request on the running process (resumed first if it was stopped), with the latest prompt shown as `last_seen_user_message_uuid`. `claude` writes the rewind into its own session file and parents the next prompt where the old one was. The old records stay in that file as an abandoned branch, which the transcript doesn't show. Burrow still writes nothing to the CLI's store itself (D6). A session's very first prompt can be edited in place too.
-- Not while a turn runs or is about to run (stop it first). The files the replaced turns changed aren't restored.
-- Where in place isn't possible, the edit falls back to a new branch from the end of the turn before the message: a checkpoint (§6.2b) that appears as a chip just above the original, and opens at once, both versions staying. For a session's first prompt the fallback is a new session in the same folder. This happens when a branch is anchored in the part the edit would replace (it would lose its anchor), for a checkpoint branch's first prompt (it belongs to the anchor), for agents that can't rewind (Copilot), and with daemons that lack the `edit_in_place` feature. The editor says which it will do.
-- A passage branch's question stays tied to its highlight and isn't editable.
+### 6.2d Main line
+
+Any checkpoint branch can be made its parent's **main line**: **Make main** on its pinned line, or in its thread menu (also on the arrow beside Mark for parent). The parent stores it (`Thread::main_branch`, `ClientMsg::SetMain`); only one branch per parent is main, and nothing is rewritten.
+
+1. Opening the parent from anywhere that opens a thread as such (left bar, search, overview, a chip or highlight in the thread above) opens the main branch instead, following main branches down.
+2. The main branch then shows the parent's turns up to the fork above its own, in place of its pinned line. At the fork, the branch-point row starts with an **Original** chip: the parent's own continuation, named by its next prompt. It opens the parent itself. The other checkpoints there keep their chips. On desktop those earlier turns work as in the parent itself; on the phone they are read-only, though their highlights still open. Split layout shows the parent beside the branch instead.
+3. The parent opened through the Original chip shows a banner: **Open main**, and **Make this main** to give the line back.
+4. Up from a main line goes where Up from the parent would go.
+5. An archived branch stops being shown in its parent's place.
 
 ### 6.3 Highlight states
 
@@ -431,7 +436,7 @@ Show all Claude Code sessions (on, D14) · font (Noto Sans, else Inter) · reply
 
 ## 8. Protocol sketch (`burrow-protocol`)
 
-Client → daemon: `ListTrees`, `OpenThread{id}`, `NewSession{cwd}`, `SendMessage{thread, text, attachments?}` (files on the daemon's machine; images go to the model as image blocks, other files as paths after the text; `NewSession`, `Fork` and `Checkpoint` take them too), `Interrupt{thread}`, `Fork{parent, message_uuid, start, end, quote, prefix, suffix, text}`, `Checkpoint{parent, at?, text}` (D13; `at` = a message of the turn to fork after, default the latest), `EditMessage{thread, message, text}` (§6.2c), `AnswerPermission{thread, req, allow}`, `MarkRead{thread}`, `RerollColor{thread}`, `SetMarked{thread, on}`, `Conclude{thread}`, `SetConclusion{thread, message}`, `ListImportable`, `Import{backend, session_id}`, `GetSettings`/`SetSetting`, `GetImage{thread, message, index, max_px?}` (a transcript image, or its thumbnail, answered with `Image{..}`), `GetLinkedImage{thread, src, max_px?}` (an image file a message shows with `![alt](src)`, read from the daemon's disk).
+Client → daemon: `ListTrees`, `OpenThread{id}`, `NewSession{cwd}`, `SendMessage{thread, text, attachments?}` (files on the daemon's machine; images go to the model as image blocks, other files as paths after the text; `NewSession`, `Fork` and `Checkpoint` take them too), `Interrupt{thread}`, `Fork{parent, message_uuid, start, end, quote, prefix, suffix, text}`, `Checkpoint{parent, at?, text}` (D13; `at` = a message of the turn to fork after, default the latest), `EditMessage{thread, message, text}` (no longer sent by the clients, §6.2c), `SetMain{thread, on}` (§6.2d), `AnswerPermission{thread, req, allow}`, `MarkRead{thread}`, `RerollColor{thread}`, `SetMarked{thread, on}`, `Conclude{thread}`, `SetConclusion{thread, message}`, `ListImportable`, `Import{backend, session_id}`, `GetSettings`/`SetSetting`, `GetImage{thread, message, index, max_px?}` (a transcript image, or its thumbnail, answered with `Image{..}`), `GetLinkedImage{thread, src, max_px?}` (an image file a message shows with `![alt](src)`, read from the daemon's disk).
 
 Daemon → client: `Snapshot{trees, active}`, `ThreadUpdated{thread}`, `Transcript{thread, messages}`, `Delta{thread, message_uuid, text}`, `MessageComplete{..}`, `ToolEvent{..}`, `PermissionRequest{..}`, `Error{..}`. Events carry a monotonically increasing `seq`; on reconnect the client sends its last `seq` and gets a fresh `Snapshot` (no replay log needed in v1).
 

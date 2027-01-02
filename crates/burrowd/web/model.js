@@ -658,9 +658,9 @@ export function replyChoice(questions, qi, option) {
   return several && q ? `> ${q.title.trim().replaceAll("\n", "\n> ")}\n\n${option}` : option;
 }
 
-/** How editing user message `uuid` goes (view::edit_target): {inPlace}
- * to rewrite the thread from it on, else {parent, at} for a checkpoint,
- * {cwd} for a new session, or null when it can't be edited. */
+/** How editing user message `uuid` goes (view::edit_target): a new branch,
+ * {parent, at} for a checkpoint, {cwd} for a new session, or null when it
+ * can't be edited. */
 export function editTarget(thread, uuid) {
   const t = S.threads.get(thread);
   const msgs = S.transcripts.get(thread)?.messages || [];
@@ -669,12 +669,6 @@ export function editTarget(thread, uuid) {
   const prev = msgs
     .slice(0, i)
     .findLast((m) => m.kind === "text" && m.unanchorable == null);
-  const inPlace =
-    canRewind(t.backend) &&
-    hasFeature("edit_in_place") &&
-    (prev || !t.anchor) &&
-    !editCutsBranches(thread, uuid);
-  if (inPlace) return { inPlace: true };
   if (prev) return { parent: thread, at: prev.uuid };
   if (t.anchor?.checkpoint) return { parent: t.anchor.parent_id, at: t.anchor.message_uuid };
   return t.anchor ? null : { cwd: t.cwd };
@@ -687,14 +681,67 @@ export function sendNowButton(thread) {
   return thread?.steerable ? { label: "Send now", icon: "send" } : { label: "Stop and send", icon: "stop" };
 }
 
-/** Whether a branch of `thread` starts at message `uuid` or after it
- * (view::edit_would_cut_branches). */
-export function editCutsBranches(thread, uuid) {
+// -- main line (SPEC §6.2d)
+
+/** The checkpoint branch `thread`'s main line goes on in, if one was made
+ * main and is still there to show (view::main_branch). */
+export function mainBranch(thread) {
+  const id = S.threads.get(thread)?.main_branch;
+  const b = id && S.threads.get(id);
+  return b && !b.archived && b.parent_id === thread && b.anchor?.checkpoint && !b.anchor.handover ? b : null;
+}
+
+/** What opening `thread` shows: the thread its main line ends in. */
+export function mainLine(thread) {
+  let cur = thread;
+  for (let i = 0; i < 64; i++) {
+    const b = mainBranch(cur);
+    if (!b) break;
+    cur = b.id;
+  }
+  return cur;
+}
+
+/** Whether `thread` is its parent's main line. */
+export function isMain(thread) {
+  const p = S.threads.get(thread)?.parent_id;
+  return !!p && mainBranch(p)?.id === thread;
+}
+
+/** Where the main line `thread` is on starts (view::main_top). */
+export function mainTop(thread) {
+  let cur = thread;
+  for (let i = 0; i < 64 && isMain(cur); i++) cur = S.threads.get(cur).parent_id;
+  return cur;
+}
+
+/** The earlier parts of the main line `thread` is on, top first
+ * (view::main_earlier): {thread, upto (null while loading), after, next}. */
+export function mainEarlier(thread) {
+  const out = [];
+  let cur = thread;
+  while (out.length < 64 && isMain(cur)) {
+    const t = S.threads.get(cur);
+    const tr = S.transcripts.get(t.parent_id);
+    let upto = null;
+    let after = null;
+    if (tr && (tr.loaded || tr.messages.length)) {
+      after = checkpointAfter(tr, t.anchor);
+      if (after) upto = tr.messages.findIndex((m) => m.uuid === after) + 1;
+      else if (tr.loaded) upto = 0;
+    }
+    out.push({ thread: t.parent_id, upto, after, next: cur });
+    cur = t.parent_id;
+  }
+  return out.reverse();
+}
+
+/** The first prompt of `thread` after record `after` (view::prompt_after). */
+export function promptAfter(thread, after) {
   const msgs = S.transcripts.get(thread)?.messages || [];
-  const i = msgs.findIndex((m) => m.uuid === uuid);
-  if (i < 0) return false;
-  const cut = new Set(msgs.slice(i).map((m) => m.uuid));
-  return kids(thread).some((c) => c.anchor && cut.has(c.anchor.message_uuid));
+  const i = msgs.findIndex((m) => m.uuid === after);
+  if (i < 0) return null;
+  return msgs.slice(i + 1).find((m) => m.role === "user" && m.kind === "text")?.markdown ?? null;
 }
 
 // -- transcript items
@@ -1103,9 +1150,6 @@ export const backendLabel = (b) =>
 /** "Claude", "Copilot", "Codex", "Antigravity", "OpenCode" (backends::short_label). */
 export const backendShortLabel = (b) =>
   ({ copilot: "Copilot", codex: "Codex", antigravity: "Antigravity", opencode: "OpenCode" })[b] ?? "Claude";
-/** Whether the agent can rewind its session, so a prompt is edited in
- * place (backends::can_rewind). */
-export const canRewind = (b) => b === "claude" || b === "codex";
 /** The setting holding a backend's model for new sessions
  * (backends::model_setting). */
 export const modelSetting = (b) =>

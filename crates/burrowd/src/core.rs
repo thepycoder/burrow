@@ -1865,7 +1865,7 @@ impl Daemon {
     fn features(&self) -> Vec<String> {
         let mut features = vec![
             proto::features::UPLOAD.to_string(),
-            proto::features::EDIT_IN_PLACE.to_string(),
+            proto::features::MAIN_BRANCH.to_string(),
             proto::features::TOPICS.to_string(),
             proto::features::TOPIC_STATUS.to_string(),
             proto::features::GISTS.to_string(),
@@ -1948,6 +1948,33 @@ impl Daemon {
         }
         self.emit(ServerEvent::ThreadUpdated { thread: t.clone() });
         Some(t)
+    }
+
+    /// Makes checkpoint branch `id` its parent's main line, or gives the
+    /// line back to the parent (SPEC §6.2d). Only the parent changes.
+    fn set_main(&self, id: &str, on: bool) -> ApiResult<()> {
+        let t = self
+            .thread(id)
+            .ok_or_else(|| ApiError::not_found("thread"))?;
+        let parent = match (&t.parent_id, &t.anchor) {
+            (Some(p), Some(a)) if a.checkpoint && !a.handover => p.clone(),
+            _ => {
+                return Err(ApiError::new(
+                    ErrorCode::BadRequest,
+                    "only a branch from the end of a turn can be the main line",
+                ));
+            }
+        };
+        let id = id.to_string();
+        self.amend(&parent, |p| {
+            if on {
+                p.main_branch = Some(id);
+            } else if p.main_branch.as_deref() == Some(id.as_str()) {
+                p.main_branch = None;
+            }
+        })
+        .map(|_| ())
+        .ok_or_else(|| ApiError::not_found("parent thread"))
     }
 
     /// The user opened it or sent something in it.
@@ -2565,6 +2592,9 @@ impl Daemon {
             ClientMsg::SetMarked { thread, on } => {
                 self.set_marked(&thread, on).await.map(|_| vec![ack(None)])
             }
+            ClientMsg::SetMain { thread, on } => {
+                self.set_main(&thread, on).map(|_| vec![ack(None)])
+            }
             ClientMsg::Conclude { thread } => self.conclude(&thread).await.map(|_| vec![ack(None)]),
             ClientMsg::SetConclusion { thread, message } => self
                 .set_conclusion(&thread, &message)
@@ -2925,6 +2955,7 @@ impl Daemon {
             topic,
             queued: Vec::new(),
             marked: false,
+            main_branch: None,
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
@@ -3362,6 +3393,7 @@ impl Daemon {
             topic_set: false,
             queued: Vec::new(),
             marked: false,
+            main_branch: None,
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
@@ -3523,6 +3555,7 @@ impl Daemon {
             topic_set: false,
             queued: Vec::new(),
             marked: false,
+            main_branch: None,
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
@@ -3641,6 +3674,7 @@ impl Daemon {
             topic_set: false,
             queued: Vec::new(),
             marked: false,
+            main_branch: None,
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
@@ -6657,6 +6691,7 @@ impl Daemon {
                             topic_set: false,
                             queued: Vec::new(),
                             marked: false,
+                            main_branch: None,
                             conclusion: None,
                             concluding: None,
                             conclusion_sent: None,
@@ -6939,6 +6974,7 @@ impl Daemon {
             topic_set: false,
             queued: Vec::new(),
             marked: false,
+            main_branch: None,
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
@@ -7158,6 +7194,7 @@ mod tests {
             topic_set: false,
             queued: Vec::new(),
             marked: false,
+            main_branch: None,
             conclusion: None,
             concluding: None,
             conclusion_sent: None,

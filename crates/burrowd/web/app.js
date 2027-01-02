@@ -22,8 +22,12 @@ import {
   hasFeature,
   isBranch,
   isBusy,
+  isMain,
   kids,
   label,
+  mainEarlier,
+  mainLine,
+  mainTop,
   newSessionTitle,
   offeredBackends,
   resumeCommand,
@@ -81,6 +85,7 @@ A.invalidate = invalidate;
 
 function flush() {
   frame = 0;
+  if (dirty.has("conv")) syncEarlier();
   if (S.focus && !S.newRoot && !S.opening && (dirty.has("conv") || dirty.has("live"))) {
     if (dirty.has("conv")) conv.render(S.focus);
     else conv.renderLive(S.focus);
@@ -111,6 +116,22 @@ function flush() {
 }
 
 const ALL = ["conv", "top", "composer", "drawer"];
+
+/** The threads whose earlier turns show above the focused main line (SPEC
+ * §6.2d): loaded with it, and let go once it is gone (unless a pane of
+ * their own keeps them). */
+let earlierOpen = new Set();
+function syncEarlier() {
+  const want = new Set(S.focus ? mainEarlier(S.focus).map((e) => e.thread) : []);
+  for (const id of want) if (!S.transcripts.get(id)?.loaded) load(id);
+  for (const id of earlierOpen) {
+    if (want.has(id) || conv.paneOf(id)) continue;
+    S.transcripts.delete(id);
+    send({ type: "close_thread", thread: id });
+  }
+  earlierOpen = want;
+}
+const shownAbove = (id) => earlierOpen.has(id);
 
 /** No thread yet: a way to start one. */
 function empty() {
@@ -172,14 +193,17 @@ function onEvent(m, settled, first) {
       invalidate("drawer", "top");
       break;
     case "transcript":
-      // Only threads with a pane keep their transcript.
-      if (!conv.paneOf(m.thread)) S.transcripts.delete(m.thread);
+      // Only threads with a pane keep their transcript, and those shown
+      // above the focused main line.
+      if (shownAbove(m.thread)) invalidate("conv");
+      else if (!conv.paneOf(m.thread)) S.transcripts.delete(m.thread);
       else if (focused) invalidate("conv", "composer");
       break;
     case "messages_appended":
     case "transcript_tail":
     case "turn_complete":
       if (focused) invalidate("conv", "composer");
+      else if (shownAbove(m.thread)) invalidate("conv");
       break;
     case "delta":
     case "live_html":
@@ -241,7 +265,7 @@ function reopen() {
   const first = [...S.threads.values()]
     .filter((x) => x.parent_id == null)
     .sort((a, b) => b.updated_at - a.updated_at)[0];
-  if (first) show(first.id, { mode: "replace", visit: false });
+  if (first) show(mainLine(first.id), { mode: "replace", visit: false });
   else invalidate(...ALL);
 }
 
@@ -320,16 +344,25 @@ function show(id, { hl = null, mode = "push", visit = true } = {}) {
   invalidate(...ALL);
 }
 
-A.open = (id, opts) => show(id, opts);
+/** A thread from the lists: its main line (SPEC §6.2d), which is itself
+ * unless a branch of it was made main. */
+A.open = (id, opts) => show(mainLine(id), opts);
+/** The thread itself: a main branch's chip of the original line. */
+A.openExact = (id) => show(id);
 A.openTrace = openTrace;
 
-/** A highlight or checkpoint chip: the child, with back returning to this
- * passage (SPEC §6.10). */
+/** A highlight or checkpoint chip: the child (or its main line), with
+ * back returning to this passage (SPEC §6.10). */
 function openChild(child) {
   if (!S.threads.has(child)) return;
   if (S.focus) history.replaceState({ t: S.focus, hl: child }, "");
-  show(child);
+  show(mainLine(child));
 }
+A.openChild = openChild;
+
+/** Makes checkpoint branch `id` its parent's main line, or gives the line
+ * back to the parent (SPEC §6.2d). */
+A.setMain = (id, on) => request({ type: "set_main", thread: id, on }).catch((e) => showError(e.message));
 
 /** Active rows open the parent at the highlight, not the branch (§6.5). */
 A.openFromActive = (id) => {
@@ -351,8 +384,10 @@ A.conclude = (id) => request({ type: "conclude", thread: id }).catch((e) => show
 A.useAsConclusion = (id, uuid) =>
   request({ type: "set_conclusion", thread: id, message: uuid }).catch((e) => showError(e.message));
 
+/** Up: the parent at the highlight; from a main line, as from the thread
+ * it is opened from. */
 A.up = () => {
-  const t = S.threads.get(S.focus);
+  const t = S.threads.get(S.focus && mainTop(S.focus));
   if (t?.parent_id) show(t.parent_id, { hl: t.id });
 };
 
@@ -491,18 +526,15 @@ A.editCancel = () => {
   invalidate("conv");
 };
 
-/** An edited prompt rewrites the thread from it on, or else goes out as a
- * new branch from the turn before it (or a new session for a first
- * prompt), the original staying. */
+/** An edited prompt goes out as a new branch from the turn before it (or
+ * a new session for a first prompt), the original staying (SPEC §6.2c). */
 A.editSend = (text) => {
   const [thread, uuid] = S.editing || [];
   const tgt = thread && editTarget(thread, uuid);
   text = text.trim();
   if (!tgt || !text) return;
   const t = S.threads.get(thread);
-  const msg = tgt.inPlace
-    ? { type: "edit_message", thread, message: uuid, text }
-    : tgt.cwd
+  const msg = tgt.cwd
     ? {
         type: "new_session",
         cwd: tgt.cwd,
@@ -514,18 +546,6 @@ A.editSend = (text) => {
         backend: t.backend,
       }
     : { type: "checkpoint", parent: tgt.parent, at: tgt.at, text };
-  if (tgt.inPlace) {
-    // The thread stays open; its transcript follows. Refused: the editor
-    // comes back with what was sent.
-    S.editing = null;
-    invalidate("conv");
-    return A.afterSend("edit", request(msg), () => {
-      if (S.focus === thread) {
-        S.editing = [thread, uuid, text];
-        invalidate("conv");
-      }
-    });
-  }
   const o = A.opening({
     title: tgt.cwd ? `New session in ${folderName(tgt.cwd)}` : "New branch",
     prompt: text,
@@ -692,7 +712,7 @@ function renderTop() {
     }),
   );
   $("more").hidden = false;
-  if (t.parent_id) {
+  if (S.threads.get(mainTop(t.id))?.parent_id) {
     const below = unreadBelow(t.id);
     $("up").hidden = false;
     $("up-count").textContent = below ? String(below) : "";
@@ -729,6 +749,14 @@ function threadMenu(body) {
           "back",
           t.marked ? "Unmark for parent" : "Mark for parent (the thread above hears its conclusion)",
           close(() => A.toggleMark(t.id)),
+        ),
+      t.anchor?.checkpoint &&
+        !t.anchor.handover &&
+        hasFeature("main_branch") &&
+        item(
+          "branch",
+          isMain(t.id) ? "Give the main line back to the thread above" : "Make main (opens in place of the thread above)",
+          close(() => A.setMain(t.id, !isMain(t.id))),
         ),
       isBranch(t) &&
         !["waiting", "writing"].includes(t.concluding?.state) &&

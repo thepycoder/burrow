@@ -840,14 +840,11 @@ pub fn offered_efforts(
 
 // ---------------------------------------------------------------- editing a message
 
-/// Where an edited message goes. Like Claude's apps, an edit rewrites the
-/// thread in place: the agent rewinds to just before the message and the
-/// edit takes its place (SPEC §6.2c). Where it can't, the edit becomes a
-/// new branch from the turn before the message (both versions stay).
+/// Where an edited message goes: a new branch from the end of the turn
+/// before it, the original staying as it was (SPEC §6.2c). The branch can
+/// then be made the main line (§6.2d).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditTarget {
-    /// Rewind the thread and send the edit in place (`EditMessage`).
-    InPlace,
     /// Fork `parent` at the end of the turn holding `at`.
     Checkpoint { parent: ThreadId, at: String },
     /// The very first prompt of a session: a new session in the same folder.
@@ -856,13 +853,9 @@ pub enum EditTarget {
 
 /// How editing user message `uuid` of `thread` would go, or `None` when it
 /// can't (not a prompt; a passage branch's question, which is tied to its
-/// highlight). In place unless the thread's agent can't rewind (Copilot:
-/// see `backends::can_rewind`; or a daemon without
-/// `features::EDIT_IN_PLACE`), the message is a branch's
-/// first prompt, or a branch starts in the part the edit would replace
-/// ([`edit_would_cut_branches`]).
+/// highlight). A branch's first prompt branches again from its parent.
 pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget> {
-    use burrow_protocol::{MessageKind, Role, backends, features};
+    use burrow_protocol::{MessageKind, Role};
     // A prompt shown before its record arrived: nothing to edit yet.
     if uuid.starts_with(crate::SEED) {
         return None;
@@ -878,13 +871,6 @@ pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget
         .iter()
         .rev()
         .find(|m| m.kind == MessageKind::Text && m.is_anchorable());
-    let in_place = backends::can_rewind(&t.backend)
-        && model.has_feature(features::EDIT_IN_PLACE)
-        && (before.is_some() || t.anchor.is_none())
-        && !edit_would_cut_branches(model, thread, uuid);
-    if in_place {
-        return Some(EditTarget::InPlace);
-    }
     if let Some(prev) = before {
         return Some(EditTarget::Checkpoint {
             parent: thread.to_string(),
@@ -901,21 +887,120 @@ pub fn edit_target(model: &Model, thread: &str, uuid: &str) -> Option<EditTarget
     }
 }
 
-/// Whether a branch of `thread` starts at message `uuid` or after it, so
-/// rewriting from there would leave it without its anchor.
-pub fn edit_would_cut_branches(model: &Model, thread: &str, uuid: &str) -> bool {
-    let Some(tr) = model.transcript(thread) else {
-        return false;
-    };
-    let Some(i) = tr.index_of(uuid) else {
-        return false;
-    };
-    let cut = &tr.messages()[i..];
-    model.children(thread).any(|c| {
-        c.anchor
-            .as_ref()
-            .is_some_and(|a| cut.iter().any(|m| m.uuid == a.message_uuid))
+// ---------------------------------------------------------------- main line
+
+/// The checkpoint branch `thread`'s main line goes on in (SPEC §6.2d), if
+/// the user made one main and it is still there to show.
+pub fn main_branch<'a>(model: &'a Model, thread: &str) -> Option<&'a Thread> {
+    let id = model.thread(thread)?.main_branch.as_deref()?;
+    model.thread(id).filter(|b| {
+        !b.archived
+            && b.parent_id.as_deref() == Some(thread)
+            && b.anchor
+                .as_ref()
+                .is_some_and(|a| a.checkpoint && !a.handover)
     })
+}
+
+/// What opening `thread` shows: the thread its main line ends in, following
+/// the branches made main down from it (itself when there are none).
+pub fn main_line(model: &Model, thread: &str) -> ThreadId {
+    let mut cur = thread.to_string();
+    // Each step goes one level down the tree, so this ends; the cap is for
+    // a broken store.
+    for _ in 0..64 {
+        match main_branch(model, &cur) {
+            Some(b) => cur = b.id.clone(),
+            None => break,
+        }
+    }
+    cur
+}
+
+/// Whether `thread` is its parent's main line.
+pub fn is_main(model: &Model, thread: &str) -> bool {
+    model
+        .thread(thread)
+        .and_then(|t| t.parent_id.as_deref())
+        .and_then(|p| main_branch(model, p))
+        .is_some_and(|b| b.id == thread)
+}
+
+/// One part of a main line shown above the branch it goes on in: the
+/// turns of `thread` up to the fork, `upto` of its messages (those loaded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    pub thread: ThreadId,
+    /// How many of its messages come before the fork (all of them while
+    /// the transcript is loading: `None`).
+    pub upto: Option<usize>,
+    /// The record the fork follows, where the branch-point row goes.
+    pub after: Option<String>,
+    /// The branch that goes on from there (the next part, or `thread`
+    /// shown).
+    pub next: ThreadId,
+}
+
+/// The earlier parts of the main line `thread` is on, top first: for each
+/// ancestor whose main line goes on in this branch, its turns up to the
+/// fork. Empty unless `thread` is its parent's main line.
+pub fn main_earlier(model: &Model, thread: &str) -> Vec<Earlier> {
+    let mut out = Vec::new();
+    let mut cur = thread.to_string();
+    while out.len() < 64 && is_main(model, &cur) {
+        let Some(t) = model.thread(&cur) else { break };
+        let (Some(parent), Some(a)) = (t.parent_id.clone(), t.anchor.as_ref()) else {
+            break;
+        };
+        // A transcript kept from an earlier visit shows while it reloads.
+        let (upto, after) = match model.transcript(&parent) {
+            Some(tr) => match checkpoint_after(tr, a) {
+                Some(after) => (tr.index_of(&after).map(|i| i + 1), Some(after)),
+                // The fork point isn't in it: nothing of it.
+                None if tr.loaded => (Some(0), None),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        out.push(Earlier {
+            thread: parent.clone(),
+            upto,
+            after,
+            next: cur.clone(),
+        });
+        cur = parent;
+    }
+    out.reverse();
+    out
+}
+
+/// Where the main line `thread` is on starts: the thread whose opening
+/// shows it (itself unless it is its parent's main line).
+pub fn main_top(model: &Model, thread: &str) -> ThreadId {
+    let mut cur = thread.to_string();
+    for _ in 0..64 {
+        if !is_main(model, &cur) {
+            break;
+        }
+        match model.thread(&cur).and_then(|t| t.parent_id.clone()) {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    cur
+}
+
+/// The first prompt of `thread` after record `after`: what its own
+/// continuation from a fork point starts with (the chip of the original
+/// line in a main branch).
+pub fn prompt_after(model: &Model, thread: &str, after: &str) -> Option<String> {
+    use burrow_protocol::{MessageKind, Role};
+    let tr = model.transcript(thread)?;
+    let i = tr.index_of(after)?;
+    tr.messages()[i + 1..]
+        .iter()
+        .find(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .map(|m| m.markdown.clone())
 }
 
 // ---------------------------------------------------------------- transcript items
@@ -2421,100 +2506,82 @@ mod tests {
     }
 
     #[test]
-    fn editing_a_prompt_rewrites_the_thread_in_place() {
+    fn a_branch_made_main_opens_in_place_of_its_parent() {
         let mut m = model();
-        m.features
-            .push(burrow_protocol::features::EDIT_IN_PLACE.into());
+        let turn = |mut msg: burrow_protocol::Message, n| {
+            msg.turn = n;
+            msg
+        };
         m.apply_event(&ServerEvent::Transcript {
             thread: "root".into(),
             messages: vec![
-                text("p1", Role::User, "first"),
-                text("a1", Role::Assistant, "answer one"),
-                text("p2", Role::User, "second"),
-                text("a2", Role::Assistant, "answer two"),
-                text("p3", Role::User, "third"),
-                text("a3", Role::Assistant, "answer three"),
+                turn(text("p1", Role::User, "first"), 0),
+                turn(text("a1", Role::Assistant, "answer one"), 0),
+                turn(text("p2", Role::User, "second"), 1),
+                turn(text("a2", Role::Assistant, "answer two"), 1),
             ],
         });
-        assert_eq!(edit_target(&m, "root", "p1"), Some(EditTarget::InPlace));
-        assert_eq!(edit_target(&m, "root", "p3"), Some(EditTarget::InPlace));
-        assert_eq!(edit_target(&m, "root", "a1"), None, "only prompts");
-        // A branch anchored in a2: editing p2 or earlier would cut it off,
-        // so those edits branch; p3 comes after it.
-        put(&mut m, child("b", "root", "a2", 0, 0, ""));
-        assert!(edit_would_cut_branches(&m, "root", "p2"));
-        assert_eq!(
-            edit_target(&m, "root", "p2"),
-            Some(EditTarget::Checkpoint {
-                parent: "root".into(),
-                at: "a1".into()
-            })
-        );
-        assert_eq!(
-            edit_target(&m, "root", "p1"),
-            Some(EditTarget::NewRoot { cwd: "/w".into() })
-        );
-        assert_eq!(edit_target(&m, "root", "p3"), Some(EditTarget::InPlace));
-        // A checkpoint branch's first prompt belongs to its anchor; its
-        // later prompts are edited in place.
-        let mut k = child("k", "root", "a3", 0, 0, "");
+        // An edit of p2 branched from a1.
+        let mut k = child("k", "root", "a1", 0, 0, "");
         k.anchor.as_mut().unwrap().checkpoint = true;
         put(&mut m, k);
-        m.apply_event(&ServerEvent::Transcript {
-            thread: "k".into(),
-            messages: vec![
-                text("kp", Role::User, "next?"),
-                text("ka", Role::Assistant, "next."),
-                text("kp2", Role::User, "and then?"),
-            ],
-        });
+        assert_eq!(main_line(&m, "root"), "root", "not main yet");
+        assert!(main_earlier(&m, "k").is_empty());
+        let mut root = m.thread("root").unwrap().clone();
+        root.main_branch = Some("k".into());
+        put(&mut m, root);
+        assert_eq!(main_line(&m, "root"), "k");
+        assert!(is_main(&m, "k"));
+        assert_eq!(main_top(&m, "k"), "root");
         assert_eq!(
-            edit_target(&m, "k", "kp"),
-            Some(EditTarget::Checkpoint {
-                parent: "root".into(),
-                at: "a3".into()
-            })
+            main_earlier(&m, "k"),
+            vec![Earlier {
+                thread: "root".into(),
+                upto: Some(2),
+                after: Some("a1".into()),
+                next: "k".into(),
+            }],
+            "the root's turns up to the fork show above the branch"
         );
-        assert_eq!(edit_target(&m, "k", "kp2"), Some(EditTarget::InPlace));
-        // Copilot can't rewind.
-        let mut c = m.thread("root").unwrap().clone();
-        c.id = "cop".into();
-        c.backend = burrow_protocol::backends::COPILOT.into();
-        put(&mut m, c);
-        m.apply_event(&ServerEvent::Transcript {
-            thread: "cop".into(),
-            messages: vec![
-                text("cp1", Role::User, "first"),
-                text("ca1", Role::Assistant, "one"),
-                text("cp2", Role::User, "second"),
-            ],
-        });
+        assert_eq!(prompt_after(&m, "root", "a1").as_deref(), Some("second"));
+        let mut n = crate::nav::Nav::default();
+        assert_eq!(n.open(&m, "root").focus, "k");
+        assert_eq!(n.open_exact(&m, "root").focus, "root");
+        n.open(&m, "k");
+        assert!(
+            n.up(&m).is_none(),
+            "up from the main line: as from the root"
+        );
+        // Nested: a branch of k made k's main line.
+        let mut j = child("j", "k", "ka", 0, 0, "");
+        j.anchor.as_mut().unwrap().checkpoint = true;
+        put(&mut m, j);
+        let mut k = m.thread("k").unwrap().clone();
+        k.main_branch = Some("j".into());
+        put(&mut m, k);
+        assert_eq!(main_line(&m, "root"), "j");
         assert_eq!(
-            edit_target(&m, "cop", "cp2"),
-            Some(EditTarget::Checkpoint {
-                parent: "cop".into(),
-                at: "ca1".into()
-            })
+            main_earlier(&m, "j")
+                .iter()
+                .map(|e| (e.thread.as_str(), e.upto))
+                .collect::<Vec<_>>(),
+            [("root", Some(2)), ("k", None)],
+            "k's transcript isn't loaded yet"
         );
-        // Codex can (`thread/revert`).
-        let mut x = m.thread("root").unwrap().clone();
-        x.id = "cdx".into();
-        x.backend = burrow_protocol::backends::CODEX.into();
-        put(&mut m, x);
-        m.apply_event(&ServerEvent::Transcript {
-            thread: "cdx".into(),
-            messages: vec![
-                text("xp1", Role::User, "first"),
-                text("xa1", Role::Assistant, "one"),
-                text("xp2", Role::User, "second"),
-            ],
-        });
-        assert_eq!(edit_target(&m, "cdx", "xp2"), Some(EditTarget::InPlace));
+        // An archived branch isn't shown in its parent's place.
+        let mut j = m.thread("j").unwrap().clone();
+        j.archived = true;
+        put(&mut m, j);
+        assert_eq!(main_line(&m, "root"), "k");
+        // Nor is a passage branch.
+        let mut root = m.thread("root").unwrap().clone();
+        root.main_branch = Some("a".into());
+        put(&mut m, root);
+        assert_eq!(main_line(&m, "root"), "root");
     }
 
     #[test]
     fn editing_a_prompt_branches_from_the_turn_before() {
-        // A daemon that can't edit in place.
         let mut m = model();
         m.apply_event(&ServerEvent::Transcript {
             thread: "root".into(),
@@ -2544,13 +2611,25 @@ mod tests {
         put(&mut m, k);
         m.apply_event(&ServerEvent::Transcript {
             thread: "k".into(),
-            messages: vec![text("kp", Role::User, "next?")],
+            messages: vec![
+                text("kp", Role::User, "next?"),
+                text("ka", Role::Assistant, "next."),
+                text("kp2", Role::User, "and then?"),
+            ],
         });
         assert_eq!(
             edit_target(&m, "k", "kp"),
             Some(EditTarget::Checkpoint {
                 parent: "root".into(),
                 at: "a2".into()
+            })
+        );
+        // Its later prompts: a checkpoint of its own.
+        assert_eq!(
+            edit_target(&m, "k", "kp2"),
+            Some(EditTarget::Checkpoint {
+                parent: "k".into(),
+                at: "ka".into()
             })
         );
         // A passage branch's question stays tied to its highlight.

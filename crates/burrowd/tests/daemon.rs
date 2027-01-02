@@ -1358,6 +1358,63 @@ async fn checkpoint_branches_keep_the_parent() {
     );
 }
 
+/// A checkpoint branch made its parent's main line (SPEC §6.2d): the parent
+/// keeps it, across a restart, and can have its line back. A passage
+/// branch can't be made main.
+#[tokio::test]
+async fn a_checkpoint_branch_can_be_made_main() {
+    let ok = |ev: ServerEvent| assert!(matches!(ev, ServerEvent::Ack { .. }), "{ev:?}");
+    let mut h = Harness::new().await;
+    let mut c = h.client().await;
+    let root = new_root(&mut c, &h, "first [[reply:One.]]", "auto").await;
+    assert!(!c.wait_turn(&root).await);
+    let kid = c
+        .ack_thread(ClientMsg::Checkpoint {
+            attachments: Vec::new(),
+            parent: root.clone(),
+            at: None,
+            text: "the other way".into(),
+        })
+        .await;
+    assert!(!c.wait_turn(&kid).await);
+    ok(c.request(ClientMsg::SetMain {
+        thread: kid.clone(),
+        on: true,
+    })
+    .await);
+    assert_eq!(
+        h.daemon.thread(&root).unwrap().main_branch,
+        Some(kid.clone())
+    );
+    h.restart().await;
+    let mut c = h.client().await;
+    assert_eq!(
+        h.daemon.thread(&root).unwrap().main_branch,
+        Some(kid.clone()),
+        "stored"
+    );
+    let reply = c
+        .open(&root)
+        .await
+        .into_iter()
+        .find(|m| m.role == Role::Assistant && m.kind == MessageKind::Text)
+        .unwrap();
+    let passage = c.ack_thread(fork_msg(&root, &reply, "One", "why?")).await;
+    let ev = c
+        .request(ClientMsg::SetMain {
+            thread: passage,
+            on: true,
+        })
+        .await;
+    assert!(matches!(ev, ServerEvent::Error { .. }), "{ev:?}");
+    ok(c.request(ClientMsg::SetMain {
+        thread: kid.clone(),
+        on: false,
+    })
+    .await);
+    assert_eq!(h.daemon.thread(&root).unwrap().main_branch, None);
+}
+
 /// Editing a prompt rewinds the same thread (SPEC §6.2c): the prompt and
 /// everything after it are replaced, in the same session, and no branch is
 /// made. Also after the idle process was stopped, and for the first prompt.

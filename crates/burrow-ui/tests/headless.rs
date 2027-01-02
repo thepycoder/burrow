@@ -1659,16 +1659,17 @@ fn a_concluded_branch_refines_its_conclusion_until_told_not_to() {
 }
 
 #[test]
-fn editing_a_later_prompt_rewrites_the_thread_in_place() {
+fn editing_a_later_prompt_branches_and_the_branch_can_take_its_place() {
     let mut rt = runtime();
     rt.update(|s, _| {
         s.model
             .features
-            .push(burrow_protocol::features::EDIT_IN_PLACE.into());
+            .push(burrow_protocol::features::MAIN_BRANCH.into());
         let mut msgs = demo::messages();
         let mut later = msgs[0].clone();
         later.uuid = "m-later".into();
         later.markdown = "And the tests?".into();
+        later.turn = 1;
         msgs.push(later);
         s.model
             .apply_event(&burrow_protocol::ServerEvent::Transcript {
@@ -1679,13 +1680,6 @@ fn editing_a_later_prompt_rewrites_the_thread_in_place() {
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    // Branches start in the first reply: the first prompt still branches.
-    assert_eq!(
-        burrow_client::view::edit_target(&rt.state.model, "root", "m-prompt"),
-        Some(burrow_client::view::EditTarget::NewRoot {
-            cwd: "/home/me/project".into()
-        })
-    );
     let (x, y) = rt.find("md-m-later").unwrap();
     rt.pointer_move(x, y);
     for _ in 0..3 {
@@ -1696,20 +1690,53 @@ fn editing_a_later_prompt_rewrites_the_thread_in_place() {
     rt.update(|s, _| s.edit_text = rune::TextEdit::new("And the benchmarks?"));
     rt.frame(1.0 / 60.0);
     click(&mut rt, "edit-send");
-    assert_eq!(
-        sent(&rt).last(),
-        Some(&ClientMsg::EditMessage {
-            thread: "root".into(),
-            message: "m-later".into(),
-            text: "And the benchmarks?".into(),
-        })
+    assert!(
+        matches!(
+            sent(&rt).last(),
+            Some(ClientMsg::Checkpoint { parent, at: Some(_), text, .. })
+                if parent == "root" && text == "And the benchmarks?"
+        ),
+        "a new branch, the original staying: {:?}",
+        sent(&rt).last()
     );
     assert!(rt.state.editing.is_none());
-    assert_eq!(
-        rt.state.nav.focus.as_deref(),
-        Some("root"),
-        "stays on the thread"
+    // A branch from the end of the first turn made main.
+    rt.update(|s, tx| s.open("c-cp-done", tx));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "make-main");
+    assert!(sent(&rt).contains(&ClientMsg::SetMain {
+        thread: "c-cp-done".into(),
+        on: true
+    }));
+    change(&mut rt, "root", |t| {
+        t.main_branch = Some("c-cp-done".into())
+    });
+    // Opening the session now shows it, the root's first turn above it.
+    rt.update(|s, tx| s.open("root", tx));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.nav.focus.as_deref(), Some("c-cp-done"));
+    assert!(rt.find("md-m-reply").is_some(), "the turn it goes on from");
+    assert!(
+        rt.find("md-m-later").is_none(),
+        "not the original's next turn"
     );
+    assert!(rt.find("pinned-quote").is_none());
+    // The original line is a chip at the fork.
+    click(&mut rt, "original-root");
+    assert_eq!(rt.state.nav.focus.as_deref(), Some("root"));
+    assert!(rt.find("md-m-later").is_some());
+    // Its banner, at the top: this line main again.
+    rt.wheel(600.0, 200.0, 5000.0);
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "original-main");
+    assert!(sent(&rt).contains(&ClientMsg::SetMain {
+        thread: "c-cp-done".into(),
+        on: false
+    }));
 }
 
 #[test]

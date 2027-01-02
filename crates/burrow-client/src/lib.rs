@@ -812,6 +812,7 @@ pub(crate) mod fixtures {
             topic_set: false,
             queued: Vec::new(),
             marked: false,
+            main_branch: None,
             conclusion: None,
             concluding: None,
             conclusion_sent: None,

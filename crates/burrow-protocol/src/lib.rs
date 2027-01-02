@@ -293,6 +293,11 @@ pub struct Thread {
     /// thread above hears about it with each message the user sends there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marked: bool,
+    /// The checkpoint branch the user made this thread's main line
+    /// ([`ClientMsg::SetMain`], SPEC §6.2d): opening this thread shows that
+    /// branch, with this thread's turns up to the fork above its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_branch: Option<ThreadId>,
     /// The branch's conclusion: a reply of its own (Conclude, or "Use as
     /// conclusion"), for the thread above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -859,9 +864,9 @@ pub mod features {
     /// OpenCode is available as a backend: offer the choice. Its models
     /// come with `ServerEvent::AgentModels`.
     pub const OPENCODE: &str = "opencode";
-    /// The daemon accepts `EditMessage` for threads whose agent can rewind
-    /// (Claude Code, Codex: see `backends::can_rewind`).
-    pub const EDIT_IN_PLACE: &str = "edit_in_place";
+    /// The daemon takes `SetMain`: a checkpoint branch can be made its
+    /// parent's main line (`Thread::main_branch`).
+    pub const MAIN_BRANCH: &str = "main_branch";
     /// The daemon groups sessions by topic (`Snapshot::topics`).
     pub const TOPICS: &str = "topics";
     /// The daemon writes the topics' statuses (`ClientMsg::WatchStatuses`).
@@ -1558,12 +1563,13 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<String>,
     },
-    /// Edit a sent prompt in place (SPEC §6.2c): `thread` is rewound to
-    /// just before user message `message` and `text` is sent in its place,
-    /// in the same session. What followed it is dropped from the thread.
-    /// Refused (`Busy`) while a turn runs, and (`Unanchorable`) when a
-    /// branch starts in the part it would replace. Claude Code threads only
-    /// (`features::EDIT_IN_PLACE`).
+    /// Edit a sent prompt in place: `thread` is rewound to just before user
+    /// message `message` and `text` is sent in its place, in the same
+    /// session. What followed it is dropped from the thread. Refused
+    /// (`Busy`) while a turn runs, and (`Unanchorable`) when a branch starts
+    /// in the part it would replace. Claude Code and Codex threads only
+    /// (`backends::can_rewind`). The clients no longer send it: an edit is
+    /// a new branch (SPEC §6.2c), which can be made the main line.
     EditMessage {
         thread: ThreadId,
         message: RecordUuid,
@@ -1589,6 +1595,13 @@ pub enum ClientMsg {
     /// Marks a branch for its parent, or unmarks it (docs/CONCLUSIONS.md).
     /// Marking one without a conclusion asks for it.
     SetMarked {
+        thread: ThreadId,
+        on: bool,
+    },
+    /// Makes checkpoint branch `thread` its parent's main line (SPEC §6.2d),
+    /// in place of the parent's own continuation or another branch; `on:
+    /// false` gives the line back to the parent. `features::MAIN_BRANCH`.
+    SetMain {
         thread: ThreadId,
         on: bool,
     },
@@ -2313,6 +2326,7 @@ mod tests {
             topic_set: false,
             queued: Vec::new(),
             marked: false,
+            main_branch: None,
             conclusion: None,
             concluding: None,
             conclusion_sent: None,

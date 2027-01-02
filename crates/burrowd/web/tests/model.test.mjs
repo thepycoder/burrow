@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { S, apply, canContinue, conclusionPending, markedKids, refining, editCutsBranches, editTarget, firstLine, items, relativeTo, replyChoice, replyForkPoints, sendNowButton, transcript, withQuote } from "../model.js";
+import { S, apply, canContinue, conclusionPending, markedKids, refining, editTarget, isMain, mainEarlier, mainLine, mainTop, promptAfter, firstLine, items, relativeTo, replyChoice, replyForkPoints, sendNowButton, transcript, withQuote } from "../model.js";
 
 const msg = (uuid, extra = {}) => ({ uuid, role: "assistant", kind: "text", markdown: uuid, turn: 0, ...extra });
 
@@ -146,31 +146,43 @@ test("pinned trees come first, and are listed above the topics (view::todo_rows)
   S.threads.clear();
 });
 
-test("an edit rewrites in place unless a branch starts further down (view::edit_target)", () => {
+test("an edit is a new branch, which can be made the main line (view::edit_target, view::main_earlier)", () => {
   const th = (id, extra = {}) => ({ id, backend: "claude", cwd: "/w", parent_id: null, anchor: null, ...extra });
-  const prompt = (uuid) => msg(uuid, { role: "user" });
-  const snapshot = (threads, features) =>
-    apply({ type: "snapshot", threads, settings: [], features });
+  const prompt = (uuid, turn) => msg(uuid, { role: "user", turn });
+  const snapshot = (threads) => apply({ type: "snapshot", threads, settings: [], features: ["main_branch"] });
   const root = th("r");
-  snapshot([root], ["edit_in_place"]);
-  apply({ type: "transcript", thread: "r", messages: [prompt("p1"), msg("a1"), prompt("p2"), msg("a2")] });
-  assert.deepEqual(editTarget("r", "p1"), { inPlace: true });
-  assert.deepEqual(editTarget("r", "p2"), { inPlace: true });
-  assert.equal(editTarget("r", "a1"), null);
-  // A branch anchored in a1: editing p1 would cut it off.
-  const kid = th("k", { parent_id: "r", anchor: { parent_id: "r", message_uuid: "a1", checkpoint: false } });
-  snapshot([root, kid], ["edit_in_place"]);
-  assert.equal(editCutsBranches("r", "p1"), true);
+  const cp = { parent_id: "r", message_uuid: "a1", checkpoint: true };
+  const kid = th("k", { parent_id: "r", anchor: cp });
+  snapshot([root, kid]);
+  apply({
+    type: "transcript",
+    thread: "r",
+    messages: [prompt("p1", 0), msg("a1", { turn: 0 }), prompt("p2", 1), msg("a2", { turn: 1 })],
+  });
   assert.deepEqual(editTarget("r", "p1"), { cwd: "/w" });
-  assert.deepEqual(editTarget("r", "p2"), { inPlace: true });
-  // Without the feature (an older daemon), or on Copilot: branches.
-  snapshot([root, kid], []);
   assert.deepEqual(editTarget("r", "p2"), { parent: "r", at: "a1" });
-  snapshot([{ ...root, backend: "copilot" }, kid], ["edit_in_place"]);
-  assert.deepEqual(editTarget("r", "p2"), { parent: "r", at: "a1" });
-  // Codex rewinds (`thread/revert`).
-  snapshot([{ ...root, backend: "codex" }, kid], ["edit_in_place"]);
-  assert.deepEqual(editTarget("r", "p2"), { inPlace: true });
+  assert.equal(editTarget("r", "a1"), null);
+  assert.equal(mainLine("r"), "r");
+  assert.deepEqual(mainEarlier("k"), []);
+  // k made main: opening r shows it, r's first turn above it.
+  snapshot([{ ...root, main_branch: "k" }, kid]);
+  apply({
+    type: "transcript",
+    thread: "r",
+    messages: [prompt("p1", 0), msg("a1", { turn: 0 }), prompt("p2", 1), msg("a2", { turn: 1 })],
+  });
+  assert.equal(mainLine("r"), "k");
+  assert.equal(isMain("k"), true);
+  assert.equal(mainTop("k"), "r");
+  assert.deepEqual(mainEarlier("k"), [{ thread: "r", upto: 2, after: "a1", next: "k" }]);
+  assert.equal(promptAfter("r", "a1"), "p2");
+  // Archived, or a passage branch: not shown in its parent's place.
+  snapshot([{ ...root, main_branch: "k" }, { ...kid, archived: true }]);
+  assert.equal(mainLine("r"), "r");
+  snapshot([{ ...root, main_branch: "k" }, { ...kid, anchor: { ...cp, checkpoint: false } }]);
+  assert.equal(mainLine("r"), "r");
+  S.threads.clear();
+  S.transcripts.clear();
 });
 
 test("Codex is a third agent: pill order, defaults, labels and modes (view::offered_backends)", async () => {
@@ -212,8 +224,6 @@ test("Codex is a third agent: pill order, defaults, labels and modes (view::offe
     m.PERMISSION_MODES.codex.map(([v]) => v),
     ["inherit", "read-only", "ask", "auto", "auto-review", "full-access"],
   );
-  assert.equal(m.canRewind("codex"), true);
-  assert.equal(m.canRewind("copilot"), false);
   snapshot([]);
 });
 
@@ -251,7 +261,6 @@ test("OpenCode is a fifth agent, its models listed by the daemon", async () => {
   ]);
   assert.deepEqual(m.threadEfforts("opencode", undefined), []);
   assert.equal(m.threadEfforts("claude", ["none"]).length, 5);
-  assert.equal(m.canRewind("opencode"), false);
   assert.equal(m.agentModels("opencode").length, 4);
   assert.equal(m.modelLabel("openrouter/anthropic/claude-opus-5"), "Claude Opus 5");
   // Not listed (yet): the model part of the id.
@@ -305,7 +314,6 @@ test("Antigravity is a fourth agent: pill order, labels, models and modes", asyn
     m.PERMISSION_MODES.antigravity.map(([v]) => v),
     ["inherit", "default", "accept-edits", "auto", "plan"],
   );
-  assert.equal(m.canRewind("antigravity"), false);
   snapshot([]);
 });
 

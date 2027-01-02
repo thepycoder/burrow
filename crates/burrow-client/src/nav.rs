@@ -53,14 +53,22 @@ impl Nav {
         t
     }
 
-    /// Open a thread directly (tree entry, breadcrumb crumb).
+    /// Open a thread directly (tree entry, breadcrumb crumb): its main line
+    /// (SPEC §6.2d), which is itself unless a branch of it was made main.
     pub fn open(&mut self, model: &Model, thread: &str) -> Target {
+        self.open_exact(model, &crate::view::main_line(model, thread))
+    }
+
+    /// Open the thread itself, not its main line: a main branch's chip of
+    /// the original line.
+    pub fn open_exact(&mut self, model: &Model, thread: &str) -> Target {
         self.go(Target::show(model, thread))
     }
 
     /// Click on a highlight or its right-bar card: open the child (split with
-    /// its parent on desktop if the setting says so).
+    /// its parent on desktop if the setting says so), or its main line.
     pub fn open_child(&mut self, model: &Model, child: &str, desktop: bool) -> Target {
+        let child = &crate::view::main_line(model, child);
         let mut t = Target::show(model, child);
         if desktop && model.split_children() {
             t.split_parent = model.thread(child).and_then(|c| c.parent_id.clone());
@@ -82,9 +90,10 @@ impl Nav {
         }
     }
 
-    /// Up: the parent, scrolled to this thread's highlight.
+    /// Up: the parent, scrolled to this thread's highlight. From a main
+    /// line (SPEC §6.2d), as from the thread it is opened from.
     pub fn up(&mut self, model: &Model) -> Option<Target> {
-        let cur = self.focus.clone()?;
+        let cur = crate::view::main_top(model, self.focus.as_deref()?);
         let parent = model.thread(&cur)?.parent_id.clone()?;
         let mut t = Target::show(model, &parent);
         t.scroll_to_highlight = Some(cur);

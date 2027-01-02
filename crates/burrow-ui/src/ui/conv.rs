@@ -123,9 +123,26 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         .padding(20.0)
         .px(pad_x);
     let th = s.model.thread(thread);
+    // A main line (SPEC §6.2d) shows the turns it goes on from above its
+    // own, in place of the pinned line.
+    let earlier = if role == PaneRole::Focused {
+        s.earlier_parts(thread)
+    } else {
+        Vec::new()
+    };
+    for e in &earlier {
+        conv = push_items(conv, s, &e.thread, role, dark, Some(e));
+    }
+    // The original line of a thread whose main line is a branch.
+    if role == PaneRole::Focused
+        && let Some(b) = view::main_branch(&s.model, thread)
+    {
+        conv = conv.child(original_banner(b, &t, dark));
+    }
     // A branch pins what it came from above its own conversation (SPEC §6.2).
     // A thread continued on another agent shows the earlier part instead.
-    if let Some(th) = th
+    if earlier.is_empty()
+        && let Some(th) = th
         && let Some(a) = th.anchor.as_ref().filter(|a| !a.handover)
     {
         let bar = view::thread_rgb(th, dark).map(rgb).unwrap_or(t.separator);
@@ -147,156 +164,59 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
                 .color(t.text_secondary)
                 .wrap()
         };
-        conv = conv.child(
-            row()
-                .key("pinned-quote")
-                .gap(12.0)
-                .padding(12.0)
-                .px(14.0)
-                .radius(12.0)
-                .fill(bar.alpha(0.08))
-                .child(el().w(3.0).h_full().radius(1.5).fill(bar))
-                .child(
-                    col()
-                        .gap(4.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .child(icon(&icons::BRANCH, 13.0).color(t.text3))
-                                .child(text("Branched from").font(ty::SMALL).color(t.text3)),
-                        )
-                        .child(pinned),
-                ),
-        );
+        let mut pinned_row = row()
+            .key("pinned-quote")
+            .gap(12.0)
+            .padding(12.0)
+            .px(14.0)
+            .radius(12.0)
+            .fill(bar.alpha(0.08))
+            .child(el().w(3.0).h_full().radius(1.5).fill(bar))
+            .child(
+                col()
+                    .gap(4.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(icon(&icons::BRANCH, 13.0).color(t.text3))
+                            .child(text("Branched from").font(ty::SMALL).color(t.text3)),
+                    )
+                    .child(pinned),
+            );
+        // A checkpoint branch can take its parent's place (SPEC §6.2d).
+        if a.checkpoint && s.model.has_feature(features::MAIN_BRANCH) {
+            let (id, on) = (thread.to_string(), view::is_main(&s.model, thread));
+            pinned_row = pinned_row.child(
+                link(
+                    if on { "Stop being main" } else { "Make main" },
+                    "make-main",
+                    dark,
+                )
+                .help(if on {
+                    "Give the main line back to the thread above"
+                } else {
+                    "Open this branch in place of the thread above, with its earlier turns above it"
+                })
+                .on_press(move |s: &mut State| s.set_main(&id, !on)),
+            );
+        }
+        conv = conv.child(pinned_row);
     }
     let hl = view::highlights(&s.model, thread);
     let checkpoints = view::checkpoints(&s.model, thread);
-    // A trace can't be branched from.
-    let fork_points = if role == PaneRole::Trace {
-        Default::default()
-    } else {
-        view::reply_fork_points(&s.model, thread)
-    };
     let tr = s.model.transcript(thread);
-    // Tool steps name files relative to the session's folder.
-    let cwd = th.map(|x| x.cwd.as_str()).unwrap_or("");
     let serif = s.model.setting(REPLY_FONT) == "serif";
     let reply_md = th::markdown(&t, serif);
     let prompt_md = th::markdown(&t, false);
-    // The failed turn's notice is shown once, in the error block below.
+    let sending_here = s.sending.iter().any(|m| m.thread == thread);
     let error_text = th
         .filter(|x| x.state == ThreadState::Error)
         .and_then(|x| x.error.clone());
-    let sending_here = s.sending.iter().any(|m| m.thread == thread);
     if let Some(tr) = tr {
-        let revs = tr.message_revs();
-        // Questions asked with a reply are answered from the last turn only.
-        let last_turn = tr.messages().last().map(|m| m.turn);
-        for item in s.items(tr).iter() {
-            match item {
-                view::Item::Activity(a) => {
-                    // A trace is read for its steps: they start unfolded
-                    // (the set then holds the folded ones).
-                    let open = s.open_activity.contains(&a.key) != (role == PaneRole::Trace);
-                    // An activity is made from the messages it folds alone,
-                    // so their revisions say when it changes.
-                    let open_steps: Vec<usize> = s
-                        .open_steps
-                        .iter()
-                        .filter(|(k, _)| *k == a.key)
-                        .map(|(_, i)| *i)
-                        .collect();
-                    let version = (open, dark, &open_steps, cwd, &revs[a.messages.clone()]);
-                    conv = conv.child(rune::memo(
-                        format!("act-{thread}-{}", a.key),
-                        version,
-                        || activity(a, thread, cwd, open, &open_steps, &t),
-                    ));
-                    // What its tools showed Claude (screenshots, image
-                    // files it read) stays in view when it is folded.
-                    let folded = &tr.messages()[a.messages.clone()];
-                    if folded.iter().any(|m| !m.images.is_empty()) {
-                        let version = (&revs[a.messages.clone()], s.images.generation, dark);
-                        conv = conv.child(rune::memo(
-                            format!("act-img-{thread}-{}", a.key),
-                            version,
-                            || tool_images(s, thread, folded, &t),
-                        ));
-                    }
-                }
-                view::Item::Message(i) => {
-                    let m = &tr.messages()[*i];
-                    if m.kind == MessageKind::Notice
-                        && error_text
-                            .as_deref()
-                            .is_some_and(|e| e.contains(m.markdown.trim()))
-                    {
-                        continue;
-                    }
-                    let spans = hl.get(&m.uuid).map(Vec::as_slice).unwrap_or(&[]);
-                    let md = if m.role == Role::User {
-                        &prompt_md
-                    } else {
-                        &reply_md
-                    };
-                    let editing = s
-                        .editing
-                        .as_ref()
-                        .is_some_and(|(th_, u)| th_ == thread && *u == m.uuid);
-                    conv = conv.child(if editing {
-                        // The editor follows its field as it is typed in.
-                        message(s, thread, m, spans, md, &t)
-                    } else {
-                        // Built again only when something it shows changes.
-                        // The version lists everything `message` reads: the
-                        // message (its revision), its highlights, which of
-                        // them flash, the pulse step if one is running,
-                        // whether a prompt is hovered and can be edited, the
-                        // theme and the reply font. Its handlers capture
-                        // only ids.
-                        let user = m.role == Role::User;
-                        let version = (
-                            revs[*i],
-                            spans,
-                            spans
-                                .iter()
-                                .map(|h| flashing(s, &h.child_id))
-                                .collect::<Vec<_>>(),
-                            spans
-                                .iter()
-                                .any(|h| h.style.paint(dark).pulse)
-                                .then_some(s.pulse.to_bits()),
-                            user && s.hover_msg.as_deref() == Some(m.uuid.as_str()),
-                            user && view::edit_target(&s.model, thread, &m.uuid).is_some(),
-                            // Its thumbnails, as they arrive.
-                            (!m.images.is_empty()).then_some(s.images.generation),
-                            s.images.linked_version(&m.uuid),
-                            dark,
-                            serif,
-                            s.comments_in(thread, &m.uuid),
-                        );
-                        // And its equations, as they finish rendering.
-                        let key = format!("msg-{thread}-{}", m.uuid);
-                        let version = (version, rune_kit::math::version(&key));
-                        rune::memo(key.clone(), version, || {
-                            rune_kit::math::collect(&key, || message(s, thread, m, spans, md, &t))
-                        })
-                    });
-                    if !m.questions.is_empty() && Some(m.turn) == last_turn {
-                        conv = conv.child(reply_questions(thread, m, &t));
-                    }
-                    if fork_points.contains(&m.uuid) {
-                        conv = conv.child(reply_actions(thread, &m.uuid, &t));
-                    }
-                    if let Some(kids) = checkpoints.get(&m.uuid) {
-                        conv = conv.child(checkpoint_row(s, &m.uuid, kids, dark));
-                    }
-                }
-            }
-        }
+        conv = push_items(conv, s, thread, role, dark, None);
         for l in &tr.live {
             let body = if l.kind == DeltaKind::Thinking {
                 let tail: String = {
@@ -352,7 +272,7 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         conv = conv.child(text("Loading\u{2026}").font(ty::UI).color(t.text3));
     }
     if let Some(kids) = checkpoints.get("") {
-        conv = conv.child(checkpoint_row(s, "end", kids, dark));
+        conv = conv.child(checkpoint_row(s, "end", kids, None, dark));
     }
     if let Some(th) = th {
         if let Some(p) = &th.pending {
@@ -427,6 +347,244 @@ pub fn pane(s: &State, cx: &mut Cx<State>, thread: &str, role: PaneRole, dark: b
         scroll = scroll.on_scroll_offset(right_bar_sync(s, cx, thread));
     }
     pane.child(scroll)
+}
+
+/// The conversation items of `thread` added to `conv`: all of them, or
+/// for `part` the earlier turns of a main line (SPEC §6.2d), up to its fork
+/// and with the original line's chip there.
+fn push_items(
+    mut conv: El,
+    s: &State,
+    thread: &str,
+    role: PaneRole,
+    dark: bool,
+    part: Option<&view::Earlier>,
+) -> El {
+    let t = th::theme(dark);
+    let Some(tr) = s.model.transcript(thread) else {
+        return conv;
+    };
+    // Still loading: nothing of it yet.
+    if part.is_some_and(|e| e.upto.is_none()) {
+        return conv;
+    }
+    let th = s.model.thread(thread);
+    let hl = view::highlights(&s.model, thread);
+    let checkpoints = view::checkpoints(&s.model, thread);
+    // A trace can't be branched from.
+    let fork_points = if role == PaneRole::Trace {
+        Default::default()
+    } else {
+        view::reply_fork_points(&s.model, thread)
+    };
+    // Tool steps name files relative to the session's folder.
+    let cwd = th.map(|x| x.cwd.as_str()).unwrap_or("");
+    let serif = s.model.setting(REPLY_FONT) == "serif";
+    let reply_md = th::markdown(&t, serif);
+    let prompt_md = th::markdown(&t, false);
+    // The failed turn's notice is shown once, in the error block below.
+    let error_text = th
+        .filter(|x| x.state == ThreadState::Error)
+        .and_then(|x| x.error.clone());
+    let revs = tr.message_revs();
+    // Questions asked with a reply are answered from the last turn only
+    // (not from above a main line).
+    let last_turn = tr
+        .messages()
+        .last()
+        .map(|m| m.turn)
+        .filter(|_| part.is_none());
+    for item in s.items(tr).iter() {
+        let first = match item {
+            view::Item::Message(i) => *i,
+            view::Item::Activity(a) => a.messages.start,
+        };
+        if part.and_then(|e| e.upto).is_some_and(|n| first >= n) {
+            break;
+        }
+        match item {
+            view::Item::Activity(a) => {
+                // A trace is read for its steps: they start unfolded
+                // (the set then holds the folded ones).
+                let open = s.open_activity.contains(&a.key) != (role == PaneRole::Trace);
+                // An activity is made from the messages it folds alone,
+                // so their revisions say when it changes.
+                let open_steps: Vec<usize> = s
+                    .open_steps
+                    .iter()
+                    .filter(|(k, _)| *k == a.key)
+                    .map(|(_, i)| *i)
+                    .collect();
+                let version = (open, dark, &open_steps, cwd, &revs[a.messages.clone()]);
+                conv = conv.child(rune::memo(
+                    format!("act-{thread}-{}", a.key),
+                    version,
+                    || activity(a, thread, cwd, open, &open_steps, &t),
+                ));
+                // What its tools showed Claude (screenshots, image
+                // files it read) stays in view when it is folded.
+                let folded = &tr.messages()[a.messages.clone()];
+                if folded.iter().any(|m| !m.images.is_empty()) {
+                    let version = (&revs[a.messages.clone()], s.images.generation, dark);
+                    conv = conv.child(rune::memo(
+                        format!("act-img-{thread}-{}", a.key),
+                        version,
+                        || tool_images(s, thread, folded, &t),
+                    ));
+                }
+            }
+            view::Item::Message(i) => {
+                let m = &tr.messages()[*i];
+                if m.kind == MessageKind::Notice
+                    && error_text
+                        .as_deref()
+                        .is_some_and(|e| e.contains(m.markdown.trim()))
+                {
+                    continue;
+                }
+                let spans = hl.get(&m.uuid).map(Vec::as_slice).unwrap_or(&[]);
+                let md = if m.role == Role::User {
+                    &prompt_md
+                } else {
+                    &reply_md
+                };
+                let editing = s
+                    .editing
+                    .as_ref()
+                    .is_some_and(|(th_, u)| th_ == thread && *u == m.uuid);
+                conv = conv.child(if editing {
+                    // The editor follows its field as it is typed in.
+                    message(s, thread, m, spans, md, &t)
+                } else {
+                    // Built again only when something it shows changes.
+                    // The version lists everything `message` reads: the
+                    // message (its revision), its highlights, which of
+                    // them flash, the pulse step if one is running,
+                    // whether a prompt is hovered and can be edited, the
+                    // theme and the reply font. Its handlers capture
+                    // only ids.
+                    let user = m.role == Role::User;
+                    let version = (
+                        revs[*i],
+                        spans,
+                        spans
+                            .iter()
+                            .map(|h| flashing(s, &h.child_id))
+                            .collect::<Vec<_>>(),
+                        spans
+                            .iter()
+                            .any(|h| h.style.paint(dark).pulse)
+                            .then_some(s.pulse.to_bits()),
+                        user && s.hover_msg.as_deref() == Some(m.uuid.as_str()),
+                        user && view::edit_target(&s.model, thread, &m.uuid).is_some(),
+                        // Its thumbnails, as they arrive.
+                        (!m.images.is_empty()).then_some(s.images.generation),
+                        s.images.linked_version(&m.uuid),
+                        dark,
+                        serif,
+                        s.comments_in(thread, &m.uuid),
+                    );
+                    // And its equations, as they finish rendering.
+                    let key = format!("msg-{thread}-{}", m.uuid);
+                    let version = (version, rune_kit::math::version(&key));
+                    rune::memo(key.clone(), version, || {
+                        rune_kit::math::collect(&key, || message(s, thread, m, spans, md, &t))
+                    })
+                });
+                if !m.questions.is_empty() && Some(m.turn) == last_turn {
+                    conv = conv.child(reply_questions(thread, m, &t));
+                }
+                if fork_points.contains(&m.uuid) {
+                    conv = conv.child(reply_actions(thread, &m.uuid, &t));
+                }
+                if let Some(kids) = checkpoints.get(&m.uuid) {
+                    conv = conv.child(match part.filter(|e| e.after.as_deref() == Some(&m.uuid)) {
+                        // Where the main line forks: the original line
+                        // and the other branches, not the one shown below.
+                        Some(e) => {
+                            let others: Vec<Thread> =
+                                kids.iter().filter(|k| k.id != e.next).cloned().collect();
+                            let original = original_chip(s, thread, &m.uuid, dark);
+                            checkpoint_row(s, &m.uuid, &others, Some(original), dark)
+                        }
+                        None => checkpoint_row(s, &m.uuid, kids, None, dark),
+                    });
+                }
+            }
+        }
+    }
+    conv
+}
+
+/// The chip of `thread`'s own line from the fork at `after` on, in the
+/// branch-point row of its main line: opens the thread itself.
+fn original_chip(s: &State, thread: &str, after: &str, dark: bool) -> El {
+    let t = th::theme(dark);
+    let Some(p) = s.model.thread(thread) else {
+        return el();
+    };
+    let words = view::prompt_after(&s.model, thread, after)
+        .map(|q| view::words(&q, 7))
+        .unwrap_or_else(|| "nothing after this".into());
+    let c = thread_color(p, dark);
+    let id = thread.to_string();
+    let mut chip = row()
+        .key(format!("original-{thread}"))
+        .gap(6.0)
+        .padding(6.0)
+        .radius(12.0)
+        .center_y()
+        .border(1.0, t.separator)
+        .fill(t.raised)
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(format!("Open the original line: {words}"))
+        .help("The line this thread had before a branch was made main")
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open_exact(&id, tx))
+        .child(dot(c, 8.0))
+        .child(text("Original").font(ty::SMALL).color(t.text3))
+        .child(text(words).font(ty::UI).color(t.text).truncate());
+    if p.unread {
+        chip = chip.child(dot(c, 6.0));
+    }
+    chip
+}
+
+/// Above a thread whose main line goes on in branch `b` (SPEC §6.2d): this
+/// is the original line; opening the thread shows `b`.
+fn original_banner(b: &Thread, t: &th::Theme, dark: bool) -> El {
+    let (id, open_id) = (b.id.clone(), b.id.clone());
+    row()
+        .key("original-banner")
+        .w_full()
+        .gap(8.0)
+        .padding(10.0)
+        .px(14.0)
+        .radius(12.0)
+        .fill(t.raised)
+        .center_y()
+        .child(icon(&icons::BRANCH, 14.0).color(t.text3))
+        .child(
+            text(format!(
+                "The original line. Opening this thread shows the main branch \u{201c}{}\u{201d}.",
+                view::words(b.question.as_deref().unwrap_or("branch"), 7)
+            ))
+            .font(ty::SMALL)
+            .color(t.text_secondary)
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(
+            link("Open main", "open-main", dark)
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open_child(&open_id, tx)),
+        )
+        .child(
+            link("Make this main", "original-main", dark)
+                .help("Open this line again when the thread is opened")
+                .on_press(move |s: &mut State| s.set_main(&id, false)),
+        )
 }
 
 /// Keeps the right bar's cards next to their highlights (SPEC §6.6): reads
@@ -1074,29 +1232,14 @@ fn may_link(md: &str) -> bool {
 /// session for a first prompt; the original then stays.
 fn editor(s: &State, thread: &str, uuid: &str, t: &th::Theme) -> El {
     let target = view::edit_target(&s.model, thread, uuid);
-    let (send_label, icon, note) = match target {
-        Some(view::EditTarget::InPlace) => (
-            "Send",
-            &icons::SEND,
-            "Replaces this message and everything after it.",
-        ),
+    let (send_label, note) = match target {
         Some(view::EditTarget::NewRoot { .. }) => (
             "Send as new session",
-            &icons::BRANCH,
-            if view::edit_would_cut_branches(&s.model, thread, uuid) {
-                "Branches start further down, so this starts a new session in the same folder; this one stays as it is."
-            } else {
-                "Starts a new session in the same folder; this one stays as it is."
-            },
+            "Starts a new session in the same folder; this one stays as it is.",
         ),
         _ => (
             "Send as new branch",
-            &icons::BRANCH,
-            if view::edit_would_cut_branches(&s.model, thread, uuid) {
-                "Branches start further down, so this branches from the reply before this message; this thread stays as it is."
-            } else {
-                "Branches from the reply before this message; this thread stays as it is."
-            },
+            "Branches from the reply before this message; this thread stays as it is. Make the branch main to open it in this thread's place.",
         ),
     };
     col()
@@ -1135,7 +1278,7 @@ fn editor(s: &State, thread: &str, uuid: &str, t: &th::Theme) -> El {
                         .on_press(|s: &mut State| s.editing = None),
                 )
                 .child(
-                    th::primary(send_label, Some(icon), "edit-send", t)
+                    th::primary(send_label, Some(&icons::BRANCH), "edit-send", t)
                         .on_press_tx(|s: &mut State, tx: &mut Tx| s.submit_edit(tx)),
                 ),
         )
@@ -1679,9 +1822,12 @@ pub(crate) fn below_mark(b: view::Below, t: &th::Theme) -> El {
 }
 
 /// Branch point after a turn: one chip per checkpoint branch forked there.
-fn checkpoint_row(s: &State, after: &str, kids: &[Thread], dark: bool) -> El {
+fn checkpoint_row(s: &State, after: &str, kids: &[Thread], original: Option<El>, dark: bool) -> El {
     let t = th::theme(dark);
     let mut chips = row().gap(6.0).flex_wrap().grow(1.0).min_w(0.0);
+    if let Some(o) = original {
+        chips = chips.child(o);
+    }
     for k in kids {
         let style = view::HighlightStyle::in_model(&s.model, k);
         let archived = style.kind == HighlightKind::Archived;

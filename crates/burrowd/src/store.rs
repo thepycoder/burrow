@@ -166,6 +166,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         queued: Vec::new(),
         // Columns added by `migrate` (docs/CONCLUSIONS.md).
         marked: r.get::<_, i64>("marked").unwrap_or(0) != 0,
+        main_branch: r.get("main_branch").unwrap_or(None),
         conclusion: r
             .get::<_, Option<String>>("conclusion")
             .ok()
@@ -315,6 +316,10 @@ fn migrate(conn: &Connection) -> Result<()> {
              ALTER TABLE thread ADD COLUMN conclusion_sent TEXT;",
         )?;
     }
+    if !has_column(conn, "thread", "main_branch")? {
+        // The branch a thread's main line goes on in (SPEC §6.2d).
+        conn.execute_batch("ALTER TABLE thread ADD COLUMN main_branch TEXT;")?;
+    }
     // One thread per passage (D11), but any number of checkpoints per turn.
     conn.execute_batch(
         "DROP INDEX IF EXISTS one_thread_per_passage;
@@ -329,8 +334,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
         "INSERT INTO thread (id, backend, session_id, cwd, tree_id, parent_id, title, color, state, unread,
                              model, effort, permission_mode, imported, created_at, updated_at, ultracode,
                              archived, todo, title_source, topic_id, topic_set, visited_at, work,
-                             marked, conclusion, conclusion_sent)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+                             marked, conclusion, conclusion_sent, main_branch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
     )?
     .execute(params![
             t.id,
@@ -359,7 +364,8 @@ fn insert_thread(conn: &Connection, t: &Thread) -> Result<()> {
             t.work as i64,
             t.marked as i64,
             conclusion_json(t),
-            t.conclusion_sent
+            t.conclusion_sent,
+            t.main_branch
         ],
     )?;
     Ok(())
@@ -371,7 +377,8 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
                            model = ?7, effort = ?8, permission_mode = ?9, updated_at = ?10,
                            ultracode = ?11, archived = ?12, todo = ?13, title_source = ?14,
                            topic_id = ?15, topic_set = ?16, visited_at = ?17, work = ?18,
-                           marked = ?19, conclusion = ?20, conclusion_sent = ?21
+                           marked = ?19, conclusion = ?20, conclusion_sent = ?21,
+                           main_branch = ?22
          WHERE id = ?1",
     )?
     .execute(params![
@@ -395,7 +402,8 @@ fn update_thread(conn: &Connection, t: &Thread) -> Result<()> {
         t.work as i64,
         t.marked as i64,
         conclusion_json(t),
-        t.conclusion_sent
+        t.conclusion_sent,
+        t.main_branch
     ])?;
     Ok(())
 }
@@ -872,6 +880,7 @@ mod tests {
             topic_set: false,
             queued: Vec::new(),
             marked: false,
+            main_branch: None,
             conclusion: None,
             concluding: None,
             conclusion_sent: None,
