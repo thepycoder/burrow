@@ -766,6 +766,7 @@ export function items(messages) {
     }
     if (m.kind === "tool_result") {
       if (!last?.steps) continue;
+      last.last = m.uuid;
       let p = ids.indexOf(m.tool_use_id);
       if (p < 0) p = last.steps.findLastIndex((s) => s.tool && !s.result);
       const s = last.steps[p];
@@ -784,10 +785,13 @@ export function items(messages) {
       step = { tool, server, detail: d.trim(), files: m.files || [], result: null };
       id = m.tool_use_id;
     }
-    if (last?.steps) last.steps.push(step);
-    else {
+    // `last`: its latest record, where a checkpoint row after it goes.
+    if (last?.steps) {
+      last.steps.push(step);
+      last.last = m.uuid;
+    } else {
       ids = [];
-      out.push({ key: m.uuid, steps: [step] });
+      out.push({ key: m.uuid, last: m.uuid, steps: [step] });
     }
     ids.push(id);
   }

@@ -398,6 +398,24 @@ fn push_items(
         .last()
         .map(|m| m.turn)
         .filter(|_| part.is_none());
+    // The checkpoint branches after record `uuid`, where a turn ends: a
+    // reply, a notice, or the folded steps of a turn cut short.
+    let cp_row = |conv: El, uuid: &str| -> El {
+        let Some(kids) = checkpoints.get(uuid) else {
+            return conv;
+        };
+        conv.child(match part.filter(|e| e.after.as_deref() == Some(uuid)) {
+            // Where the main line forks: the original line and the other
+            // branches, not the one shown below.
+            Some(e) => {
+                let others: Vec<Thread> =
+                    kids.iter().filter(|k| k.id != e.next).cloned().collect();
+                let original = original_chip(s, thread, uuid, dark);
+                checkpoint_row(s, uuid, &others, Some(original), dark)
+            }
+            None => checkpoint_row(s, uuid, kids, None, dark),
+        })
+    };
     for item in s.items(tr).iter() {
         let first = match item {
             view::Item::Message(i) => *i,
@@ -436,6 +454,9 @@ fn push_items(
                         || tool_images(s, thread, folded, &t),
                     ));
                 }
+                if let Some(last) = folded.last() {
+                    conv = cp_row(conv, &last.uuid);
+                }
             }
             view::Item::Message(i) => {
                 let m = &tr.messages()[*i];
@@ -444,6 +465,7 @@ fn push_items(
                         .as_deref()
                         .is_some_and(|e| e.contains(m.markdown.trim()))
                 {
+                    conv = cp_row(conv, &m.uuid);
                     continue;
                 }
                 let spans = hl.get(&m.uuid).map(Vec::as_slice).unwrap_or(&[]);
@@ -501,19 +523,7 @@ fn push_items(
                 if fork_points.contains(&m.uuid) {
                     conv = conv.child(reply_actions(thread, &m.uuid, &t));
                 }
-                if let Some(kids) = checkpoints.get(&m.uuid) {
-                    conv = conv.child(match part.filter(|e| e.after.as_deref() == Some(&m.uuid)) {
-                        // Where the main line forks: the original line
-                        // and the other branches, not the one shown below.
-                        Some(e) => {
-                            let others: Vec<Thread> =
-                                kids.iter().filter(|k| k.id != e.next).cloned().collect();
-                            let original = original_chip(s, thread, &m.uuid, dark);
-                            checkpoint_row(s, &m.uuid, &others, Some(original), dark)
-                        }
-                        None => checkpoint_row(s, &m.uuid, kids, None, dark),
-                    });
-                }
+                conv = cp_row(conv, &m.uuid);
             }
         }
     }

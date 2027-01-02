@@ -467,6 +467,15 @@ test("a tool step keeps the files it names", () => {
   assert.deepEqual(a.steps[0].files, ["/w/a.md"]);
 });
 
+test("folded steps know their last record, where a turn cut short keeps its checkpoint chips", () => {
+  const list = items([
+    msg("r"),
+    msg("c", { kind: "tool_use", name: "Bash", tool_use_id: "t", markdown: "Bash: make" }),
+    msg("o", { role: "user", kind: "tool_result", tool_use_id: "t", markdown: "" }),
+  ]);
+  assert.equal(list[1].last, "o");
+});
+
 test("the drawer lists topics as the desktop's left bar does (view::topics)", async () => {
   const { topicGroups, shownTrees, topicFolder, newSessionTitle } = await import("../model.js");
   const DAY = 24 * 60 * 60 * 1000;

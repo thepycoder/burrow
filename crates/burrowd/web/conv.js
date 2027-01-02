@@ -232,6 +232,9 @@ export function render(id) {
         const imgs = it.shown.map((m) => `${m.uuid}:${m.images.length}`).join("|");
         want.push(["i" + it.key, imgs, "", () => toolImages(id, it.shown)]);
       }
+      // A turn cut short ends in its steps: its checkpoints go after them.
+      const c = cps.get(it.last);
+      if (c) want.push(["c" + it.last, cpSig(c), "", () => cpRow(c)]);
       return;
     }
     const m = it.m;
@@ -285,20 +288,23 @@ function earlierItems(want, e) {
   const cwd = S.threads.get(e.thread)?.cwd;
   const cps = checkpoints(e.thread);
   for (const it of items(tr.messages.slice(0, e.upto))) {
+    let at;
     if (it.steps) {
       const sig = `${it.steps.length}/${it.steps.filter((s) => s.result).length}/false`;
       want.push(["a" + it.key, sig, "", () => activity(it, false, cwd)]);
-      continue;
+      at = it.last;
+    } else {
+      const m = it.m;
+      if (m.kind === "notice") want.push(["n" + m.uuid, m, "", () => notice(m)]);
+      else want.push(["m" + m.uuid, m, "earlier", () => message(e.thread, m, false)]);
+      at = m.uuid;
     }
-    const m = it.m;
-    if (m.kind === "notice") want.push(["n" + m.uuid, m, "", () => notice(m)]);
-    else want.push(["m" + m.uuid, m, "earlier", () => message(e.thread, m, false)]);
-    const c = cps.get(m.uuid) || [];
-    if (m.uuid === e.after) {
+    const c = cps.get(at) || [];
+    if (at === e.after) {
       const others = c.filter((k) => k.id !== e.next);
-      const words7 = words(promptAfter(e.thread, m.uuid) || "nothing after this", 7);
-      want.push(["c" + m.uuid, `orig|${words7}|${cpSig(others)}`, "", () => cpRow(others, originalChip(e.thread, words7))]);
-    } else if (c.length) want.push(["c" + m.uuid, cpSig(c), "", () => cpRow(c)]);
+      const words7 = words(promptAfter(e.thread, at) || "nothing after this", 7);
+      want.push(["c" + at, `orig|${words7}|${cpSig(others)}`, "", () => cpRow(others, originalChip(e.thread, words7))]);
+    } else if (c.length) want.push(["c" + at, cpSig(c), "", () => cpRow(c)]);
   }
 }
 

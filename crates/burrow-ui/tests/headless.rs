@@ -638,6 +638,50 @@ fn checkpoint_chips_open_their_branch() {
     assert!(rt.find("pinned-quote").is_some());
 }
 
+/// A turn cut short in its tool steps (the agent ran out of quota) still
+/// shows its checkpoint branches, after the folded steps: else the only
+/// way to them is the sidebar, which the phone layout hasn't got.
+#[test]
+fn checkpoint_chips_follow_a_turn_cut_short() {
+    use burrow_protocol::{MessageKind, Role};
+    let mut rt = runtime();
+    let mut call = demo::messages()[1].clone();
+    call.uuid = "m-call".into();
+    call.kind = MessageKind::ToolUse {
+        tool_use_id: "tu-1".into(),
+        name: "Bash".into(),
+        detail: None,
+        files: Vec::new(),
+        line: None,
+    };
+    call.markdown = "Bash: make render".into();
+    let mut out = demo::messages()[1].clone();
+    out.uuid = "m-out".into();
+    out.role = Role::User;
+    out.kind = MessageKind::ToolResult {
+        tool_use_id: "tu-1".into(),
+        is_error: false,
+        line: None,
+    };
+    out.markdown = String::new();
+    server(
+        &mut rt,
+        ServerEvent::MessagesAppended {
+            thread: "root".into(),
+            messages: vec![call, out],
+        },
+    );
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.find("checkpoints-m-out").is_some(),
+        "branch point after the steps the turn ended in"
+    );
+    click(&mut rt, "hl-c-cp-done");
+    assert_eq!(rt.state.focused(), Some("c-cp-done"));
+}
+
 #[test]
 fn ask_user_question_form_answers_with_updated_input() {
     let mut rt = runtime_sized((1280.0, 1200.0));
